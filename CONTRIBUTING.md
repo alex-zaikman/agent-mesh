@@ -115,9 +115,9 @@ Check existing issues before opening a new one.
 
 ## Security
 
-Report security problems, especially any way to bypass a communication
-boundary or reach credentials from an agent sandbox, privately to the
-maintainer. Do not open a public issue for them.
+Do not open a public issue for a security problem, such as a way to bypass a
+communication boundary or reach credentials from an agent sandbox. Report it
+privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
