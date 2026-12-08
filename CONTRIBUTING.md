@@ -4,8 +4,8 @@ Thank you for your interest in agent-mesh. This guide covers how to propose
 changes and what a change needs before it lands.
 
 > [!NOTE]
-> The project is in early design and has no code yet. The setup and release
-> sections below will grow with the first code.
+> The project is in early design: the package layout exists, but no behavior
+> is implemented yet.
 
 ## Before You Start
 
@@ -21,10 +21,26 @@ authoritative rule book for human contributors too.
 ### Prerequisites
 
 - Git
+- [uv](https://docs.astral.sh/uv/), which manages Python and dependencies
+- [just](https://just.systems), the command runner
 - [`nats-server`](https://docs.nats.io/running-a-nats-service/introduction/installation),
   which tests run against as a real local peer
 
-The language toolchain and setup commands will be added with the first code.
+### Getting Started
+
+```bash
+just install   # the project, dev tools, and git hooks
+just check     # every check; run it before each commit
+```
+
+The `justfile` is the single source of truth for commands. Run `just` to list
+them.
+
+### Code Layout
+
+The code lives in `src/agentmesh/`, one package per concern. AGENTS.md
+describes each package and the dependency rules between them, which
+`just check` enforces.
 
 ### Agent Skills
 
@@ -81,7 +97,10 @@ type(scope): description
 **Types:** `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`,
 `chore`
 
-**Scopes:** `spawner`, `sidecar`, `bus`, `bridge`, `isolation`, `steering`
+**Scopes:** the package names: `spawner`, `sidecar`, `steering`, `bus`,
+`broker`, `credentials`, `runtimes`, `bridge`, `contract`
+
+A git hook checks each commit message.
 
 **Examples:**
 
@@ -102,12 +121,15 @@ Prefix issue titles with the component they concern:
 
 | Prefix | Component |
 |---|---|
-| `[Spawner]` | spawning agents and declaring their contracts |
-| `[Sidecar]` | per-agent sidecar: enforcement, wake-up, turn locks, credentials |
-| `[Bus]` | NATS and JetStream: subjects, streams, consumers, KV, topologies |
-| `[Bridge]` | the agent-facing bridge: stdio MCP, Unix socket, vsock |
-| `[Isolation]` | MicroVM sandboxing |
+| `[Spawner]` | spawning agents and wiring the other components |
+| `[Sidecar]` | per-agent sidecar: enforcement, delivery, wake-up, turn locks |
 | `[Steering]` | human observation and steering bridges |
+| `[Bus]` | NATS and JetStream client access: streams, consumers, KV |
+| `[Broker]` | NATS server administration, permissions, topologies |
+| `[Credentials]` | task credentials and the credential proxy |
+| `[Runtimes]` | running agents: in-process, subprocess, MicroVM |
+| `[Bridge]` | the agent-facing bridge: stdio MCP, Unix socket, vsock |
+| `[Contract]` | the spawn contract, subject naming, envelope, wire protocol |
 | `[Docs]` | README, AGENTS.md, CONTRIBUTING.md |
 | `[CI]` | workflows and automation |
 

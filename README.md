@@ -7,8 +7,8 @@ remote-ready.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > [!NOTE]
-> Early design stage. Nothing below is built yet; this README describes the
-> target.
+> Early design stage. The package layout exists, but nothing below is built
+> yet; this README describes the target.
 
 ## What it is
 
@@ -60,6 +60,17 @@ sequential pipelines, scatter–gather, and shared KV state, all over one
 connection. Runs on one local server for development and reaches remote
 hubs through outbound-only connections or NATS leaf nodes, with no inbound
 ports.
+
+## Development
+
+Requires [uv](https://docs.astral.sh/uv/) and [just](https://just.systems).
+
+```bash
+just install   # the project, dev tools, and git hooks
+just check     # every check
+```
+
+Run `just` to list all commands. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Agent skills
 

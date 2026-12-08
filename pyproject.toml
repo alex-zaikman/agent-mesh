@@ -1,0 +1,79 @@
+[project]
+name = "agent-mesh"
+version = "0.1.0"
+description = "Spawn agents and enforce who they may talk to, over NATS"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Alexander Zaikman" }]
+requires-python = ">=3.14"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "import-linter>=2.17",
+    "pre-commit",
+    "pyrefly",
+    "ruff",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "agentmesh"
+
+[tool.ruff.lint]
+# Added to ruff's default rule set: imports stay at the top of the file.
+extend-select = ["PLC0415"]
+
+[tool.pyrefly]
+project-includes = ["src"]
+
+[tool.pyrefly.errors]
+untyped-function-decorator = "error"
+untyped-class-decorator = "error"
+unknown-attribute-type = "error"
+
+# Commit messages follow Conventional Commits; the commit-msg hook checks them.
+[tool.commitizen]
+name = "cz_conventional_commits"
+
+# The dependency rules between packages. This is their single source of
+# truth; `just imports` enforces it.
+[tool.importlinter]
+root_package = "agentmesh"
+include_external_packages = true
+
+# A package may import only from layers below it. Packages on one line are
+# independent: they may not import each other. `exhaustive` fails the check
+# when a new package is not placed in a layer.
+[[tool.importlinter.contracts]]
+name = "Packages depend only on the layers below them"
+type = "layers"
+containers = ["agentmesh"]
+exhaustive = true
+layers = [
+    "spawner",
+    "sidecar | steering",
+    "bus | broker | credentials | runtimes | bridge",
+    "contract",
+]
+
+# The bridge runs inside the agent sandbox, so nothing that touches the bus
+# may be importable from it.
+[[tool.importlinter.contracts]]
+name = "Only the bus package talks to NATS"
+type = "forbidden"
+source_modules = [
+    "agentmesh.bridge",
+    "agentmesh.broker",
+    "agentmesh.contract",
+    "agentmesh.credentials",
+    "agentmesh.runtimes",
+    "agentmesh.sidecar",
+    "agentmesh.spawner",
+    "agentmesh.steering",
+]
+forbidden_modules = ["nats"]

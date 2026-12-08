@@ -4,7 +4,8 @@ A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
 a trusted sidecar per agent. See [README.md](README.md) for the design summary.
 
-Status: early design. There is no code yet. When `docs/architecture.md` exists
+Status: early design. The package layout exists, but no behavior is
+implemented yet. When `docs/architecture.md` exists
 in your checkout, read it before design or implementation work; it is the
 full design. It is local only (see [Documentation](#documentation)), so a
 fresh or cloud clone will not have it.
@@ -41,6 +42,37 @@ one is a design change: raise it with the developer first.
   logic. Keep framework- or vendor-specific behavior out of the core.
 - **Local-first, outbound-only.** Everything runs offline on localhost, and
   remote topologies use outbound connections only: no inbound ports.
+
+## Code Structure
+
+One package per concern, under `src/agentmesh/`. Each package's docstring
+states what it owns.
+
+```
+src/agentmesh/
+├── spawner/      # public entry point; wires the other packages together
+├── sidecar/      # trusted per-agent daemon: enforcement, delivery, wake-up
+├── steering/     # bridges for people to observe and steer (e.g. Slack)
+├── bus/          # NATS and JetStream client access; the only user of `nats`
+├── broker/       # NATS server administration and per-agent permissions
+├── credentials/  # short-lived task credentials; master secrets stay here
+├── runtimes/     # ways to run an agent: in-process, subprocess, MicroVM
+├── bridge/       # agent side of the sidecar link; runs inside the sandbox
+└── contract/     # shared definitions: pure data and rules, no I/O
+```
+
+A package imports only from packages listed below it, and never from a
+package on its own level. The rules live in `[tool.importlinter]` in
+`pyproject.toml`, their single source of truth; `just imports` enforces them
+and fails when a new package is not placed in a layer. Changing a rule is a
+design change: `bridge` in particular runs untrusted inside the agent sandbox
+and must never be able to import code that holds credentials or reaches the
+bus.
+
+Put new code in the package that owns the concept. Add a package only for a
+new concern, and place it in a layer in the same change.
+
+Tests go in `tests/<package>/`, mirroring the source tree.
 
 ## External Behavior
 
@@ -106,8 +138,16 @@ without being asked.
 
 ## Commands
 
-None yet. Add the install, lint, type-check, and test commands here with the
-first code.
+The `justfile` is the single source of truth for commands, and
+`pyproject.toml` for tool configuration. Run `just` to list the recipes. Do
+not copy commands into documentation or call the underlying tools from
+hooks or CI: call the recipe.
+
+- `just install` installs the project, dev tools, and git hooks.
+- `just check` runs every check. Run it before each commit.
+
+Dependencies are managed with `uv`. There is no test recipe yet: add pytest
+and a `test` recipe, included in `check`, with the first test.
 
 ## Git Workflow
 
@@ -115,5 +155,6 @@ first code.
 - Commit as the developer's personal identity. The repository's git config
   provides it; do not override it.
 - Use conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`,
-  `chore:`.
+  `chore:`. A commit hook rejects other messages.
+- Do not skip the git hooks. They scan for secrets and run `just check`.
 - Never commit secrets, credentials, or `.env` files.

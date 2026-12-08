@@ -1,2 +1,34 @@
 # Local working docs, not shared
 /docs/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+
+# Build and packaging output
+/build/
+/dist/
+*.egg-info/
+
+# Test, coverage, and tool caches
+.pytest_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.ruff_cache/
+.import_linter_cache/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
