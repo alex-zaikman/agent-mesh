@@ -1,0 +1,81 @@
+# agent-mesh
+
+**A lightweight layer for spawning agents and wiring how they talk to each
+other: explicit communication boundaries over NATS, local-first and
+remote-ready.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> [!NOTE]
+> Early design stage. Nothing below is built yet; this README describes the
+> target.
+
+## What it is
+
+agent-mesh spawns agents and declares, at spawn time, who each one may talk
+to and what it listens to. It then enforces those boundaries at runtime. It
+does not prescribe prompts, roles, or business logic: an agent can be an
+in-process async handler, a CLI or coding harness, a background daemon, or a
+guest in a MicroVM.
+
+## Design
+
+| Layer | Choice |
+|---|---|
+| Message bus | Core NATS (`nats-server`): pub/sub, wildcards, queue groups, request–reply |
+| Persistence and shared state | NATS JetStream: durable streams, work queues, acks, Key-Value, Object Store |
+| Spawner and policy | Python (`nats-py`) |
+| Agent bridge | A persistent sidecar per agent, reached over a thin stdio MCP shim, Unix socket, or vsock |
+| Isolation (optional) | One MicroVM per untrusted agent |
+| Human steering (optional) | A chat bridge such as Slack Socket Mode |
+
+### The spawn contract
+
+Each agent is spawned with:
+
+- `name`: its handle on the bus. It receives on `agent.<name>`.
+- `can_talk_to`: the agents or subjects it may send to.
+- `listen_to`: extra subjects, channels, or queues it subscribes to.
+- `durable` / `queue_group`: ephemeral Core NATS or persisted JetStream
+  delivery.
+
+The sidecar checks every send against `can_talk_to`. For untrusted agents,
+broker-level NATS permissions mirror the contract, so the boundary holds even
+if the agent is compromised.
+
+### The sidecar
+
+The sidecar runs on the trusted host, outside the agent's sandbox. It holds
+the NATS connection and credentials, enforces the contract, wakes the agent
+when a message arrives (process spawn, daemon hook, or a blocking
+`wait_for_message`), keeps a single-flight turn lock, sends JetStream
+heartbeats during long turns, and stops message loops. NATS credentials and
+master secrets never enter the agent's sandbox; the sidecar injects only
+short-lived, scoped task credentials.
+
+### Topologies
+
+Point-to-point, broadcast channels with replay, load-balanced worker pools,
+sequential pipelines, scatter–gather, and shared KV state, all over one
+connection. Runs on one local server for development and reaches remote
+hubs through outbound-only connections or NATS leaf nodes, with no inbound
+ports.
+
+## Agent skills
+
+This repository ships agent skills from
+[alex-zaikman/skills](https://github.com/alex-zaikman/skills), pinned in
+`skills-lock.json`. They live in `.agents/skills/` (Codex), and
+`.claude/skills/` links to them (Claude Code).
+
+```bash
+npx skills check   # see what changed upstream
+npx skills update  # update, then review and commit the diff
+```
+
+Edit skills in the source repository, not here: an update overwrites local
+changes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
