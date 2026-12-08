@@ -1,0 +1,54 @@
+{
+  "skills": {
+    "address-review": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "e0013bbd981234b805f1e5ed919c7737370050faa5c48bab897e2a09f79c98f8",
+      "skillPath": "skills/address-review/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "code-cleanup": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "ee4edbbca541becf12f85fb3216e590777ab64e96fe7f4fa10e75c9876f57152",
+      "skillPath": "skills/code-cleanup/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "code-conventions": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "2ecf2a5edc1a96fd40fcac07b19e29a57383b730796b125c3529d86eb22b8365",
+      "skillPath": "skills/code-conventions/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "plan-issue": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "646436506912e98e2e0b6ab5a72bf9b99dc4a199ae29bf90831ddc3e4c8f25ce",
+      "skillPath": "skills/plan-issue/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "pr-review": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "159d296465c23f2ab9a8fba15c0ab5659cd3eee763f647c56293b31c506649aa",
+      "skillPath": "skills/pr-review/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "stacked-prs": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "bc8805e648cb1d8dea3db5d39d5d511767733379ba591da145a2b2e3e903d6cc",
+      "skillPath": "skills/stacked-prs/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "test-conventions": {
+      "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
+      "computedHash": "75cd0c512557ae0d52b4d15834a7a993ea62364cc248beee0f287fcf78b86acb",
+      "skillPath": "skills/test-conventions/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

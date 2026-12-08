@@ -1,0 +1,4 @@
+interface:
+  display_name: "Code Cleanup"
+  short_description: "Clean up changed code without changing behavior"
+  default_prompt: "Use $code-cleanup to clean up the changed code, following this repository's rules and validation commands."

@@ -1,0 +1,298 @@
+---
+name: plan-issue
+description: Turn an issue or ticket into a reviewed implementation plan, published where the issue lives. Works with GitHub Issues by default, with another tracker the user names, or with a local Markdown file when there is no tracker. Use for "plan this issue", "plan out #123", a ticket paired with a request to design its implementation, or a task described in chat. Verifies the root cause, researches options, discusses scenarios with the user, and publishes only after the user finalizes. Never implements; use address-review for supplied reviews.
+compatibility: Requires git. Uses the GitHub CLI (gh) for GitHub Issues, or the session's own tool for another tracker; works from local Markdown files when there is none. Uses the code-conventions and test-conventions skills as the design and test rules a plan follows.
+---
+
+# Plan an Issue
+
+Read [workflow-runtime.md](references/workflow-runtime.md) for planning
+artifacts, available tools, delegation limits, and existing authorization.
+
+Scope: produce a finalized plan for an issue and publish it where the issue
+lives. Never write or edit product code. The plan hands off through its
+Implementation Prompt, for a separate agent to run. Use native plan mode when
+available; otherwise keep a plan-only workflow with a scratch plan file outside
+the repository. The only writes outside the plan file are Phase 8's
+publication steps, after the user finalizes. Honor runtime restrictions on
+publishing.
+
+The issue can live in GitHub Issues, in another tracker the user or the
+repository names, or in a local Markdown file. With no issue at all, the
+user's stated task is the issue. [issue-tracker.md](references/issue-tracker.md)
+says how to choose the tracker and how to read, file, and save issues in each.
+
+The plan solves the real problem behind the issue, not the spot where it
+surfaced. A defect report may describe a symptom or propose a fix; neither
+establishes the root cause until Phase 3 does. For features, documentation,
+and mechanical changes, establish the underlying need and its constraints; do
+not invent a defect.
+
+The plan lives in the plan file from the first draft on. State its path to the
+user. Every revision updates that file; the chat summary is derived from it
+and Phase 8 publishes it. That keeps one copy of the plan, and the file
+survives context compaction.
+
+Keep the plan factual and current: revise decisions in place, put sources next
+to claims, and keep investigation history in the chat. Track phase completion
+without copying a checklist into every response.
+
+## Delegating research
+
+When Phases 1 and 4 fan out, delegate independent research within available
+capacity, or run the same work serially and disclose the limitation. Do not
+assume workers inherit context. Every brief states:
+
+- **Objective:** the one question this worker answers.
+- **Boundaries:** what belongs to other workers; read-only, no edits.
+- **Sources:** where to look, primary sources first.
+- **Output:** conclusions with citations (file path and line, doc section or
+  URL, pinned version, date), at most about 800 words, with no raw file, page,
+  or diff dumps.
+
+Fold every worker's findings in before moving on.
+
+## Phase 0 — Set the plan-only boundary, resolve and size the issue
+
+1. Establish the plan-only boundary and the plan-file path before research,
+   per the runtime guide. A missing native plan-mode tool does not block
+   planning.
+2. Choose the tracker and resolve the issue per
+   [issue-tracker.md](references/issue-tracker.md). If the reference doesn't
+   resolve, ask before guessing.
+3. Read the issue with its comments, as that guide describes for the tracker.
+4. Look for a prior run's plan where [publish.md](references/publish.md) says
+   one lives for this tracker. If there is one, read it, tell the user what it
+   covers, and ask whether to update it (recommended) or start fresh. Either
+   way note where it is; Phase 8 replaces it.
+5. Size the issue. **Light** when the change fits in one sentence, stays in
+   one area, and touches no public API, config, or wire shape: run every phase
+   inline without workers, skip Phase 4 with a one-line reason, and mark plan
+   sections that don't apply "n/a". Otherwise **full**. When a later phase
+   shows a light issue isn't light (Phase 3 finds a design cause, a public
+   surface changes), switch to full and say so.
+
+## Phase 1 — Ground truth before anything else
+
+Never assume, always verify. Every other rule follows from this one.
+
+1. In every repository the plan touches, `git fetch origin` and read from the
+   remote default branch (`origin/main` unless the repository names another),
+   not a possibly stale checkout. Say so if the local branch is behind.
+2. Read the whole issue and its comments. Never plan from a title.
+3. Verify anything outside this repository in its actual source, never from
+   memory or a name:
+   - Other repositories the change depends on: use a local checkout when one
+     exists (fetch there too), otherwise read them remotely. Identify a
+     repository from verified remotes or package metadata, not from a product
+     name, and ask the user where a checkout lives rather than guessing.
+   - Third-party libraries and APIs: current primary docs plus the source of
+     the pinned version. A capability that exists only in a newer release, or
+     only sounds plausible from its name, is not verified.
+4. Read the repository's own instructions (for example `AGENTS.md`), the docs
+   for the area, the relevant implementation and behavior tests, and the
+   guideline skills that apply. Source and behavior tests establish current
+   behavior. The repository's instructions and skills set the project rules.
+   Primary specifications define external contracts.
+
+If all of this lives in one place, do it inline. Once it spans more than one
+independent area (another repository, a library, a separate doc area), give
+each area a worker where available. That worker also does Phase 2's survey for
+its area.
+
+## Phase 2 — Survey what exists
+
+1. Look for an existing mechanism that does this or nearly does (a helper, a
+   base class, a schema, a test fixture) and plan to extend it. Build new only
+   when nothing usable exists. Phase 1 workers already covered their areas;
+   use their findings.
+2. Find the single source of truth for every value, policy, or constant the
+   plan touches. The plan extends it and never adds a parallel one. This is a
+   synthesis across all areas, so do it here, not in a worker.
+3. Assess ownership before choosing the design: which layer owns the behavior,
+   and who consumes it. Record the affected consumers and the placement
+   rationale in the plan. For a clearly local change, record why no wider
+   comparison is needed. Evidence-backed follow-ups in other components are
+   proposals under the scope gate.
+
+## Phase 3 — Find the root cause and the right level
+
+Run this before drafting. Its output decides where the change lives. Do it in
+this context, not in a worker: it is a synthesis, and no single area shows the
+whole flow.
+
+1. **Name the underlying problem.** Keep asking "why does this happen?" or
+   "why is this needed?" until the answer is a cause in the system or the
+   intended need, not the place the symptom shows up. State it in one
+   sentence. If the issue asks for a symptom-level fix, say so and name the
+   cause it would leave in place. For work that is not a defect, use the
+   intended outcome and its constraints; prose needs no root-cause experiment.
+2. **Take the high-level view.** Trace the flow end to end: which components
+   produce, transform, and consume the thing at fault, which layer owns each
+   rule, and which repository boundaries it crosses. Decide whether this is a
+   one-off defect in a sound design, or whether the design makes this class of
+   bug likely. Signs that it is the design:
+   - the same fix would be needed in more than one place (several call sites,
+     parallel implementations, producer and consumer);
+   - a rule is enforced in the wrong layer, or owned by a component that
+     shouldn't know about it;
+   - the natural fix is a special case, flag, guard, retry, or catch next to
+     the symptom;
+   - earlier workarounds already sit around the same spot.
+3. **Pick the level.** In a sound design: a local fix at the cause. When the
+   design is the cause: the architectural adjustment, which moves the
+   responsibility, unifies the duplicated paths, or puts the rule in the layer
+   that owns it. Architectural doesn't mean large; choose the smallest change
+   that removes the cause where it lives. A patch is acceptable only with a
+   stated reason the cause can't be reached from here (another team's
+   repository, an external bug).
+4. **Size it against the issue.** If the right-level fix is clearly larger
+   than the issue, neither expand the scope nor downgrade to a patch without
+   saying so: carry both options and their trade-offs to Phase 7 for the user.
+
+## Phase 4 — Research best practices and third-party options
+
+Search for Phase 3's root cause, not the issue's symptom.
+
+1. **Decide relevance.** Research when the problem has a general equivalent: a
+   mechanism (retry, backoff, caching, rate limiting, reconnection, schema
+   validation, concurrency control), a protocol or specification, or a problem
+   comparable projects have solved. Skip only when it is specific to this
+   codebase, and give the one-line reason in the summary.
+2. **Best practices and case studies:** how this is solved well elsewhere,
+   from the specification, maintainers' guidance, comparable projects' source,
+   and postmortems. If established practice puts the fix at a different level,
+   re-decide Phase 3 step 3.
+3. **Third-party options:** look for a well-maintained library before planning
+   to hand-roll a nontrivial mechanism.
+4. **Choose** between adopting a library, extending what Phase 2 found, and
+   building new, with the trade-offs stated. A close call is a question for
+   the user in Phase 7.
+
+Research in two waves, using the available web search and primary-source
+access. First wave: best practices and case studies, returning candidate
+libraries. Second wave: a worker per serious candidate where available, vetting
+it with [research.md](references/research.md).
+
+## Phase 5 — Draft the plan
+
+Read [plan-template.md](references/plan-template.md) when writing or revising
+the draft. It defines the sections and the design, test, and scope rules the
+review below uses. Update the plan file in place.
+
+## Phase 6 — Self-review the draft
+
+Treat every claim and decision in the draft as a claim to verify, not a
+conclusion. It is the discipline `address-review` applies to someone else's
+review.
+
+1. **Independent review.** Give a fresh reviewer only the issue and the plan
+   file, not the research trail: a reviewer without the drafting history isn't
+   anchored to what this session believes it checked. If delegation is
+   unavailable, do the same checks as a separate pass and disclose that
+   independent review was unavailable. Tell the reviewer the plan describes
+   the remote default branch of each repository, to be read with
+   `git show origin/<branch>:<path>`, not the working tree. Ask it to:
+   - re-verify every factual claim (this exists here, this API behaves so,
+     this library ships this in the pinned version) and list what it can't
+     confirm or finds contradicted;
+   - challenge the root cause and the level: is this the real cause, or would
+     someone looking at the whole system call it a patch?
+   - verify the ownership assessment: does the chosen layer follow from the
+     inspected consumers, or from a justified local scope?
+   - run a pre-mortem: three months later this change was reverted; give the
+     three most plausible reasons;
+   - flag only gaps that affect correctness, the root cause, compatibility, or
+     the issue's requirements. A reviewer asked for gaps always finds some;
+     polish is not a finding.
+2. **Sort its findings:**
+   - already answered by the plan → make the plan clearer;
+   - minor → decide it, and record it as your call for the summary;
+   - the user's decision → a question for Phase 7.
+
+   Each pre-mortem reason becomes a test, a plan change, or a stated risk.
+3. **Scope gate:** re-apply the plan template's scope rules. An out-of-scope
+   addition the user has not approved goes to Phase 7 as a question (fold in,
+   follow-up issue, or drop). Never keep or drop it without asking. File a
+   follow-up issue only after the user chooses one; Phase 8 files it.
+4. **Consistency:** every scenario is handled by the approach and covered by a
+   test; no design step or test exists without a scenario or the root cause
+   behind it; nothing contradicts a goal or non-goal.
+5. **No open questions** in the plan text: no "TBD", "open question", or
+   "decide later". Every remaining decision is asked in Phase 7.
+6. **No narration:** the plan states facts, decisions, and references only,
+   with no research or discussion history.
+
+## Phase 7 — Present and discuss (never offer to implement)
+
+1. Stay within the plan-only boundary. Never ask "should I implement this" or
+   "ready to proceed" in any form.
+2. Present a review summary the user can check in a couple of minutes, not the
+   full plan. Its job is to catch a misread intent quickly. About one screen,
+   in this order:
+   1. **What I understood:** the goal, the root cause, and the chosen level,
+      in one or two sentences.
+   2. **Scenarios:** one line each. This is the main thing to review: if a
+      scenario reads wrong, the design is wrong.
+   3. **Where this might not match your intent:** places where the plan
+      interprets an ambiguous issue, departs from what it literally asked, or
+      makes a call the user might make differently: a different level than
+      the issue implied, a library over building, a behavior or compatibility
+      change, a non-goal, and your calls from Phase 6. Riskiest first, each
+      with the alternative it rejected. Never empty without saying why.
+   4. **Approach:** the design in a few bullets, the files it touches, and the
+      research's conclusion or the reason it didn't apply.
+   5. **Decisions needed:** the questions from Phases 3, 4, and 6, asked
+      directly so the user resolves them.
+
+   Offer the full plan on request instead of pasting it.
+3. Close by inviting feedback, not action: "what would you change?", not "want
+   me to start?".
+4. Treat everything the user says next as feedback. Update the plan file and
+   re-apply Phases 3–6 to what the feedback changes: a new direction can move
+   the root cause, the level, or the best outside option and gets a fresh
+   independent review, while a wording fix needs neither. Present the same
+   summary, opened with what changed since the last round.
+5. Move to Phase 7a only on an explicit signal ("looks good", "finalize
+   this", "publish it", "lock it in"), never on a quiet pause.
+
+## Phase 7a — Validate the agreed design
+
+After the user's finalization signal, run
+[scenario-validation.md](references/scenario-validation.md) against the agreed
+version before publication, for light plans too. Repair deficiencies and
+repeat the affected scenarios as that guide requires. If a repair needs a
+material decision, return to Phase 7 for discussion and a new finalization.
+Continue to Phase 8 only when this gate passes.
+
+## Phase 8 — Publish the finalized plan
+
+1. Re-read the plan file as a whole. It is the agreed version, not an earlier
+   round; it is internally consistent; it cites a source only where a decision
+   rests on it; and it carries no narration or history. Confirm Phase 7a
+   covers this version: a changed design invalidates the affected results. An
+   open question or TBD means the plan isn't final; go back to Phase 7.
+2. Write the "## Implementation Prompt" section at the end, replacing any
+   existing one: a self-contained prompt a separate agent can run verbatim to
+   implement the plan as agreed. It carries:
+   - the issue reference and title;
+   - the root cause and the level, so the implementer doesn't fall back to a
+     symptom patch;
+   - the non-goals;
+   - the chosen library and pinned version, if any;
+   - the validated scenarios, and the remaining checks and limitations from
+     Design validation;
+   - the files and tests to touch;
+   - the project's non-negotiables: root cause not a patch, one source of
+     truth, no magic values, the test plan as written.
+
+   It ends with the Definition of done, and requires the implementer to show
+   each check's output as evidence rather than claim success. When Design
+   validation keeps a non-blocking unconfirmed capability, the prompt's first
+   step is to install that version and exercise the confirming call. A
+   correctness-critical capability must be confirmed before publication.
+3. File any follow-up issue the user chose in Phase 7, per
+   [issue-tracker.md](references/issue-tracker.md), and link it from the
+   plan's non-goals.
+4. Publish the plan, following [publish.md](references/publish.md).
+5. Report the plan's URL or path.
