@@ -96,8 +96,9 @@ agents, at the broker.
 
 ## Documentation
 
-Tracked Markdown is limited to `README.md`, `AGENTS.md`, and skill files.
-Do not add other tracked `.md` files unless the developer asks.
+Tracked Markdown is limited to `README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
+and skill files. Do not add other tracked `.md` files unless the developer
+asks.
 
 `docs/` is git-ignored and local to this machine. Design notes, drafts, and
 local plans go there. Never commit it or move its content into tracked files
