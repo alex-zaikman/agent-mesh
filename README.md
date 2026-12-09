@@ -7,8 +7,8 @@ remote-ready.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > [!NOTE]
-> Early design stage. The package layout exists, but nothing below is built
-> yet; this README describes the target.
+> Early development. The packages are built one at a time, and agents cannot
+> be spawned yet; this README describes the target.
 
 ## What it is
 

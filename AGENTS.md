@@ -4,8 +4,8 @@ A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
 a trusted sidecar per agent. See [README.md](README.md) for the design summary.
 
-Status: early design. The package layout exists, but no behavior is
-implemented yet. When `docs/architecture.md` exists
+Status: early development. The packages are built one at a time, and agents
+cannot be spawned yet. When `docs/architecture.md` exists
 in your checkout, read it before design or implementation work; it is the
 full design. It is local only (see [Documentation](#documentation)), so a
 fresh or cloud clone will not have it.
@@ -20,6 +20,11 @@ Before implementation, form a plan proportional to the work: scope, approach,
 owning layer, important scenarios, and validation. Prefer the smallest clear
 solution that reuses existing patterns. Do not add abstraction for possible
 future reuse.
+
+Keep one source of truth for each rule, value, and helper, and reuse it;
+never write a second copy. Subjects and the protocol live in `contract`,
+commands in the `justfile`, layer rules and tool settings in
+`pyproject.toml`, and test plumbing in `tests/toolkit/`.
 
 Assess whether tests meaningfully cover the affected behavior. Validate
 realistic flows, including concurrency and failure paths. Passing tests or
@@ -110,6 +115,19 @@ outdated rule or a recurring gap.
 
 ## Testing
 
+There are two kinds of test. Unit tests cover one package and live in
+`tests/<package>/`. End-to-end tests run a whole scenario across packages
+against a real `nats-server` and live in `tests/e2e/`, created by the first
+such test. Repository-anchored paths are defined once in `tests/paths.py`,
+created by the first test that needs one.
+
+Toolkit first: `tests/toolkit/` holds all reusable test plumbing, such as
+fixtures, local peers, captures, and assertions. A test contains its scenario
+and nothing else. When a test needs plumbing that does not exist, search the
+toolkit, add the plumbing there, then write the test with it.
+
+Tests run in parallel and in random order, and each must pass alone.
+
 Test against real local peers, not mocks of the bus. Start a real
 `nats-server` (with JetStream where needed) as a test fixture with confirmed
 startup and cleanup. Keep doubles at boundaries that genuinely cannot run
@@ -122,9 +140,10 @@ boundary, assert while it is blocked, then release it and await confirmed
 completion. Test timeouts, heartbeats, and redelivery with a controlled
 clock or broker-side settings, not by waiting.
 
-Boundary enforcement needs negative tests: a send outside `can_talk_to` and a
-subscription outside `listen_to` must fail, at the sidecar and, for untrusted
-agents, at the broker.
+Boundary enforcement needs negative tests. A send outside `can_talk_to` must
+fail, at the sidecar and, for untrusted agents, at the broker. The sidecar
+subscribes only to the contract's subjects, and for untrusted agents the
+broker must refuse any other subscription.
 
 ## Documentation
 
@@ -144,10 +163,11 @@ not copy commands into documentation or call the underlying tools from
 hooks or CI: call the recipe.
 
 - `just install` installs the project, dev tools, and git hooks.
-- `just check` runs every check. Run it before each commit.
+- `just test` runs the tests.
+- `just check` runs every check, the tests included. Run it before each
+  commit.
 
-Dependencies are managed with `uv`. There is no test recipe yet: add pytest
-and a `test` recipe, included in `check`, with the first test.
+Dependencies are managed with `uv`.
 
 ## Git Workflow
 
