@@ -21,7 +21,6 @@ class EnvSettings(BaseSettings):
 
     @classmethod
     def env_var(cls, field: str) -> str:
-        """The environment variable that populates `field`."""
         if field not in cls.model_fields:
             raise KeyError(field)
         return f"{cls.model_config['env_prefix']}{field}"

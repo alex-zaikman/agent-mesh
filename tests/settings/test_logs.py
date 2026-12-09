@@ -1,4 +1,4 @@
-"""The log level and formatter are read from the environment."""
+"""A log level or format outside its vocabulary fails to load."""
 
 from __future__ import annotations
 
