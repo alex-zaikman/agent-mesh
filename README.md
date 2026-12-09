@@ -63,29 +63,8 @@ ports.
 
 ## Development
 
-Requires [uv](https://docs.astral.sh/uv/) and [just](https://just.systems).
-
-```bash
-just install   # the project, dev tools, and git hooks
-just check     # every check
-```
-
-Run `just` to list all commands. See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Agent skills
-
-This repository ships agent skills from
-[alex-zaikman/skills](https://github.com/alex-zaikman/skills), pinned in
-`skills-lock.json`. They live in `.agents/skills/` (Codex), and
-`.claude/skills/` links to them (Claude Code).
-
-```bash
-npx skills check   # see what changed upstream
-npx skills update  # update, then review and commit the diff
-```
-
-Edit skills in the source repository, not here: an update overwrites local
-changes.
+Setup, commands, and the agent skills this repository ships are described in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
