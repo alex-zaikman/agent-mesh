@@ -8,6 +8,9 @@ __pycache__/
 # Virtual environments
 .venv/
 
+# Pinned tools installed by `just install`
+/.tools/
+
 # Build and packaging output
 /build/
 /dist/

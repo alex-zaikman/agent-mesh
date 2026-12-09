@@ -19,6 +19,7 @@ dev = [
     "pre-commit",
     "pyrefly",
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-randomly>=5.1.0",
     "pytest-xdist>=3.8.0",
     "ruff",
@@ -38,6 +39,8 @@ extend-select = ["PLC0415"]
 [tool.pytest]
 testpaths = ["tests"]
 addopts = ["--strict-markers", "--strict-config", "-n", "auto"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.pyrefly]
 project-includes = ["src"]
