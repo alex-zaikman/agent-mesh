@@ -10,6 +10,7 @@ requires-python = ">=3.14"
 dependencies = [
     "pydantic>=2.12.5",
     "pydantic-settings>=2.16.4",
+    "python-json-logger>=4.2.0",
 ]
 
 [dependency-groups]
@@ -72,7 +73,7 @@ layers = [
     "spawner",
     "sidecar | steering",
     "bus | broker | credentials | runtimes | bridge",
-    "contract",
+    "contract | logs",
 ]
 
 # The bridge runs inside the agent sandbox, so nothing that touches the bus
@@ -85,6 +86,7 @@ source_modules = [
     "agentmesh.broker",
     "agentmesh.contract",
     "agentmesh.credentials",
+    "agentmesh.logs",
     "agentmesh.runtimes",
     "agentmesh.sidecar",
     "agentmesh.spawner",
