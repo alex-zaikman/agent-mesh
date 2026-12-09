@@ -36,6 +36,7 @@ class TestServerConfig:
             pytest.param("stop_timeout", -1.0, id="stop-timeout-negative"),
             pytest.param("stop_timeout", math.inf, id="stop-timeout-infinite"),
             pytest.param("stop_timeout", math.nan, id="stop-timeout-nan"),
+            pytest.param("jetstreem", True, id="unknown-field"),
         ],
     )
     def test_invalid_value_fails_creation_naming_the_field(

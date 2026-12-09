@@ -36,7 +36,7 @@ class TestLocalServer:
 
         assert (nats_server.url, greeting) == (
             f"nats://{HOST}:{nats_server.port}",
-            ServerInfo(version=VERSION, jetstream=False),
+            ServerInfo(version=VERSION, host=HOST, jetstream=False),
         )
 
     async def test_jetstream_server_reports_jetstream_and_has_a_store(
@@ -45,7 +45,7 @@ class TestLocalServer:
         greeting = await server_info(jetstream_server.port)
 
         assert (greeting, jetstream_server.store_dir.is_dir()) == (
-            ServerInfo(version=VERSION, jetstream=True),
+            ServerInfo(version=VERSION, host=HOST, jetstream=True),
             True,
         )
 
@@ -73,9 +73,10 @@ class TestLocalServer:
     async def test_store_the_broker_created_is_gone_after_the_block(self) -> None:
         async with asyncio.timeout(HUNG_TEST_GUARD):
             async with local_server(pinned(jetstream=True)) as server:
-                pass
+                store = server.store_dir
 
-        assert not server.store_dir.exists()
+        assert store is not None
+        assert not store.parent.exists()
 
     @pytest.mark.parametrize(
         "spelled",
@@ -131,6 +132,18 @@ class TestLocalServer:
 
         assert not is_running(error.value.pid)
 
+    async def test_listening_line_without_a_greeting_fails_the_start(
+        self, silent_executable: StandIn
+    ) -> None:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            with pytest.raises(ServerStartError, match="did not greet") as error:
+                async with local_server(
+                    pinned(executable=silent_executable.executable)
+                ):
+                    pass
+
+        assert not is_running(error.value.pid)
+
     async def test_server_ignoring_the_stop_signal_is_killed_and_its_store_removed(
         self, stubborn_executable: StandIn
     ) -> None:
@@ -151,11 +164,18 @@ class TestLocalServer:
         caplog.set_level(logging.DEBUG, logger=logger.name)
 
         async with asyncio.timeout(HUNG_TEST_GUARD):
-            async with local_server(config):
-                pass
+            async with local_server(config) as server:
+                pid = server.pid
 
-        assert [(record.name, record.levelno) for record in caplog.records] == [
-            (logger.name, logging.WARNING)
+        assert [
+            (record.name, record.levelno, record.getMessage())
+            for record in caplog.records
+        ] == [
+            (
+                logger.name,
+                logging.WARNING,
+                f"server {pid} ignored the stop signal for 0.0 s; killing it",
+            )
         ]
 
     async def test_clean_stop_logs_nothing(
@@ -217,10 +237,13 @@ class TestLocalServer:
         assert not is_running(pid)
 
     async def test_task_cancelled_again_during_the_stop_leaves_no_process(
-        self, stubborn_executable: StandIn
+        self,
+        stubborn_executable: StandIn,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         opened: asyncio.Future[RunningServer] = asyncio.Future()
         config = pinned(executable=stubborn_executable.executable)
+        caplog.set_level(logging.DEBUG, logger=logger.name)
 
         async with asyncio.timeout(HUNG_TEST_GUARD):
             task = asyncio.create_task(hold_open(config, opened))
@@ -231,7 +254,7 @@ class TestLocalServer:
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-        assert not is_running(server.pid)
+        assert (is_running(server.pid), caplog.records) == (False, [])
 
     async def test_task_cancelled_after_the_kill_leaves_no_process(
         self, stubborn_executable: StandIn

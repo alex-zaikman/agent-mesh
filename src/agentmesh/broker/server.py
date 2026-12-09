@@ -79,6 +79,7 @@ class ServerInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     version: str
+    host: str
     jetstream: bool = False
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from pydantic import ValidationError
 
 from agentmesh.broker.server import server_info
 from tests.toolkit.peers import greeting_peer
@@ -15,11 +16,12 @@ class TestServerInfo:
     @pytest.mark.parametrize(
         ("greeting", "refusal"),
         [
-            # An OSError tells readiness to try again.
             pytest.param(b"", OSError, id="closed-before-greeting"),
             pytest.param(
                 b'{"version": "2.15.3"}\r\n', ValueError, id="not-an-info-line"
             ),
+            pytest.param(b"INFO {}\r\n", ValidationError, id="info-without-version"),
+            pytest.param(b"INFO not-json\r\n", ValidationError, id="info-not-json"),
         ],
     )
     async def test_unexpected_greeting_is_refused(

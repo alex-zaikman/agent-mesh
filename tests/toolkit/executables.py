@@ -1,8 +1,8 @@
 """Stand-ins for `nats-server`, for the failures a real server will not show.
 
-`idle_executable` starts and never becomes ready. `stubborn_executable`
-becomes ready, with the listening line and a greeting, and ignores the stop
-signal. Each reports to its fixture over a loopback connection: its process
+`idle_executable` starts and never becomes ready. `silent_executable` logs a
+listening port and never accepts a connection. `stubborn_executable` becomes
+ready, with the listening line and a greeting, and ignores the stop signal. Each reports to its fixture over a loopback connection: its process
 id when it starts, and for the stubborn one each stop signal it ignores. A
 test awaits a report instead of polling for it. Each fixture kills its
 process on teardown, so a failing test leaves nothing running.
@@ -45,6 +45,13 @@ $serve
 
 IDLE_SERVE = "signal.pause()"
 
+SILENT_SERVE = f"""\
+listener = socket.create_server(({HOST!r}, {ANY_FREE_PORT}))
+print("{LISTENING_ON}{HOST}:%d" % listener.getsockname()[1], flush=True)
+listener.close()
+signal.pause()
+"""
+
 STUBBORN_PREPARE = f"""\
 signal.signal(signal.SIGTERM, lambda *_: report({SIGNALLED!r}))
 """
@@ -55,7 +62,10 @@ print("{LISTENING_ON}{HOST}:%d" % listener.getsockname()[1], flush=True)
 while True:
     connection, _ = listener.accept()
     with connection:
-        connection.sendall({GREETING_PREFIX!r} + b'{{"version": "stubborn"}}\\r\\n')
+        connection.sendall(
+            {GREETING_PREFIX!r}
+            + b'{{"version": "stubborn", "host": "{HOST}"}}\\r\\n'
+        )
 """
 
 
@@ -101,6 +111,13 @@ async def idle_executable(tmp_path: Path) -> AsyncIterator[StandIn]:
     """Return a stand-in that starts and never becomes ready."""
     async with _installed(tmp_path / "idle-server", "", IDLE_SERVE) as idle:
         yield idle
+
+
+@pytest.fixture
+async def silent_executable(tmp_path: Path) -> AsyncIterator[StandIn]:
+    """Return a stand-in that logs a listening port and never accepts."""
+    async with _installed(tmp_path / "silent-server", "", SILENT_SERVE) as silent:
+        yield silent
 
 
 @pytest.fixture
