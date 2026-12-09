@@ -1,0 +1,57 @@
+"""Apply the log settings to the root logger."""
+
+from __future__ import annotations
+
+import logging.config
+from typing import Any
+
+from pythonjsonlogger.json import JsonFormatter
+
+from agentmesh.settings.logs import LogFormat, LogSettings
+
+# Stop at seconds so a line stays short enough to scan.
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
+LINE_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+JSON_FIELDS = {"asctime": "time", "levelname": "level", "name": "logger"}
+
+
+def configure(settings: LogSettings | None = None) -> None:
+    """Point the root logger at stderr using `settings`.
+
+    Omitting `settings` reads the environment. Loggers created earlier keep
+    emitting, and calling this again replaces the root handler.
+    """
+    chosen = LogSettings() if settings is None else settings
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            # Leave loggers that imports already created able to emit.
+            "disable_existing_loggers": False,
+            "formatters": {"chosen": _formatter(chosen.format)},
+            "handlers": {
+                "stderr": {
+                    "class": "logging.StreamHandler",
+                    "formatter": "chosen",
+                    "stream": "ext://sys.stderr",
+                }
+            },
+            "root": {
+                "level": chosen.level,
+                "handlers": ["stderr"],
+            },
+        }
+    )
+
+
+def _formatter(style: LogFormat) -> dict[str, Any]:
+    match style:
+        case LogFormat.JSON:
+            return {
+                "()": JsonFormatter,
+                "fmt": LINE_FORMAT,
+                "datefmt": TIME_FORMAT,
+                "rename_fields": JSON_FIELDS,
+                "json_ensure_ascii": False,
+            }
+        case LogFormat.TEXT:
+            return {"format": LINE_FORMAT, "datefmt": TIME_FORMAT}
