@@ -7,11 +7,15 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Alexander Zaikman" }]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "pydantic>=2.12.5",
+    "pydantic-settings>=2.16.4",
+]
 
 [dependency-groups]
 dev = [
     "import-linter>=2.17",
+    "jsonschema>=4.26.0",
     "pre-commit",
     "pyrefly",
     "pytest>=9.2.0",
