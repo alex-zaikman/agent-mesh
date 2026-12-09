@@ -166,26 +166,36 @@ async def _spawn(
 async def _ready_port(
     process: asyncio.subprocess.Process, work: Path, timeout: float
 ) -> int:
+    listening = asyncio.ensure_future(_answering_port(work))
+    exited = asyncio.ensure_future(process.wait())
     try:
-        async with asyncio.timeout(timeout):
-            return await _poll_ready(process, work)
-    except TimeoutError:
+        await asyncio.wait(
+            [listening, exited], timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        listening.cancel()
+        exited.cancel()
+        await asyncio.gather(listening, exited, return_exceptions=True)
+    if listening.done() and not listening.cancelled():
+        return listening.result()
+    if process.returncode is not None:
         raise ServerStartError(
-            f"server was not ready within {timeout} s", _log_tail(work), process.pid
-        ) from None
+            f"server exited with code {process.returncode} before it was ready",
+            _log_tail(work),
+            process.pid,
+        )
+    raise ServerStartError(
+        f"server was not ready within {timeout} s", _log_tail(work), process.pid
+    )
 
 
-async def _poll_ready(process: asyncio.subprocess.Process, work: Path) -> int:
-    while process.returncode is None:
+async def _answering_port(work: Path) -> int:
+    # The ports file has no change notification to wait on, so it is re-checked.
+    while True:
         port = _listening_port(work)
         if port is not None and await _answers(port):
             return port
         await asyncio.sleep(READY_POLL_SECONDS)
-    raise ServerStartError(
-        f"server exited with code {process.returncode} before it was ready",
-        _log_tail(work),
-        process.pid,
-    )
 
 
 def _listening_port(work: Path) -> int | None:
