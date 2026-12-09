@@ -1,11 +1,11 @@
-"""Process checks, and the guard for tests that wait on a process."""
+"""Process checks, and the guard for tests that wait on a process or a local peer."""
 
 from __future__ import annotations
 
 import os
 
-# Seconds after which a test that waits on a process gives up. A guard
-# against a hung test, never the proof of an outcome.
+# Seconds after which a test that waits on a process or a local peer gives
+# up. A guard against a hung test, never the proof of an outcome.
 HUNG_TEST_GUARD = 30
 
 

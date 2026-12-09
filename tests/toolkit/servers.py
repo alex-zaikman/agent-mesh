@@ -24,10 +24,16 @@ def pinned(**fields: Any) -> ServerConfig:
 async def hold_open(
     config: ServerConfig, opened: asyncio.Future[RunningServer]
 ) -> None:
-    """Run a server, report it through `opened`, and hold it until cancelled."""
-    async with local_server(config) as server:
-        opened.set_result(server)
-        await asyncio.Event().wait()
+    """Run a server, report it or its start failure through `opened`, and
+    hold it until cancelled."""
+    try:
+        async with local_server(config) as server:
+            opened.set_result(server)
+            await asyncio.Event().wait()
+    except Exception as error:
+        if not opened.done():
+            opened.set_exception(error)
+        raise
 
 
 @pytest.fixture
