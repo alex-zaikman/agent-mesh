@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+from datetime import datetime
 from unittest import mock
 
 import pytest
 
-from agentmesh.logs.configure import configure
-from agentmesh.settings.logs import LogFormat, LogLevel, LogSettings
+from agentmesh.logs.configure import TIME_FORMAT, configure
+from agentmesh.settings.logs import LogFormat, LogSettings
 
 PROBE = "agentmesh.logs.probe"
 pytestmark = pytest.mark.usefixtures("restored_root_logger")
@@ -32,7 +32,7 @@ class TestConfigure:
         line = capsys.readouterr().err.strip()
         assert json.loads(line) == {
             "time": mock.ANY,
-            "level": "WARNING",
+            "level": logging.getLevelName(logging.WARNING),
             "logger": PROBE,
             "message": "café",
         }
@@ -41,19 +41,23 @@ class TestConfigure:
     def test_text_formatter_writes_one_plain_line(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        configure(LogSettings(level=LogLevel.INFO, format=LogFormat.TEXT))
+        configure(LogSettings(level=logging.INFO, format=LogFormat.TEXT))
         logging.getLogger(PROBE).info("hello")
 
         head, message = capsys.readouterr().err.strip().rsplit(": ", 1)
         stamp, level, name = head.rsplit(" ", 2)
-        assert (level, name, message) == ("INFO", PROBE, "hello")
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", stamp)
+        assert (level, name, message) == (
+            logging.getLevelName(logging.INFO),
+            PROBE,
+            "hello",
+        )
+        assert datetime.strptime(stamp, TIME_FORMAT).strftime(TIME_FORMAT) == stamp
 
     def test_logger_created_before_configuration_still_emits(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         log = logging.getLogger(PROBE)
-        configure(LogSettings(level=LogLevel.INFO, format=LogFormat.TEXT))
+        configure(LogSettings(level=logging.INFO, format=LogFormat.TEXT))
         log.info("kept")
 
         assert _messages(capsys.readouterr().err) == ["kept"]
@@ -61,7 +65,7 @@ class TestConfigure:
     def test_configuring_again_does_not_duplicate_a_record(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        settings = LogSettings(level=LogLevel.INFO, format=LogFormat.TEXT)
+        settings = LogSettings(level=logging.INFO, format=LogFormat.TEXT)
         configure(settings)
         configure(settings)
         logging.getLogger(PROBE).info("once")
@@ -70,7 +74,7 @@ class TestConfigure:
 
     @pytest.mark.parametrize(
         "log_environment",
-        [(LogLevel.ERROR.value, LogFormat.TEXT.value)],
+        [(logging.getLevelName(logging.ERROR), LogFormat.TEXT.value)],
         indirect=True,
     )
     @pytest.mark.usefixtures("log_environment")

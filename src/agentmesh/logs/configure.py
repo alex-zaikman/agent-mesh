@@ -36,7 +36,7 @@ def configure(settings: LogSettings | None = None) -> None:
                 }
             },
             "root": {
-                "level": chosen.level.value,
+                "level": chosen.level,
                 "handlers": ["stderr"],
             },
         }
