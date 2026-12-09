@@ -171,7 +171,10 @@ Dependencies are managed with `uv`.
 
 ## Git Workflow
 
-- For now, commit and push directly to `main`; no branches or pull requests.
+- Never commit to `main` directly. Work on a branch, push it, and open a pull
+  request for the developer to review. Pull requests follow
+  [CONTRIBUTING.md](CONTRIBUTING.md#commits-and-pull-requests). Never merge one
+  yourself.
 - Commit as the developer's personal identity. The repository's git config
   provides it; do not override it.
 - Use conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`,
