@@ -11,7 +11,7 @@ from agentmesh.broker.server import HOST
 from agentmesh.bus.client import ConnectionState, connect
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
 from tests.toolkit.clients import OpenConnection
-from tests.toolkit.peers import rejecting_peer
+from tests.toolkit.peers import accepted_peer, rejecting_peer
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 # The maximum payload an unconfigured server reports.
@@ -19,11 +19,13 @@ SERVER_MAX_PAYLOAD = 1024 * 1024
 
 
 class TestConnect:
-    async def test_connected_client_reports_the_servers_max_payload(
-        self, connections: OpenConnection
-    ) -> None:
-        async with connections() as client:
-            assert client.max_payload == SERVER_MAX_PAYLOAD
+    async def test_connected_client_reports_the_servers_max_payload(self) -> None:
+        limit = 17
+        async with (
+            accepted_peer(limit) as port,
+            connect(f"nats://{HOST}:{port}") as client,
+        ):
+            assert client.max_payload == limit
 
     async def test_leaving_the_block_does_not_call_on_disconnect_and_publish_raises(
         self, connections: OpenConnection
@@ -74,13 +76,11 @@ class TestConnect:
         self,
     ) -> None:
         async with rejecting_peer() as handshake, asyncio.timeout(HUNG_TEST_GUARD):
-            try:
+            with pytest.raises(ConnectionFailed, match="Authorization Violation"):
                 async with connect(f"nats://{HOST}:{handshake.port}", token="nope"):
                     pass
-                raise AssertionError("the handshake was accepted")
-            except ConnectionFailed:
-                async with asyncio.timeout(HUNG_TEST_GUARD):
-                    await handshake.closed.wait()
+            async with asyncio.timeout(HUNG_TEST_GUARD):
+                await handshake.closed.wait()
 
     @pytest.mark.parametrize(
         ("credentials", "sent"),

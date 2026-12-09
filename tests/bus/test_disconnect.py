@@ -16,21 +16,12 @@ import pytest
 from agentmesh.broker.server import HOST, RunningServer
 from agentmesh.bus.client import ConnectionState, Message, connect
 from agentmesh.bus.errors import ConnectionClosed, Timeout
-from tests.toolkit.clients import OpenConnection, caught_up
+from tests.toolkit.clients import OpenConnection
 from tests.toolkit.logs import first_record
+from tests.toolkit.peers import SERVER_INFO, read_until
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 _NATS_CLIENT_LOG = logging.getLogger("nats.aio.client")
-
-
-def _read_until(sock: socket.socket, marker: bytes) -> bytes:
-    buf = b""
-    while marker not in buf:
-        chunk = sock.recv(65536)
-        if chunk == b"":
-            raise EOFError(buf)
-        buf += chunk
-    return buf
 
 
 def _notice() -> tuple[
@@ -129,7 +120,7 @@ class TestDisconnect:
                 incoming = await subscriber.subscribe(sent.subject)
                 await subscriber.flush()
                 await publisher.publish(sent.subject, sent.payload)
-                await caught_up(publisher, subscriber)
+                await connections.caught_up(publisher, subscriber)
 
             assert await incoming.next(timeout=0) == sent
 
@@ -158,11 +149,8 @@ class TestDisconnect:
             ready.set()
             conn, _ = listener.accept()
             try:
-                conn.sendall(
-                    b'INFO {"server_id":"peer","version":"2.15.3",'
-                    b'"max_payload":1048576,"headers":true}\r\n'
-                )
-                _read_until(conn, b"PING\r\n")
+                conn.sendall(SERVER_INFO)
+                read_until(conn, b"PING\r\n")
                 conn.sendall(b"PONG\r\n")
                 peer.recv(1)
                 conn.setsockopt(
@@ -181,6 +169,7 @@ class TestDisconnect:
             async with connect(f"nats://{HOST}:{seen['port']}") as client:
                 await client.publish("events.build", b"held")
                 client_end.send(b"x")
+                client_end.settimeout(HUNG_TEST_GUARD)
                 assert await asyncio.to_thread(client_end.recv, 1) == b"k"
         finally:
             client_end.send(b"q")

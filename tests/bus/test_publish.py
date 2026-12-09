@@ -11,19 +11,9 @@ import pytest
 from agentmesh.broker.server import HOST
 from agentmesh.bus.client import Message, connect
 from agentmesh.bus.errors import InvalidSubject, PayloadTooLarge
-from tests.toolkit.clients import OpenConnection, caught_up, queued
-from tests.toolkit.peers import held_pong_peer
+from tests.toolkit.clients import OpenConnection, queued
+from tests.toolkit.peers import SERVER_INFO, held_pong_peer, read_until
 from tests.toolkit.processes import HUNG_TEST_GUARD
-
-
-def _read_until(sock: socket.socket, marker: bytes) -> bytes:
-    buf = b""
-    while marker not in buf:
-        chunk = sock.recv(65536)
-        if chunk == b"":
-            raise EOFError(buf)
-        buf += chunk
-    return buf
 
 
 def _peek(sock: socket.socket) -> bytes:
@@ -43,7 +33,7 @@ class TestPublish:
             incoming = await subscriber.subscribe(sent.subject)
             await subscriber.flush()
             await publisher.publish(sent.subject, sent.payload)
-            await caught_up(publisher, subscriber)
+            await connections.caught_up(publisher, subscriber)
 
             assert await queued(incoming) == (sent,)
 
@@ -56,7 +46,7 @@ class TestPublish:
             incoming = await subscriber.subscribe(sent.subject)
             await subscriber.flush()
             await publisher.publish(sent.subject, sent.payload, reply=sent.reply)
-            await caught_up(publisher, subscriber)
+            await connections.caught_up(publisher, subscriber)
 
             assert await queued(incoming) == (sent,)
 
@@ -67,10 +57,18 @@ class TestPublish:
             connect(f"nats://{HOST}:{peer.port}") as client,
         ):
             flushing = asyncio.create_task(client.flush())
-            await peer.ping.wait()
-            assert not flushing.done()
-            peer.release.set()
-            await flushing
+            try:
+                await peer.ping.wait()
+                assert not flushing.done()
+                peer.release.set()
+                await flushing
+            finally:
+                if not flushing.done():
+                    flushing.cancel()
+                    try:
+                        await flushing
+                    except asyncio.CancelledError:
+                        pass
 
     async def test_flush_puts_the_queued_command_on_the_socket_before_pong(
         self,
@@ -92,17 +90,14 @@ class TestPublish:
             try:
                 conn.settimeout(HUNG_TEST_GUARD)
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                conn.sendall(
-                    b'INFO {"server_id":"peer","version":"2.15.3",'
-                    b'"max_payload":1048576,"headers":true}\r\n'
-                )
-                _read_until(conn, b"PING\r\n")
+                conn.sendall(SERVER_INFO)
+                read_until(conn, b"PING\r\n")
                 conn.sendall(b"PONG\r\n")
                 first = conn.recv(65536)
                 unread = _peek(conn)
                 visible = subject in first or subject in unread
                 if b"PING" not in first and b"PING" not in unread:
-                    visible = visible or subject in _read_until(conn, b"PING\r\n")
+                    visible = visible or subject in read_until(conn, b"PING\r\n")
                 seen["visible"] = visible
                 conn.sendall(b"PONG\r\n")
                 flush_done.wait(HUNG_TEST_GUARD)
@@ -166,6 +161,6 @@ class TestPublish:
             oversized = b"x" * (publisher.max_payload + 1)
             with pytest.raises(PayloadTooLarge):
                 await publisher.publish("events.build", oversized)
-            await caught_up(publisher, subscriber)
+            await connections.caught_up(publisher, subscriber)
 
             assert await queued(incoming) == ()

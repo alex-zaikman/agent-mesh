@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 from agentmesh.broker.server import HOST
 from tests.toolkit.ports import ANY_FREE_PORT
 
+
+def server_info(max_payload: int) -> bytes:
+    """Return an INFO line a client can answer with CONNECT and PING."""
+    options = (
+        '{"server_id":"peer","version":"2.15.3",'
+        f'"max_payload":{max_payload},"headers":true}}'
+    )
+    return b"INFO " + options.encode() + b"\r\n"
+
+
 # Enough of a greeting for the client to send CONNECT and PING.
-_INFO = (
-    b'INFO {"server_id":"peer","version":"2.15.3",'
-    b'"max_payload":1048576,"headers":true}\r\n'
-)
+SERVER_INFO = server_info(1048576)
 _ERR = b"-ERR 'Authorization Violation'\r\n"
 _PONG = b"PONG\r\n"
 
@@ -37,6 +45,17 @@ class HeldPong:
     release: asyncio.Event
 
 
+def read_until(sock: socket.socket, marker: bytes) -> bytes:
+    """Read from `sock` until `marker` arrives."""
+    buf = b""
+    while marker not in buf:
+        chunk = sock.recv(65536)
+        if chunk == b"":
+            raise EOFError(buf)
+        buf += chunk
+    return buf
+
+
 async def _read_through(reader: asyncio.StreamReader, marker: bytes) -> bytes:
     buf = b""
     while marker not in buf:
@@ -55,7 +74,7 @@ async def rejecting_peer() -> AsyncIterator[RejectedHandshake]:
     async def reject(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        writer.write(_INFO)
+        writer.write(SERVER_INFO)
         await writer.drain()
         handshake.command.extend(await _read_through(reader, b"PING"))
         writer.write(_ERR)
@@ -78,7 +97,7 @@ async def held_pong_peer() -> AsyncIterator[HeldPong]:
     async def answer(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        writer.write(_INFO)
+        writer.write(SERVER_INFO)
         await writer.drain()
         await _read_through(reader, b"PING")
         writer.write(_PONG)
@@ -93,6 +112,26 @@ async def held_pong_peer() -> AsyncIterator[HeldPong]:
     async with peer:
         held.port = peer.sockets[0].getsockname()[1]
         yield held
+
+
+@contextlib.asynccontextmanager
+async def accepted_peer(max_payload: int) -> AsyncIterator[int]:
+    """Yield the port of a peer that completes the handshake and stays open."""
+
+    async def accept(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writer.write(server_info(max_payload))
+        await writer.drain()
+        await _read_through(reader, b"PING")
+        writer.write(_PONG)
+        await writer.drain()
+        await reader.read()
+        writer.close()
+
+    peer = await asyncio.start_server(accept, HOST, ANY_FREE_PORT)
+    async with peer:
+        yield peer.sockets[0].getsockname()[1]
 
 
 @contextlib.asynccontextmanager

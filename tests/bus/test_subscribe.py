@@ -7,7 +7,7 @@ from collections import Counter
 
 from agentmesh.bus.client import Message
 from agentmesh.bus.errors import Timeout
-from tests.toolkit.clients import OpenConnection, caught_up, queued
+from tests.toolkit.clients import OpenConnection, queued
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
@@ -24,7 +24,7 @@ class TestSubscribe:
             await subscriber.flush()
             await publisher.publish(build.subject, build.payload)
             await publisher.publish(done.subject, done.payload)
-            await caught_up(publisher, subscriber)
+            await connections.caught_up(publisher, subscriber)
 
             assert (await queued(one_token), await queued(rest)) == (
                 (build,),
@@ -46,7 +46,7 @@ class TestSubscribe:
             await first.flush()
             await second.flush()
             await publisher.publish(sent.subject, sent.payload)
-            await caught_up(publisher, first, second)
+            await connections.caught_up(publisher, first, second)
 
             assert (await queued(one), await queued(two)) == ((sent,), (sent,))
 
@@ -66,7 +66,7 @@ class TestSubscribe:
             await second.flush()
             for payload in payloads:
                 await publisher.publish("jobs", payload)
-            await caught_up(publisher, first, second)
+            await connections.caught_up(publisher, first, second)
 
             delivered = (*await queued(first_jobs), *await queued(second_jobs))
             assert Counter(delivered) == Counter(
@@ -83,7 +83,7 @@ class TestSubscribe:
             incoming = await subscriber.subscribe(sent.subject)
             await subscriber.flush()
             await publisher.publish(sent.subject, sent.payload)
-            await caught_up(publisher, subscriber)
+            await connections.caught_up(publisher, subscriber)
             async with asyncio.timeout(HUNG_TEST_GUARD):
                 results = await asyncio.gather(
                     incoming.next(timeout=0),
