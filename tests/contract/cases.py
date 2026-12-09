@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from agentmesh.contract.wire import WireModel
+from tests.toolkit.messages import REMOVED, wire_line
+
 INVALID_NAMES = [
     pytest.param("", id="empty"),
     pytest.param("a.b", id="dot"),
@@ -37,3 +40,27 @@ MALFORMED_ENTRIES = [
 WILDCARD_FIRST_ENTRIES = [">", "*.updates", "*.>"]
 
 RESERVED_ENTRIES = ["$JS.API.>", "$SYS.>", "$KV.config.>", "_INBOX.>"]
+
+# Bytes no wire decoder may accept, whatever it expects.
+MALFORMED_BYTES = [
+    pytest.param(b"", id="empty"),
+    pytest.param(b"\xff\xfe", id="not-utf8"),
+    pytest.param(b"{", id="not-json"),
+    pytest.param(b"[]", id="array"),
+    pytest.param(b"null", id="null"),
+    pytest.param(b'"text"', id="string"),
+    pytest.param(b"[" * 100_000 + b"]" * 100_000, id="nested-100000-deep"),
+]
+
+
+def missing_each_field(
+    message: WireModel, *values: object
+) -> list[pytest.ParameterSet]:
+    """Return a row per field of `message`: its wire line without that field."""
+    name = type(message).__name__
+    return [
+        pytest.param(
+            wire_line(message, **{field: REMOVED}), *values, id=f"{name}-{field}"
+        )
+        for field in type(message).model_fields
+    ]

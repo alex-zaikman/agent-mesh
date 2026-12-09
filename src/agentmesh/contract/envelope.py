@@ -1,0 +1,65 @@
+"""The message envelope: what one agent's message carries over the bus."""
+
+from __future__ import annotations
+
+from uuid import UUID, uuid7
+
+from pydantic import Field, TypeAdapter, field_validator
+
+from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
+from agentmesh.contract.wire import (
+    Count,
+    UnknownFields,
+    WireModel,
+    decode,
+    encode,
+    exactly,
+)
+
+ENVELOPE_VERSION = 1
+# A NATS server accepts 1 MiB by default, headers included.
+MAX_ENVELOPE_BYTES = 512 * 1024
+
+
+class Envelope(WireModel):
+    """One message: who sent it, the subject it is for, and its text."""
+
+    v: int = exactly(ENVELOPE_VERSION)
+    # Version 7 sorts by creation time.
+    id: UUID = Field(default_factory=uuid7)
+    sender: str
+    target: str
+    payload: str
+    # How many agent turns the chain of messages has passed through.
+    hops: Count = 0
+    # The sender marks the exchange as complete.
+    done: bool = False
+
+    @field_validator("sender")
+    @classmethod
+    def _sender_is_a_name(cls, sender: str) -> str:
+        if NAME_TOKEN.fullmatch(sender) is None:
+            raise ValueError("not a valid agent name")
+        return sender
+
+    @field_validator("target")
+    @classmethod
+    def _target_is_a_concrete_subject(cls, target: str) -> str:
+        if CONCRETE_SUBJECT.fullmatch(target) is None:
+            raise ValueError("not a subject of two or more names without wildcards")
+        return target
+
+
+_ENVELOPE = TypeAdapter(Envelope)
+
+
+def encode_envelope(envelope: Envelope) -> bytes:
+    """Return the bytes of `envelope`, the body of its NATS message."""
+    return encode(envelope, MAX_ENVELOPE_BYTES)
+
+
+def decode_envelope(
+    data: bytes, unknown_fields: UnknownFields = UnknownFields.REJECT
+) -> Envelope:
+    """Read an envelope from the body of a NATS message."""
+    return decode(_ENVELOPE, data, MAX_ENVELOPE_BYTES, unknown_fields)
