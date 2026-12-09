@@ -18,6 +18,7 @@ from tests.toolkit.checks import failed_fields, failure_types
 from tests.toolkit.messages import (
     KNOWN_ID,
     REMOVED,
+    UNTRUSTED,
     Raw,
     an_envelope,
     padded,
@@ -129,6 +130,21 @@ class TestEnvelope:
     def test_malformed_bytes_are_rejected(self, data: bytes) -> None:
         with pytest.raises(ProtocolError):
             decode_envelope(data)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            pytest.param(
+                wire_line(an_envelope(), sender=f"{UNTRUSTED}.x"), id="sender-invalid"
+            ),
+            pytest.param(wire_line(an_envelope(), hops=UNTRUSTED), id="hops-text"),
+        ],
+    )
+    def test_decode_error_does_not_quote_the_input(self, data: bytes) -> None:
+        with pytest.raises(ProtocolError) as caught:
+            decode_envelope(data)
+
+        assert UNTRUSTED not in str(caught.value)
 
     def test_line_at_the_limit_is_accepted(self) -> None:
         envelope = an_envelope()

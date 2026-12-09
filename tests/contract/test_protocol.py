@@ -25,6 +25,7 @@ from tests.toolkit.checks import failed_fields
 from tests.toolkit.messages import (
     KNOWN_ID,
     REMOVED,
+    UNTRUSTED,
     Raw,
     a_delivery,
     a_failure,
@@ -250,6 +251,37 @@ class TestWireProtocol:
     ) -> None:
         with pytest.raises(ProtocolError):
             decode_response(wire_line(build(), **{field: value}))
+
+    @pytest.mark.parametrize(
+        ("data", "decode"),
+        [
+            pytest.param(
+                wire_line(a_send(), id=UNTRUSTED), decode_request, id="request-field"
+            ),
+            pytest.param(
+                wire_line(a_send(), v=UNTRUSTED, type=REMOVED),
+                decode_request,
+                id="request-without-type",
+            ),
+            pytest.param(
+                wire_line(a_sent(), id=UNTRUSTED), decode_response, id="response-field"
+            ),
+            pytest.param(
+                wire_line(
+                    a_delivery(), message=Raw(wire_line(an_envelope(), hops=UNTRUSTED))
+                ),
+                decode_response,
+                id="embedded-envelope-field",
+            ),
+        ],
+    )
+    def test_decode_error_does_not_quote_the_input(
+        self, data: bytes, decode: Callable[[bytes], Frame]
+    ) -> None:
+        with pytest.raises(ProtocolError) as caught:
+            decode(data)
+
+        assert UNTRUSTED not in str(caught.value)
 
     @pytest.mark.parametrize(
         ("frame", "decode"),

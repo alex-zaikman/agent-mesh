@@ -29,6 +29,9 @@ PAYLOAD = "hello"
 # A message id for tests that compare exact bytes.
 KNOWN_ID = UUID("01a258c6-89b3-7527-854f-558b3f537cf6")
 
+# Text a test puts in rejected input, to check that errors do not repeat it.
+UNTRUSTED = "untrusted-input"
+
 # A field value that `wire_line` leaves out.
 REMOVED = object()
 

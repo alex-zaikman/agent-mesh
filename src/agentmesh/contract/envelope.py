@@ -6,7 +6,7 @@ from uuid import UUID, uuid7
 
 from pydantic import Field, TypeAdapter, field_validator
 
-from agentmesh.contract.subjects import CONCRETE_SUBJECT, agent_subject
+from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
 from agentmesh.contract.wire import (
     Count,
     UnknownFields,
@@ -38,7 +38,8 @@ class Envelope(WireModel):
     @field_validator("sender")
     @classmethod
     def _sender_is_a_name(cls, sender: str) -> str:
-        agent_subject(sender)
+        if NAME_TOKEN.fullmatch(sender) is None:
+            raise ValueError("not a valid agent name")
         return sender
 
     @field_validator("target")
