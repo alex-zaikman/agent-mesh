@@ -10,4 +10,5 @@ pytest_plugins = [
     "tests.toolkit.executables",
     "tests.toolkit.servers",
     "tests.toolkit.clients",
+    "tests.toolkit.streams",
 ]

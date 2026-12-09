@@ -12,23 +12,15 @@ import nats
 from nats.aio.client import DEFAULT_FLUSH_TIMEOUT, _default_error_callback
 from nats.aio.msg import Msg
 from nats.aio.subscription import Subscription as NatsSubscription
-from nats.errors import (
-    BadSubjectError,
-    ConnectionClosedError,
-    MaxPayloadError,
-    NoRespondersError,
-)
-from nats.errors import (
-    TimeoutError as NatsTimeoutError,
-)
+from nats.js import JetStreamContext
+from nats.js.errors import NotFoundError
 
 from agentmesh.bus.errors import (
     ConnectionClosed,
     ConnectionFailed,
-    InvalidSubject,
-    NoResponders,
     PayloadTooLarge,
     Timeout,
+    failure,
 )
 
 
@@ -298,17 +290,36 @@ def _message(msg: Msg) -> Message:
     return Message(subject=msg.subject, payload=msg.data, reply=reply)
 
 
+def _jetstream(connection: Connection, timeout: float) -> JetStreamContext:
+    """Return a JetStream handle whose API calls wait `timeout` seconds.
+
+    The library handle otherwise waits five seconds, which is not the
+    caller's deadline.
+    """
+    return connection._client.jetstream(timeout=timeout)
+
+
+async def _absent(operation: Awaitable[object]) -> bool:
+    """Return whether JetStream reports that the object is missing."""
+    try:
+        await operation
+    except NotFoundError:
+        return True
+    except Exception as error:
+        translated = failure(error)
+        if translated is None:
+            raise
+        raise translated from error
+    else:
+        return False
+
+
 async def _call[T](operation: Awaitable[T]) -> T:
     """Await `operation`, translating the library errors the bus reports."""
     try:
         return await operation
-    except BadSubjectError as error:
-        raise InvalidSubject(str(error)) from error
-    except MaxPayloadError as error:
-        raise PayloadTooLarge(str(error)) from error
-    except ConnectionClosedError as error:
-        raise ConnectionClosed(str(error)) from error
-    except NatsTimeoutError as error:
-        raise Timeout(str(error)) from error
-    except NoRespondersError as error:
-        raise NoResponders(str(error)) from error
+    except Exception as error:
+        translated = failure(error)
+        if translated is None:
+            raise
+        raise translated from error
