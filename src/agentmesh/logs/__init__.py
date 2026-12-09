@@ -1,1 +1,1 @@
-"""Process logging: the level and formatter read from the environment."""
+"""Apply a process's log settings to the root logger."""

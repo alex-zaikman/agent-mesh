@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.wire import UnknownFields, WireSettings
+from agentmesh.contract.wire import UnknownFields
+from agentmesh.settings.wire import WireSettings
 from tests.toolkit.checks import failure_types
 
 
@@ -24,7 +25,7 @@ class TestWireSettings:
     )
     @pytest.mark.usefixtures("wire_unknown_fields")
     def test_policy_is_read_from_the_environment(self, policy: UnknownFields) -> None:
-        assert WireSettings().agentmesh_wire_unknown_fields is policy
+        assert WireSettings().unknown_fields is policy
 
     @pytest.mark.parametrize(
         "wire_unknown_fields", ["IGNORE", "allow", "whatever"], indirect=True
@@ -39,6 +40,6 @@ class TestWireSettings:
         settings = WireSettings()
 
         with pytest.raises(ValidationError) as caught:
-            settings.agentmesh_wire_unknown_fields = UnknownFields.IGNORE
+            settings.unknown_fields = UnknownFields.IGNORE
 
         assert failure_types(caught.value) == ["frozen_instance"]

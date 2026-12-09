@@ -20,7 +20,6 @@ from pydantic import (
 )
 from pydantic.config import ExtraValues
 from pydantic_core import ErrorDetails
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agentmesh.contract.errors import ProtocolError
 
@@ -41,16 +40,6 @@ _EXTRA: dict[UnknownFields, ExtraValues] = {
     UnknownFields.REJECT: "forbid",
     UnknownFields.IGNORE: "ignore",
 }
-
-
-class WireSettings(BaseSettings):
-    """The wire settings a process reads from its environment at startup."""
-
-    model_config = SettingsConfigDict(
-        extra="ignore", case_sensitive=False, env_ignore_empty=True, frozen=True
-    )
-
-    agentmesh_wire_unknown_fields: UnknownFields = UnknownFields.REJECT
 
 
 # How every wire shape validates: strict, closed, immutable, and silent about

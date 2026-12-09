@@ -73,7 +73,9 @@ layers = [
     "spawner",
     "sidecar | steering",
     "bus | broker | credentials | runtimes | bridge",
-    "contract | logs",
+    "logs",
+    "settings",
+    "contract",
 ]
 
 # The bridge runs inside the agent sandbox, so nothing that touches the bus
@@ -88,6 +90,7 @@ source_modules = [
     "agentmesh.credentials",
     "agentmesh.logs",
     "agentmesh.runtimes",
+    "agentmesh.settings",
     "agentmesh.sidecar",
     "agentmesh.spawner",
     "agentmesh.steering",
