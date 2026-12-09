@@ -7,6 +7,7 @@ separated by dots, and wildcards match whole tokens only.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from agentmesh.contract.errors import ContractError
 
@@ -15,28 +16,41 @@ ONE_TOKEN = "*"
 REST = ">"
 AGENT_PREFIX = "agent"
 
-# An explicit ASCII class, matched in full: `\w`, `str.isalnum`, or a `$`
-# anchor would let look-alike Unicode letters or a trailing newline through.
-# Not starting with `$` or `_` keeps the reserved subjects out of reach.
-NAME_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+# The rules as grammars, always applied with `fullmatch`. An explicit ASCII
+# class: `\w`, `str.isalnum`, or a `$` anchor would let look-alike Unicode
+# letters or a trailing newline through. Not starting with `$` or `_` keeps
+# the reserved subjects out of reach.
+_NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+_DOT, _ONE, _REST = map(re.escape, (SEPARATOR, ONE_TOKEN, REST))
+
+NAME_TOKEN = re.compile(_NAME)
+# A name first, then names or `*`, and `>` only as the last of two or more.
+PATTERN = re.compile(
+    rf"{_NAME}(?:{_DOT}(?:{_NAME}|{_ONE}))*{_DOT}(?:{_NAME}|{_ONE}|{_REST})"
+)
+# Two or more names and no wildcard: a subject a send may name.
+CONCRETE_SUBJECT = re.compile(rf"{_NAME}(?:{_DOT}{_NAME})+")
 
 
 def agent_subject(name: str) -> str:
     """Return the subject an agent named `name` receives on."""
-    return _in_agent_space(_name_token(name))
+    return _in_agent_space(
+        _require(
+            NAME_TOKEN,
+            name,
+            "a valid name: ASCII letters, digits, '-' and '_', starting with a letter or digit",
+        )
+    )
 
 
 def subject_pattern(entry: str) -> str:
     """Return `entry` if it is a subject pattern a contract may hold."""
-    first, *rest = _text(entry).split(SEPARATOR)
-    if not rest:
-        raise ContractError(f"{entry!r} is not a subject: it needs two or more tokens")
-    if not _is_name_token(first):
-        raise ContractError(f"{entry!r} must start with a name, not {first!r}")
-    for position, token in enumerate(rest, start=1):
-        if not _is_pattern_token(token, last=position == len(rest)):
-            raise ContractError(f"{entry!r} has an invalid token {token!r}")
-    return entry
+    return _require(
+        PATTERN,
+        entry,
+        "a subject pattern: two or more dot-separated tokens, starting with a name,"
+        f" with {ONE_TOKEN!r} for one token and {REST!r} only last",
+    )
 
 
 def send_pattern(entry: str) -> str:
@@ -54,42 +68,35 @@ def target_subject(target: str) -> str:
     text = _text(target)
     if SEPARATOR not in text:
         return agent_subject(text)
-    tokens = subject_pattern(text).split(SEPARATOR)
-    if ONE_TOKEN in tokens or REST in tokens:
-        raise ContractError(f"{text!r} is not a send target: it has a wildcard")
-    return text
+    return _require(
+        CONCRETE_SUBJECT, text, "a send target: a name or a subject without wildcards"
+    )
 
 
 def matches(pattern: str, subject: str) -> bool:
     """Tell whether a valid `pattern` matches a concrete `subject`."""
     pattern_tokens = pattern.split(SEPARATOR)
-    subject_tokens = subject.split(SEPARATOR)
-    for index, token in enumerate(pattern_tokens):
-        if token == REST:
-            return len(subject_tokens) > index
-        if index == len(subject_tokens):
-            return False
-        if token not in (ONE_TOKEN, subject_tokens[index]):
-            return False
-    return len(pattern_tokens) == len(subject_tokens)
+    tokens = subject.split(SEPARATOR)
+    match pattern_tokens:
+        case [*head, last] if last == REST:
+            return len(tokens) > len(head) and _tokens_match(head, tokens)
+        case _:
+            return len(tokens) == len(pattern_tokens) and _tokens_match(
+                pattern_tokens, tokens
+            )
 
 
-def _name_token(value: str) -> str:
+def _tokens_match(pattern_tokens: Sequence[str], tokens: Sequence[str]) -> bool:
+    return all(
+        wanted in (ONE_TOKEN, token) for wanted, token in zip(pattern_tokens, tokens)
+    )
+
+
+def _require(grammar: re.Pattern[str], value: object, what: str) -> str:
     text = _text(value)
-    if not _is_name_token(text):
-        raise ContractError(
-            f"{text!r} is not a valid name: use ASCII letters, digits, '-' and '_',"
-            " starting with a letter or digit"
-        )
+    if grammar.fullmatch(text) is None:
+        raise ContractError(f"{text!r} is not {what}")
     return text
-
-
-def _is_name_token(text: str) -> bool:
-    return NAME_TOKEN.fullmatch(text) is not None
-
-
-def _is_pattern_token(token: str, *, last: bool) -> bool:
-    return _is_name_token(token) or token == ONE_TOKEN or (last and token == REST)
 
 
 def _in_agent_space(token: str) -> str:
