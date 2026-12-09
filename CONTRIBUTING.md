@@ -19,18 +19,21 @@ authoritative rule book for human contributors too.
 - Git
 - [uv](https://docs.astral.sh/uv/), which manages Python and dependencies
 - [just](https://just.systems), the command runner
-- [`nats-server`](https://docs.nats.io/running-a-nats-service/introduction/installation),
-  which tests run against as a real local peer
 
 ### Getting Started
 
 ```bash
-just install   # the project, dev tools, and git hooks
+just install   # the project, dev tools, git hooks, and the pinned nats-server
 just check     # every check; run it before each commit
 ```
 
 The `justfile` is the single source of truth for commands. Run `just` to list
 them.
+
+Tests run against a real `nats-server`. `just install` downloads the pinned
+version into `.tools/` and checks it against a checksum pinned in the
+repository, so you do not install the server yourself. It needs network
+access once per clone or worktree.
 
 ### Code Layout
 

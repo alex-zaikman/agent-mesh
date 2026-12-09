@@ -4,10 +4,11 @@
 default:
     @just --list
 
-# Install the project, its dev tools, and the git hooks
+# Install the project, its dev tools, the git hooks, and the pinned nats-server
 install:
     uv sync --locked
     uv run pre-commit install
+    uv run python -m tests.toolkit.binary
 
 # Run every check
 check: lint types imports test

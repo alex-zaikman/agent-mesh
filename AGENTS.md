@@ -133,7 +133,8 @@ not copy commands into documentation or call the underlying tools from
 hooks or CI: call the recipe. Run `just check`, which runs every check
 and the tests, before each commit.
 
-Dependencies are managed with `uv`.
+Dependencies are managed with `uv`. `just install` also installs the pinned
+`nats-server` into `.tools/`.
 
 ## Git Workflow
 

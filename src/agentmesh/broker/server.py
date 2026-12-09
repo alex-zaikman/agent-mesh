@@ -1,0 +1,260 @@
+"""A local `nats-server`: start it, confirm it answers, stop it, clean up.
+
+Readiness needs no NATS client. The server logs the port it listens on once
+its listener is open, and greets every new connection with an `INFO` line;
+the greeting is the proof, the log line only names the port.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import shutil
+import signal
+import tempfile
+from collections import deque
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+)
+
+from agentmesh.broker.errors import ServerStartError
+
+logger = logging.getLogger(__name__)
+
+# The server listens on the loopback address only: the project opens no
+# inbound port.
+HOST = "127.0.0.1"
+# Asks the server to bind a free port of its own choosing.
+ANY_PORT = -1
+WORK_PREFIX = "agentmesh-broker-"
+CREATED_STORE = "store"
+LOG_TAIL_LINES = 20
+GREETING_PREFIX = b"INFO "
+# Logged once the client listener is bound, followed by `<host>:<port>`.
+LISTENING_ON = "Listening for client connections on "
+LISTENING_PORT = re.compile(re.escape(LISTENING_ON) + r".*:(\d+)$")
+
+Port = Annotated[int, Field(ge=1, le=65535)]
+Seconds = Annotated[float, Field(ge=0)]
+
+
+class ServerConfig(BaseModel):
+    """How to run one local server."""
+
+    model_config = ConfigDict(
+        strict=True, frozen=True, extra="forbid", allow_inf_nan=False
+    )
+
+    executable: Path
+    port: Port | None = None
+    jetstream: bool = False
+    store_dir: Path | None = None
+    ready_timeout: Seconds = 10.0
+    stop_timeout: Seconds = 5.0
+
+    @field_validator("store_dir")
+    @classmethod
+    def _store_needs_jetstream(
+        cls, store_dir: Path | None, info: ValidationInfo
+    ) -> Path | None:
+        if store_dir is not None and not info.data.get("jetstream"):
+            raise ValueError("a store directory needs JetStream on")
+        return store_dir
+
+
+class ServerInfo(BaseModel):
+    """What a server says about itself in its greeting."""
+
+    model_config = ConfigDict(frozen=True)
+
+    version: str
+    host: str
+    jetstream: bool = False
+
+
+@dataclass(frozen=True)
+class RunningServer:
+    """A server that answers on `url` until its block is left."""
+
+    url: str
+    port: int
+    pid: int
+    store_dir: Path | None
+
+
+async def server_info(port: int) -> ServerInfo:
+    """Connect to the server on `port` and return what its greeting says."""
+    reader, writer = await asyncio.open_connection(HOST, port)
+    try:
+        line = await reader.readline()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    if not line:
+        raise ConnectionResetError(f"port {port} closed before its greeting")
+    if not line.startswith(GREETING_PREFIX):
+        raise ValueError(f"port {port} did not greet like a NATS server")
+    return ServerInfo.model_validate_json(line.removeprefix(GREETING_PREFIX))
+
+
+@asynccontextmanager
+async def local_server(config: ServerConfig) -> AsyncGenerator[RunningServer]:
+    """Run a server for the length of the block, then stop it and clean up."""
+    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
+    try:
+        store = _store_dir(config, work)
+        process = await _spawn(config, store)
+        output = ServerOutput(process)
+        try:
+            port = await _ready_port(process, output, config.ready_timeout)
+            yield RunningServer(
+                url=f"nats://{HOST}:{port}", port=port, pid=process.pid, store_dir=store
+            )
+        finally:
+            try:
+                await _stop(process, config.stop_timeout)
+            finally:
+                await output.close()
+    finally:
+        shutil.rmtree(work)
+
+
+class ServerOutput:
+    """Drain a server's output for its whole life, so the pipe never fills.
+
+    Keeps the last lines for errors, and reports the port from the line the
+    server logs once its listener is bound. `None` means the output ended
+    without one: the process exited.
+    """
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        assert process.stdout is not None, "spawned with stdout=PIPE"
+        self.tail: deque[str] = deque(maxlen=LOG_TAIL_LINES)
+        self.port: asyncio.Future[int | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._drain = asyncio.create_task(self._read(process.stdout))
+
+    async def close(self) -> None:
+        """Stop draining; call once the process is reaped."""
+        self._drain.cancel()
+        await asyncio.gather(self._drain, return_exceptions=True)
+
+    def text(self) -> str:
+        """Return the last lines of output, for an error."""
+        return "\n".join(self.tail)
+
+    async def _read(self, stream: asyncio.StreamReader) -> None:
+        async for raw in stream:
+            line = raw.decode(errors="replace").rstrip()
+            self.tail.append(line)
+            found = LISTENING_PORT.search(line)
+            if found and not self.port.done():
+                self.port.set_result(int(found[1]))
+        if not self.port.done():
+            self.port.set_result(None)
+
+
+def _store_dir(config: ServerConfig, work: Path) -> Path | None:
+    if not config.jetstream or config.store_dir is not None:
+        return config.store_dir
+    store = work / CREATED_STORE
+    store.mkdir()
+    return store
+
+
+def _command(config: ServerConfig, store: Path | None) -> list[str]:
+    port = ANY_PORT if config.port is None else config.port
+    command = [str(config.executable), "-a", HOST, "-p", str(port)]
+    if store is not None:
+        command += ["-js", "-sd", str(store)]
+    return command
+
+
+async def _spawn(
+    config: ServerConfig, store: Path | None
+) -> asyncio.subprocess.Process:
+    try:
+        return await asyncio.create_subprocess_exec(
+            *_command(config, store),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError as error:
+        raise ServerStartError(
+            f"cannot run {config.executable}: {error.strerror}"
+        ) from error
+
+
+async def _ready_port(
+    process: asyncio.subprocess.Process, output: ServerOutput, timeout: float
+) -> int:
+    try:
+        async with asyncio.timeout(timeout):
+            port = await output.port
+            if port is None:
+                code = await process.wait()
+                raise ServerStartError(
+                    f"server exited with code {code} before it was ready",
+                    output.text(),
+                    process.pid,
+                )
+            await _greeting(port, output, process.pid)
+            return port
+    except TimeoutError:
+        raise ServerStartError(
+            f"server was not ready within {timeout} s", output.text(), process.pid
+        ) from None
+
+
+async def _greeting(port: int, output: ServerOutput, pid: int) -> None:
+    try:
+        await server_info(port)
+    except OSError as error:
+        raise ServerStartError(
+            f"server did not greet on port {port}: {error}", output.text(), pid
+        ) from error
+
+
+async def _stop(process: asyncio.subprocess.Process, timeout: float) -> None:
+    if process.returncode is not None:
+        return
+    process.send_signal(signal.SIGTERM)
+    try:
+        await asyncio.wait_for(process.wait(), timeout)
+    except TimeoutError:
+        logger.warning(
+            "server %s ignored the stop signal for %s s; killing it",
+            process.pid,
+            timeout,
+        )
+    finally:
+        # Also reached when the caller is cancelled during the wait.
+        if process.returncode is None:
+            process.kill()
+        await _reaped(process)
+
+
+async def _reaped(process: asyncio.subprocess.Process) -> None:
+    """Wait until the process is reaped, then re-raise any cancellation."""
+    reaping = asyncio.ensure_future(process.wait())
+    cancelled: asyncio.CancelledError | None = None
+    while not reaping.done():
+        try:
+            await asyncio.shield(reaping)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled

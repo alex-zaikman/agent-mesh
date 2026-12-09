@@ -2,4 +2,11 @@
 
 from __future__ import annotations
 
-pytest_plugins = ["tests.toolkit.environment"]
+# `ports` comes first: other plugins import it, and pytest can rewrite its
+# assertions only if it registers the module before anything imports it.
+pytest_plugins = [
+    "tests.toolkit.ports",
+    "tests.toolkit.environment",
+    "tests.toolkit.executables",
+    "tests.toolkit.servers",
+]
