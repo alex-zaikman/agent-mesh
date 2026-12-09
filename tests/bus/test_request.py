@@ -40,7 +40,7 @@ class TestRequest:
         self, connections: OpenConnection
     ) -> None:
         async with connections() as requester, connections() as silent:
-            _listening = await silent.subscribe("work")
+            await silent.subscribe("work")
             await silent.flush()
             with pytest.raises(Timeout):
                 await requester.request("work", b"ask", timeout=0)

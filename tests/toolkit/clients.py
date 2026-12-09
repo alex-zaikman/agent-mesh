@@ -22,7 +22,7 @@ type OpenConnection = Callable[..., AbstractAsyncContextManager[Connection]]
 
 
 @pytest.fixture
-async def connections(nats_server: RunningServer) -> OpenConnection:
+def connections(nats_server: RunningServer) -> OpenConnection:
     """Return a context manager that connects to this test's server."""
 
     @asynccontextmanager
