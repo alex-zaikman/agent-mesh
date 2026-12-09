@@ -10,7 +10,7 @@ install:
     uv run pre-commit install
 
 # Run every check
-check: lint types imports
+check: lint types imports test
 
 # Lint and check formatting
 lint:
@@ -29,3 +29,7 @@ types:
 # Enforce the dependency rules between packages
 imports:
     uv run lint-imports
+
+# Run the tests
+test:
+    uv run pytest
