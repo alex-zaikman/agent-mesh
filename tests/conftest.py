@@ -9,4 +9,5 @@ pytest_plugins = [
     "tests.toolkit.environment",
     "tests.toolkit.executables",
     "tests.toolkit.servers",
+    "tests.toolkit.clients",
 ]
