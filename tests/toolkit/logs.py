@@ -8,7 +8,7 @@ import logging
 from collections.abc import Iterator
 
 
-class _Gate(logging.Handler):
+class Gate(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self.logged = asyncio.Event()
@@ -20,7 +20,7 @@ class _Gate(logging.Handler):
 @contextlib.contextmanager
 def first_record(logger: logging.Logger) -> Iterator[asyncio.Event]:
     """Yield an event that is set when `logger` emits its first record."""
-    gate = _Gate()
+    gate = Gate()
     logger.addHandler(gate)
     try:
         yield gate.logged

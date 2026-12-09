@@ -194,8 +194,9 @@ def _listening_port(work: Path) -> int | None:
         return None
     try:
         ports = json.loads(ports_file.read_text())
-    except json.JSONDecodeError:
-        # The server does not write the file atomically.
+    except FileNotFoundError, json.JSONDecodeError:
+        # The server writes the file non-atomically, and removes it on a
+        # clean shutdown.
         return None
     return urlsplit(ports[PORTS_KEY][0]).port
 
