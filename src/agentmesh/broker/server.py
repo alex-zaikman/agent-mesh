@@ -224,4 +224,17 @@ async def _stop(process: asyncio.subprocess.Process, timeout: float) -> None:
         # Also reached when the caller is cancelled during the wait.
         if process.returncode is None:
             process.kill()
-        await asyncio.shield(process.wait())
+        await _reaped(process)
+
+
+async def _reaped(process: asyncio.subprocess.Process) -> None:
+    """Wait until the process is reaped, then re-raise any cancellation."""
+    reaping = asyncio.ensure_future(process.wait())
+    cancelled: asyncio.CancelledError | None = None
+    while not reaping.done():
+        try:
+            await asyncio.shield(reaping)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled

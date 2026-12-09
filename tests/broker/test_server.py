@@ -23,6 +23,7 @@ from agentmesh.broker.server import (
 )
 from tests.toolkit.binary import VERSION
 from tests.toolkit.executables import StandIn
+from tests.toolkit.logs import first_record
 from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
 from tests.toolkit.servers import hold_open, pinned
 
@@ -229,5 +230,23 @@ class TestLocalServer:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+        assert not is_running(server.pid)
+
+    async def test_task_cancelled_after_the_kill_leaves_no_process(
+        self, stubborn_executable: StandIn
+    ) -> None:
+        opened: asyncio.Future[RunningServer] = asyncio.Future()
+        config = pinned(executable=stubborn_executable.executable, stop_timeout=0)
+
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            with first_record(logger) as killing:
+                task = asyncio.create_task(hold_open(config, opened))
+                server = await opened
+                task.cancel()
+                await killing.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
 
         assert not is_running(server.pid)
