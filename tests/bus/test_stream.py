@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import cast
+
 import pytest
 
 from agentmesh.bus.consumers import add_consumer
@@ -27,6 +30,21 @@ class TestStream:
                 )
             with pytest.raises(NotStored):
                 await publish(connection, "agents", b"hello", timeout=HUNG_TEST_GUARD)
+
+    async def test_a_subject_string_is_refused_and_not_split(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as connection:
+            with pytest.raises(Rejected):
+                await add_stream(
+                    connection,
+                    "agents",
+                    cast(Sequence[str], "jobs"),
+                    max_bytes=connection.max_payload,
+                    timeout=HUNG_TEST_GUARD,
+                )
+            with pytest.raises(NotStored):
+                await publish(connection, "j", b"letter", timeout=HUNG_TEST_GUARD)
 
     async def test_overlapping_subjects_are_refused_and_the_first_stream_still_stores(
         self, jetstream: OpenJetStream

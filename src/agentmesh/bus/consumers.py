@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from nats.aio.client import DEFAULT_FLUSH_TIMEOUT
+from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, Header, StatusCode
 
 from agentmesh.bus.client import Connection, _absent, _call, _jetstream
@@ -133,25 +134,48 @@ async def add_consumer(
 ) -> Consumer:
     """Create a durable pull consumer, or refuse when `durable` already exists.
 
-    The create request's default action updates a consumer that is already
-    there, including its filter and its ack wait. A second handle is
-    `bind_consumer`.
+    A second handle for the same durable is `bind_consumer`.
     """
     jetstream = _jetstream(connection, timeout)
     if not await _absent(jetstream.consumer_info(stream, durable, timeout=timeout)):
         raise Rejected("consumer already exists")
     # Pull: no deliver subject. Explicit ack is required on a work queue, and
     # it is the server's zero value nowhere, so it is always sent.
-    config = ConsumerConfig(
-        name=durable,
-        durable_name=durable,
-        ack_policy=AckPolicy.EXPLICIT,
-        filter_subject=filter,
-        deliver_policy=None if deliver is None else DeliverPolicy(deliver),
-        ack_wait=ack_wait,
+    await _create_consumer(
+        jetstream,
+        stream,
+        ConsumerConfig(
+            name=durable,
+            durable_name=durable,
+            ack_policy=AckPolicy.EXPLICIT,
+            filter_subject=filter,
+            deliver_policy=None if deliver is None else DeliverPolicy(deliver),
+            ack_wait=ack_wait,
+        ),
+        timeout,
     )
-    await _call(jetstream.add_consumer(stream, config=config, timeout=timeout))
     return Consumer(connection, stream, durable)
+
+
+async def _create_consumer(
+    jetstream: JetStreamContext,
+    stream: str,
+    config: ConsumerConfig,
+    timeout: float,
+) -> None:
+    """Create `config` and refuse when that durable is already there.
+
+    The library leaves the action empty, and an empty action updates the
+    consumer. Two creates that both saw the name missing would then replace
+    the filter. `action` create refuses the second instead.
+    """
+    subject = f"{jetstream._prefix}.CONSUMER.CREATE.{stream}.{config.name}"
+    if config.filter_subject and config.filter_subject != ">":
+        subject = f"{subject}.{config.filter_subject}"
+    request = {"stream_name": stream, "config": config.as_dict(), "action": "create"}
+    await _call(
+        jetstream._api_request(subject, json.dumps(request).encode(), timeout=timeout)
+    )
 
 
 async def bind_consumer(

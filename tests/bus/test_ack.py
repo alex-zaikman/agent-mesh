@@ -12,7 +12,9 @@ from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 
 
-async def _pulled(connection: Connection) -> tuple[Consumer, Delivery]:
+async def _pulled(
+    connection: Connection, *, ack_wait: float | None = None
+) -> tuple[Consumer, Delivery]:
     """Store one payload and pull it, leaving the delivery unanswered."""
     await add_stream(
         connection,
@@ -23,7 +25,12 @@ async def _pulled(connection: Connection) -> tuple[Consumer, Delivery]:
     )
     await publish(connection, "agent.worker", b"job", timeout=HUNG_TEST_GUARD)
     consumer = await add_consumer(
-        connection, "agents", "reader", "agent.worker", timeout=HUNG_TEST_GUARD
+        connection,
+        "agents",
+        "reader",
+        "agent.worker",
+        ack_wait=ack_wait,
+        timeout=HUNG_TEST_GUARD,
     )
     return consumer, await consumer.next(0)
 
@@ -36,6 +43,7 @@ class TestAck:
             consumer, delivery = await _pulled(connection)
 
             await delivery.ack(timeout=HUNG_TEST_GUARD)
+            await delivery.nak(timeout=HUNG_TEST_GUARD)
             with pytest.raises(Timeout):
                 await consumer.next(0)
 
@@ -53,7 +61,7 @@ class TestAck:
         self, jetstream: OpenJetStream
     ) -> None:
         async with jetstream() as connection:
-            consumer, delivery = await _pulled(connection)
+            consumer, delivery = await _pulled(connection, ack_wait=HUNG_TEST_GUARD * 2)
 
             await delivery.nak(delay=1, timeout=HUNG_TEST_GUARD)
             with pytest.raises(Timeout):
@@ -68,6 +76,7 @@ class TestAck:
             consumer, delivery = await _pulled(connection)
 
             await delivery.term(timeout=HUNG_TEST_GUARD)
+            await delivery.nak(timeout=HUNG_TEST_GUARD)
             with pytest.raises(Timeout):
                 await consumer.next(0)
 
@@ -79,6 +88,7 @@ class TestAck:
 
             await delivery.in_progress(timeout=HUNG_TEST_GUARD)
             await delivery.ack(timeout=HUNG_TEST_GUARD)
+            await delivery.nak(timeout=HUNG_TEST_GUARD)
             with pytest.raises(Timeout):
                 await consumer.next(0)
 

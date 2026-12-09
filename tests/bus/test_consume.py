@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
-from agentmesh.bus.consumers import Deliver, add_consumer, bind_consumer
+from agentmesh.bus.consumers import Consumer, Deliver, add_consumer, bind_consumer
 from agentmesh.bus.errors import Rejected, Timeout
 from agentmesh.bus.streams import Retention, add_stream, publish
 from tests.toolkit.processes import HUNG_TEST_GUARD
@@ -205,6 +207,38 @@ class TestConsume:
                 )
 
             assert (await consumer.next(0)).payload == b"kept"
+
+    async def test_overlapping_adds_keep_one_filter(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as connection:
+            await add_stream(
+                connection,
+                "agents",
+                ["agent.>"],
+                max_bytes=connection.max_payload,
+                timeout=HUNG_TEST_GUARD,
+            )
+            results = await asyncio.gather(
+                add_consumer(
+                    connection, "agents", "reader", "agent.a", timeout=HUNG_TEST_GUARD
+                ),
+                add_consumer(
+                    connection, "agents", "reader", "agent.b", timeout=HUNG_TEST_GUARD
+                ),
+                return_exceptions=True,
+            )
+            created = [result for result in results if isinstance(result, Consumer)]
+            refused = [result for result in results if isinstance(result, Rejected)]
+            assert (len(created), len(refused)) == (1, 1)
+            await publish(connection, "agent.a", b"a", timeout=HUNG_TEST_GUARD)
+            await publish(connection, "agent.b", b"b", timeout=HUNG_TEST_GUARD)
+
+            got = await created[0].next(0)
+            with pytest.raises(Timeout):
+                await created[0].next(0)
+
+        assert got.payload in {b"a", b"b"}
 
     async def test_binding_a_missing_consumer_is_refused(
         self, jetstream: OpenJetStream

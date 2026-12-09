@@ -52,20 +52,22 @@ class Rejected(BusError):
 
 def failure(error: BaseException) -> BusError | None:
     """Return the bus error for a library failure, or None when it is not one."""
-    if isinstance(error, BadSubjectError):
-        return InvalidSubject(str(error))
-    if isinstance(error, MaxPayloadError):
-        return PayloadTooLarge(str(error))
-    if isinstance(error, ConnectionClosedError):
-        return ConnectionClosed(str(error))
-    if isinstance(error, NatsTimeoutError):
-        return Timeout(str(error))
-    if isinstance(error, NoRespondersError):
-        return NoResponders(str(error))
-    if isinstance(error, NoStreamResponseError):
-        return NotStored(str(error))
-    if isinstance(error, APIError):
-        return Rejected(str(error))
-    if isinstance(error, ValueError):
-        return Rejected(str(error))
-    return None
+    match error:
+        case BadSubjectError():
+            return InvalidSubject(str(error))
+        case MaxPayloadError():
+            return PayloadTooLarge(str(error))
+        case ConnectionClosedError():
+            return ConnectionClosed(str(error))
+        case NatsTimeoutError():
+            return Timeout(str(error))
+        case NoRespondersError():
+            return NoResponders(str(error))
+        case NoStreamResponseError():
+            return NotStored(str(error))
+        case APIError():
+            return Rejected(str(error))
+        case ValueError():
+            return Rejected(str(error))
+        case _:
+            return None

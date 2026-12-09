@@ -50,9 +50,10 @@ async def add_stream(
     A limit or a policy is sent only when the caller passed one. The server
     then keeps its own default, which is limits retention and discard-old.
     """
-    # An empty list is how a source or a mirror is declared. This client
-    # creates neither, and the server would capture `name` as the subject.
-    if len(subjects) == 0:
+    # A string is a sequence of characters, so list("jobs") would store each
+    # letter. An empty list is how a source or a mirror is declared. This
+    # client creates neither, and the server would capture `name` as the subject.
+    if isinstance(subjects, str) or len(subjects) == 0:
         raise Rejected("a stream needs a subject")
     # None is left off the request, so the server keeps that field's default.
     config = StreamConfig(
