@@ -14,6 +14,9 @@ dev = [
     "import-linter>=2.17",
     "pre-commit",
     "pyrefly",
+    "pytest>=9.2.0",
+    "pytest-randomly>=5.1.0",
+    "pytest-xdist>=3.8.0",
     "ruff",
 ]
 
@@ -27,6 +30,10 @@ module-name = "agentmesh"
 [tool.ruff.lint]
 # Added to ruff's default rule set: imports stay at the top of the file.
 extend-select = ["PLC0415"]
+
+[tool.pytest]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-n", "auto"]
 
 [tool.pyrefly]
 project-includes = ["src"]
