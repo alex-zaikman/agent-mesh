@@ -23,6 +23,19 @@ class TestPublish:
 
             assert await queued(incoming) == (sent,)
 
+    async def test_reply_subject_is_delivered_with_the_payload(
+        self, connections: OpenConnection
+    ) -> None:
+        sent = Message(subject="events.build", payload=b"hello", reply="inbox.reply")
+
+        async with connections() as publisher, connections() as subscriber:
+            incoming = await subscriber.subscribe(sent.subject)
+            await subscriber.flush()
+            await publisher.publish(sent.subject, sent.payload, reply=sent.reply)
+            await caught_up(publisher, subscriber)
+
+            assert await queued(incoming) == (sent,)
+
     async def test_empty_subject_is_rejected_on_publish(
         self, connections: OpenConnection
     ) -> None:

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 
 from agentmesh.bus.client import Message
+from agentmesh.bus.errors import Timeout
 from tests.toolkit.clients import OpenConnection, caught_up, queued
+from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
 class TestSubscribe:
@@ -51,3 +54,25 @@ class TestSubscribe:
                 Message(subject="jobs", payload=payload, reply=None)
                 for payload in payloads
             )
+
+    async def test_one_queued_message_satisfies_only_one_next_zero(
+        self, connections: OpenConnection
+    ) -> None:
+        sent = Message(subject="events.build", payload=b"one", reply=None)
+
+        async with connections() as publisher, connections() as subscriber:
+            incoming = await subscriber.subscribe(sent.subject)
+            await subscriber.flush()
+            await publisher.publish(sent.subject, sent.payload)
+            await caught_up(publisher, subscriber)
+            async with asyncio.timeout(HUNG_TEST_GUARD):
+                results = await asyncio.gather(
+                    incoming.next(timeout=0),
+                    incoming.next(timeout=0),
+                    return_exceptions=True,
+                )
+
+        messages = [item for item in results if isinstance(item, Message)]
+        timeouts = [item for item in results if isinstance(item, Timeout)]
+        assert messages == [sent]
+        assert len(timeouts) == 1

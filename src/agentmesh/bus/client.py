@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -58,12 +59,9 @@ class Subscription:
 
         A timeout of zero returns a message that is already queued.
         """
-        if timeout == 0 and self._subscription.pending_msgs == 0:
-            raise Timeout
-        # Zero is not passed on. asyncio treats it as an already-finished
-        # wait, so a queued message would time out before the loop runs.
-        library_timeout = None if timeout == 0 else timeout
-        received = await _call(self._subscription.next_msg(timeout=library_timeout))
+        if timeout == 0:
+            return _take_queued(self._subscription)
+        received = await _call(self._subscription.next_msg(timeout=timeout))
         return _message(received)
 
 
@@ -77,21 +75,23 @@ class Connection:
         self, subject: str, payload: bytes = b"", *, reply: str | None = None
     ) -> None:
         """Queue a message on `subject` without waiting for the server."""
-        await _call(
-            self._client.publish(subject, payload, reply="" if reply is None else reply)
-        )
+        await _call(self._client.publish(subject, payload, reply=_text(reply)))
 
     async def flush(self) -> None:
         """Wait until the server has answered a ping for the queued commands."""
+        if self._client.is_closed:
+            raise ConnectionClosed
+        # The library flush returns at once while reconnecting, because no
+        # flusher is running to send the ping.
+        if not self._client.is_connected:
+            raise Timeout
         await _call(self._client.flush())
 
     async def subscribe(
         self, subject: str, *, queue: str | None = None
     ) -> Subscription:
         """Listen for messages on `subject`."""
-        subscription = await _call(
-            self._client.subscribe(subject, queue="" if queue is None else queue)
-        )
+        subscription = await _call(self._client.subscribe(subject, queue=_text(queue)))
         return Subscription(subscription)
 
     async def request(self, subject: str, payload: bytes, *, timeout: float) -> Message:
@@ -183,11 +183,46 @@ async def connect(
     finally:
         # Set before close: the library reports that close as a disconnect.
         callbacks.mark_closing()
+        _drop_unsent(client)
         await _call(client.close())
 
 
+def _text(value: str | None) -> str:
+    return "" if value is None else value
+
+
+def _take_queued(subscription: NatsSubscription) -> Message:
+    """Return one queued message, or say why there is none.
+
+    The library's next_msg checks that the connection is closed before it
+    reads the queue, and a zero timeout is an already-finished wait, so a
+    message that is already queued would be lost. Taking it here is one step,
+    so a second caller cannot wait forever.
+    """
+    try:
+        received = subscription._pending_queue.get_nowait()
+    except asyncio.QueueEmpty:
+        if subscription._conn.is_closed:
+            raise ConnectionClosed
+        raise Timeout
+    subscription._pending_size -= len(received.data)
+    subscription._pending_queue.task_done()
+    return _message(received)
+
+
+def _drop_unsent(client: nats.NATS) -> None:
+    """Drop queued writes when the socket is already gone.
+
+    close writes pending bytes to the current transport. After a drop that
+    transport is closed, and the write raises ConnectionResetError.
+    """
+    if client.is_connected:
+        return
+    client._pending.clear()
+    client._pending_data_size = 0
+
+
 def _message(msg: Msg) -> Message:
-    """Copy a library message, storing an empty reply as `None`."""
     reply = msg.reply if msg.reply else None
     return Message(subject=msg.subject, payload=msg.data, reply=reply)
 
