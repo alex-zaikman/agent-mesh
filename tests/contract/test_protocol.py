@@ -126,6 +126,9 @@ class TestWireProtocol:
     def test_request_round_trips(self, request_frame: Frame) -> None:
         assert decode_request(encode_frame(request_frame)) == request_frame
 
+    def test_whole_number_timeout_is_accepted(self) -> None:
+        assert decode_request(wire_line(a_wait(), timeout=30)) == a_wait(timeout=30.0)
+
     @pytest.mark.parametrize(
         "response",
         [
