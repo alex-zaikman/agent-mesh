@@ -85,12 +85,12 @@ moves from investigation to implementation, testing, or review. Read a
 | [plan-issue](.agents/skills/plan-issue/SKILL.md) | turning an issue or described task into an implementation plan |
 | [pr-review](.agents/skills/pr-review/SKILL.md) | reviewing a pull request: required before merge (see [Git Workflow](#git-workflow)), otherwise only when explicitly asked |
 | [address-review](.agents/skills/address-review/SKILL.md) | handling review feedback or pasted findings |
-| [code-cleanup](.agents/skills/code-cleanup/SKILL.md) | a cleanup or simplify pass without behavior change; required before merge |
+| [code-cleanup](.agents/skills/code-cleanup/SKILL.md) | a cleanup or simplify pass without behavior change; `pr-review --fix` runs it before merge |
 | [stacked-prs](.agents/skills/stacked-prs/SKILL.md) | splitting work into stacked pull requests |
 
-Do not edit files under `.agents/skills/`: `npx skills update` overwrites
-them. Improve a skill in its source repository, then update it here and
-commit the diff. Propose a focused update to this file when work reveals an
+Do not edit files under `.agents/skills/`: an update overwrites them.
+[CONTRIBUTING.md](CONTRIBUTING.md#agent-skills) says how to change and
+update them. Propose a focused update to this file when work reveals an
 outdated rule or a recurring gap.
 
 ## Testing
@@ -130,12 +130,8 @@ without being asked.
 The `justfile` is the single source of truth for commands, and
 `pyproject.toml` for tool configuration. Run `just` to list the recipes. Do
 not copy commands into documentation or call the underlying tools from
-hooks or CI: call the recipe.
-
-- `just install` installs the project, dev tools, and git hooks.
-- `just test` runs the tests.
-- `just check` runs every check, the tests included. Run it before each
-  commit.
+hooks or CI: call the recipe. Run `just check`, which runs every check
+and the tests, before each commit.
 
 Dependencies are managed with `uv`.
 
@@ -145,20 +141,19 @@ Dependencies are managed with `uv`.
   request for the developer to review. Pull requests follow
   [CONTRIBUTING.md](CONTRIBUTING.md#commits-and-pull-requests). Merge one only
   when the developer asks.
-- Before a pull request is ready to merge, run two passes on it, in order,
-  and push what they change:
-  1. A cleanup pass with `code-cleanup` over the pull request's diff.
-  2. At least one review-and-fix cycle with `pr-review --fix`. This rule is
-     the explicit request that `pr-review` needs. Run it in a fresh context,
-     such as a separate agent, that did not write the change, so the review
-     does not inherit the author's conclusions.
-
-  The pull request is ready when the last cycle's fixes pass `just check` and
-  every finding is fixed, rejected with a stated reason, or raised with the
-  developer as a design question. Say in the pull request which passes ran.
+- Before a pull request is ready to merge, run at least one review-and-fix
+  cycle on it with `pr-review --fix`, which starts with a `code-cleanup`
+  pass, and push what it changes. This rule is the explicit request that
+  `pr-review` needs. Run it in a fresh context, such as a separate agent,
+  that did not write the change, so the review does not inherit the
+  author's conclusions. The pull request is ready when the last cycle's
+  fixes pass `just check` and every finding is fixed, rejected with a stated
+  reason, or raised with the developer as a design question. Say in the pull
+  request which cycles ran.
 - Commit as the developer's personal identity. The repository's git config
   provides it; do not override it.
-- Use conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`,
-  `chore:`. A commit hook rejects other messages.
+- Write commit messages and pull request titles in the format
+  [CONTRIBUTING.md](CONTRIBUTING.md#commits-and-pull-requests) gives. A
+  commit hook rejects other messages.
 - Do not skip the git hooks. They scan for secrets and run `just check`.
 - Never commit secrets, credentials, or `.env` files.

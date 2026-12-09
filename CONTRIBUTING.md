@@ -3,10 +3,6 @@
 Thank you for your interest in agent-mesh. This guide covers how to propose
 changes and what a change needs before it lands.
 
-> [!NOTE]
-> The project is in early development: the packages are built one at a
-> time, and agents cannot be spawned yet.
-
 ## Before You Start
 
 Open an issue before writing code for anything beyond a small fix. The design
@@ -44,12 +40,16 @@ describes each package and the dependency rules between them, which
 
 ### Agent Skills
 
-The repository ships coding-agent skills, pinned in `skills-lock.json`. They
-also hold the code and test conventions this project follows. A fresh clone
-already contains them; to restore or update them:
+The repository ships coding-agent skills from
+[alex-zaikman/skills](https://github.com/alex-zaikman/skills), pinned in
+`skills-lock.json`. They live in `.agents/skills/` (Codex), and
+`.claude/skills/` links to them (Claude Code). They also hold the code and
+test conventions this project follows. A fresh clone already contains them;
+to restore, check, or update them:
 
 ```bash
 npx skills install   # restore what skills-lock.json lists
+npx skills check     # see what changed upstream
 npx skills update    # update, then review and commit the diff
 ```
 
@@ -58,40 +58,17 @@ Do not edit files under `.agents/skills/` here. Propose skill changes in
 
 ## Design Invariants
 
-A change must keep these properties. If it cannot, raise it in an issue first.
-
-- `can_talk_to` and `listen_to` are enforced at the sidecar and, for untrusted
-  agents, at the broker.
-- NATS credentials and master secrets never enter an agent's sandbox.
-- The core stays agent-agnostic: no prompts, roles, or framework-specific
-  logic.
-- Everything runs offline on localhost; remote links are outbound only.
+A change must keep the
+[design invariants in AGENTS.md](AGENTS.md#design-invariants). If it cannot,
+raise it in an issue first.
 
 ## Code and Tests
 
 Code follows the
 [code conventions](.agents/skills/code-conventions/SKILL.md) and tests follow
-the [test conventions](.agents/skills/test-conventions/SKILL.md). The rules
-that matter most here:
-
-- **Keep it simple.** The smallest clear solution, one concern per function,
-  one source of truth for each value or rule.
-- **Two kinds of test.** Unit tests for one package in `tests/<package>/`;
-  end-to-end tests across packages in `tests/e2e/`.
-- **Toolkit first.** Reusable test plumbing lives in `tests/toolkit/`. A test
-  holds only its scenario; add missing plumbing to the toolkit first.
-- **Parallel and random order.** Every test passes alone, in any order, and
-  beside others; `just test` runs them that way.
-- **Test against a real `nats-server`**, not a mock of the bus. Keep doubles
-  for boundaries that cannot run locally.
-- **No sleeps as proof.** Prove ordering, delivery, and lifecycle with
-  explicit synchronization: events, gates, or observable state.
-- **Test the boundaries.** A send outside `can_talk_to` must be shown to
-  fail. The sidecar subscribes only to the contract's subjects, and for
-  untrusted agents the broker must be shown to refuse any other
-  subscription.
-- **Verify external behavior.** Check NATS, JetStream, and library behavior in
-  current documentation and the released version, not from memory.
+the [test conventions](.agents/skills/test-conventions/SKILL.md). The
+project's own test rules, such as where tests live and testing against a real
+`nats-server`, are in [AGENTS.md](AGENTS.md#testing).
 
 ## Commits and Pull Requests
 
@@ -105,8 +82,8 @@ type(scope): description
 **Types:** `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`,
 `chore`
 
-**Scopes:** the package names: `spawner`, `sidecar`, `steering`, `bus`,
-`broker`, `credentials`, `runtimes`, `bridge`, `contract`
+**Scope:** the name of the package under `src/agentmesh/` that the change
+concerns.
 
 A git hook checks each commit message.
 
@@ -118,30 +95,21 @@ A git hook checks each commit message.
 
 A pull request should:
 
-1. Reference the issue it addresses.
+1. Reference the issue it addresses, if there is one.
 2. Stay focused on one change.
 3. Include tests for new or changed behavior.
 4. Explain why the change is needed, what it does, and its boundaries.
-5. Pass a cleanup and a review-and-fix pass before it is merged, as
-   [AGENTS.md](AGENTS.md#git-workflow) describes.
+5. Get a review-and-fix cycle, with its cleanup pass, before it is merged,
+   as [AGENTS.md](AGENTS.md#git-workflow) describes.
+
+Pull requests are squash-merged, so the title becomes the commit on `main`.
+Merging needs the code owner's approval.
 
 ## Issues
 
-Prefix issue titles with the component they concern:
-
-| Prefix | Component |
-|---|---|
-| `[Spawner]` | spawning agents and wiring the other components |
-| `[Sidecar]` | per-agent sidecar: enforcement, delivery, wake-up, turn locks |
-| `[Steering]` | human observation and steering bridges |
-| `[Bus]` | NATS and JetStream client access: streams, consumers, KV |
-| `[Broker]` | NATS server administration, permissions, topologies |
-| `[Credentials]` | task credentials and the credential proxy |
-| `[Runtimes]` | running agents: in-process, subprocess, MicroVM |
-| `[Bridge]` | the agent-facing bridge: stdio MCP, Unix socket, vsock |
-| `[Contract]` | the spawn contract, subject naming, envelope, wire protocol |
-| `[Docs]` | README, AGENTS.md, CONTRIBUTING.md |
-| `[CI]` | workflows and automation |
+Prefix issue titles with the component they concern: the package under
+`src/agentmesh/`, such as `[Sidecar]`, or `[Docs]` or `[CI]`. Each
+package's docstring says what it owns.
 
 Check existing issues before opening a new one.
 
