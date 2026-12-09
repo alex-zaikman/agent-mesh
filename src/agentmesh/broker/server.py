@@ -42,6 +42,11 @@ CREATED_STORE = "store"
 LOG_TAIL_LINES = 20
 READY_POLL_SECONDS = 0.01
 GREETING_PREFIX = b"INFO "
+# The server writes `<name>_<pid>.ports` into this directory, as JSON that
+# lists its client URLs under PORTS_KEY.
+PORTS_FILE_DIR_FLAG = "--ports_file_dir"
+PORTS_FILE_SUFFIX = ".ports"
+PORTS_KEY = "nats"
 
 Port = Annotated[int, Field(ge=1, le=65535)]
 Seconds = Annotated[float, Field(ge=0)]
@@ -134,7 +139,7 @@ def _store_dir(config: ServerConfig, work: Path) -> Path | None:
 def _command(config: ServerConfig, work: Path, store: Path | None) -> list[str]:
     port = ANY_PORT if config.port is None else config.port
     command = [str(config.executable), "-a", HOST, "-p", str(port)]
-    command += ["--ports_file_dir", str(work)]
+    command += [PORTS_FILE_DIR_FLAG, str(work)]
     if store is not None:
         command += ["-js", "-sd", str(store)]
     return command
@@ -184,7 +189,7 @@ async def _poll_ready(process: asyncio.subprocess.Process, work: Path) -> int:
 
 
 def _listening_port(work: Path) -> int | None:
-    ports_file = next(work.glob("*.ports"), None)
+    ports_file = next(work.glob(f"*{PORTS_FILE_SUFFIX}"), None)
     if ports_file is None:
         return None
     try:
@@ -192,7 +197,7 @@ def _listening_port(work: Path) -> int | None:
     except json.JSONDecodeError:
         # The server does not write the file atomically.
         return None
-    return urlsplit(ports["nats"][0]).port
+    return urlsplit(ports[PORTS_KEY][0]).port
 
 
 async def _answers(port: int) -> bool:

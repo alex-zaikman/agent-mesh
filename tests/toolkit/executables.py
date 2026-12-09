@@ -21,7 +21,13 @@ from string import Template
 
 import pytest
 
-from agentmesh.broker.server import HOST
+from agentmesh.broker.server import (
+    GREETING_PREFIX,
+    HOST,
+    PORTS_FILE_DIR_FLAG,
+    PORTS_FILE_SUFFIX,
+    PORTS_KEY,
+)
 
 PID_RECORD = "pid"
 SIGNAL_RECORD = "signalled"
@@ -52,15 +58,15 @@ signal.signal(signal.SIGTERM, lambda *_: record({SIGNAL_RECORD!r}, "SIGTERM"))
 """
 
 STUBBORN_SERVE = f"""\
-ports_dir = Path(sys.argv[sys.argv.index("--ports_file_dir") + 1])
+ports_dir = Path(sys.argv[sys.argv.index({PORTS_FILE_DIR_FLAG!r}) + 1])
 listener = socket.create_server(({HOST!r}, 0))
 url = "nats://{HOST}:%d" % listener.getsockname()[1]
-ports_file = ports_dir / ("stubborn-server_%d.ports" % os.getpid())
-ports_file.write_text(json.dumps({{"nats": [url]}}))
+ports_file = ports_dir / ("stubborn-server_%d{PORTS_FILE_SUFFIX}" % os.getpid())
+ports_file.write_text(json.dumps({{{PORTS_KEY!r}: [url]}}))
 while True:
     connection, _ = listener.accept()
     with connection:
-        connection.sendall(b'INFO {{"version": "stubborn"}}\\r\\n')
+        connection.sendall({GREETING_PREFIX!r} + b'{{"version": "stubborn"}}\\r\\n')
 """
 
 
