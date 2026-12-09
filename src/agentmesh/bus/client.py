@@ -163,28 +163,31 @@ async def connect(
 ) -> AsyncGenerator[Connection]:
     """Connect to `url` for the length of the block, then close."""
     callbacks = ConnectionCallbacks(on_disconnect)
-    credentials: dict[str, str] = {}
-    if user is not None:
-        credentials["user"] = user
-    if password is not None:
-        credentials["password"] = password
-    if token is not None:
-        credentials["token"] = token
-    client = await nats.connect(
-        url,
-        error_cb=callbacks.error,
-        disconnected_cb=callbacks.disconnected,
-        allow_reconnect=reconnect,
-        **credentials,
-    )
+    # Own the client here. nats.connect hides it, so a handshake error would
+    # leave its socket open until the exception is discarded.
+    client = nats.NATS()
+    opened = False
     try:
+        await client.connect(
+            url,
+            user=user,
+            password=password,
+            token=token,
+            error_cb=callbacks.error,
+            disconnected_cb=callbacks.disconnected,
+            allow_reconnect=reconnect,
+        )
+        opened = True
         callbacks.accept(client)
         yield Connection(client)
     finally:
         # Set before close: the library reports that close as a disconnect.
         callbacks.mark_closing()
         _drop_unsent(client)
-        await _call(client.close())
+        if opened:
+            await _call(client.close())
+        else:
+            await _close_rejected(client)
 
 
 def _text(value: str | None) -> str:
@@ -208,6 +211,18 @@ def _take_queued(subscription: NatsSubscription) -> Message:
     subscription._pending_size -= len(received.data)
     subscription._pending_queue.task_done()
     return _message(received)
+
+
+async def _close_rejected(client: nats.NATS) -> None:
+    """Close a socket the handshake did not accept.
+
+    close reports that dead socket through the error callback, which raises
+    the handshake failure. Swallowing it here keeps the original error.
+    """
+    try:
+        await client.close()
+    except ConnectionFailed:
+        return
 
 
 def _drop_unsent(client: nats.NATS) -> None:

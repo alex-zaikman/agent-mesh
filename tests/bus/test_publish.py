@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
-from agentmesh.bus.client import Message
+from agentmesh.broker.server import HOST
+from agentmesh.bus.client import Message, connect
 from agentmesh.bus.errors import InvalidSubject, PayloadTooLarge
 from tests.toolkit.clients import OpenConnection, caught_up, queued
+from tests.toolkit.peers import held_pong_peer
+from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
 class TestPublish:
@@ -35,6 +40,18 @@ class TestPublish:
             await caught_up(publisher, subscriber)
 
             assert await queued(incoming) == (sent,)
+
+    async def test_flush_waits_until_the_server_answers(self) -> None:
+        async with (
+            held_pong_peer() as peer,
+            asyncio.timeout(HUNG_TEST_GUARD),
+            connect(f"nats://{HOST}:{peer.port}") as client,
+        ):
+            flushing = asyncio.create_task(client.flush())
+            await peer.ping.wait()
+            assert not flushing.done()
+            peer.release.set()
+            await flushing
 
     async def test_empty_subject_is_rejected_on_publish(
         self, connections: OpenConnection

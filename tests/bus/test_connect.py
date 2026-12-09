@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -10,6 +11,7 @@ from agentmesh.broker.server import HOST
 from agentmesh.bus.client import ConnectionState, connect
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
 from tests.toolkit.clients import OpenConnection
+from tests.toolkit.peers import rejecting_peer
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 # The maximum payload an unconfigured server reports.
@@ -67,3 +69,42 @@ class TestConnect:
     ) -> None:
         async with connections(**credentials) as client:
             assert client.max_payload == SERVER_MAX_PAYLOAD
+
+    async def test_rejected_handshake_closes_the_socket_before_the_error_is_held(
+        self,
+    ) -> None:
+        async with rejecting_peer() as handshake, asyncio.timeout(HUNG_TEST_GUARD):
+            try:
+                async with connect(f"nats://{HOST}:{handshake.port}", token="nope"):
+                    pass
+                raise AssertionError("the handshake was accepted")
+            except ConnectionFailed:
+                async with asyncio.timeout(HUNG_TEST_GUARD):
+                    await handshake.closed.wait()
+
+    @pytest.mark.parametrize(
+        ("credentials", "sent"),
+        [
+            pytest.param(
+                {"user": "reader", "password": "open"},
+                {"user": "reader", "pass": "open"},
+                id="user-password",
+            ),
+            pytest.param({"token": "open"}, {"auth_token": "open"}, id="token"),
+        ],
+    )
+    async def test_supplied_credentials_are_in_the_connect_command(
+        self, credentials: dict[str, str], sent: dict[str, str]
+    ) -> None:
+        async with rejecting_peer() as handshake, asyncio.timeout(HUNG_TEST_GUARD):
+            with pytest.raises(ConnectionFailed):
+                async with connect(f"nats://{HOST}:{handshake.port}", **credentials):
+                    pass
+
+        line = next(
+            part
+            for part in handshake.command.split(b"\r\n")
+            if part.startswith(b"CONNECT ")
+        )
+        options = json.loads(line.removeprefix(b"CONNECT "))
+        assert {key: options[key] for key in sent} == sent

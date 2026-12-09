@@ -31,6 +31,25 @@ class TestSubscribe:
                 (build, done),
             )
 
+    async def test_two_subscribers_without_a_queue_both_receive_the_message(
+        self, connections: OpenConnection
+    ) -> None:
+        sent = Message(subject="events.build", payload=b"once", reply=None)
+
+        async with (
+            connections() as publisher,
+            connections() as first,
+            connections() as second,
+        ):
+            one = await first.subscribe(sent.subject)
+            two = await second.subscribe(sent.subject)
+            await first.flush()
+            await second.flush()
+            await publisher.publish(sent.subject, sent.payload)
+            await caught_up(publisher, first, second)
+
+            assert (await queued(one), await queued(two)) == ((sent,), (sent,))
+
     async def test_queue_group_members_together_receive_each_payload_once(
         self, connections: OpenConnection
     ) -> None:

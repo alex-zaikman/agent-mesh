@@ -75,6 +75,15 @@ class TestDisconnect:
             with pytest.raises(Timeout):
                 await client.flush()
 
+    async def test_flush_after_close_is_closed(
+        self, connections: OpenConnection
+    ) -> None:
+        async with connections() as client:
+            pass
+
+        with pytest.raises(ConnectionClosed):
+            await client.flush()
+
     async def test_leaving_after_a_buffered_publish_while_reconnecting_does_not_raise(
         self, connections: OpenConnection, nats_server: RunningServer
     ) -> None:

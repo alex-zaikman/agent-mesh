@@ -26,6 +26,9 @@ class TestRequest:
             async def reply_once() -> None:
                 message = await subscription.next(timeout=HUNG_TEST_GUARD)
                 assert message.reply is not None
+                assert message == Message(
+                    subject="work", payload=b"ask", reply=message.reply
+                )
                 await responder.publish(message.reply, answered)
 
             replying = asyncio.create_task(reply_once())
