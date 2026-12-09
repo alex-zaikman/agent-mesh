@@ -19,6 +19,7 @@ from agentmesh.contract.protocol import (
     wire_schema,
 )
 from tests.contract.cases import missing_each_field
+from tests.toolkit.checks import wire_validator
 from tests.toolkit.messages import (
     a_delivery,
     a_failure,
@@ -26,7 +27,6 @@ from tests.toolkit.messages import (
     a_sent,
     a_wait,
     an_envelope,
-    wire_validator,
 )
 
 ENVELOPE = Envelope.__name__
@@ -36,10 +36,9 @@ RESPONSE = Response.__name__
 
 class TestWireSchema:
     def test_schema_defines_the_envelope_both_unions_and_every_frame(self) -> None:
-        names = {ENVELOPE, REQUEST, RESPONSE}
-        names |= {frame.__name__ for frame in (Send, Wait, Sent, Delivery, Failure)}
+        frames = {frame.__name__ for frame in (Send, Wait, Sent, Delivery, Failure)}
 
-        assert names <= wire_schema()["$defs"].keys()
+        assert {ENVELOPE, REQUEST, RESPONSE, *frames} <= wire_schema()["$defs"].keys()
 
     def test_every_object_requires_all_its_fields_and_allows_no_other(self) -> None:
         objects = {

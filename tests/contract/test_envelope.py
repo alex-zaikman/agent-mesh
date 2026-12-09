@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from uuid import UUID
-
 import pytest
 from pydantic import ValidationError
 
@@ -16,7 +14,9 @@ from agentmesh.contract.envelope import (
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.wire import MAX_COUNT, UnknownFields
 from tests.contract.cases import INVALID_NAMES, MALFORMED_BYTES, missing_each_field
+from tests.toolkit.checks import failed_fields, failure_types
 from tests.toolkit.messages import (
+    KNOWN_ID,
     REMOVED,
     Raw,
     an_envelope,
@@ -29,7 +29,7 @@ from tests.toolkit.messages import (
 class TestEnvelope:
     def test_envelope_is_one_json_line_with_its_fields_in_order(self) -> None:
         envelope = an_envelope(
-            id=UUID("01a258c6-89b3-7527-854f-558b3f537cf6"),
+            id=KNOWN_ID,
             sender="coordinator",
             target="agent.worker-1",
             payload="hello",
@@ -86,20 +86,20 @@ class TestEnvelope:
         with pytest.raises(ValidationError) as caught:
             an_envelope(**{field: value})
 
-        assert {error["loc"] for error in caught.value.errors()} == {(field,)}
+        assert failed_fields(caught.value) == {field}
 
     @pytest.mark.parametrize("name", INVALID_NAMES)
     def test_invalid_sender_fails_creation_naming_the_field(self, name: object) -> None:
         with pytest.raises(ValidationError) as caught:
             an_envelope(sender=name)
 
-        assert {error["loc"] for error in caught.value.errors()} == {("sender",)}
+        assert failed_fields(caught.value) == {"sender"}
 
     @pytest.mark.parametrize("hops", [0, MAX_COUNT])
     def test_hops_at_a_bound_is_accepted(self, hops: int) -> None:
         envelope = an_envelope(hops=hops)
 
-        assert decode_envelope(encode_envelope(envelope)).hops == hops
+        assert decode_envelope(encode_envelope(envelope)) == envelope
 
     @pytest.mark.parametrize(
         "data",
@@ -163,9 +163,10 @@ class TestEnvelope:
         envelope = an_envelope()
         before = envelope.model_dump()
 
-        with pytest.raises(ValidationError):
-            setattr(envelope, field, getattr(an_envelope(), field))
+        with pytest.raises(ValidationError) as caught:
+            setattr(envelope, field, None)
 
+        assert failure_types(caught.value) == ["frozen_instance"]
         assert envelope.model_dump() == before
 
     def test_envelope_without_an_id_gets_a_version_7_uuid(self) -> None:

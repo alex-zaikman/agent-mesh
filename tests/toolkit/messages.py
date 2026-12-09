@@ -9,8 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from typing import Any
-
-from jsonschema import Draft202012Validator, FormatChecker
+from uuid import UUID, uuid7
 
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.protocol import (
@@ -20,7 +19,6 @@ from agentmesh.contract.protocol import (
     Send,
     Sent,
     Wait,
-    wire_schema,
 )
 from agentmesh.contract.subjects import agent_subject
 from agentmesh.contract.wire import WireModel
@@ -28,6 +26,8 @@ from agentmesh.contract.wire import WireModel
 SENDER = "coordinator"
 RECEIVER = "worker-1"
 PAYLOAD = "hello"
+# A message id for tests that compare exact bytes.
+KNOWN_ID = UUID("01a258c6-89b3-7527-854f-558b3f537cf6")
 
 # A field value that `wire_line` leaves out.
 REMOVED = object()
@@ -61,7 +61,7 @@ def a_wait(**fields: Any) -> Wait:
 
 def a_sent(**fields: Any) -> Sent:
     """Return a valid sent reply."""
-    return Sent(**{"id": 1, "message_id": an_envelope().id, **fields})
+    return Sent(**{"id": 1, "message_id": uuid7(), **fields})
 
 
 def a_delivery(**fields: Any) -> Delivery:
@@ -103,12 +103,6 @@ def wire_line(message: WireModel, /, **changes: Any) -> bytes:
 def padded(line: bytes, size: int) -> bytes:
     """Return `line` with trailing whitespace up to `size` bytes."""
     return line.ljust(size)
-
-
-def wire_validator(definition: str) -> Draft202012Validator:
-    """Return a JSON Schema validator for one definition of the wire schema."""
-    schema = {**wire_schema(), "$ref": f"#/$defs/{definition}"}
-    return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
 def _json(value: Any) -> bytes:

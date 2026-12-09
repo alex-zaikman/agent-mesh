@@ -97,7 +97,6 @@ class Failure(Frame):
 type Request = Annotated[Send | Wait, Field(discriminator="type")]
 type Response = Annotated[Sent | Delivery | Failure, Field(discriminator="type")]
 
-_ENVELOPE = TypeAdapter(Envelope)
 _REQUEST = TypeAdapter(Request)
 _RESPONSE = TypeAdapter(Response)
 
@@ -109,14 +108,14 @@ def encode_frame(frame: Frame) -> bytes:
 
 def decode_request(
     data: bytes, unknown_fields: UnknownFields = UnknownFields.REJECT
-) -> Send | Wait:
+) -> Request:
     """Read a request line from the bridge."""
     return decode(_REQUEST, data, MAX_FRAME_BYTES, unknown_fields)
 
 
 def decode_response(
     data: bytes, unknown_fields: UnknownFields = UnknownFields.REJECT
-) -> Sent | Delivery | Failure:
+) -> Response:
     """Read a reply line from the sidecar."""
     return decode(_RESPONSE, data, MAX_FRAME_BYTES, unknown_fields)
 
@@ -125,7 +124,7 @@ def wire_schema() -> dict[str, Any]:
     """Return the JSON Schema of the envelope and every frame, under `$defs`."""
     _, schema = TypeAdapter.json_schemas(
         [
-            ("envelope", "serialization", _ENVELOPE),
+            ("envelope", "serialization", TypeAdapter(Envelope)),
             ("request", "serialization", _REQUEST),
             ("response", "serialization", _RESPONSE),
         ]

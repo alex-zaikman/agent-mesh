@@ -6,47 +6,39 @@ import pytest
 from pydantic import ValidationError
 
 from agentmesh.contract.wire import UnknownFields, WireSettings
-
-VARIABLE = "AGENTMESH_WIRE_UNKNOWN_FIELDS"
+from tests.toolkit.checks import failure_types
 
 
 class TestWireSettings:
-    def test_policy_is_reject_without_the_variable(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv(VARIABLE, raising=False)
-
-        assert WireSettings().agentmesh_wire_unknown_fields is UnknownFields.REJECT
-
-    def test_empty_variable_means_reject(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv(VARIABLE, "")
-
-        assert WireSettings().agentmesh_wire_unknown_fields is UnknownFields.REJECT
-
-    @pytest.mark.parametrize("policy", list(UnknownFields))
-    def test_policy_is_read_from_the_variable(
-        self, monkeypatch: pytest.MonkeyPatch, policy: UnknownFields
-    ) -> None:
-        monkeypatch.setenv(VARIABLE, policy.value)
-
+    @pytest.mark.parametrize(
+        ("wire_unknown_fields", "policy"),
+        [
+            pytest.param(None, UnknownFields.REJECT, id="unset"),
+            pytest.param("", UnknownFields.REJECT, id="empty"),
+            *[
+                pytest.param(policy.value, policy, id=policy)
+                for policy in UnknownFields
+            ],
+        ],
+        indirect=["wire_unknown_fields"],
+    )
+    @pytest.mark.usefixtures("wire_unknown_fields")
+    def test_policy_is_read_from_the_environment(self, policy: UnknownFields) -> None:
         assert WireSettings().agentmesh_wire_unknown_fields is policy
 
-    @pytest.mark.parametrize("value", ["IGNORE", "allow", "whatever"])
-    def test_other_value_fails_loading(
-        self, monkeypatch: pytest.MonkeyPatch, value: str
-    ) -> None:
-        monkeypatch.setenv(VARIABLE, value)
-
+    @pytest.mark.parametrize(
+        "wire_unknown_fields", ["IGNORE", "allow", "whatever"], indirect=True
+    )
+    @pytest.mark.usefixtures("wire_unknown_fields")
+    def test_other_value_fails_loading(self) -> None:
         with pytest.raises(ValidationError):
             WireSettings()
 
-    def test_loaded_settings_cannot_be_assigned(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv(VARIABLE, raising=False)
+    @pytest.mark.usefixtures("wire_unknown_fields")
+    def test_loaded_settings_cannot_be_assigned(self) -> None:
         settings = WireSettings()
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as caught:
             settings.agentmesh_wire_unknown_fields = UnknownFields.IGNORE
 
-        assert settings.agentmesh_wire_unknown_fields is UnknownFields.REJECT
+        assert failure_types(caught.value) == ["frozen_instance"]

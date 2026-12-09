@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
@@ -22,7 +21,9 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.wire import MAX_COUNT, UnknownFields
 from tests.contract.cases import MALFORMED_BYTES, missing_each_field
+from tests.toolkit.checks import failed_fields
 from tests.toolkit.messages import (
+    KNOWN_ID,
     REMOVED,
     Raw,
     a_delivery,
@@ -36,18 +37,8 @@ from tests.toolkit.messages import (
     wire_line,
 )
 
-MESSAGE_ID = UUID("01a258c6-89b3-7527-854f-558b3f537cf6")
-
 REQUESTS = [a_send(), a_wait()]
 RESPONSES = [a_sent(), a_delivery(), a_failure()]
-
-BOTH_DECODERS = pytest.mark.parametrize(
-    "decode",
-    [
-        pytest.param(decode_request, id="request"),
-        pytest.param(decode_response, id="response"),
-    ],
-)
 
 INVALID_REQUEST_VALUES = [
     pytest.param(a_send, "id", -1, id="id-negative"),
@@ -80,7 +71,7 @@ class TestWireProtocol:
                 id="send",
             ),
             pytest.param(
-                a_sent(id=1, message_id=MESSAGE_ID),
+                a_sent(id=1, message_id=KNOWN_ID),
                 b'{"v":1,"type":"sent","id":1,'
                 b'"message_id":"01a258c6-89b3-7527-854f-558b3f537cf6"}\n',
                 id="sent",
@@ -94,7 +85,7 @@ class TestWireProtocol:
                 a_delivery(
                     id=2,
                     message=an_envelope(
-                        id=MESSAGE_ID,
+                        id=KNOWN_ID,
                         sender="worker-1",
                         target="agent.coordinator",
                         payload="hi",
@@ -179,12 +170,12 @@ class TestWireProtocol:
         with pytest.raises(ValidationError) as caught:
             build(**{field: value})
 
-        assert {error["loc"][0] for error in caught.value.errors()} == {field}
+        assert failed_fields(caught.value) == {field}
 
-    def test_frame_at_the_limit_encodes_to_the_limit(self) -> None:
+    def test_frame_at_the_limit_round_trips(self) -> None:
         frame = sized(MAX_FRAME_BYTES, a_send, encode_frame)
 
-        assert len(encode_frame(frame)) == MAX_FRAME_BYTES
+        assert decode_request(encode_frame(frame)) == frame
 
     def test_frame_over_the_limit_fails_encoding(self) -> None:
         frame = sized(MAX_FRAME_BYTES + 1, a_send, encode_frame)
@@ -198,7 +189,7 @@ class TestWireProtocol:
 
         assert decode_response(encode_frame(delivery)) == delivery
 
-    @BOTH_DECODERS
+    @pytest.mark.parametrize("decode", [decode_request, decode_response])
     @pytest.mark.parametrize("data", MALFORMED_BYTES)
     def test_malformed_bytes_are_rejected(
         self, decode: Callable[[bytes], Frame], data: bytes
