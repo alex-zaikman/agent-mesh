@@ -20,6 +20,10 @@ def _messages(err: str) -> list[str]:
     return [line.rsplit(" ", 1)[-1] for line in err.splitlines()]
 
 
+def _matches_time_format(stamp: str) -> None:
+    assert datetime.strptime(stamp, TIME_FORMAT).strftime(TIME_FORMAT) == stamp
+
+
 class TestConfigure:
     def test_unset_environment_writes_one_json_warning(
         self, capsys: pytest.CaptureFixture[str]
@@ -30,13 +34,15 @@ class TestConfigure:
         log.warning("café")
 
         line = capsys.readouterr().err.strip()
-        assert json.loads(line) == {
+        found = json.loads(line)
+        assert found == {
             "time": mock.ANY,
             "level": logging.getLevelName(logging.WARNING),
             "logger": PROBE,
             "message": "café",
         }
         assert "café" in line
+        _matches_time_format(found["time"])
 
     def test_text_formatter_writes_one_plain_line(
         self, capsys: pytest.CaptureFixture[str]
@@ -51,7 +57,7 @@ class TestConfigure:
             PROBE,
             "hello",
         )
-        assert datetime.strptime(stamp, TIME_FORMAT).strftime(TIME_FORMAT) == stamp
+        _matches_time_format(stamp)
 
     def test_logger_created_before_configuration_still_emits(
         self, capsys: pytest.CaptureFixture[str]
