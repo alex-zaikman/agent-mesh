@@ -9,34 +9,39 @@ import pytest
 from agentmesh.contract.errors import ContractError, SendRefused
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject
+from tests.contract.cases import (
+    INVALID_NAMES,
+    MALFORMED_ENTRIES,
+    RESERVED_ENTRIES,
+    WILDCARD_FIRST_ENTRIES,
+)
 
-BOTH_LISTS = pytest.mark.parametrize("field", ["can_talk_to", "listen_to"])
+BOTH_FIELDS = pytest.mark.parametrize("field", ["can_talk_to", "listen_to"])
 
 
 class TestSpawnContract:
     def test_contract_reports_its_own_subject(self) -> None:
         assert SpawnContract(name="coordinator").subject == "agent.coordinator"
 
-    @pytest.mark.parametrize("name", ["", "a.b", "worker\n", "$JS", "wоrker", None])
-    def test_invalid_name_fails_creation(self, name: object) -> None:
+    @pytest.mark.parametrize("name", INVALID_NAMES)
+    def test_invalid_name_fails_creation_naming_the_field(self, name: object) -> None:
         with pytest.raises(ContractError, match=r"^name: "):
             SpawnContract(name=name)
 
-    @BOTH_LISTS
+    @BOTH_FIELDS
+    @pytest.mark.parametrize(
+        "entry", [*MALFORMED_ENTRIES, *WILDCARD_FIRST_ENTRIES, *RESERVED_ENTRIES]
+    )
+    def test_malformed_entry_fails_creation_naming_the_field(
+        self, field: str, entry: object
+    ) -> None:
+        with pytest.raises(ContractError, match=rf"^{field}: "):
+            SpawnContract(name="a", **{field: [entry]})
+
+    @BOTH_FIELDS
     @pytest.mark.parametrize(
         "value",
         [
-            pytest.param(["worker_*"], id="name-glob"),
-            pytest.param(["a..b"], id="empty-token"),
-            pytest.param(["a.>.b"], id="rest-wildcard-not-last"),
-            pytest.param(["a.b c"], id="space"),
-            pytest.param([".a"], id="empty-first-token"),
-            pytest.param([7], id="entry-not-a-string"),
-            pytest.param([">"], id="rest-wildcard-first"),
-            pytest.param(["*.updates"], id="one-token-wildcard-first"),
-            pytest.param(["*.>"], id="any-subject"),
-            pytest.param(["$JS.API.>"], id="reserved-jetstream"),
-            pytest.param(["_INBOX.>"], id="reserved-inbox"),
             pytest.param("worker", id="bare-name-string"),
             pytest.param("room.lobby", id="bare-subject-string"),
             pytest.param(None, id="none"),
@@ -131,7 +136,7 @@ class TestSpawnContract:
 
         assert contract.publish_subjects == (agent_subject("worker-1"),)
 
-    @BOTH_LISTS
+    @BOTH_FIELDS
     def test_contract_ignores_later_changes_to_its_source_list(
         self, field: str
     ) -> None:
