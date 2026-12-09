@@ -4,8 +4,8 @@ Thank you for your interest in agent-mesh. This guide covers how to propose
 changes and what a change needs before it lands.
 
 > [!NOTE]
-> The project is in early design: the package layout exists, but no behavior
-> is implemented yet.
+> The project is in early development: the packages are built one at a
+> time, and agents cannot be spawned yet.
 
 ## Before You Start
 
@@ -76,12 +76,20 @@ that matter most here:
 
 - **Keep it simple.** The smallest clear solution, one concern per function,
   one source of truth for each value or rule.
+- **Two kinds of test.** Unit tests for one package in `tests/<package>/`;
+  end-to-end tests across packages in `tests/e2e/`.
+- **Toolkit first.** Reusable test plumbing lives in `tests/toolkit/`. A test
+  holds only its scenario; add missing plumbing to the toolkit first.
+- **Parallel and random order.** Every test passes alone, in any order, and
+  beside others; `just test` runs them that way.
 - **Test against a real `nats-server`**, not a mock of the bus. Keep doubles
   for boundaries that cannot run locally.
 - **No sleeps as proof.** Prove ordering, delivery, and lifecycle with
   explicit synchronization: events, gates, or observable state.
-- **Test the boundaries.** A send outside `can_talk_to` and a subscription
-  outside `listen_to` must be shown to fail.
+- **Test the boundaries.** A send outside `can_talk_to` must be shown to
+  fail. The sidecar subscribes only to the contract's subjects, and for
+  untrusted agents the broker must be shown to refuse any other
+  subscription.
 - **Verify external behavior.** Check NATS, JetStream, and library behavior in
   current documentation and the released version, not from memory.
 
