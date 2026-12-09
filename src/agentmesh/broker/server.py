@@ -1,23 +1,24 @@
 """A local `nats-server`: start it, confirm it answers, stop it, clean up.
 
-Readiness needs no NATS client: the server writes a ports file once its
-listeners are open, and greets every new connection with an `INFO` line.
+Readiness needs no NATS client. The server logs the port it listens on once
+its listener is open, and greets every new connection with an `INFO` line;
+the greeting is the proof, the log line only names the port.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+import re
 import shutil
 import signal
 import tempfile
+from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -37,16 +38,12 @@ HOST = "127.0.0.1"
 # Asks the server to bind a free port of its own choosing.
 ANY_PORT = -1
 WORK_PREFIX = "agentmesh-broker-"
-LOG_FILE = "server.log"
 CREATED_STORE = "store"
 LOG_TAIL_LINES = 20
-READY_POLL_SECONDS = 0.01
 GREETING_PREFIX = b"INFO "
-# The server writes `<name>_<pid>.ports` into this directory, as JSON that
-# lists its client URLs under PORTS_KEY.
-PORTS_FILE_DIR_FLAG = "--ports_file_dir"
-PORTS_FILE_SUFFIX = ".ports"
-PORTS_KEY = "nats"
+# Logged once the client listener is bound, followed by `<host>:<port>`.
+LISTENING_ON = "Listening for client connections on "
+LISTENING_PORT = re.compile(re.escape(LISTENING_ON) + r".*:(\d+)$")
 
 Port = Annotated[int, Field(ge=1, le=65535)]
 Seconds = Annotated[float, Field(ge=0)]
@@ -116,16 +113,56 @@ async def local_server(config: ServerConfig) -> AsyncGenerator[RunningServer]:
     work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
     try:
         store = _store_dir(config, work)
-        process = await _spawn(config, work, store)
+        process = await _spawn(config, store)
+        output = ServerOutput(process)
         try:
-            port = await _ready_port(process, work, config.ready_timeout)
+            port = await _ready_port(process, output, config.ready_timeout)
             yield RunningServer(
                 url=f"nats://{HOST}:{port}", port=port, pid=process.pid, store_dir=store
             )
         finally:
-            await _stop(process, config.stop_timeout)
+            try:
+                await _stop(process, config.stop_timeout)
+            finally:
+                await output.close()
     finally:
         shutil.rmtree(work)
+
+
+class ServerOutput:
+    """Drain a server's output for its whole life, so the pipe never fills.
+
+    Keeps the last lines for errors, and reports the port from the line the
+    server logs once its listener is bound. `None` means the output ended
+    without one: the process exited.
+    """
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        assert process.stdout is not None, "spawned with stdout=PIPE"
+        self.tail: deque[str] = deque(maxlen=LOG_TAIL_LINES)
+        self.port: asyncio.Future[int | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._drain = asyncio.create_task(self._read(process.stdout))
+
+    async def close(self) -> None:
+        """Stop draining; call once the process is reaped."""
+        self._drain.cancel()
+        await asyncio.gather(self._drain, return_exceptions=True)
+
+    def text(self) -> str:
+        """Return the last lines of output, for an error."""
+        return "\n".join(self.tail)
+
+    async def _read(self, stream: asyncio.StreamReader) -> None:
+        async for raw in stream:
+            line = raw.decode(errors="replace").rstrip()
+            self.tail.append(line)
+            found = LISTENING_PORT.search(line)
+            if found and not self.port.done():
+                self.port.set_result(int(found[1]))
+        if not self.port.done():
+            self.port.set_result(None)
 
 
 def _store_dir(config: ServerConfig, work: Path) -> Path | None:
@@ -136,92 +173,58 @@ def _store_dir(config: ServerConfig, work: Path) -> Path | None:
     return store
 
 
-def _command(config: ServerConfig, work: Path, store: Path | None) -> list[str]:
+def _command(config: ServerConfig, store: Path | None) -> list[str]:
     port = ANY_PORT if config.port is None else config.port
     command = [str(config.executable), "-a", HOST, "-p", str(port)]
-    command += [PORTS_FILE_DIR_FLAG, str(work)]
     if store is not None:
         command += ["-js", "-sd", str(store)]
     return command
 
 
 async def _spawn(
-    config: ServerConfig, work: Path, store: Path | None
+    config: ServerConfig, store: Path | None
 ) -> asyncio.subprocess.Process:
-    # The log goes to a file: a pipe nobody reads would fill and block the server.
-    with (work / LOG_FILE).open("wb") as log:
-        try:
-            return await asyncio.create_subprocess_exec(
-                *_command(config, work, store),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=log,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-        except OSError as error:
-            raise ServerStartError(
-                f"cannot run {config.executable}: {error.strerror}"
-            ) from error
+    try:
+        return await asyncio.create_subprocess_exec(
+            *_command(config, store),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError as error:
+        raise ServerStartError(
+            f"cannot run {config.executable}: {error.strerror}"
+        ) from error
 
 
 async def _ready_port(
-    process: asyncio.subprocess.Process, work: Path, timeout: float
+    process: asyncio.subprocess.Process, output: ServerOutput, timeout: float
 ) -> int:
-    listening = asyncio.ensure_future(_answering_port(work))
-    exited = asyncio.ensure_future(process.wait())
     try:
-        await asyncio.wait(
-            [listening, exited], timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-        )
-    finally:
-        listening.cancel()
-        exited.cancel()
-        await asyncio.gather(listening, exited, return_exceptions=True)
-    if listening.done() and not listening.cancelled():
-        return listening.result()
-    if process.returncode is not None:
-        raise ServerStartError(
-            f"server exited with code {process.returncode} before it was ready",
-            _log_tail(work),
-            process.pid,
-        )
-    raise ServerStartError(
-        f"server was not ready within {timeout} s", _log_tail(work), process.pid
-    )
-
-
-async def _answering_port(work: Path) -> int:
-    # The ports file has no change notification to wait on, so it is re-checked.
-    while True:
-        port = _listening_port(work)
-        if port is not None and await _answers(port):
+        async with asyncio.timeout(timeout):
+            port = await output.port
+            if port is None:
+                code = await process.wait()
+                raise ServerStartError(
+                    f"server exited with code {code} before it was ready",
+                    output.text(),
+                    process.pid,
+                )
+            await _greeting(port, output, process.pid)
             return port
-        await asyncio.sleep(READY_POLL_SECONDS)
+    except TimeoutError:
+        raise ServerStartError(
+            f"server was not ready within {timeout} s", output.text(), process.pid
+        ) from None
 
 
-def _listening_port(work: Path) -> int | None:
-    ports_file = next(work.glob(f"*{PORTS_FILE_SUFFIX}"), None)
-    if ports_file is None:
-        return None
-    try:
-        ports = json.loads(ports_file.read_text())
-    except FileNotFoundError, json.JSONDecodeError:
-        # The server writes the file non-atomically, and removes it on a
-        # clean shutdown.
-        return None
-    return urlsplit(ports[PORTS_KEY][0]).port
-
-
-async def _answers(port: int) -> bool:
+async def _greeting(port: int, output: ServerOutput, pid: int) -> None:
     try:
         await server_info(port)
-    except OSError:
-        return False
-    return True
-
-
-def _log_tail(work: Path) -> str:
-    lines = (work / LOG_FILE).read_text(errors="replace").splitlines()
-    return "\n".join(lines[-LOG_TAIL_LINES:])
+    except OSError as error:
+        raise ServerStartError(
+            f"server did not greet on port {port}: {error}", output.text(), pid
+        ) from error
 
 
 async def _stop(process: asyncio.subprocess.Process, timeout: float) -> None:

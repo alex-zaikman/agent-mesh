@@ -1,10 +1,11 @@
 """Stand-ins for `nats-server`, for the failures a real server will not show.
 
 `idle_executable` starts and never becomes ready. `stubborn_executable`
-becomes ready, with a ports file and a greeting, and ignores the stop signal.
-Each records its process id when it starts, and the stubborn one records each
-stop signal it ignores. Each fixture kills its process on teardown, so a
-failing test leaves nothing running.
+becomes ready, with the listening line and a greeting, and ignores the stop
+signal. Each reports to its fixture over a loopback connection: its process
+id when it starts, and for the stubborn one each stop signal it ignores. A
+test awaits a report instead of polling for it. Each fixture kills its
+process on teardown, so a failing test leaves nothing running.
 """
 
 from __future__ import annotations
@@ -14,55 +15,43 @@ import contextlib
 import os
 import signal
 import sys
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 from string import Template
 
 import pytest
 
-from agentmesh.broker.server import (
-    GREETING_PREFIX,
-    HOST,
-    PORTS_FILE_DIR_FLAG,
-    PORTS_FILE_SUFFIX,
-    PORTS_KEY,
-)
+from agentmesh.broker.server import GREETING_PREFIX, HOST, LISTENING_ON
+from tests.toolkit.ports import ANY_FREE_PORT
 
-PID_RECORD = "pid"
-SIGNAL_RECORD = "signalled"
-RECORD_POLL_SECONDS = 0.01
+STARTED = "started"
+SIGNALLED = "signalled"
 
-# A record is written beside its name, then renamed, so it is never partial.
 SCRIPT = Template("""\
 #!$python -I
-import json, os, signal, socket, sys
-from pathlib import Path
+import signal, socket, os
+
+reports = socket.create_connection(($host, $report_port))
 
 
-def record(name, text):
-    partial = Path($records) / (name + ".partial")
-    partial.write_text(text)
-    partial.replace(partial.with_suffix(""))
+def report(event, detail=""):
+    reports.sendall(("%s %s\\n" % (event, detail)).encode())
 
 
 $prepare
-record($pid_record, str(os.getpid()))
+report($started, os.getpid())
 $serve
 """)
 
 IDLE_SERVE = "signal.pause()"
 
 STUBBORN_PREPARE = f"""\
-signal.signal(signal.SIGTERM, lambda *_: record({SIGNAL_RECORD!r}, "SIGTERM"))
+signal.signal(signal.SIGTERM, lambda *_: report({SIGNALLED!r}))
 """
 
 STUBBORN_SERVE = f"""\
-ports_dir = Path(sys.argv[sys.argv.index({PORTS_FILE_DIR_FLAG!r}) + 1])
-listener = socket.create_server(({HOST!r}, 0))
-url = "nats://{HOST}:%d" % listener.getsockname()[1]
-ports_file = ports_dir / ("stubborn-server_%d{PORTS_FILE_SUFFIX}" % os.getpid())
-ports_file.write_text(json.dumps({{{PORTS_KEY!r}: [url]}}))
+listener = socket.create_server(({HOST!r}, {ANY_FREE_PORT}))
+print("{LISTENING_ON}{HOST}:%d" % listener.getsockname()[1], flush=True)
 while True:
     connection, _ = listener.accept()
     with connection:
@@ -70,68 +59,80 @@ while True:
 """
 
 
-@dataclass(frozen=True)
 class StandIn:
-    """A stand-in's executable, and what its process has recorded."""
+    """A stand-in's executable, and the reports its process sends."""
 
-    executable: Path
-    records: Path
+    def __init__(self, executable: Path) -> None:
+        self.executable = executable
+        self._reports: dict[str, asyncio.Queue[str]] = {
+            STARTED: asyncio.Queue(),
+            SIGNALLED: asyncio.Queue(),
+        }
+        self._pids: list[int] = []
 
     async def started(self) -> int:
         """Wait until the process has started, and return its id."""
-        return int(await self._recorded(PID_RECORD))
+        return int(await self._reports[STARTED].get())
 
     async def signalled(self) -> None:
         """Wait until the process has received a stop signal."""
-        await self._recorded(SIGNAL_RECORD)
+        await self._reports[SIGNALLED].get()
 
     def kill(self) -> None:
-        """Kill the process, if it started and still runs."""
-        pid_record = self.records / PID_RECORD
-        if not pid_record.exists():
-            return
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(int(pid_record.read_text()), signal.SIGKILL)
+        """Kill every process that started, if it still runs."""
+        for pid in self._pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
-    async def _recorded(self, name: str) -> str:
-        record = self.records / name
-        while not record.exists():
-            await asyncio.sleep(RECORD_POLL_SECONDS)
-        return record.read_text()
+    async def receive(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Take a process's reports until its connection ends."""
+        with contextlib.closing(writer):
+            async for line in reader:
+                event, _, detail = line.decode().strip().partition(" ")
+                if event == STARTED:
+                    self._pids.append(int(detail))
+                self._reports[event].put_nowait(detail)
 
 
 @pytest.fixture
-def idle_executable(tmp_path: Path) -> Iterator[StandIn]:
+async def idle_executable(tmp_path: Path) -> AsyncIterator[StandIn]:
     """Return a stand-in that starts and never becomes ready."""
-    with _installed(tmp_path / "idle-server", prepare="", serve=IDLE_SERVE) as idle:
+    async with _installed(tmp_path / "idle-server", "", IDLE_SERVE) as idle:
         yield idle
 
 
 @pytest.fixture
-def stubborn_executable(tmp_path: Path) -> Iterator[StandIn]:
+async def stubborn_executable(tmp_path: Path) -> AsyncIterator[StandIn]:
     """Return a stand-in that becomes ready and ignores the stop signal."""
-    with _installed(
-        tmp_path / "stubborn-server", prepare=STUBBORN_PREPARE, serve=STUBBORN_SERVE
+    async with _installed(
+        tmp_path / "stubborn-server", STUBBORN_PREPARE, STUBBORN_SERVE
     ) as stubborn:
         yield stubborn
 
 
-@contextlib.contextmanager
-def _installed(executable: Path, prepare: str, serve: str) -> Iterator[StandIn]:
-    records = executable.with_name(f"{executable.name}-records")
-    records.mkdir()
-    executable.write_text(
-        SCRIPT.substitute(
-            python=sys.executable,
-            records=repr(str(records)),
-            pid_record=repr(PID_RECORD),
-            prepare=prepare,
-            serve=serve,
-        )
-    )
-    executable.chmod(0o755)
-    stand_in = StandIn(executable, records)
+@contextlib.asynccontextmanager
+async def _installed(
+    executable: Path, prepare: str, serve: str
+) -> AsyncGenerator[StandIn]:
+    stand_in = StandIn(executable)
+    reports = await asyncio.start_server(stand_in.receive, HOST, ANY_FREE_PORT)
     try:
+        executable.write_text(
+            SCRIPT.substitute(
+                python=sys.executable,
+                host=repr(HOST),
+                report_port=reports.sockets[0].getsockname()[1],
+                started=repr(STARTED),
+                prepare=prepare,
+                serve=serve,
+            )
+        )
+        executable.chmod(0o755)
         yield stand_in
     finally:
         stand_in.kill()
+        reports.close()
+        reports.close_clients()
+        await reports.wait_closed()
