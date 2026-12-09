@@ -23,12 +23,12 @@ NAME_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 def agent_subject(name: str) -> str:
     """Return the subject an agent named `name` receives on."""
-    return SEPARATOR.join((AGENT_PREFIX, _name_token(name)))
+    return _in_agent_space(_name_token(name))
 
 
 def subject_pattern(entry: str) -> str:
     """Return `entry` if it is a subject pattern a contract may hold."""
-    first, *rest = _tokens(entry)
+    first, *rest = _text(entry).split(SEPARATOR)
     if not rest:
         raise ContractError(f"{entry!r} is not a subject: it needs two or more tokens")
     if not _is_name_token(first):
@@ -45,7 +45,7 @@ def send_pattern(entry: str) -> str:
     if SEPARATOR in text:
         return subject_pattern(text)
     if text == ONE_TOKEN:
-        return SEPARATOR.join((AGENT_PREFIX, ONE_TOKEN))
+        return _in_agent_space(ONE_TOKEN)
     return agent_subject(text)
 
 
@@ -54,7 +54,7 @@ def target_subject(target: str) -> str:
     text = _text(target)
     if SEPARATOR not in text:
         return agent_subject(text)
-    tokens = _tokens(subject_pattern(text))
+    tokens = subject_pattern(text).split(SEPARATOR)
     if ONE_TOKEN in tokens or REST in tokens:
         raise ContractError(f"{text!r} is not a send target: it has a wildcard")
     return text
@@ -92,8 +92,8 @@ def _is_pattern_token(token: str, *, last: bool) -> bool:
     return _is_name_token(token) or token == ONE_TOKEN or (last and token == REST)
 
 
-def _tokens(entry: str) -> list[str]:
-    return _text(entry).split(SEPARATOR)
+def _in_agent_space(token: str) -> str:
+    return SEPARATOR.join((AGENT_PREFIX, token))
 
 
 def _text(value: object) -> str:
