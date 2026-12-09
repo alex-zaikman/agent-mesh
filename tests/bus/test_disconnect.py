@@ -99,16 +99,16 @@ class TestDisconnect:
                 await disconnected.wait()
             await client.publish("events.build", b"held")
 
-    async def test_killed_server_without_a_callback_stays_quiet(
+    async def test_killed_server_without_a_callback_still_accepts_a_publish(
         self, connections: OpenConnection, nats_server: RunningServer
     ) -> None:
-        async with connections():
+        async with connections() as client:
             with first_record(_NATS_CLIENT_LOG) as dropped:
                 os.kill(nats_server.pid, signal.SIGKILL)
                 async with asyncio.timeout(HUNG_TEST_GUARD):
                     await dropped.wait()
 
-            assert dropped.is_set()
+            await client.publish("events.build", b"after")
 
     async def test_next_zero_returns_a_message_queued_before_close(
         self, connections: OpenConnection

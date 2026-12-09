@@ -45,6 +45,28 @@ class HeldPong:
     release: asyncio.Event
 
 
+@dataclass
+class CommandBeforePing:
+    """Bytes that arrived after the handshake and before the next PING."""
+
+    port: int
+    before_ping: bytes = b""
+
+
+@dataclass
+class StalledRead:
+    """A peer that stops reading once it has seen `token`, until released.
+
+    `received` is everything read after the release, through the client's close.
+    """
+
+    port: int
+    paused: asyncio.Event
+    release: asyncio.Event
+    finished: asyncio.Event
+    received: bytearray = field(default_factory=bytearray)
+
+
 def read_until(sock: socket.socket, marker: bytes) -> bytes:
     """Read from `sock` until `marker` arrives."""
     buf = b""
@@ -112,6 +134,93 @@ async def held_pong_peer() -> AsyncIterator[HeldPong]:
     async with peer:
         held.port = peer.sockets[0].getsockname()[1]
         yield held
+
+
+@contextlib.asynccontextmanager
+async def command_before_ping_peer() -> AsyncIterator[CommandBeforePing]:
+    """Yield a peer that answers two pings and records the bytes before the second."""
+    recorded = CommandBeforePing(port=0)
+
+    async def answer(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writer.write(SERVER_INFO)
+        await writer.drain()
+        buf = b""
+        pings = 0
+        while pings < 2:
+            chunk = await reader.read(4096)
+            if chunk == b"":
+                break
+            buf += chunk
+            while b"PING\r\n" in buf and pings < 2:
+                before, buf = buf.split(b"PING\r\n", 1)
+                pings += 1
+                if pings == 2:
+                    recorded.before_ping = before
+                writer.write(_PONG)
+                await writer.drain()
+        while await reader.read(4096):
+            pass
+        writer.close()
+
+    peer = await asyncio.start_server(answer, HOST, ANY_FREE_PORT)
+    async with peer:
+        recorded.port = peer.sockets[0].getsockname()[1]
+        yield recorded
+
+
+@contextlib.asynccontextmanager
+async def stalled_read_peer(token: bytes) -> AsyncIterator[StalledRead]:
+    """Yield a peer that reads through `token`, then nothing until released.
+
+    The receive window is small, so a publish larger than that window stays
+    in the client's write until this peer reads again.
+    """
+    stalled = StalledRead(
+        port=0,
+        paused=asyncio.Event(),
+        release=asyncio.Event(),
+        finished=asyncio.Event(),
+    )
+
+    async def answer(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        sock = writer.get_extra_info("socket")
+        assert sock is not None, "the peer connection has no socket"
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        writer.write(SERVER_INFO)
+        await writer.drain()
+        buf = b""
+        while b"PING\r\n" not in buf:
+            chunk = await reader.read(4096)
+            if chunk == b"":
+                stalled.finished.set()
+                return
+            buf += chunk
+        writer.write(_PONG)
+        await writer.drain()
+        while token not in buf:
+            chunk = await reader.read(4096)
+            if chunk == b"":
+                stalled.finished.set()
+                return
+            buf += chunk
+        stalled.paused.set()
+        await stalled.release.wait()
+        while True:
+            chunk = await reader.read(65536)
+            if chunk == b"":
+                break
+            stalled.received.extend(chunk)
+        stalled.finished.set()
+        writer.close()
+
+    peer = await asyncio.start_server(answer, HOST, ANY_FREE_PORT)
+    async with peer:
+        stalled.port = peer.sockets[0].getsockname()[1]
+        yield stalled
 
 
 @contextlib.asynccontextmanager

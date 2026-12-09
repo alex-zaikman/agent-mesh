@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import nats
-from nats.aio.client import _default_error_callback
+from nats.aio.client import DEFAULT_FLUSH_TIMEOUT, _default_error_callback
 from nats.aio.msg import Msg
 from nats.aio.subscription import Subscription as NatsSubscription
 from nats.errors import (
@@ -78,17 +78,15 @@ class Connection:
         await _call(self._client.publish(subject, payload, reply=_text(reply)))
 
     async def flush(self) -> None:
-        """Wait until the server has answered a ping for the queued commands."""
-        if self._client.is_closed:
-            raise ConnectionClosed
+        """Wait until the server has the commands queued before this call."""
+        client = self._client
+        _require_open(client)
         # The library flush returns at once while reconnecting, because no
         # flusher is running to send the ping.
-        if not self._client.is_connected:
+        if not client.is_connected:
             raise Timeout
-        # The library writes PING before the queued commands, so a peer can
-        # answer that ping before it has read them.
-        await self._client._flush_pending(force_flush=True)
-        await _call(self._client.flush())
+        await _write_queued(client)
+        await _call(client.flush())
 
     async def subscribe(
         self, subject: str, *, queue: str | None = None
@@ -99,6 +97,11 @@ class Connection:
 
     async def request(self, subject: str, payload: bytes, *, timeout: float) -> Message:
         """Send `payload` to `subject` and return the reply."""
+        _require_open(self._client)
+        # The library stores a response future, then rejects an oversized
+        # payload and leaves that future for the life of the connection.
+        if len(payload) > self.max_payload:
+            raise PayloadTooLarge
         received = await _call(self._client.request(subject, payload, timeout=timeout))
         return _message(received)
 
@@ -142,10 +145,11 @@ class ConnectionCallbacks:
 
     async def disconnected(self) -> None:
         """Report a drop that this side did not start by closing."""
-        notice = self._on_disconnect
-        if self._closing or notice is None:
+        if self._closing:
             return
+        notice = self._on_disconnect
         client = self._client
+        assert notice is not None, "disconnect callback installed without a caller"
         assert client is not None, "disconnect before the connection was accepted"
         if client.is_reconnecting:
             state = ConnectionState.RECONNECTING
@@ -177,8 +181,12 @@ async def connect(
             password=password,
             token=token,
             error_cb=callbacks.error,
-            disconnected_cb=callbacks.disconnected,
+            disconnected_cb=callbacks.disconnected
+            if on_disconnect is not None
+            else None,
             allow_reconnect=reconnect,
+            # The library's own forced flush waits forever when this is unset.
+            flush_timeout=DEFAULT_FLUSH_TIMEOUT,
         )
         opened = True
         callbacks.accept(client)
@@ -197,6 +205,38 @@ def _text(value: str | None) -> str:
     return "" if value is None else value
 
 
+def _require_open(client: nats.NATS) -> None:
+    if client.is_closed:
+        raise ConnectionClosed
+
+
+async def _write_queued(client: nats.NATS) -> None:
+    """Write commands already queued, before the library sends its ping.
+
+    The library writes PING straight to the socket and only then asks the
+    flusher to write the queue, so a peer can answer that ping first. This
+    wait stops at the same limit as that ping. The library's own forced flush
+    waits without a limit unless connect sets one.
+    """
+    if client._pending_data_size == 0:
+        return
+    flusher = client._flusher_task
+    if flusher is None or flusher.done():
+        return
+    written: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    try:
+        await asyncio.wait_for(_until_written(client, written), DEFAULT_FLUSH_TIMEOUT)
+    except TimeoutError:
+        raise Timeout from None
+
+
+async def _until_written(client: nats.NATS, written: asyncio.Future[None]) -> None:
+    queue = client._flush_queue
+    assert queue is not None, "flush before connect"
+    await queue.put(written)
+    await written
+
+
 def _take_queued(subscription: NatsSubscription) -> Message:
     """Return one queued message, or say why there is none.
 
@@ -208,8 +248,7 @@ def _take_queued(subscription: NatsSubscription) -> Message:
     try:
         received = subscription._pending_queue.get_nowait()
     except asyncio.QueueEmpty:
-        if subscription._conn.is_closed:
-            raise ConnectionClosed
+        _require_open(subscription._conn)
         raise Timeout
     subscription._pending_size -= len(received.data)
     subscription._pending_queue.task_done()

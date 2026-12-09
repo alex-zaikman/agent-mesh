@@ -8,8 +8,8 @@ from unittest.mock import ANY
 import pytest
 
 from agentmesh.bus.client import Message
-from agentmesh.bus.errors import NoResponders, Timeout
-from tests.toolkit.clients import OpenConnection
+from agentmesh.bus.errors import NoResponders, PayloadTooLarge, Timeout
+from tests.toolkit.clients import OpenConnection, queued
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
@@ -47,6 +47,19 @@ class TestRequest:
             await silent.flush()
             with pytest.raises(Timeout):
                 await requester.request("work", b"ask", timeout=0)
+
+    async def test_payload_larger_than_max_payload_is_rejected_and_not_sent(
+        self, connections: OpenConnection
+    ) -> None:
+        async with connections() as requester, connections() as responder:
+            incoming = await responder.subscribe("work")
+            await responder.flush()
+            oversized = b"x" * (requester.max_payload + 1)
+            with pytest.raises(PayloadTooLarge):
+                await requester.request("work", oversized, timeout=0)
+            await connections.caught_up(requester, responder)
+
+            assert await queued(incoming) == ()
 
     async def test_request_with_no_subscriber_raises_no_responders(
         self, connections: OpenConnection

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
-import threading
 
 import pytest
 
@@ -12,15 +10,27 @@ from agentmesh.broker.server import HOST
 from agentmesh.bus.client import Message, connect
 from agentmesh.bus.errors import InvalidSubject, PayloadTooLarge
 from tests.toolkit.clients import OpenConnection, queued
-from tests.toolkit.peers import SERVER_INFO, held_pong_peer, read_until
+from tests.toolkit.peers import (
+    command_before_ping_peer,
+    held_pong_peer,
+    stalled_read_peer,
+)
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
-def _peek(sock: socket.socket) -> bytes:
-    try:
-        return sock.recv(65536, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-    except BlockingIOError, OSError:
-        return b""
+async def _publish_then_leave(
+    url: str,
+    subject: str,
+    filler: bytes,
+    marker: bytes,
+    paused: asyncio.Event,
+    queued: asyncio.Event,
+) -> None:
+    async with connect(url, reconnect=False) as client:
+        await client.publish(subject, filler)
+        await paused.wait()
+        await client.publish(subject, marker)
+        queued.set()
 
 
 class TestPublish:
@@ -70,73 +80,53 @@ class TestPublish:
                     except asyncio.CancelledError:
                         pass
 
-    async def test_flush_puts_the_queued_command_on_the_socket_before_pong(
-        self,
-    ) -> None:
-        subject = b"orders.paid"
-        ready = threading.Event()
-        flush_done = threading.Event()
-        read_done = threading.Event()
-        client_closed = threading.Event()
-        seen: dict[str, bytes | bool] = {"visible": False}
+    async def test_flush_writes_the_queued_command_before_its_ping(self) -> None:
+        subject = "orders.paid"
 
-        def serve() -> None:
-            listener = socket.socket()
-            listener.bind((HOST, 0))
-            listener.listen(1)
-            seen["port"] = str(listener.getsockname()[1]).encode()
-            ready.set()
-            conn, _ = listener.accept()
+        async with (
+            command_before_ping_peer() as peer,
+            asyncio.timeout(HUNG_TEST_GUARD),
+            connect(f"nats://{HOST}:{peer.port}", reconnect=False) as client,
+        ):
+            await client.subscribe(subject)
+            await client.flush()
+
+        assert subject.encode() in peer.before_ping
+
+    async def test_close_writes_a_publish_still_queued(self) -> None:
+        subject = "events.build"
+        marker = b"held"
+        token = b"BLOCK"
+        # Larger than a loopback receive window, so this publish stays in the
+        # flusher's drain and the next one stays queued until close.
+        filler = token + bytes(1024 * 1024 - len(token))
+
+        async with stalled_read_peer(token) as peer, asyncio.timeout(HUNG_TEST_GUARD):
+            queued_publish = asyncio.Event()
+            leaving = asyncio.create_task(
+                _publish_then_leave(
+                    f"nats://{HOST}:{peer.port}",
+                    subject,
+                    filler,
+                    marker,
+                    peer.paused,
+                    queued_publish,
+                )
+            )
             try:
-                conn.settimeout(HUNG_TEST_GUARD)
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                conn.sendall(SERVER_INFO)
-                read_until(conn, b"PING\r\n")
-                conn.sendall(b"PONG\r\n")
-                first = conn.recv(65536)
-                unread = _peek(conn)
-                visible = subject in first or subject in unread
-                if b"PING" not in first and b"PING" not in unread:
-                    visible = visible or subject in read_until(conn, b"PING\r\n")
-                seen["visible"] = visible
-                conn.sendall(b"PONG\r\n")
-                flush_done.wait(HUNG_TEST_GUARD)
-                read_done.set()
-                client_closed.wait(HUNG_TEST_GUARD)
+                await queued_publish.wait()
+                peer.release.set()
+                await leaving
+                await peer.finished.wait()
             finally:
-                conn.close()
-                listener.close()
+                if not leaving.done():
+                    leaving.cancel()
+                    try:
+                        await leaving
+                    except asyncio.CancelledError:
+                        pass
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        assert ready.wait(HUNG_TEST_GUARD)
-        try:
-            async with connect(
-                f"nats://{HOST}:{int(seen['port'])}", reconnect=False
-            ) as client:
-                await client.subscribe(subject.decode())
-                await client.flush()
-                flush_done.set()
-                assert await asyncio.to_thread(read_done.wait, HUNG_TEST_GUARD)
-        finally:
-            client_closed.set()
-            flush_done.set()
-            await asyncio.to_thread(thread.join, HUNG_TEST_GUARD)
-
-        assert seen["visible"] is True
-
-    async def test_close_delivers_a_publish_that_was_not_flushed(
-        self, connections: OpenConnection
-    ) -> None:
-        sent = Message(subject="events.build", payload=b"held", reply=None)
-
-        async with connections() as subscriber:
-            incoming = await subscriber.subscribe(sent.subject)
-            await subscriber.flush()
-            async with connections() as publisher:
-                await publisher.publish(sent.subject, sent.payload)
-
-            assert await incoming.next(timeout=HUNG_TEST_GUARD) == sent
+        assert marker in peer.received
 
     async def test_empty_subject_is_rejected_on_publish(
         self, connections: OpenConnection
