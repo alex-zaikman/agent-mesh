@@ -11,10 +11,11 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, TypeAdapter
+from pydantic import Field, TypeAdapter
 
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.wire import (
+    WIRE_CONFIG,
     Count,
     UnknownFields,
     WireModel,
@@ -97,10 +98,9 @@ class Failure(Frame):
 type Request = Annotated[Send | Wait, Field(discriminator="type")]
 type Response = Annotated[Sent | Delivery | Failure, Field(discriminator="type")]
 
-# A union has no model config of its own, so its errors would quote the input.
-_UNION_CONFIG = ConfigDict(hide_input_in_errors=True)
-_REQUEST = TypeAdapter(Request, config=_UNION_CONFIG)
-_RESPONSE = TypeAdapter(Response, config=_UNION_CONFIG)
+# A union has no model config of its own, so it is given the wire config.
+_REQUEST = TypeAdapter(Request, config=WIRE_CONFIG)
+_RESPONSE = TypeAdapter(Response, config=WIRE_CONFIG)
 
 
 def encode_frame(frame: Frame) -> bytes:

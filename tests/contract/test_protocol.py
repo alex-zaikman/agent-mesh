@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 
 import pytest
@@ -267,7 +268,23 @@ class TestWireProtocol:
                 id="request-without-type",
             ),
             pytest.param(
+                wire_line(a_send(), type=UNTRUSTED), decode_request, id="unknown-type"
+            ),
+            pytest.param(
+                wire_line(a_send(), **{UNTRUSTED: 1}),
+                decode_request,
+                id="unknown-field-name",
+            ),
+            pytest.param(
                 wire_line(a_sent(), id=UNTRUSTED), decode_response, id="response-field"
+            ),
+            pytest.param(
+                wire_line(
+                    a_delivery(),
+                    message=Raw(wire_line(an_envelope(), **{UNTRUSTED: 1})),
+                ),
+                decode_response,
+                id="embedded-unknown-field-name",
             ),
             pytest.param(
                 wire_line(
@@ -285,6 +302,56 @@ class TestWireProtocol:
             decode(data)
 
         assert UNTRUSTED not in str(caught.value)
+
+    @pytest.mark.parametrize(
+        ("data", "decode"),
+        [
+            pytest.param(
+                wire_line(a_send(), id=UNTRUSTED), decode_request, id="request"
+            ),
+            pytest.param(
+                wire_line(a_sent(), id=UNTRUSTED), decode_response, id="response"
+            ),
+        ],
+    )
+    def test_chained_error_does_not_quote_a_rejected_value(
+        self, data: bytes, decode: Callable[[bytes], Frame]
+    ) -> None:
+        with pytest.raises(ProtocolError) as caught:
+            decode(data)
+
+        assert UNTRUSTED not in str(caught.value.__cause__)
+
+    @pytest.mark.parametrize(
+        ("data", "decode", "message"),
+        [
+            pytest.param(
+                wire_line(a_send(), done=REMOVED),
+                decode_request,
+                "send: missing fields: done",
+                id="missing-field",
+            ),
+            pytest.param(
+                wire_line(a_send(), type="shout"),
+                decode_request,
+                "union_tag_invalid",
+                id="unknown-type",
+            ),
+            pytest.param(
+                wire_line(
+                    a_delivery(), message=Raw(wire_line(an_envelope(), hops=True))
+                ),
+                decode_response,
+                "delivery.message.hops: int_type",
+                id="embedded-field",
+            ),
+        ],
+    )
+    def test_decode_error_names_where_and_what(
+        self, data: bytes, decode: Callable[[bytes], Frame], message: str
+    ) -> None:
+        with pytest.raises(ProtocolError, match=f"^{re.escape(message)}$"):
+            decode(data)
 
     @pytest.mark.parametrize(
         ("frame", "decode"),

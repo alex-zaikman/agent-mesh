@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from pydantic import ValidationError
 
@@ -138,6 +140,9 @@ class TestEnvelope:
                 wire_line(an_envelope(), sender=f"{UNTRUSTED}.x"), id="sender-invalid"
             ),
             pytest.param(wire_line(an_envelope(), hops=UNTRUSTED), id="hops-text"),
+            pytest.param(
+                wire_line(an_envelope(), **{UNTRUSTED: 1}), id="unknown-field-name"
+            ),
         ],
     )
     def test_decode_error_does_not_quote_the_input(self, data: bytes) -> None:
@@ -145,6 +150,38 @@ class TestEnvelope:
             decode_envelope(data)
 
         assert UNTRUSTED not in str(caught.value)
+
+    def test_chained_error_does_not_quote_a_rejected_value(self) -> None:
+        with pytest.raises(ProtocolError) as caught:
+            decode_envelope(wire_line(an_envelope(), hops=UNTRUSTED))
+
+        assert UNTRUSTED not in str(caught.value.__cause__)
+
+    @pytest.mark.parametrize(
+        ("data", "message"),
+        [
+            pytest.param(
+                wire_line(an_envelope(), hops="1"), "hops: int_type", id="wrong-type"
+            ),
+            pytest.param(
+                wire_line(an_envelope(), done=REMOVED),
+                "missing fields: done",
+                id="missing-field",
+            ),
+            pytest.param(
+                wire_line(an_envelope(), extra=1), "unknown field", id="unknown-field"
+            ),
+            pytest.param(
+                wire_line(an_envelope(), sender="a.b", target="worker-1"),
+                "sender: not a valid agent name; "
+                "target: not a subject of two or more names without wildcards",
+                id="every-problem",
+            ),
+        ],
+    )
+    def test_decode_error_names_where_and_what(self, data: bytes, message: str) -> None:
+        with pytest.raises(ProtocolError, match=f"^{re.escape(message)}$"):
+            decode_envelope(data)
 
     def test_line_at_the_limit_is_accepted(self) -> None:
         envelope = an_envelope()

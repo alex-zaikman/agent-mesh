@@ -14,10 +14,12 @@ from pydantic import (
     ConfigDict,
     Field,
     TypeAdapter,
+    ValidationError,
     ValidationInfo,
     model_validator,
 )
 from pydantic.config import ExtraValues
+from pydantic_core import ErrorDetails
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agentmesh.contract.errors import ProtocolError
@@ -51,17 +53,22 @@ class WireSettings(BaseSettings):
     agentmesh_wire_unknown_fields: UnknownFields = UnknownFields.REJECT
 
 
+# How every wire shape validates: strict, closed, immutable, and silent about
+# the input it rejects.
+WIRE_CONFIG = ConfigDict(
+    strict=True,
+    extra="forbid",
+    frozen=True,
+    allow_inf_nan=False,
+    hide_input_in_errors=True,
+    json_schema_serialization_defaults_required=True,
+)
+
+
 class WireModel(BaseModel):
     """The base of every wire shape: strict, closed, and immutable."""
 
-    model_config = ConfigDict(
-        strict=True,
-        extra="forbid",
-        frozen=True,
-        allow_inf_nan=False,
-        hide_input_in_errors=True,
-        json_schema_serialization_defaults_required=True,
-    )
+    model_config = WIRE_CONFIG
 
     # Defaults are for building a model in Python. On the wire every field is
     # required, and Pydantic has no setting for that.
@@ -100,8 +107,29 @@ def decode[T](
     _within(limit, data)
     try:
         return adapter.validate_json(data, extra=_EXTRA[unknown_fields])
-    except ValueError as error:
-        raise ProtocolError(str(error)) from error
+    except ValidationError as error:
+        raise ProtocolError(_summary(error)) from error
+
+
+def _summary(error: ValidationError) -> str:
+    # Built from locations and error types only: Pydantic's message text can
+    # quote the input, such as an unknown `type` value.
+    problems = dict.fromkeys(_problem(detail) for detail in error.errors())
+    return "; ".join(problems)
+
+
+def _problem(detail: ErrorDetails) -> str:
+    location = detail["loc"]
+    match detail["type"]:
+        case "extra_forbidden":
+            # The last part is the unknown field's name, which is input.
+            location, problem = location[:-1], "unknown field"
+        case "value_error":
+            # Raised by the contract's own validators, whose text is fixed.
+            problem = str(detail["ctx"]["error"])
+        case kind:
+            problem = kind
+    return ": ".join([".".join(map(str, location)), problem]) if location else problem
 
 
 def _within(limit: int, data: bytes) -> None:
