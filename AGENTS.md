@@ -4,33 +4,15 @@ A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
 a trusted sidecar per agent. See [README.md](README.md) for the design summary.
 
-Status: early development. The packages are built one at a time, and agents
-cannot be spawned yet. When `docs/architecture.md` exists
-in your checkout, read it before design or implementation work; it is the
-full design. It is local only (see [Documentation](#documentation)), so a
-fresh or cloud clone will not have it.
+Local design notes, if present, are in `docs/` (see
+[Documentation](#documentation)).
 
-## Engineering Standard
-
-Understand the problem before changing code. For defects, establish the root
-cause with evidence and fix it at the layer that owns the behavior. For other
-changes, establish the intended outcome and constraints.
-
-Before implementation, form a plan proportional to the work: scope, approach,
-owning layer, important scenarios, and validation. Prefer the smallest clear
-solution that reuses existing patterns. Do not add abstraction for possible
-future reuse.
+## Single Source of Truth
 
 Keep one source of truth for each rule, value, and helper, and reuse it;
 never write a second copy. Subjects and the protocol live in `contract`,
 commands in the `justfile`, layer rules and tool settings in
 `pyproject.toml`, and test plumbing in `tests/toolkit/`.
-
-Assess whether tests meaningfully cover the affected behavior. Validate
-realistic flows, including concurrency and failure paths. Passing tests or
-high coverage alone do not establish correctness.
-
-Report what was verified, what remains uncertain, and any checks not run.
 
 ## Design Invariants
 
@@ -77,8 +59,6 @@ bus.
 Put new code in the package that owns the concept. Add a package only for a
 new concern, and place it in a layer in the same change.
 
-Tests go in `tests/<package>/`, mirroring the source tree.
-
 ## External Behavior
 
 NATS, JetStream, `nats-py`, MCP, and MicroVM runtimes all change between
@@ -103,9 +83,9 @@ moves from investigation to implementation, testing, or review. Read a
 | [code-conventions](.agents/skills/code-conventions/SKILL.md) | writing, editing, or reviewing source code |
 | [test-conventions](.agents/skills/test-conventions/SKILL.md) | writing, extending, or reviewing tests, or assessing coverage |
 | [plan-issue](.agents/skills/plan-issue/SKILL.md) | turning an issue or described task into an implementation plan |
-| [pr-review](.agents/skills/pr-review/SKILL.md) | reviewing a pull request, only when explicitly asked |
+| [pr-review](.agents/skills/pr-review/SKILL.md) | reviewing a pull request: required before merge (see [Git Workflow](#git-workflow)), otherwise only when explicitly asked |
 | [address-review](.agents/skills/address-review/SKILL.md) | handling review feedback or pasted findings |
-| [code-cleanup](.agents/skills/code-cleanup/SKILL.md) | a cleanup or simplify pass without behavior change |
+| [code-cleanup](.agents/skills/code-cleanup/SKILL.md) | a cleanup or simplify pass without behavior change; required before merge |
 | [stacked-prs](.agents/skills/stacked-prs/SKILL.md) | splitting work into stacked pull requests |
 
 Do not edit files under `.agents/skills/`: `npx skills update` overwrites
@@ -118,27 +98,17 @@ outdated rule or a recurring gap.
 There are two kinds of test. Unit tests cover one package and live in
 `tests/<package>/`. End-to-end tests run a whole scenario across packages
 against a real `nats-server` and live in `tests/e2e/`, created by the first
-such test. Repository-anchored paths are defined once in `tests/paths.py`,
-created by the first test that needs one.
+such test.
 
 Toolkit first: `tests/toolkit/` holds all reusable test plumbing, such as
 fixtures, local peers, captures, and assertions. A test contains its scenario
 and nothing else. When a test needs plumbing that does not exist, search the
 toolkit, add the plumbing there, then write the test with it.
 
-Tests run in parallel and in random order, and each must pass alone.
-
 Test against real local peers, not mocks of the bus. Start a real
 `nats-server` (with JetStream where needed) as a test fixture with confirmed
 startup and cleanup. Keep doubles at boundaries that genuinely cannot run
 locally, such as a remote LLM or a hypervisor.
-
-Prove ordering, concurrency, delivery, and lifecycle behavior through explicit
-synchronization: events, gates, barriers, or observable state. Never use
-fixed sleeps or elapsed wall time as proof. Hold an operation at the relevant
-boundary, assert while it is blocked, then release it and await confirmed
-completion. Test timeouts, heartbeats, and redelivery with a controlled
-clock or broker-side settings, not by waiting.
 
 Boundary enforcement needs negative tests. A send outside `can_talk_to` must
 fail, at the sidecar and, for untrusted agents, at the broker. The sidecar
@@ -173,8 +143,19 @@ Dependencies are managed with `uv`.
 
 - Never commit to `main` directly. Work on a branch, push it, and open a pull
   request for the developer to review. Pull requests follow
-  [CONTRIBUTING.md](CONTRIBUTING.md#commits-and-pull-requests). Never merge one
-  yourself.
+  [CONTRIBUTING.md](CONTRIBUTING.md#commits-and-pull-requests). Merge one only
+  when the developer asks.
+- Before a pull request is ready to merge, run two passes on it, in order,
+  and push what they change:
+  1. A cleanup pass with `code-cleanup` over the pull request's diff.
+  2. At least one review-and-fix cycle with `pr-review --fix`. This rule is
+     the explicit request that `pr-review` needs. Run it in a fresh context,
+     such as a separate agent, that did not write the change, so the review
+     does not inherit the author's conclusions.
+
+  The pull request is ready when the last cycle's fixes pass `just check` and
+  every finding is fixed, rejected with a stated reason, or raised with the
+  developer as a design question. Say in the pull request which passes ran.
 - Commit as the developer's personal identity. The repository's git config
   provides it; do not override it.
 - Use conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`,

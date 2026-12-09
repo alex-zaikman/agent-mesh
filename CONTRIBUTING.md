@@ -122,6 +122,8 @@ A pull request should:
 2. Stay focused on one change.
 3. Include tests for new or changed behavior.
 4. Explain why the change is needed, what it does, and its boundaries.
+5. Pass a cleanup and a review-and-fix pass before it is merged, as
+   [AGENTS.md](AGENTS.md#git-workflow) describes.
 
 ## Issues
 
