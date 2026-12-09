@@ -108,3 +108,4 @@ class TestConnect:
         )
         options = json.loads(line.removeprefix(b"CONNECT "))
         assert {key: options[key] for key in sent} == sent
+        assert {"user", "pass", "auth_token"}.isdisjoint(options.keys() - sent.keys())

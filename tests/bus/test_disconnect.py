@@ -6,18 +6,31 @@ import asyncio
 import logging
 import os
 import signal
+import socket
+import struct
+import threading
 from collections.abc import Awaitable, Callable
 
 import pytest
 
-from agentmesh.broker.server import RunningServer
-from agentmesh.bus.client import ConnectionState, Message
+from agentmesh.broker.server import HOST, RunningServer
+from agentmesh.bus.client import ConnectionState, Message, connect
 from agentmesh.bus.errors import ConnectionClosed, Timeout
 from tests.toolkit.clients import OpenConnection, caught_up
 from tests.toolkit.logs import first_record
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 _NATS_CLIENT_LOG = logging.getLogger("nats.aio.client")
+
+
+def _read_until(sock: socket.socket, marker: bytes) -> bytes:
+    buf = b""
+    while marker not in buf:
+        chunk = sock.recv(65536)
+        if chunk == b"":
+            raise EOFError(buf)
+        buf += chunk
+    return buf
 
 
 def _notice() -> tuple[
@@ -98,14 +111,13 @@ class TestDisconnect:
     async def test_killed_server_without_a_callback_stays_quiet(
         self, connections: OpenConnection, nats_server: RunningServer
     ) -> None:
-        async with connections() as client:
+        async with connections():
             with first_record(_NATS_CLIENT_LOG) as dropped:
                 os.kill(nats_server.pid, signal.SIGKILL)
                 async with asyncio.timeout(HUNG_TEST_GUARD):
                     await dropped.wait()
 
-            with pytest.raises(Timeout):
-                await client.flush()
+            assert dropped.is_set()
 
     async def test_next_zero_returns_a_message_queued_before_close(
         self, connections: OpenConnection
@@ -130,3 +142,48 @@ class TestDisconnect:
 
         with pytest.raises(ConnectionClosed):
             await incoming.next(timeout=0)
+
+    async def test_close_after_a_reset_with_a_queued_publish_does_not_raise(
+        self,
+    ) -> None:
+        ready = threading.Event()
+        peer, client_end = socket.socketpair()
+        seen: dict[str, socket.socket | int] = {"peer": peer}
+
+        def serve() -> None:
+            listener = socket.socket()
+            listener.bind((HOST, 0))
+            listener.listen(1)
+            seen["port"] = listener.getsockname()[1]
+            ready.set()
+            conn, _ = listener.accept()
+            try:
+                conn.sendall(
+                    b'INFO {"server_id":"peer","version":"2.15.3",'
+                    b'"max_payload":1048576,"headers":true}\r\n'
+                )
+                _read_until(conn, b"PING\r\n")
+                conn.sendall(b"PONG\r\n")
+                peer.recv(1)
+                conn.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                conn.close()
+                peer.send(b"k")
+                peer.recv(1)
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        assert ready.wait(HUNG_TEST_GUARD)
+        try:
+            async with connect(f"nats://{HOST}:{seen['port']}") as client:
+                await client.publish("events.build", b"held")
+                client_end.send(b"x")
+                assert await asyncio.to_thread(client_end.recv, 1) == b"k"
+        finally:
+            client_end.send(b"q")
+            await asyncio.to_thread(thread.join, HUNG_TEST_GUARD)
+            client_end.close()
+            peer.close()

@@ -85,6 +85,9 @@ class Connection:
         # flusher is running to send the ping.
         if not self._client.is_connected:
             raise Timeout
+        # The library writes PING before the queued commands, so a peer can
+        # answer that ping before it has read them.
+        await self._client._flush_pending(force_flush=True)
         await _call(self._client.flush())
 
     async def subscribe(
@@ -185,7 +188,7 @@ async def connect(
         callbacks.mark_closing()
         _drop_unsent(client)
         if opened:
-            await _call(client.close())
+            await _close_connected(client)
         else:
             await _close_rejected(client)
 
@@ -198,9 +201,9 @@ def _take_queued(subscription: NatsSubscription) -> Message:
     """Return one queued message, or say why there is none.
 
     The library's next_msg checks that the connection is closed before it
-    reads the queue, and a zero timeout is an already-finished wait, so a
-    message that is already queued would be lost. Taking it here is one step,
-    so a second caller cannot wait forever.
+    reads the queue, and a zero timeout finishes before that read, so the
+    caller would time out while the message stays queued. Taking it here is
+    one step, so a second caller cannot wait forever.
     """
     try:
         received = subscription._pending_queue.get_nowait()
@@ -211,6 +214,20 @@ def _take_queued(subscription: NatsSubscription) -> Message:
     subscription._pending_size -= len(received.data)
     subscription._pending_queue.task_done()
     return _message(received)
+
+
+async def _close_connected(client: nats.NATS) -> None:
+    """Close a client that finished the handshake.
+
+    close writes pending bytes and then drains. A peer that has already
+    reset still looks connected, and that drain raises ConnectionResetError.
+    """
+    try:
+        await _call(client.close())
+    except ConnectionResetError:
+        transport = client._transport
+        if transport is not None:
+            transport.close()
 
 
 async def _close_rejected(client: nats.NATS) -> None:
