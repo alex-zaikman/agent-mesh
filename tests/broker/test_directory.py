@@ -291,6 +291,7 @@ class TestDirectory:
                         wait=0,
                     )
                 ghost = raised.value.credential
+                assert directory.credential("ghost") == ghost
                 await directory.revoke(ghost)
                 await confirm_revoked(server, ghost, survivor)
 

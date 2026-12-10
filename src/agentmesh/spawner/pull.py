@@ -71,6 +71,9 @@ class Pulls:
         self._holders: dict[tuple[str, str], set[str]] = {}
         self._lock = asyncio.Lock()
 
+    def _hold(self, key: tuple[str, str], user: str) -> None:
+        self._holders.setdefault(key, set()).add(user)
+
     async def authorize(
         self,
         operator: Connection,
@@ -113,10 +116,12 @@ class Pulls:
                 raise NotGranted("consumer is not this durable pull")
             try:
                 await self._directory.grant(credential, stream, consumer, wait=wait)
-            except Unconfirmed:
-                self._holders.setdefault(key, set()).add(credential.user)
+            except NotIssued:
                 raise
-            self._holders.setdefault(key, set()).add(credential.user)
+            except BaseException:
+                self._hold(key, credential.user)
+                raise
+            self._hold(key, credential.user)
 
     async def begin(
         self,

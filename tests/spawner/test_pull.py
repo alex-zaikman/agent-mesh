@@ -171,20 +171,6 @@ class TestPull:
                         "ship",
                         timeout=TIMEOUT,
                     )
-                    with pytest.raises(Unconfirmed):
-                        await pulls.begin("ORDERS", "ship", wait=0)
-                    with pytest.raises(NotGranted):
-                        await pulls.finish(
-                            connection,
-                            "ORDERS",
-                            "ship",
-                            "orders.other",
-                            timeout=TIMEOUT,
-                        )
-                    view = await consumer_view(
-                        connection, "ORDERS", "ship", timeout=TIMEOUT
-                    )
-                    assert view.filters == ("orders.created",)
                     forged = Credential(
                         user=worker.user,
                         password=worker.password,
@@ -207,6 +193,20 @@ class TestPull:
                             "ship",
                             timeout=TIMEOUT,
                         )
+                    with pytest.raises(Unconfirmed):
+                        await pulls.begin("ORDERS", "ship", wait=0)
+                    with pytest.raises(NotGranted):
+                        await pulls.finish(
+                            connection,
+                            "ORDERS",
+                            "ship",
+                            "orders.other",
+                            timeout=TIMEOUT,
+                        )
+                    view = await consumer_view(
+                        connection, "ORDERS", "ship", timeout=TIMEOUT
+                    )
+                    assert view.filters == ("orders.created",)
                     with pytest.raises(NotGranted):
                         await pulls.authorize(
                             connection,

@@ -71,7 +71,7 @@ class Directory:
 
     def operator_credential(self) -> Credential:
         """Return the provisioning user, once an agent has been issued."""
-        password = self._intended.operator_password
+        password = self._known.operator_password
         if password is None:
             raise NotIssued("no operator")
         return Credential(
@@ -91,7 +91,9 @@ class Directory:
         """Install `contract` as a user and return its credential.
 
         A caller-supplied password that this name has already used is refused
-        without a reload. The password is returned only when the reload confirms.
+        without a reload. A confirmed reload returns the credential. `Unconfirmed`
+        carries the same credential when this call wrote the user and the server
+        has not shown the result. `credential` returns it after either outcome.
         """
         async with self._lock:
             await self._settle(wait)
@@ -117,9 +119,19 @@ class Directory:
             )
             try:
                 await self._publish(wait)
-            except Unconfirmed as error:
-                raise Unconfirmed(str(error), _credential(issued)) from error
+            except BaseException as error:
+                credential = _credential(issued)
+                if isinstance(error, Unconfirmed):
+                    raise Unconfirmed(str(error), credential) from error
+                raise
             return _credential(issued)
+
+    def credential(self, name: str) -> Credential:
+        """Return the user written for `name`, including one not yet confirmed."""
+        issued = _find(self._intended, name)
+        if issued is None:
+            raise NotIssued(f"{name} is not current")
+        return _credential(issued)
 
     async def revoke(
         self,
@@ -210,7 +222,11 @@ class Directory:
     async def _publish(self, wait: float | None) -> None:
         previous = self._known
         written = self._intended
-        _render(self._server, written)
+        try:
+            _render(self._server, written)
+        except BaseException:
+            self._intended = previous
+            raise
         start = self._server.log.mark()
         try:
             os.kill(self._server.pid, signal.SIGHUP)
