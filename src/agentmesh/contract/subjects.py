@@ -32,15 +32,18 @@ PATTERN = re.compile(
 CONCRETE_SUBJECT = re.compile(rf"{_NAME}(?:{_DOT}{_NAME})+")
 
 
+def name_token(value: object) -> str:
+    """Return `value` when it is one name token."""
+    return _require(
+        NAME_TOKEN,
+        value,
+        "a valid name: ASCII letters, digits, '-' and '_', starting with a letter or digit",
+    )
+
+
 def agent_subject(name: str) -> str:
     """Return the subject an agent named `name` receives on."""
-    return _in_agent_space(
-        _require(
-            NAME_TOKEN,
-            name,
-            "a valid name: ASCII letters, digits, '-' and '_', starting with a letter or digit",
-        )
-    )
+    return _in_agent_space(name_token(name))
 
 
 def subject_pattern(entry: str) -> str:
