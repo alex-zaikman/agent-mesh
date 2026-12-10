@@ -2,76 +2,34 @@
 
 A grant belongs to one issuance and one consumer incarnation. The consumer
 is unavailable for new grants from the moment replacement starts until a
-check has read the replacement. Revocation is an authorization refusal from
-the server, not a failed dial.
+check has read the replacement.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 
 from agentmesh.broker.directory import Credential, Directory
-from agentmesh.broker.errors import NotIssued, Unconfirmed
-from agentmesh.broker.server import RunningServer
-from agentmesh.bus.client import Connection, connect
+from agentmesh.bus.client import Connection
 from agentmesh.bus.consumers import (
     ConsumerView,
     add_consumer,
     consumer_view,
     delete_consumer,
 )
-from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import Subscription
 
-_AUTHORIZATION = "authorization violation"
 _EXPLICIT = "explicit"
 _INVALID = set(" \t\r\n\f.*>\\/")
 
 
-class NotGranted(NotIssued):
-    """A pull this issuance cannot be given."""
+class NotGranted(Exception):
+    """A pull this issuance cannot be given.
 
-
-async def confirm_revoked(
-    server: RunningServer,
-    retired: Credential,
-    survivor: Credential,
-) -> None:
-    """Report `retired` stopped only when the server refuses that password."""
-    await _refused(server, retired)
-    await _still_serving(server, survivor)
-
-
-async def _refused(server: RunningServer, retired: Credential) -> None:
-    try:
-        async with connect(
-            server.url,
-            user=retired.user,
-            password=retired.password,
-            reconnect=False,
-        ):
-            pass
-    except ConnectionFailed as error:
-        if _AUTHORIZATION not in str(error).lower():
-            raise Unconfirmed(str(error)) from error
-    else:
-        raise Unconfirmed(f"{retired.user} is still authenticated")
-
-
-async def _still_serving(server: RunningServer, survivor: Credential) -> None:
-    try:
-        async with connect(
-            server.url,
-            user=survivor.user,
-            password=survivor.password,
-            inbox_prefix=survivor.inbox_prefix,
-            reconnect=False,
-        ) as connection:
-            await connection.flush()
-    except ConnectionFailed as error:
-        raise Unconfirmed(str(error)) from error
+    A missing user is `NotIssued`. Callers that handle one do not catch the
+    other.
+    """
 
 
 class Pulls:
@@ -82,7 +40,6 @@ class Pulls:
         self._incarnation: dict[tuple[str, str], int] = {}
         self._unavailable: set[tuple[str, str]] = set()
         self._withdrawn: set[tuple[str, str]] = set()
-        self._holders: dict[tuple[str, str], set[str]] = {}
         self._lock = asyncio.Lock()
 
     async def authorize(
@@ -116,8 +73,7 @@ class Pulls:
         async with self._lock:
             self._require_unchanged(key, seen)
             _require_pull(view, subscription, consumer)
-            async with self._holding(key, credential.user):
-                await self._directory.grant(credential, stream, consumer, wait=wait)
+            await self._directory.grant(credential, stream, consumer, wait=wait)
 
     async def begin(
         self,
@@ -130,7 +86,7 @@ class Pulls:
         key = (stream, consumer)
         async with self._lock:
             self._start_replacement(key)
-            holders = tuple(self._holders.get(key, ()))
+            holders = self._directory.holders(stream, consumer)
             await self._directory.withdraw(holders, stream, consumer, wait=wait)
             self._withdrawn.add(key)
 
@@ -152,29 +108,8 @@ class Pulls:
             await add_consumer(
                 operator, stream, consumer, filter_subject, timeout=timeout
             )
-            self._holders[key] = set()
             self._unavailable.discard(key)
             self._withdrawn.discard(key)
-
-    @asynccontextmanager
-    async def _holding(self, key: tuple[str, str], user: str) -> AsyncGenerator[None]:
-        """Remember `user` once the pull is on the written file.
-
-        `NotIssued` is raised before the pull exists, so that caller is not a
-        holder. Any later exit, including cancellation, leaves the pull in
-        place and the user must be withdrawn with the others.
-        """
-        try:
-            yield
-        except NotIssued:
-            raise
-        except BaseException:
-            self._remember(key, user)
-            raise
-        self._remember(key, user)
-
-    def _remember(self, key: tuple[str, str], user: str) -> None:
-        self._holders.setdefault(key, set()).add(user)
 
     def _require_unchanged(self, key: tuple[str, str], seen: int) -> None:
         if key in self._unavailable or self._incarnation.get(key, 0) != seen:

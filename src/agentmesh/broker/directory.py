@@ -1,9 +1,10 @@
 """Issue and revoke the NATS user for one spawn contract.
 
-The directory writes the server's configuration and reloads it. A reload is
-confirmed only when that signal's completion is observed and no earlier
-signal is still unresolved. The directory cannot connect, so it does not say
-whether a password works.
+The directory writes the server's configuration and reloads it. One watch
+follows that reload until the server answers, and it keeps running when the
+caller stops waiting. A reload is confirmed only when that watch has seen the
+server finish it. The directory cannot connect, so it does not say whether a
+password works.
 """
 
 from __future__ import annotations
@@ -66,6 +67,15 @@ class _State:
     retired: tuple[tuple[str, tuple[str, ...]], ...]
 
 
+@dataclass
+class _Flight:
+    """A written file and the watch that waits for the server to load it."""
+
+    previous: _State
+    written: _State
+    watched: asyncio.Task[None]
+
+
 class Directory:
     """The users of one running server, and the reloads that publish them."""
 
@@ -74,7 +84,7 @@ class Directory:
         self._lock = asyncio.Lock()
         self._intended = _State(None, (), ())
         self._known = _State(None, (), ())
-        self._outstanding: int | None = None
+        self._flight: _Flight | None = None
         self._generation = 0
 
     def operator_credential(self) -> Credential:
@@ -85,7 +95,7 @@ class Directory:
         return Credential(
             user=_OPERATOR,
             password=password,
-            inbox_prefix=f"{_INBOX}{_OPERATOR}",
+            inbox_prefix=_inbox(_OPERATOR),
             generation=0,
         )
 
@@ -115,6 +125,20 @@ class Directory:
         if issued is None:
             raise NotIssued(f"{name} is not current")
         return _credential(issued)
+
+    def holders(self, stream: str, consumer: str) -> tuple[str, ...]:
+        """Return the users whose written file includes this pull.
+
+        A pull whose reload has not confirmed yet is included. The written
+        file is the list, so a caller who stopped waiting is still withdrawn
+        with the others.
+        """
+        key = (stream, consumer)
+        return tuple(user.name for user in self._intended.users if key in user.pulls)
+
+    def pending(self) -> bool:
+        """Report whether a written file is still waiting to be adopted."""
+        return self._flight is not None
 
     async def revoke(
         self,
@@ -243,41 +267,22 @@ class Directory:
         )
 
     async def _settle(self, wait: float | None) -> None:
-        """Wait out a reload that has not been confirmed yet.
+        """Wait out a reload this caller did not start.
 
-        Confirmation adopts the written file. A rejection returns to the last
-        confirmed file. Another timeout leaves the same reload outstanding.
+        The watch keeps running either way. Confirmation adopts the written
+        file. A rejection returns to the last confirmed file.
         """
-        if self._outstanding is None:
-            return
-        start = self._outstanding
-        try:
-            await self._await(start, wait)
-        except Unconfirmed:
-            self._outstanding = start
-            raise
-        except ReloadRejected:
-            self._outstanding = None
-            self._intended = self._known
-            raise
-        else:
-            self._outstanding = None
-            self._known = self._intended
+        await self._join(wait)
 
     async def _publish(self, wait: float | None) -> None:
         previous = self._known
         written = self._intended
         self._write(previous, written)
         start = self._signal(previous)
-        try:
-            await self._await(start, wait)
-        except ReloadRejected:
-            self._intended = previous
-            raise
-        except BaseException:
-            self._defer(start, written, previous)
-            raise
-        self._accept(written)
+        watched = asyncio.create_task(self._watch(start))
+        watched.add_done_callback(_retrieved)
+        self._flight = _Flight(previous, written, watched)
+        await self._join(wait)
 
     def _write(self, previous: _State, written: _State) -> None:
         try:
@@ -295,32 +300,55 @@ class Directory:
             raise ServerStopped("server is gone") from error
         return start
 
-    def _defer(self, start: int, written: _State, previous: _State) -> None:
-        self._outstanding = start
-        self._intended = written
-        self._known = previous
+    async def _watch(self, start: int) -> None:
+        """Follow one reload until the server answers or closes its output."""
+        while True:
+            try:
+                line = await self._server.log.until(
+                    start, (_CONFIRMED, _REJECTED), self._server.ready_timeout
+                )
+            except TimeoutError:
+                continue
+            if line is None:
+                raise ServerStopped("server closed its output")
+            if _REJECTED in line:
+                raise ReloadRejected(line)
+            return
 
-    def _accept(self, written: _State) -> None:
-        self._known = written
-        self._intended = written
-
-    async def _await(self, start: int, wait: float | None) -> None:
+    async def _join(self, wait: float | None) -> None:
+        flight = self._flight
+        if flight is None:
+            return
         bound = self._server.ready_timeout if wait is None else wait
         try:
-            line = await self._server.log.until(start, (_CONFIRMED, _REJECTED), bound)
+            await asyncio.wait_for(asyncio.shield(flight.watched), bound)
         except TimeoutError as error:
             raise Unconfirmed("reload was not confirmed") from error
-        if line is None:
-            raise ServerStopped("server closed its output")
-        if _REJECTED in line:
-            raise ReloadRejected(line)
+        except ReloadRejected:
+            self._flight = None
+            self._intended = flight.previous
+            raise
+        self._flight = None
+        self._known = flight.written
+        self._intended = flight.written
+
+
+def _retrieved(watched: asyncio.Task[None]) -> None:
+    """Mark the watch's exception seen so a caller who left does not warn."""
+    if not watched.cancelled():
+        watched.exception()
+
+
+def _inbox(name: str) -> str:
+    """Return the reply prefix reserved for `name`."""
+    return f"{_INBOX}{name}"
 
 
 def _credential(issued: _Issued) -> Credential:
     return Credential(
         user=issued.name,
         password=issued.password,
-        inbox_prefix=f"{_INBOX}{issued.name}",
+        inbox_prefix=_inbox(issued.name),
         generation=issued.generation,
         contract=issued.contract,
     )
@@ -396,7 +424,7 @@ def _operator(password: str) -> Iterator[str]:
         password,
         _OPERATOR_PUBLISH,
         (),
-        (f"{_INBOX}{_OPERATOR}.>",),
+        (f"{_inbox(_OPERATOR)}.>",),
         (),
     )
 
@@ -421,7 +449,7 @@ def _agent(issued: _Issued) -> Iterator[str]:
             subscribe_deny.append(f"{subscription.subject} >")
         else:
             subscribe_allow.append(f"{subscription.subject} {subscription.queue_group}")
-    subscribe_allow.append(f"{_INBOX}{issued.name}.>")
+    subscribe_allow.append(f"{_inbox(issued.name)}.>")
     yield from _user(
         issued.name,
         issued.password,

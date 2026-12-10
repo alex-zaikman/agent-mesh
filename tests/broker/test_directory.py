@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from agentmesh.broker.errors import NotIssued, Unconfirmed
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.spawner.pull import confirm_revoked
+from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
 from tests.broker.kit import Mesh, mesh_test
 
 _REFUSED = "[Aa]uthorization [Vv]iolation"
@@ -159,7 +161,7 @@ class TestDirectory:
         retired = await mesh.issue(
             SpawnContract("retired", can_talk_to=["news"]), password="old"
         )
-        with pytest.raises(Unconfirmed):
+        with pytest.raises(NotRevoked):
             await confirm_revoked(mesh.server, retired, survivor)
         with pytest.raises(Unconfirmed):
             await mesh.issue(
@@ -181,6 +183,25 @@ class TestDirectory:
             )
         ghost = raised.value.credential
         assert mesh.directory.credential("ghost") == ghost
+        await mesh.revoke(ghost)
+        await confirm_revoked(mesh.server, ghost, survivor)
+
+    @mesh_test()
+    async def test_cancelling_an_issue_keeps_the_user_for_revoke(
+        self, mesh: Mesh
+    ) -> None:
+        survivor = await mesh.issue(SpawnContract("survivor", can_talk_to=["news"]))
+        issuing = asyncio.create_task(
+            mesh.issue(
+                SpawnContract("ghost", can_talk_to=["news"]), password="ghost-pass"
+            )
+        )
+        await asyncio.sleep(0)
+        assert mesh.directory.pending()
+        issuing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await issuing
+        ghost = mesh.directory.credential("ghost")
         await mesh.revoke(ghost)
         await confirm_revoked(mesh.server, ghost, survivor)
 
