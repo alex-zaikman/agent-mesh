@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from nats.errors import (
+    BadSubjectError,
+    ConnectionClosedError,
+    MaxPayloadError,
+    NoRespondersError,
+)
+from nats.errors import (
+    TimeoutError as NatsTimeoutError,
+)
+from nats.js.errors import APIError, NoStreamResponseError
+
 
 class BusError(Exception):
     """A failure talking to the bus."""
@@ -29,3 +40,34 @@ class PayloadTooLarge(BusError):
 
 class InvalidSubject(BusError):
     """A subject that is empty or rejected by the subject check."""
+
+
+class NotStored(BusError):
+    """A publish that no stream stored."""
+
+
+class Rejected(BusError):
+    """A JetStream request the server refused."""
+
+
+def failure(error: BaseException) -> BusError | None:
+    """Return the bus error for a library failure, or None when it is not one."""
+    match error:
+        case BadSubjectError():
+            return InvalidSubject(str(error))
+        case MaxPayloadError():
+            return PayloadTooLarge(str(error))
+        case ConnectionClosedError():
+            return ConnectionClosed(str(error))
+        case NatsTimeoutError():
+            return Timeout(str(error))
+        case NoRespondersError():
+            return NoResponders(str(error))
+        case NoStreamResponseError():
+            return NotStored(str(error))
+        case APIError():
+            return Rejected(str(error))
+        case ValueError():
+            return Rejected(str(error))
+        case _:
+            return None
