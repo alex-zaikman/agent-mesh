@@ -257,16 +257,16 @@ def _store_dir(config: ServerConfig, work: Path) -> Path | None:
 
 def _write_config(path: Path, port: int, store: Path | None) -> None:
     listen = f"{HOST}:{port}"
-    lines = [f"listen: {_quoted(listen)}"]
+    lines = [f"listen: {quoted(listen)}"]
     if store is not None:
         lines.append("jetstream {")
-        lines.append(f"  store_dir: {_quoted(str(store))}")
+        lines.append(f"  store_dir: {quoted(str(store))}")
         lines.append("}")
     path.write_text("\n".join(lines) + "\n")
     path.chmod(0o600)
 
 
-def _quoted(value: str) -> str:
+def quoted(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 

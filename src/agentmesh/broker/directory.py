@@ -20,7 +20,7 @@ from agentmesh.broker.errors import (
     ServerStopped,
     Unconfirmed,
 )
-from agentmesh.broker.server import HOST, RunningServer
+from agentmesh.broker.server import HOST, RunningServer, quoted
 from agentmesh.contract.spawn import SpawnContract
 
 _OPERATOR = "_operator"
@@ -56,14 +56,6 @@ class _State:
     operator_password: str | None
     users: tuple[_Issued, ...]
     retired: tuple[tuple[str, tuple[str, ...]], ...]
-
-
-def _copy(state: _State) -> _State:
-    return _State(
-        operator_password=state.operator_password,
-        users=state.users,
-        retired=state.retired,
-    )
 
 
 class Directory:
@@ -202,15 +194,15 @@ class Directory:
             raise
         except ReloadRejected:
             self._outstanding = None
-            self._intended = _copy(self._known)
+            self._intended = self._known
             raise
         else:
             self._outstanding = None
-            self._known = _copy(self._intended)
+            self._known = self._intended
 
     async def _publish(self, wait: float | None) -> None:
-        previous = _copy(self._known)
-        written = _copy(self._intended)
+        previous = self._known
+        written = self._intended
         _render(self._server, written)
         start = self._server.log.mark()
         try:
@@ -298,10 +290,10 @@ def _replace_user(state: _State, issued: _Issued) -> _State:
 
 
 def _render(server: RunningServer, state: _State) -> None:
-    lines = [f"listen: {_quote(f'{HOST}:{server.port}')}"]
+    lines = [f"listen: {quoted(f'{HOST}:{server.port}')}"]
     if server.store_dir is not None:
         lines.append("jetstream {")
-        lines.append(f"  store_dir: {_quote(str(server.store_dir))}")
+        lines.append(f"  store_dir: {quoted(str(server.store_dir))}")
         lines.append("}")
     if state.operator_password is not None or state.users:
         lines.append("authorization {")
@@ -362,8 +354,8 @@ def _user(
 ) -> list[str]:
     lines = [
         "    {",
-        f"      user: {_quote(name)}",
-        f"      password: {_quote(password)}",
+        f"      user: {quoted(name)}",
+        f"      password: {quoted(password)}",
         "      permissions {",
     ]
     lines.extend(_direction("publish", publish_allow, publish_deny))
@@ -373,16 +365,11 @@ def _user(
     return lines
 
 
-def _quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
-
-
 def _direction(kind: str, allow: list[str], deny: list[str]) -> list[str]:
     lines = [f"        {kind} {{"]
     if allow:
-        lines.append(f"          allow: [{', '.join(_quote(item) for item in allow)}]")
+        lines.append(f"          allow: [{', '.join(quoted(item) for item in allow)}]")
     if deny:
-        lines.append(f"          deny: [{', '.join(_quote(item) for item in deny)}]")
+        lines.append(f"          deny: [{', '.join(quoted(item) for item in deny)}]")
     lines.append("        }")
     return lines

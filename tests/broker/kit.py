@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agentmesh.broker.server import RunningServer, ServerLog
+from agentmesh.broker.server import ServerLog
 
 _PUBLISH_VIOLATION = "Publish Violation - Subject"
 
@@ -12,8 +12,3 @@ def publish_violation(log: ServerLog, start: int, subject: str) -> bool:
     return any(
         _PUBLISH_VIOLATION in line and subject in line for line in log.since(start)
     )
-
-
-def listening(server: RunningServer) -> str:
-    """Return the URL tests pass to `connect`."""
-    return server.url
