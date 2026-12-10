@@ -9,13 +9,19 @@ the server, not a failed dial.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.errors import NotIssued, Unconfirmed
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
-from agentmesh.bus.consumers import add_consumer, consumer_view, delete_consumer
+from agentmesh.bus.consumers import (
+    ConsumerView,
+    add_consumer,
+    consumer_view,
+    delete_consumer,
+)
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import Subscription
 
@@ -34,6 +40,11 @@ async def confirm_revoked(
     survivor: Credential,
 ) -> None:
     """Report `retired` stopped only when the server refuses that password."""
+    await _refused(server, retired)
+    await _still_serving(server, survivor)
+
+
+async def _refused(server: RunningServer, retired: Credential) -> None:
     try:
         async with connect(
             server.url,
@@ -47,6 +58,9 @@ async def confirm_revoked(
             raise Unconfirmed(str(error)) from error
     else:
         raise Unconfirmed(f"{retired.user} is still authenticated")
+
+
+async def _still_serving(server: RunningServer, survivor: Credential) -> None:
     try:
         async with connect(
             server.url,
@@ -71,9 +85,6 @@ class Pulls:
         self._holders: dict[tuple[str, str], set[str]] = {}
         self._lock = asyncio.Lock()
 
-    def _hold(self, key: tuple[str, str], user: str) -> None:
-        self._holders.setdefault(key, set()).add(user)
-
     async def authorize(
         self,
         operator: Connection,
@@ -92,11 +103,10 @@ class Pulls:
         installed, which is when replacement can move the incarnation.
         """
         key = (stream, consumer)
-        _owned(credential, subscription)
-        _asset(stream)
-        _asset(consumer)
-        if subscription.queue_group not in (None, consumer):
-            raise NotGranted("consumer is not the queue group")
+        _require_owned(credential, subscription)
+        _require_name(stream)
+        _require_name(consumer)
+        _require_queue(subscription, consumer)
         if key in self._unavailable:
             raise NotGranted("consumer is being replaced")
         seen = self._incarnation.get(key, 0)
@@ -104,24 +114,10 @@ class Pulls:
         if after_read is not None:
             await after_read()
         async with self._lock:
-            if key in self._unavailable or self._incarnation.get(key, 0) != seen:
-                raise NotGranted("consumer changed during the check")
-            filters = set(view.filters)
-            if (
-                view.durable != consumer
-                or view.ack_policy != _EXPLICIT
-                or view.deliver_subject
-                or filters != {subscription.subject}
-            ):
-                raise NotGranted("consumer is not this durable pull")
-            try:
+            self._require_unchanged(key, seen)
+            _require_pull(view, subscription, consumer)
+            async with self._holding(key, credential.user):
                 await self._directory.grant(credential, stream, consumer, wait=wait)
-            except NotIssued:
-                raise
-            except BaseException:
-                self._hold(key, credential.user)
-                raise
-            self._hold(key, credential.user)
 
     async def begin(
         self,
@@ -133,9 +129,7 @@ class Pulls:
         """Make `consumer` unavailable and withdraw every grant on it."""
         key = (stream, consumer)
         async with self._lock:
-            self._unavailable.add(key)
-            self._withdrawn.discard(key)
-            self._incarnation[key] = self._incarnation.get(key, 0) + 1
+            self._start_replacement(key)
             holders = tuple(self._holders.get(key, ()))
             await self._directory.withdraw(holders, stream, consumer, wait=wait)
             self._withdrawn.add(key)
@@ -162,8 +156,37 @@ class Pulls:
             self._unavailable.discard(key)
             self._withdrawn.discard(key)
 
+    @asynccontextmanager
+    async def _holding(self, key: tuple[str, str], user: str) -> AsyncGenerator[None]:
+        """Remember `user` once the pull is on the written file.
 
-def _owned(credential: Credential, subscription: Subscription) -> None:
+        `NotIssued` is raised before the pull exists, so that caller is not a
+        holder. Any later exit, including cancellation, leaves the pull in
+        place and the user must be withdrawn with the others.
+        """
+        try:
+            yield
+        except NotIssued:
+            raise
+        except BaseException:
+            self._remember(key, user)
+            raise
+        self._remember(key, user)
+
+    def _remember(self, key: tuple[str, str], user: str) -> None:
+        self._holders.setdefault(key, set()).add(user)
+
+    def _require_unchanged(self, key: tuple[str, str], seen: int) -> None:
+        if key in self._unavailable or self._incarnation.get(key, 0) != seen:
+            raise NotGranted("consumer changed during the check")
+
+    def _start_replacement(self, key: tuple[str, str]) -> None:
+        self._unavailable.add(key)
+        self._withdrawn.discard(key)
+        self._incarnation[key] = self._incarnation.get(key, 0) + 1
+
+
+def _require_owned(credential: Credential, subscription: Subscription) -> None:
     contract = credential.contract
     if contract is None or credential.user != contract.name:
         raise NotGranted("credential has no contract")
@@ -177,6 +200,24 @@ def _owned(credential: Credential, subscription: Subscription) -> None:
         raise NotGranted("subscription is not on this issuance")
 
 
-def _asset(name: str) -> None:
+def _require_name(name: str) -> None:
     if not name or any(character in _INVALID for character in name):
         raise NotGranted(f"invalid name {name!r}")
+
+
+def _require_queue(subscription: Subscription, consumer: str) -> None:
+    if subscription.queue_group not in (None, consumer):
+        raise NotGranted("consumer is not the queue group")
+
+
+def _require_pull(
+    view: ConsumerView, subscription: Subscription, consumer: str
+) -> None:
+    filters = set(view.filters)
+    if (
+        view.durable != consumer
+        or view.ack_policy != _EXPLICIT
+        or view.deliver_subject
+        or filters != {subscription.subject}
+    ):
+        raise NotGranted("consumer is not this durable pull")

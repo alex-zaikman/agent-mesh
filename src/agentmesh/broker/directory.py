@@ -12,6 +12,8 @@ import asyncio
 import os
 import secrets
 import signal
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 
 from agentmesh.broker.errors import (
@@ -29,6 +31,12 @@ _REJECTED = "Failed to reload server configuration"
 _INBOX = "_INBOX."
 _PULL = "$JS.API.CONSUMER.MSG.NEXT."
 _ACK = "$JS.ACK."
+_OPERATOR_PUBLISH = (
+    "$JS.API.STREAM.CREATE.*",
+    "$JS.API.CONSUMER.CREATE.*.>",
+    "$JS.API.CONSUMER.INFO.*.*",
+    "$JS.API.CONSUMER.DELETE.*.*",
+)
 
 
 @dataclass(frozen=True)
@@ -70,7 +78,7 @@ class Directory:
         self._generation = 0
 
     def operator_credential(self) -> Credential:
-        """Return the provisioning user, once an agent has been issued."""
+        """Return the provisioning user, once a reload has confirmed one."""
         password = self._known.operator_password
         if password is None:
             raise NotIssued("no operator")
@@ -90,41 +98,16 @@ class Directory:
     ) -> Credential:
         """Install `contract` as a user and return its credential.
 
-        A caller-supplied password that this name has already used is refused
-        without a reload. A confirmed reload returns the credential. `Unconfirmed`
-        carries the same credential when this call wrote the user and the server
-        has not shown the result. `credential` returns it after either outcome.
+        A password this name already used is refused without a reload. A
+        confirmed reload returns the credential. `Unconfirmed` carries it when
+        this call wrote the user and the server has not shown the result.
+        `credential` returns it after either outcome.
         """
-        async with self._lock:
-            await self._settle(wait)
-            if _retired(self._intended, contract.name, password):
-                raise NotIssued(f"{contract.name} cannot reuse a password")
-            if _find(self._intended, contract.name) is not None:
-                raise NotIssued(f"{contract.name} is already issued")
-            chosen = password if password is not None else secrets.token_urlsafe(32)
-            self._generation += 1
-            generation = self._generation
-            operator = self._intended.operator_password or secrets.token_urlsafe(32)
-            issued = _Issued(
-                name=contract.name,
-                password=chosen,
-                generation=generation,
-                contract=contract,
-                pulls=(),
-            )
-            self._intended = replace(
-                self._intended,
-                operator_password=operator,
-                users=(*self._intended.users, issued),
-            )
-            try:
-                await self._publish(wait)
-            except BaseException as error:
-                credential = _credential(issued)
-                if isinstance(error, Unconfirmed):
-                    raise Unconfirmed(str(error), credential) from error
-                raise
-            return _credential(issued)
+        async with self._editing(wait):
+            self._refuse_reused_password(contract.name, password)
+            self._refuse_duplicate(contract.name)
+            issued = self._install(contract, password)
+            return await self._confirm(issued, wait)
 
     def credential(self, name: str) -> Credential:
         """Return the user written for `name`, including one not yet confirmed."""
@@ -139,26 +122,15 @@ class Directory:
         *,
         wait: float | None = None,
     ) -> None:
-        """Remove `credential`'s user once this reload itself confirms."""
-        async with self._lock:
-            await self._settle(wait)
-            issued = _find(self._intended, credential.user)
-            if issued is None and _retired(
-                self._intended, credential.user, credential.password
-            ):
+        """Remove `credential`'s user once this reload itself confirms.
+
+        A retry after the user is already retired, with that same password,
+        has nothing left to publish.
+        """
+        async with self._editing(wait):
+            if self._already_retired(credential):
                 return
-            if issued is None or issued.password != credential.password:
-                raise NotIssued(f"{credential.user} is not current")
-            if issued.generation != credential.generation:
-                raise NotIssued(f"{credential.user} was reissued")
-            retired = _remember(self._intended.retired, issued.name, issued.password)
-            self._intended = replace(
-                self._intended,
-                users=tuple(
-                    user for user in self._intended.users if user.name != issued.name
-                ),
-                retired=retired,
-            )
+            self._retire(self._require_same_issuance(credential))
             await self._publish(wait)
 
     async def grant(
@@ -169,15 +141,15 @@ class Directory:
         *,
         wait: float | None = None,
     ) -> None:
-        """Allow `credential` to pull `consumer` once this reload confirms."""
-        async with self._lock:
-            await self._settle(wait)
+        """Allow `credential` to pull `consumer` once this reload confirms.
+
+        A pull that is already on the written file is left as it is.
+        """
+        async with self._editing(wait):
             issued = _current(self._intended, credential)
-            key = (stream, consumer)
-            if key in issued.pulls:
+            if (stream, consumer) in issued.pulls:
                 return
-            updated = replace(issued, pulls=(*issued.pulls, key))
-            self._intended = _replace_user(self._intended, updated)
+            self._allow_pull(issued, stream, consumer)
             await self._publish(wait)
 
     async def withdraw(
@@ -189,20 +161,93 @@ class Directory:
         wait: float | None = None,
     ) -> None:
         """Remove every listed user's pull of `consumer`."""
+        async with self._editing(wait):
+            self._drop_pull(users, stream, consumer)
+            await self._publish(wait)
+
+    @asynccontextmanager
+    async def _editing(self, wait: float | None) -> AsyncGenerator[None]:
+        """Hold the directory while one change is decided and published."""
         async with self._lock:
             await self._settle(wait)
-            key = (stream, consumer)
-            updated = tuple(
+            yield
+
+    def _refuse_reused_password(self, name: str, password: str | None) -> None:
+        if _retired(self._intended, name, password):
+            raise NotIssued(f"{name} cannot reuse a password")
+
+    def _refuse_duplicate(self, name: str) -> None:
+        if _find(self._intended, name) is not None:
+            raise NotIssued(f"{name} is already issued")
+
+    def _install(self, contract: SpawnContract, password: str | None) -> _Issued:
+        chosen = password if password is not None else secrets.token_urlsafe(32)
+        self._generation += 1
+        operator = self._intended.operator_password or secrets.token_urlsafe(32)
+        issued = _Issued(
+            name=contract.name,
+            password=chosen,
+            generation=self._generation,
+            contract=contract,
+            pulls=(),
+        )
+        self._intended = replace(
+            self._intended,
+            operator_password=operator,
+            users=(*self._intended.users, issued),
+        )
+        return issued
+
+    async def _confirm(self, issued: _Issued, wait: float | None) -> Credential:
+        credential = _credential(issued)
+        try:
+            await self._publish(wait)
+        except Unconfirmed as error:
+            raise Unconfirmed(str(error), credential) from error
+        return credential
+
+    def _already_retired(self, credential: Credential) -> bool:
+        return _find(self._intended, credential.user) is None and _retired(
+            self._intended, credential.user, credential.password
+        )
+
+    def _require_same_issuance(self, credential: Credential) -> _Issued:
+        issued = _find(self._intended, credential.user)
+        if issued is None or issued.password != credential.password:
+            raise NotIssued(f"{credential.user} is not current")
+        if issued.generation != credential.generation:
+            raise NotIssued(f"{credential.user} was reissued")
+        return issued
+
+    def _retire(self, issued: _Issued) -> None:
+        self._intended = replace(
+            self._intended,
+            users=tuple(user for user in self._intended.users if user is not issued),
+            retired=_remember(self._intended.retired, issued.name, issued.password),
+        )
+
+    def _allow_pull(self, issued: _Issued, stream: str, consumer: str) -> None:
+        updated = replace(issued, pulls=(*issued.pulls, (stream, consumer)))
+        self._intended = _replace_user(self._intended, updated)
+
+    def _drop_pull(self, users: tuple[str, ...], stream: str, consumer: str) -> None:
+        key = (stream, consumer)
+        self._intended = replace(
+            self._intended,
+            users=tuple(
                 replace(user, pulls=tuple(pull for pull in user.pulls if pull != key))
                 if user.name in users
                 else user
                 for user in self._intended.users
-            )
-            self._intended = replace(self._intended, users=updated)
-            await self._publish(wait)
+            ),
+        )
 
     async def _settle(self, wait: float | None) -> None:
-        """Wait out a signal that already timed out, without adopting it."""
+        """Wait out a reload that has not been confirmed yet.
+
+        Confirmation adopts the written file. A rejection returns to the last
+        confirmed file. Another timeout leaves the same reload outstanding.
+        """
         if self._outstanding is None:
             return
         start = self._outstanding
@@ -222,27 +267,40 @@ class Directory:
     async def _publish(self, wait: float | None) -> None:
         previous = self._known
         written = self._intended
-        try:
-            _render(self._server, written)
-        except BaseException:
-            self._intended = previous
-            raise
-        start = self._server.log.mark()
-        try:
-            os.kill(self._server.pid, signal.SIGHUP)
-        except ProcessLookupError as error:
-            self._intended = previous
-            raise ServerStopped("server is gone") from error
+        self._write(previous, written)
+        start = self._signal(previous)
         try:
             await self._await(start, wait)
         except ReloadRejected:
             self._intended = previous
             raise
         except BaseException:
-            self._outstanding = start
-            self._intended = written
-            self._known = previous
+            self._defer(start, written, previous)
             raise
+        self._accept(written)
+
+    def _write(self, previous: _State, written: _State) -> None:
+        try:
+            _render(self._server, written)
+        except BaseException:
+            self._intended = previous
+            raise
+
+    def _signal(self, previous: _State) -> int:
+        start = self._server.log.mark()
+        try:
+            os.kill(self._server.pid, signal.SIGHUP)
+        except ProcessLookupError as error:
+            self._intended = previous
+            raise ServerStopped("server is gone") from error
+        return start
+
+    def _defer(self, start: int, written: _State, previous: _State) -> None:
+        self._outstanding = start
+        self._intended = written
+        self._known = previous
+
+    def _accept(self, written: _State) -> None:
         self._known = written
         self._intended = written
 
@@ -269,10 +327,7 @@ def _credential(issued: _Issued) -> Credential:
 
 
 def _find(state: _State, name: str) -> _Issued | None:
-    for user in state.users:
-        if user.name == name:
-            return user
-    return None
+    return next((user for user in state.users if user.name == name), None)
 
 
 def _current(state: _State, credential: Credential) -> _Issued:
@@ -290,10 +345,10 @@ def _current(state: _State, credential: Credential) -> _Issued:
 def _retired(state: _State, name: str, password: str | None) -> bool:
     if password is None:
         return False
-    for retired_name, passwords in state.retired:
-        if retired_name == name and password in passwords:
-            return True
-    return False
+    return any(
+        retired_name == name and password in passwords
+        for retired_name, passwords in state.retired
+    )
 
 
 def _remember(
@@ -314,81 +369,93 @@ def _replace_user(state: _State, issued: _Issued) -> _State:
 
 
 def _render(server: RunningServer, state: _State) -> None:
-    lines: list[str] = []
-    if state.operator_password is not None or state.users:
-        lines.append("authorization {")
-        lines.append("  users: [")
-        if state.operator_password is not None:
-            lines.extend(_operator(state.operator_password))
-        for user in state.users:
-            lines.extend(_agent(user))
-        lines.append("  ]")
-        lines.append("}")
-    write_config(server.config_path, server.port, server.store_dir, tuple(lines))
+    write_config(
+        server.config_path,
+        server.port,
+        server.store_dir,
+        tuple(_authorization(state)),
+    )
 
 
-def _operator(password: str) -> list[str]:
-    publish = [
-        "$JS.API.STREAM.CREATE.*",
-        "$JS.API.CONSUMER.CREATE.*.>",
-        "$JS.API.CONSUMER.INFO.*.*",
-        "$JS.API.CONSUMER.DELETE.*.*",
-    ]
-    subscribe = [f"{_INBOX}{_OPERATOR}.>"]
-    return _user(_OPERATOR, password, publish, [], subscribe, [])
+def _authorization(state: _State) -> Iterator[str]:
+    if state.operator_password is None and not state.users:
+        return
+    yield "authorization {"
+    yield "  users: ["
+    if state.operator_password is not None:
+        yield from _operator(state.operator_password)
+    for user in state.users:
+        yield from _agent(user)
+    yield "  ]"
+    yield "}"
 
 
-def _agent(issued: _Issued) -> list[str]:
-    publish = list(issued.contract.publish_subjects)
-    for stream, consumer in issued.pulls:
-        publish.append(f"{_PULL}{stream}.{consumer}")
-        publish.append(f"{_ACK}{stream}.{consumer}.>")
-    publish_deny = [">"] if not publish else []
-    allow: list[str] = []
-    deny: list[str] = []
+def _operator(password: str) -> Iterator[str]:
+    yield from _user(
+        _OPERATOR,
+        password,
+        _OPERATOR_PUBLISH,
+        (),
+        (f"{_INBOX}{_OPERATOR}.>",),
+        (),
+    )
+
+
+def _agent(issued: _Issued) -> Iterator[str]:
+    publish = (
+        *issued.contract.publish_subjects,
+        *(
+            subject
+            for stream, consumer in issued.pulls
+            for subject in (
+                f"{_PULL}{stream}.{consumer}",
+                f"{_ACK}{stream}.{consumer}.>",
+            )
+        ),
+    )
+    subscribe_allow: list[str] = []
+    subscribe_deny: list[str] = []
     for subscription in issued.contract.subscriptions:
         if subscription.queue_group is None:
-            allow.append(subscription.subject)
-            deny.append(f"{subscription.subject} >")
+            subscribe_allow.append(subscription.subject)
+            subscribe_deny.append(f"{subscription.subject} >")
         else:
-            allow.append(f"{subscription.subject} {subscription.queue_group}")
-    allow.append(f"{_INBOX}{issued.name}.>")
-    return _user(
+            subscribe_allow.append(f"{subscription.subject} {subscription.queue_group}")
+    subscribe_allow.append(f"{_INBOX}{issued.name}.>")
+    yield from _user(
         issued.name,
         issued.password,
         publish,
-        publish_deny,
-        allow,
-        deny,
+        (">",) if not publish else (),
+        tuple(subscribe_allow),
+        tuple(subscribe_deny),
     )
 
 
 def _user(
     name: str,
     password: str,
-    publish_allow: list[str],
-    publish_deny: list[str],
-    subscribe_allow: list[str],
-    subscribe_deny: list[str],
-) -> list[str]:
-    lines = [
-        "    {",
-        f"      user: {quoted(name)}",
-        f"      password: {quoted(password)}",
-        "      permissions {",
-    ]
-    lines.extend(_direction("publish", publish_allow, publish_deny))
-    lines.extend(_direction("subscribe", subscribe_allow, subscribe_deny))
-    lines.append("      }")
-    lines.append("    }")
-    return lines
+    publish_allow: tuple[str, ...],
+    publish_deny: tuple[str, ...],
+    subscribe_allow: tuple[str, ...],
+    subscribe_deny: tuple[str, ...],
+) -> Iterator[str]:
+    yield "    {"
+    yield f"      user: {quoted(name)}"
+    yield f"      password: {quoted(password)}"
+    yield "      permissions {"
+    yield from _direction("publish", publish_allow, publish_deny)
+    yield from _direction("subscribe", subscribe_allow, subscribe_deny)
+    yield "      }"
+    yield "    }"
 
 
-def _direction(kind: str, allow: list[str], deny: list[str]) -> list[str]:
-    lines = [f"        {kind} {{"]
+def _direction(
+    kind: str, allow: tuple[str, ...], deny: tuple[str, ...]
+) -> Iterator[str]:
+    yield f"        {kind} {{"
     if allow:
-        lines.append(f"          allow: [{', '.join(quoted(item) for item in allow)}]")
+        yield f"          allow: [{', '.join(quoted(item) for item in allow)}]"
     if deny:
-        lines.append(f"          deny: [{', '.join(quoted(item) for item in deny)}]")
-    lines.append("        }")
-    return lines
+        yield f"          deny: [{', '.join(quoted(item) for item in deny)}]"
+    yield "        }"
