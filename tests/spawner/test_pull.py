@@ -91,15 +91,18 @@ class TestPull:
                 inbox_prefix=worker.inbox_prefix,
                 generation=worker.generation,
                 contract=SpawnContract(
-                    "worker",
+                    worker.user,
                     can_talk_to=["news"],
                     listen_to=["orders.created"],
                     durable=True,
                     queue_group="ship",
                 ),
             )
-            with pytest.raises(NotIssued):
+            with pytest.raises(NotIssued) as raised:
                 await allow(pulls, connection, forged, "orders.created")
+            # NotGranted subclasses NotIssued, so only the exact type says the
+            # directory refused this credential.
+            assert type(raised.value) is NotIssued
             with pytest.raises(Unconfirmed):
                 await pulls.begin("ORDERS", "ship", wait=0)
             with pytest.raises(NotGranted):
