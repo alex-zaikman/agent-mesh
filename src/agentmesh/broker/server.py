@@ -39,6 +39,7 @@ HOST = "127.0.0.1"
 ANY_PORT = -1
 WORK_PREFIX = "agentmesh-broker-"
 CREATED_STORE = "store"
+CONFIG_NAME = "server.conf"
 LOG_TAIL_LINES = 20
 GREETING_PREFIX = b"INFO "
 # Logged once the client listener is bound, followed by `<host>:<port>`.
@@ -83,6 +84,73 @@ class ServerInfo(BaseModel):
     jetstream: bool = False
 
 
+class ServerLog:
+    """Lines a server has written, and a mark a later wait can start from."""
+
+    def __init__(self) -> None:
+        self._lines: list[str] = []
+        self._eof = False
+        self._waiters: list[asyncio.Future[None]] = []
+
+    def mark(self) -> int:
+        """Return the index of the next line."""
+        return len(self._lines)
+
+    def append(self, line: str) -> None:
+        """Record one line and wake anyone waiting for output."""
+        self._lines.append(line)
+        self._wake()
+
+    def close(self) -> None:
+        """Record that the server will write nothing more."""
+        self._eof = True
+        self._wake()
+
+    def since(self, start: int) -> tuple[str, ...]:
+        """Return the lines recorded at and after `start`."""
+        return tuple(self._lines[start:])
+
+    async def until(
+        self, start: int, needles: tuple[str, ...], timeout: float
+    ) -> str | None:
+        """Return the next matching line at or after `start`.
+
+        `None` means the server closed its output without one.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            found = self._find(start, needles)
+            if found is not None:
+                return found
+            if self._eof:
+                return None
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            waiter: asyncio.Future[None] = loop.create_future()
+            self._waiters.append(waiter)
+            try:
+                async with asyncio.timeout(remaining):
+                    await waiter
+            finally:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+
+    def _find(self, start: int, needles: tuple[str, ...]) -> str | None:
+        for line in self._lines[start:]:
+            if any(needle in line for needle in needles):
+                return line
+        return None
+
+    def _wake(self) -> None:
+        waiters = self._waiters
+        self._waiters = []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+
 @dataclass(frozen=True)
 class RunningServer:
     """A server that answers on `url` until its block is left."""
@@ -91,6 +159,9 @@ class RunningServer:
     port: int
     pid: int
     store_dir: Path | None
+    config_path: Path
+    ready_timeout: float
+    log: ServerLog
 
 
 async def server_info(port: int) -> ServerInfo:
@@ -114,12 +185,18 @@ async def local_server(config: ServerConfig) -> AsyncGenerator[RunningServer]:
     work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
     try:
         store = _store_dir(config, work)
-        process = await _spawn(config, store)
+        process = await _spawn(config, work, store)
         output = ServerOutput(process)
         try:
             port = await _ready_port(process, output, config.ready_timeout)
             yield RunningServer(
-                url=f"nats://{HOST}:{port}", port=port, pid=process.pid, store_dir=store
+                url=f"nats://{HOST}:{port}",
+                port=port,
+                pid=process.pid,
+                store_dir=store,
+                config_path=work / CONFIG_NAME,
+                ready_timeout=config.ready_timeout,
+                log=output.log,
             )
         finally:
             try:
@@ -144,12 +221,14 @@ class ServerOutput:
         self.port: asyncio.Future[int | None] = (
             asyncio.get_running_loop().create_future()
         )
+        self.log = ServerLog()
         self._drain = asyncio.create_task(self._read(process.stdout))
 
     async def close(self) -> None:
         """Stop draining; call once the process is reaped."""
         self._drain.cancel()
         await asyncio.gather(self._drain, return_exceptions=True)
+        self.log.close()
 
     def text(self) -> str:
         """Return the last lines of output, for an error."""
@@ -159,11 +238,13 @@ class ServerOutput:
         async for raw in stream:
             line = raw.decode(errors="replace").rstrip()
             self.tail.append(line)
+            self.log.append(line)
             found = LISTENING_PORT.search(line)
             if found and not self.port.done():
                 self.port.set_result(int(found[1]))
         if not self.port.done():
             self.port.set_result(None)
+        self.log.close()
 
 
 def _store_dir(config: ServerConfig, work: Path) -> Path | None:
@@ -174,20 +255,34 @@ def _store_dir(config: ServerConfig, work: Path) -> Path | None:
     return store
 
 
-def _command(config: ServerConfig, store: Path | None) -> list[str]:
-    port = ANY_PORT if config.port is None else config.port
-    command = [str(config.executable), "-a", HOST, "-p", str(port)]
+def _write_config(path: Path, port: int, store: Path | None) -> None:
+    listen = f"{HOST}:{port}"
+    lines = [f"listen: {_quoted(listen)}"]
     if store is not None:
-        command += ["-js", "-sd", str(store)]
-    return command
+        lines.append("jetstream {")
+        lines.append(f"  store_dir: {_quoted(str(store))}")
+        lines.append("}")
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o600)
+
+
+def _quoted(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _command(config: ServerConfig, work: Path, store: Path | None) -> list[str]:
+    port = ANY_PORT if config.port is None else config.port
+    _write_config(work / CONFIG_NAME, port, store)
+    return [str(config.executable), "-c", str(work / CONFIG_NAME)]
 
 
 async def _spawn(
-    config: ServerConfig, store: Path | None
+    config: ServerConfig, work: Path, store: Path | None
 ) -> asyncio.subprocess.Process:
     try:
         return await asyncio.create_subprocess_exec(
-            *_command(config, store),
+            *_command(config, work, store),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,

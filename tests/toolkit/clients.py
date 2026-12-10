@@ -64,6 +64,18 @@ def connections(nats_server: RunningServer) -> OpenConnection:
     return Connections(nats_server.url)
 
 
+async def carried(
+    subscription: Subscription, marker: bytes, *, timeout: float
+) -> tuple[Message, ...]:
+    """Return payloads that arrived on `subscription` before `marker`."""
+    found: list[Message] = []
+    while True:
+        message = await subscription.next(timeout=timeout)
+        if message.payload == marker:
+            return tuple(found)
+        found.append(message)
+
+
 async def queued(subscription: Subscription) -> tuple[Message, ...]:
     """Return the messages already waiting on `subscription`."""
     waiting: list[Message] = []
