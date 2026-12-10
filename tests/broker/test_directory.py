@@ -40,6 +40,15 @@ class TestDirectory:
             assert await billing.pending() == ()
 
     @mesh_test()
+    async def test_an_agent_cannot_subscribe_to_another_agents_inbox(
+        self, mesh: Mesh
+    ) -> None:
+        reader = await mesh.issue(SpawnContract("reader"))
+        other = await mesh.issue(SpawnContract("other"))
+        async with mesh.signed_in(other) as peeking:
+            assert await peeking.refused_listen(f"{reader.inbox_prefix}.>")
+
+    @mesh_test()
     async def test_empty_sender_is_refused_in_the_server_log(self, mesh: Mesh) -> None:
         quiet = await mesh.issue(SpawnContract("quiet"))
         async with mesh.signed_in(quiet) as publishing:

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agentmesh.broker.directory import Credential
+
 
 class Unconfirmed(Exception):
     """A reload whose result the server has not shown yet.
@@ -11,7 +16,7 @@ class Unconfirmed(Exception):
     applied that file.
     """
 
-    def __init__(self, message: str, credential: object = None) -> None:
+    def __init__(self, message: str, credential: Credential | None = None) -> None:
         super().__init__(message)
         self.credential = credential
 

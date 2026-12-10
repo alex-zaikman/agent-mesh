@@ -91,6 +91,16 @@ class Agent:
         await self.flush()
         return _violation(self.server.log, start, subject)
 
+    async def refused_listen(self, subject: str) -> bool:
+        """Subscribe to `subject` and report whether the server refused it."""
+        start = self.server.log.mark()
+        await self.listen(subject)
+        await self.flush()
+        return any(
+            "Violation" in line and subject in line
+            for line in self.server.log.since(start)
+        )
+
 
 class Mesh:
     """One server and the directory of users issued for this test."""

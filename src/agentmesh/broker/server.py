@@ -133,6 +133,13 @@ class ServerLog:
             try:
                 async with asyncio.timeout(remaining):
                     await waiter
+            except TimeoutError:
+                # The line can land in the same turn the deadline cancels
+                # this wait. A timeout must not hide a line already buffered.
+                found = self._find(start, needles)
+                if found is not None:
+                    return found
+                raise
             finally:
                 if waiter in self._waiters:
                     self._waiters.remove(waiter)

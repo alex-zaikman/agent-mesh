@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.bus.client import Connection, connect
@@ -101,28 +102,42 @@ async def stream(connection: Connection, subject: str) -> None:
     await add_consumer(connection, "ORDERS", "ship", subject, timeout=TIMEOUT)
 
 
+def _session(
+    url: str, credential: Credential
+) -> AbstractAsyncContextManager[Connection]:
+    """Connect as `credential` for one action."""
+    return connect(
+        url,
+        user=credential.user,
+        password=credential.password,
+        inbox_prefix=credential.inbox_prefix,
+        reconnect=False,
+    )
+
+
+async def publish(url: str, sender: Credential, subject: str, payload: bytes) -> None:
+    """Publish `payload` on `subject` as `sender`."""
+    async with _session(url, sender) as connection:
+        await connection.publish(subject, payload)
+        await connection.flush()
+
+
 async def store(url: str, sender: Credential, payload: bytes) -> None:
     """Publish `payload` on the replacement subject."""
-    async with connect(
-        url,
-        user=sender.user,
-        password=sender.password,
-        inbox_prefix=sender.inbox_prefix,
-        reconnect=False,
-    ) as connection:
-        await connection.publish("orders.other", payload)
-        await connection.flush()
+    await publish(url, sender, "orders.other", payload)
 
 
 async def pull(
     url: str, credential: Credential, *, timeout: float = TIMEOUT
 ) -> Delivery:
     """Pull the next delivery with `credential`."""
-    async with connect(
-        url,
-        user=credential.user,
-        password=credential.password,
-        inbox_prefix=credential.inbox_prefix,
-        reconnect=False,
-    ) as connection:
+    async with _session(url, credential) as connection:
         return await Consumer(connection, "ORDERS", "ship").next(timeout=timeout)
+
+
+async def acked(url: str, credential: Credential) -> bytes:
+    """Pull the next delivery, ack it, and return the payload."""
+    async with _session(url, credential) as connection:
+        delivered = await Consumer(connection, "ORDERS", "ship").next(timeout=TIMEOUT)
+        await delivered.ack(timeout=TIMEOUT)
+        return delivered.payload
