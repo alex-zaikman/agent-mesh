@@ -208,11 +208,9 @@ class TestDirectory:
                     first_payload = (
                         await grouped.next(timeout=HUNG_TEST_GUARD)
                     ).payload
-                    try:
-                        second_payload = (await grouped.next(timeout=0)).payload
-                    except Timeout:
-                        second_payload = b""
-                    assert b"peer" in (first_payload, second_payload)
+                    with pytest.raises(Timeout):
+                        await grouped.next(timeout=0)
+                    assert first_payload == b"peer"
                     with pytest.raises(Timeout):
                         await plain.next(timeout=0)
 
@@ -269,11 +267,47 @@ class TestDirectory:
                     SpawnContract("retired", can_talk_to=["news"]), password="old"
                 )
                 with pytest.raises(Unconfirmed):
+                    await confirm_revoked(server, retired, survivor)
+                with pytest.raises(Unconfirmed):
                     await directory.issue(
                         SpawnContract("extra", can_talk_to=["news"]),
                         password="extra",
                         wait=0,
                     )
+                await directory.revoke(retired)
+                await confirm_revoked(server, retired, survivor)
+
+    async def test_unconfirmed_issue_returns_a_credential_that_can_revoke(self) -> None:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            async with local_server(pinned()) as server:
+                directory = Directory(server)
+                survivor = await directory.issue(
+                    SpawnContract("survivor", can_talk_to=["news"])
+                )
+                with pytest.raises(Unconfirmed) as raised:
+                    await directory.issue(
+                        SpawnContract("ghost", can_talk_to=["news"]),
+                        password="ghost-pass",
+                        wait=0,
+                    )
+                ghost = raised.value.credential
+                await directory.revoke(ghost)
+                await confirm_revoked(server, ghost, survivor)
+
+    async def test_revoke_retry_after_timeout_reaches_the_authorization_check(
+        self,
+    ) -> None:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            async with local_server(pinned()) as server:
+                directory = Directory(server)
+                survivor = await directory.issue(
+                    SpawnContract("survivor", can_talk_to=["news"])
+                )
+                retired = await directory.issue(
+                    SpawnContract("retired", can_talk_to=["news"])
+                )
+                with pytest.raises(Unconfirmed):
+                    await directory.revoke(retired, wait=0)
                 await directory.revoke(retired)
                 await confirm_revoked(server, retired, survivor)
 
@@ -302,3 +336,12 @@ class TestDirectory:
                 ):
                     async with connect(server.url, reconnect=False):
                         pass
+                operator = directory.operator_credential()
+                async with connect(
+                    server.url,
+                    user=operator.user,
+                    password=operator.password,
+                    inbox_prefix=operator.inbox_prefix,
+                    reconnect=False,
+                ) as connection:
+                    await connection.flush()

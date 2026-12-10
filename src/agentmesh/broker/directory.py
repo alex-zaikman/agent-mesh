@@ -20,7 +20,7 @@ from agentmesh.broker.errors import (
     ServerStopped,
     Unconfirmed,
 )
-from agentmesh.broker.server import HOST, RunningServer, quoted
+from agentmesh.broker.server import RunningServer, quoted, write_config
 from agentmesh.contract.spawn import SpawnContract
 
 _OPERATOR = "_operator"
@@ -115,7 +115,10 @@ class Directory:
                 operator_password=operator,
                 users=(*self._intended.users, issued),
             )
-            await self._publish(wait)
+            try:
+                await self._publish(wait)
+            except Unconfirmed as error:
+                raise Unconfirmed(str(error), _credential(issued)) from error
             return _credential(issued)
 
     async def revoke(
@@ -128,6 +131,10 @@ class Directory:
         async with self._lock:
             await self._settle(wait)
             issued = _find(self._intended, credential.user)
+            if issued is None and _retired(
+                self._intended, credential.user, credential.password
+            ):
+                return
             if issued is None or issued.password != credential.password:
                 raise NotIssued(f"{credential.user} is not current")
             if issued.generation != credential.generation:
@@ -215,7 +222,7 @@ class Directory:
         except ReloadRejected:
             self._intended = previous
             raise
-        except Unconfirmed:
+        except BaseException:
             self._outstanding = start
             self._intended = written
             self._known = previous
@@ -258,6 +265,7 @@ def _current(state: _State, credential: Credential) -> _Issued:
         issued is None
         or issued.password != credential.password
         or issued.generation != credential.generation
+        or credential.contract != issued.contract
     ):
         raise NotIssued(f"{credential.user} is not current")
     return issued
@@ -290,11 +298,7 @@ def _replace_user(state: _State, issued: _Issued) -> _State:
 
 
 def _render(server: RunningServer, state: _State) -> None:
-    lines = [f"listen: {quoted(f'{HOST}:{server.port}')}"]
-    if server.store_dir is not None:
-        lines.append("jetstream {")
-        lines.append(f"  store_dir: {quoted(str(server.store_dir))}")
-        lines.append("}")
+    lines: list[str] = []
     if state.operator_password is not None or state.users:
         lines.append("authorization {")
         lines.append("  users: [")
@@ -304,8 +308,7 @@ def _render(server: RunningServer, state: _State) -> None:
             lines.extend(_agent(user))
         lines.append("  ]")
         lines.append("}")
-    server.config_path.write_text("\n".join(lines) + "\n")
-    server.config_path.chmod(0o600)
+    write_config(server.config_path, server.port, server.store_dir, tuple(lines))
 
 
 def _operator(password: str) -> list[str]:

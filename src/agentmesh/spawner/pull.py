@@ -8,6 +8,7 @@ the server, not a failed dial.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from agentmesh.broker.directory import Credential, Directory
@@ -46,14 +47,17 @@ async def confirm_revoked(
             raise Unconfirmed(str(error)) from error
     else:
         raise Unconfirmed(f"{retired.user} is still authenticated")
-    async with connect(
-        server.url,
-        user=survivor.user,
-        password=survivor.password,
-        inbox_prefix=survivor.inbox_prefix,
-        reconnect=False,
-    ) as connection:
-        await connection.flush()
+    try:
+        async with connect(
+            server.url,
+            user=survivor.user,
+            password=survivor.password,
+            inbox_prefix=survivor.inbox_prefix,
+            reconnect=False,
+        ) as connection:
+            await connection.flush()
+    except ConnectionFailed as error:
+        raise Unconfirmed(str(error)) from error
 
 
 class Pulls:
@@ -63,11 +67,12 @@ class Pulls:
         self._directory = directory
         self._incarnation: dict[tuple[str, str], int] = {}
         self._unavailable: set[tuple[str, str]] = set()
+        self._withdrawn: set[tuple[str, str]] = set()
         self._holders: dict[tuple[str, str], set[str]] = {}
+        self._lock = asyncio.Lock()
 
     async def authorize(
         self,
-        server: RunningServer,
         operator: Connection,
         credential: Credential,
         subscription: Subscription,
@@ -95,18 +100,23 @@ class Pulls:
         view = await consumer_view(operator, stream, consumer, timeout=timeout)
         if after_read is not None:
             await after_read()
-        if key in self._unavailable or self._incarnation.get(key, 0) != seen:
-            raise NotGranted("consumer changed during the check")
-        filters = set(view.filters)
-        if (
-            view.durable != consumer
-            or view.ack_policy != _EXPLICIT
-            or view.deliver_subject
-            or filters != {subscription.subject}
-        ):
-            raise NotGranted("consumer is not this durable pull")
-        await self._directory.grant(credential, stream, consumer, wait=wait)
-        self._holders.setdefault(key, set()).add(credential.user)
+        async with self._lock:
+            if key in self._unavailable or self._incarnation.get(key, 0) != seen:
+                raise NotGranted("consumer changed during the check")
+            filters = set(view.filters)
+            if (
+                view.durable != consumer
+                or view.ack_policy != _EXPLICIT
+                or view.deliver_subject
+                or filters != {subscription.subject}
+            ):
+                raise NotGranted("consumer is not this durable pull")
+            try:
+                await self._directory.grant(credential, stream, consumer, wait=wait)
+            except Unconfirmed:
+                self._holders.setdefault(key, set()).add(credential.user)
+                raise
+            self._holders.setdefault(key, set()).add(credential.user)
 
     async def begin(
         self,
@@ -117,10 +127,13 @@ class Pulls:
     ) -> None:
         """Make `consumer` unavailable and withdraw every grant on it."""
         key = (stream, consumer)
-        self._unavailable.add(key)
-        self._incarnation[key] = self._incarnation.get(key, 0) + 1
-        holders = tuple(self._holders.get(key, ()))
-        await self._directory.withdraw(holders, stream, consumer, wait=wait)
+        async with self._lock:
+            self._unavailable.add(key)
+            self._withdrawn.discard(key)
+            self._incarnation[key] = self._incarnation.get(key, 0) + 1
+            holders = tuple(self._holders.get(key, ()))
+            await self._directory.withdraw(holders, stream, consumer, wait=wait)
+            self._withdrawn.add(key)
 
     async def finish(
         self,
@@ -133,12 +146,16 @@ class Pulls:
     ) -> None:
         """Replace the consumer, then allow checks to read it."""
         key = (stream, consumer)
-        if key not in self._unavailable:
-            raise NotGranted("replacement has not started")
-        await delete_consumer(operator, stream, consumer, timeout=timeout)
-        await add_consumer(operator, stream, consumer, filter_subject, timeout=timeout)
-        self._holders[key] = set()
-        self._unavailable.discard(key)
+        async with self._lock:
+            if key not in self._withdrawn:
+                raise NotGranted("withdrawal has not confirmed")
+            await delete_consumer(operator, stream, consumer, timeout=timeout)
+            await add_consumer(
+                operator, stream, consumer, filter_subject, timeout=timeout
+            )
+            self._holders[key] = set()
+            self._unavailable.discard(key)
+            self._withdrawn.discard(key)
 
 
 def _owned(credential: Credential, subscription: Subscription) -> None:

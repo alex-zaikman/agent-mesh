@@ -255,13 +255,20 @@ def _store_dir(config: ServerConfig, work: Path) -> Path | None:
     return store
 
 
-def _write_config(path: Path, port: int, store: Path | None) -> None:
+def write_config(
+    path: Path,
+    port: int,
+    store: Path | None,
+    extra: tuple[str, ...] = (),
+) -> None:
+    """Write the server file: listen, optional JetStream, then `extra`."""
     listen = f"{HOST}:{port}"
     lines = [f"listen: {quoted(listen)}"]
     if store is not None:
         lines.append("jetstream {")
         lines.append(f"  store_dir: {quoted(str(store))}")
         lines.append("}")
+    lines.extend(extra)
     path.write_text("\n".join(lines) + "\n")
     path.chmod(0o600)
 
@@ -273,7 +280,7 @@ def quoted(value: str) -> str:
 
 def _command(config: ServerConfig, work: Path, store: Path | None) -> list[str]:
     port = ANY_PORT if config.port is None else config.port
-    _write_config(work / CONFIG_NAME, port, store)
+    write_config(work / CONFIG_NAME, port, store)
     return [str(config.executable), "-c", str(work / CONFIG_NAME)]
 
 

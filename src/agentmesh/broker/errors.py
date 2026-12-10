@@ -4,7 +4,16 @@ from __future__ import annotations
 
 
 class Unconfirmed(Exception):
-    """A reload whose result the server has not shown yet."""
+    """A reload whose result the server has not shown yet.
+
+    `credential` is the user the timed-out call wrote, when it has one, so
+    the caller can revoke it. It is not a confirmation that the server has
+    applied that file.
+    """
+
+    def __init__(self, message: str, credential: object = None) -> None:
+        super().__init__(message)
+        self.credential = credential
 
 
 class ReloadRejected(Exception):

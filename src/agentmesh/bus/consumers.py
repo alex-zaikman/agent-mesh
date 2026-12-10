@@ -10,9 +10,10 @@ from enum import StrEnum
 from nats.aio.client import DEFAULT_FLUSH_TIMEOUT
 from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, Header, StatusCode
+from nats.js.errors import NotFoundError
 
 from agentmesh.bus.client import Connection, _absent, _call, _jetstream
-from agentmesh.bus.errors import Rejected, Timeout
+from agentmesh.bus.errors import Rejected, Timeout, failure
 
 _NANOSECONDS = 1_000_000_000
 _NOTHING = (StatusCode.NO_MESSAGES, StatusCode.REQUEST_TIMEOUT)
@@ -228,8 +229,19 @@ async def delete_consumer(
     *,
     timeout: float,
 ) -> None:
-    """Delete the durable consumer `durable` from `stream`."""
-    await _call(_jetstream(connection, timeout).delete_consumer(stream, durable))
+    """Delete the durable consumer `durable` from `stream`.
+
+    A consumer that is already gone is a successful delete.
+    """
+    try:
+        await _jetstream(connection, timeout).delete_consumer(stream, durable)
+    except NotFoundError:
+        return
+    except Exception as error:
+        translated = failure(error)
+        if translated is None:
+            raise
+        raise translated from error
 
 
 async def bind_consumer(
