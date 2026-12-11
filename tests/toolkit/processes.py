@@ -2,16 +2,68 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
+from functools import wraps
 
 # Seconds after which a test that waits on a process or a local peer gives
 # up. A guard against a hung test, never the proof of an outcome.
 HUNG_TEST_GUARD = 30
+
+
+async def wait_through_guard(work: asyncio.Future[object]) -> bool:
+    """Wait for work under a wall-clock guard independent of loop.time()."""
+    loop = asyncio.get_running_loop()
+    expired = loop.create_future()
+    timer = threading.Timer(
+        HUNG_TEST_GUARD, loop.call_soon_threadsafe, args=(expired.cancel,)
+    )
+    timer.daemon = True
+    timer.start()
+    try:
+        done, _ = await asyncio.wait(
+            (work, expired), return_when=asyncio.FIRST_COMPLETED
+        )
+        return work in done
+    finally:
+        timer.cancel()
+        expired.cancel()
+
+
+def guard_process_test[**P, T](
+    test: Callable[P, Awaitable[T]],
+) -> Callable[P, Awaitable[T]]:
+    """Bound a scenario even if its task defers cancellation."""
+
+    @wraps(test)
+    async def guarded(*args: P.args, **kwargs: P.kwargs) -> T:
+        work = asyncio.ensure_future(test(*args, **kwargs))
+        try:
+            if await wait_through_guard(work):
+                return work.result()
+            raise TimeoutError("process test exceeded its hung-test guard")
+        finally:
+            if not work.done():
+                work.cancel()
+                work.add_done_callback(_observe_failure)
+
+    return guarded
+
+
+def _observe_failure(work: asyncio.Future[object]) -> None:
+    if not work.cancelled():
+        work.exception()
+
+
+def kill(pid: int) -> None:
+    """Kill a fixture process if it still exists."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 def is_running(pid: int) -> bool:

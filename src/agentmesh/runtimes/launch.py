@@ -1,0 +1,72 @@
+"""Shared launch configuration and process operations for local runtimes."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import logging
+import math
+from collections.abc import Mapping, Sequence
+from functools import partial
+from pathlib import Path
+
+from agentmesh.proc.child import spawn, stop
+from agentmesh.runtimes.errors import LaunchError
+
+logger = logging.getLogger(__name__)
+
+
+class Child:
+    """Launch with an explicit environment and stop with a bounded grace period."""
+
+    def __init__(
+        self, argv: Sequence[str], env: Mapping[str, str], stop_timeout: float
+    ) -> None:
+        if not argv or not Path(argv[0]).is_absolute():
+            raise ValueError("argv must start with an absolute executable path")
+        if not math.isfinite(stop_timeout) or stop_timeout < 0:
+            raise ValueError("stop timeout must be a finite, nonnegative number")
+        self._argv = tuple(argv)
+        self._env = dict(env)
+        self._stop_timeout = stop_timeout
+
+    async def spawn(self, stdin: int, stdout: int) -> asyncio.subprocess.Process:
+        """Launch a child using caller-owned stdio."""
+        try:
+            return await spawn(
+                self._argv,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=self._env,
+            )
+        except OSError as error:
+            number = error_number(error)
+            logger.warning("cannot start the child: errno %s", number)
+            raise LaunchError(number) from None
+
+    async def stop(self, process: asyncio.subprocess.Process) -> None:
+        """Stop and reap a child started with this configuration."""
+        await stop(
+            process,
+            self._stop_timeout,
+            partial(_ignored_stop, process, self._stop_timeout),
+        )
+
+
+def error_number(error: OSError) -> int:
+    if error.errno is not None:
+        return error.errno
+    # A peer that closes the write end is reported with no errno:
+    # BrokenPipeError(), or ConnectionResetError("Connection lost") from drain.
+    if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+        return errno.EPIPE
+    return 0
+
+
+def _ignored_stop(process: asyncio.subprocess.Process, timeout: float) -> None:
+    logger.warning(
+        "child %s ignored the stop signal for %s s; killing it",
+        process.pid,
+        timeout,
+    )

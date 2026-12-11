@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
 from enum import Enum, auto
-from types import TracebackType
-from typing import Self
 
 from agentmesh.runtimes.errors import LifecycleError
+from agentmesh.runtimes.runtime import Runtime
 
 type Turn = Callable[[str], Coroutine[object, object, None]]
 
@@ -21,7 +20,7 @@ class _Phase(Enum):
     STOPPED = auto()
 
 
-class Lifecycle:
+class Lifecycle(Runtime):
     """Admit one turn, and close admission before shutdown waits."""
 
     def __init__(self, turn: Turn) -> None:
@@ -68,27 +67,13 @@ class Lifecycle:
             self._stop_initiated = True
             self._cancel_active()
             self._shutdown = asyncio.create_task(self._close())
-        await _join(self._shutdown)
-
-    async def __aenter__(self) -> Self:
-        """Start this runtime and return it."""
-        await self.start()
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Stop this runtime without hiding the block's outcome."""
-        await self.stop()
+        await join_shutdown(self._shutdown)
 
     async def _close(self) -> None:
         try:
             active = self._active
             if active is not None:
-                await _join_quiet(active)
+                await join_operation(active)
         finally:
             self._phase = _Phase.STOPPED
 
@@ -130,7 +115,7 @@ def _failure(task: asyncio.Task[None]) -> BaseException | None:
     return task.exception()
 
 
-async def _join(task: asyncio.Task[None]) -> None:
+async def join_shutdown(task: asyncio.Task[None]) -> None:
     """Wait until `task` finishes. A cancelled waiter stays until then."""
     captured: asyncio.CancelledError | None = None
     while not task.done():
@@ -143,11 +128,11 @@ async def _join(task: asyncio.Task[None]) -> None:
         raise captured
 
 
-async def _join_quiet(task: asyncio.Task[None]) -> None:
+async def join_operation(task: asyncio.Task[None]) -> None:
     """Wait until `task` finishes and retrieve its outcome without raising it."""
     while not task.done():
         try:
-            await asyncio.shield(task)
+            await asyncio.wait((task,))
         except asyncio.CancelledError:
             continue
     if not task.cancelled():
