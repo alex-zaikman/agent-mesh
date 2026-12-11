@@ -93,15 +93,32 @@ class TestMCP:
         async with Client(shim_parameters(peer.path)) as client:
             invalid = await client.call_tool(WAIT, {"timeout": "null", "id": "secret"})
             assert invalid.is_error
-            assert invalid.content[0].text == "Invalid tool arguments."
+            assert invalid.content[0].text == (
+                "Invalid tool arguments. timeout: Nonnegative seconds, zero to poll, or null to wait indefinitely. "
+                "Remove arguments absent from the tool schema."
+            )
             with pytest.raises(MCPError) as error:
                 await client.call_tool("list_participants", {})
             assert error.value.code == INVALID_PARAMS
             assert not peer.links
 
+    @pytest.mark.parametrize(
+        ("code", "hint"),
+        [
+            (FailureCode.SEND_REFUSED, "Choose a permitted target."),
+            (
+                FailureCode.INVALID_REQUEST,
+                "Check the tool arguments and message size before trying again.",
+            ),
+            (
+                FailureCode.INTERNAL,
+                "Check that the sidecar is healthy before trying again.",
+            ),
+        ],
+    )
     @guard_process_test
-    async def test_refusal_becomes_a_tool_error_with_safe_text(
-        self, peer: SidecarPeer
+    async def test_remote_failure_provides_safe_actionable_text(
+        self, peer: SidecarPeer, code: FailureCode, hint: str
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             call = peer.task(
@@ -109,12 +126,27 @@ class TestMCP:
             )
             link = await peer.connection()
             request = await link.request()
-            await link.reply(a_failure(id=request.id, detail="private"))
+            await link.reply(a_failure(id=request.id, code=code, detail="private"))
             result = await call
             assert result.is_error
-            assert (
-                result.content[0].text
-                == f"Sidecar request failed ({FailureCode.SEND_REFUSED})."
+            assert result.content[0].text == f"Sidecar request failed ({code}). {hint}"
+
+    @guard_process_test
+    async def test_unacknowledged_send_warns_the_agent_before_it_retries(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with Client(shim_parameters(peer.path)) as client:
+            call = peer.task(
+                client.call_tool(SEND, {"target": "reviewer", "payload": "draft"})
+            )
+            link = await peer.connection()
+            await link.request()
+            await link.close()
+            result = await call
+            assert result.is_error
+            assert result.content[0].text == (
+                "sidecar closed the connection. The send may already have been published. "
+                "Confirm whether the recipient received it before retrying."
             )
 
     @guard_process_test

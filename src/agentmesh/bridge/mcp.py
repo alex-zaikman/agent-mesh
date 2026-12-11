@@ -22,13 +22,13 @@ from mcp.types import (
     TextContent,
     Tool,
 )
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.protocol import WaitTimeout
+from agentmesh.contract.protocol import FailureCode, WaitTimeout
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
@@ -43,15 +43,20 @@ class ToolArguments(BaseModel):
 class SendArguments(ToolArguments):
     """Address one agent or one configured subject."""
 
-    target: str
-    payload: str
-    done: bool = False
+    target: str = Field(description="A permitted agent name or a concrete subject.")
+    payload: str = Field(description="The message as text.")
+    done: bool = Field(
+        default=False, description="Set true to signal that the exchange is complete."
+    )
 
 
 class WaitArguments(ToolArguments):
     """Wait up to the supplied number of seconds."""
 
-    timeout: WaitTimeout | None = None
+    timeout: WaitTimeout | None = Field(
+        default=None,
+        description="Nonnegative seconds, zero to poll, or null to wait indefinitely.",
+    )
 
 
 class SendResult(BaseModel):
@@ -157,17 +162,19 @@ class Shim:
     ) -> CallToolResult:
         """Validate and run one MCP operation."""
         if not self._budget.has_capacity():
-            return _error("Tool call rate limit reached.")
+            return _error(
+                "Tool call rate limit reached. Wait briefly before trying again."
+            )
         await self._budget.acquire()
         definition = self._tools.get(params.name)
         if definition is None:
             raise MCPError(code=INVALID_PARAMS, message="Unknown tool")
         try:
             result = await definition.invoke(params.arguments or {})
-        except ValidationError:
-            return _error("Invalid tool arguments.")
+        except ValidationError as error:
+            return _invalid_arguments(definition.schema, error)
         except RemoteFailure as error:
-            return _error(f"Sidecar request failed ({error.code}).")
+            return _remote_error(error.code)
         except ProtocolError:
             return _error(
                 "The request could not be encoded within the sidecar wire limits."
@@ -193,6 +200,37 @@ def _error(message: str) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=message)], is_error=True
     )
+
+
+def _invalid_arguments(tool: Tool, error: ValidationError) -> CallToolResult:
+    fields = tool.input_schema["properties"]
+    problems = error.errors(
+        include_input=False, include_context=False, include_url=False
+    )
+    hints: dict[str, str] = {}
+    for problem in problems:
+        if problem["type"] == "extra_forbidden":
+            hints["extra"] = "Remove arguments absent from the tool schema."
+        elif (
+            problem["loc"]
+            and isinstance(field := problem["loc"][0], str)
+            and field in fields
+        ):
+            hints[field] = (
+                f"{field}: {fields[field].get('description', 'Check the tool schema.')}"
+            )
+    return _error(" ".join(("Invalid tool arguments.", *hints.values())))
+
+
+def _remote_error(code: FailureCode) -> CallToolResult:
+    match code:
+        case FailureCode.SEND_REFUSED:
+            hint = "Choose a permitted target."
+        case FailureCode.INVALID_REQUEST:
+            hint = "Check the tool arguments and message size before trying again."
+        case FailureCode.INTERNAL:
+            hint = "Check that the sidecar is healthy before trying again."
+    return _error(f"Sidecar request failed ({code}). {hint}")
 
 
 async def serve(path: Path, settings: WireSettings) -> None:

@@ -34,13 +34,15 @@ class TestRateLimit:
 
         try:
             for _ in range(CALLS_PER_SECOND):
-                assert (await shim.call_tool(context, invalid)).content[
-                    0
-                ].text == "Invalid tool arguments."
+                result = await shim.call_tool(context, invalid)
+                assert result.is_error and result.content[0].text.startswith(
+                    "Invalid tool arguments."
+                )
             limited = await shim.call_tool(context, valid)
             assert (
                 limited.is_error
-                and limited.content[0].text == "Tool call rate limit reached."
+                and limited.content[0].text
+                == "Tool call rate limit reached. Wait briefly before trying again."
             )
             assert not peer.links
 

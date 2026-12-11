@@ -97,7 +97,9 @@ class BridgeClient:
         """Wait for the next delivery, or return None on a sidecar timeout."""
         self._require_open()
         if self._waiting:
-            raise WaitPending("a wait is already pending")
+            raise WaitPending(
+                "Finish or cancel the existing wait before starting another."
+            )
         request = Wait(id=self._allocate_id(), timeout=timeout)
         self._waiting = True
         try:
@@ -145,7 +147,10 @@ class BridgeClient:
             raise
         if isinstance(reply, BridgeError):
             if isinstance(request, Send):
-                raise type(reply)(f"{reply}; send may already have been published")
+                raise type(reply)(
+                    f"{reply}. The send may already have been published. "
+                    "Confirm whether the recipient received it before retrying."
+                )
             raise type(reply)(str(reply))
         if isinstance(reply, Failure):
             raise RemoteFailure(reply.code, reply.detail)
