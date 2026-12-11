@@ -11,12 +11,12 @@ import asyncio
 import logging
 import re
 import shutil
-import signal
 import tempfile
 from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -29,6 +29,7 @@ from pydantic import (
 )
 
 from agentmesh.broker.errors import ServerStartError
+from agentmesh.proc.child import spawn, stop
 
 logger = logging.getLogger(__name__)
 
@@ -295,8 +296,9 @@ async def _spawn(
     config: ServerConfig, work: Path, store: Path | None
 ) -> asyncio.subprocess.Process:
     try:
-        return await asyncio.create_subprocess_exec(
-            *_command(config, work, store),
+        # Inherit the caller's environment. The broker does not build a private one.
+        return await spawn(
+            _command(config, work, store),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -305,6 +307,14 @@ async def _spawn(
         raise ServerStartError(
             f"cannot run {config.executable}: {error.strerror}"
         ) from error
+
+
+def _ignored_stop(process: asyncio.subprocess.Process, timeout: float) -> None:
+    logger.warning(
+        "server %s ignored the stop signal for %s s; killing it",
+        process.pid,
+        timeout,
+    )
 
 
 async def _ready_port(
@@ -338,32 +348,4 @@ async def _greeting(port: int, output: ServerOutput, pid: int) -> None:
 
 
 async def _stop(process: asyncio.subprocess.Process, timeout: float) -> None:
-    if process.returncode is not None:
-        return
-    process.send_signal(signal.SIGTERM)
-    try:
-        await asyncio.wait_for(process.wait(), timeout)
-    except TimeoutError:
-        logger.warning(
-            "server %s ignored the stop signal for %s s; killing it",
-            process.pid,
-            timeout,
-        )
-    finally:
-        # Also reached when the caller is cancelled during the wait.
-        if process.returncode is None:
-            process.kill()
-        await _reaped(process)
-
-
-async def _reaped(process: asyncio.subprocess.Process) -> None:
-    """Wait until the process is reaped, then re-raise any cancellation."""
-    reaping = asyncio.ensure_future(process.wait())
-    cancelled: asyncio.CancelledError | None = None
-    while not reaping.done():
-        try:
-            await asyncio.shield(reaping)
-        except asyncio.CancelledError as error:
-            cancelled = error
-    if cancelled is not None:
-        raise cancelled
+    await stop(process, timeout, partial(_ignored_stop, process, timeout))

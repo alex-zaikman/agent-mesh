@@ -1,0 +1,176 @@
+"""A subprocess turn runs one child with the given environment and stdin."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import logging
+import math
+import os
+import traceback
+from pathlib import Path
+
+import pytest
+
+from agentmesh.contract.wire import UnknownFields
+from agentmesh.runtimes.errors import ExitError, InputError, LaunchError
+from agentmesh.runtimes.subprocess import SubprocessRuntime, logger
+from tests.toolkit.children import agent_program
+from tests.toolkit.environment import WIRE_UNKNOWN_FIELDS
+from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
+
+# Larger than a default pipe buffer, so a child that does not read blocks the write.
+_BLOCKED = "x" * (1024 * 1024)
+_HOST_SENTINEL = "AGENTMESH_HOST_SENTINEL"
+_PATH_SENTINEL = "secret-executable-path"
+
+
+class TestSubprocessRuntime:
+    @pytest.mark.parametrize(
+        "env",
+        [
+            pytest.param({}, id="empty"),
+            pytest.param(
+                {WIRE_UNKNOWN_FIELDS: UnknownFields.IGNORE.value},
+                id="wire",
+            ),
+        ],
+    )
+    async def test_each_wake_runs_a_new_child_with_the_given_environment(
+        self,
+        env: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(_HOST_SENTINEL, "from-host")
+        monkeypatch.setenv(WIRE_UNKNOWN_FIELDS, UnknownFields.REJECT.value)
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            program.set_mode("echo")
+            caller_argv = program.argv()
+            caller_env = dict(env)
+            expected_argv = tuple(caller_argv)
+            expected_env = dict(caller_env)
+            runtime = SubprocessRuntime(caller_argv, caller_env, 5.0)
+            caller_argv.append("extra")
+            caller_env["MUTATED"] = "yes"
+            await runtime.start()
+            await runtime.wake("café")
+            await runtime.wake("two")
+
+        found = program.invocations()
+        group = os.getpgid(0)
+        assert len(found) == 2
+        assert found[0].pid != found[1].pid
+        for invocation, text in zip(found, ("café", "two"), strict=True):
+            assert invocation.argv == expected_argv
+            assert invocation.pgid == group
+            assert invocation.stdin == text
+            assert _HOST_SENTINEL not in invocation.env
+            for key, value in expected_env.items():
+                assert invocation.env[key] == value
+            if not expected_env:
+                assert WIRE_UNKNOWN_FIELDS not in invocation.env
+
+    async def test_missing_executable_omits_the_path_and_a_later_turn_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger=logger.name)
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path / _PATH_SENTINEL) as program,
+        ):
+            hidden = program.executable.with_name("stored-agent")
+            program.executable.rename(hidden)
+            runtime = SubprocessRuntime(program.argv(), {}, 5.0)
+            await runtime.start()
+            with pytest.raises(LaunchError) as caught:
+                await runtime.wake("hi")
+            hidden.rename(program.executable)
+            program.set_mode("echo")
+            await runtime.wake("back")
+
+        rendered = "".join(traceback.format_exception(caught.value))
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert _PATH_SENTINEL not in rendered
+        assert _PATH_SENTINEL not in logged
+        assert caught.value.errno == errno.ENOENT
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__
+        invocations = program.invocations()
+        assert len(invocations) == 1
+        assert invocations[0].stdin == "back"
+        assert _PATH_SENTINEL not in invocations[0].env
+        assert invocations[0].argv == tuple(program.argv())
+
+    async def test_nonzero_status_fails_the_turn_and_a_later_turn_runs(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            runtime = SubprocessRuntime(program.argv(), {}, 5.0)
+            await runtime.start()
+            program.set_mode("status 3")
+            with pytest.raises(ExitError) as caught:
+                await runtime.wake("no")
+            program.set_mode("echo")
+            await runtime.wake("yes")
+
+        assert caught.value.status == 3
+        assert [inv.stdin for inv in program.invocations()] == ["yes"]
+
+    async def test_broken_input_fails_the_turn_and_a_later_turn_runs(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            runtime = SubprocessRuntime(program.argv(), {}, 5.0)
+            await runtime.start()
+            program.set_mode("close")
+            with pytest.raises(InputError) as caught:
+                await runtime.wake(_BLOCKED)
+            program.set_mode("echo")
+            await runtime.wake("yes")
+
+        assert caught.value.errno == errno.EPIPE
+        assert [inv.stdin for inv in program.invocations()] == ["yes"]
+
+    async def test_cancelled_write_reaps_the_child_and_a_later_turn_runs(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            program.set_mode("hold")
+            runtime = SubprocessRuntime(program.argv(), {}, 0.0)
+            await runtime.start()
+            wake = asyncio.create_task(runtime.wake(_BLOCKED))
+            pid = await program.started()
+            for _ in range(8):
+                await asyncio.sleep(0)
+            assert not wake.done()
+            wake.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await wake
+            assert not is_running(pid)
+            program.set_mode("echo")
+            await runtime.wake("yes")
+
+        assert [inv.stdin for inv in program.invocations()] == ["yes"]
+
+    @pytest.mark.parametrize("argv", [[], ["agent"]], ids=["empty", "relative"])
+    def test_argv_must_start_with_an_absolute_path(self, argv: list[str]) -> None:
+        with pytest.raises(ValueError):
+            SubprocessRuntime(argv, {}, 1.0)
+
+    @pytest.mark.parametrize("timeout", [math.inf, math.nan, -0.1])
+    def test_stop_timeout_must_be_finite_and_nonnegative(self, timeout: float) -> None:
+        with pytest.raises(ValueError):
+            SubprocessRuntime(["/agent"], {}, timeout)
