@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import math
 from collections.abc import Mapping, Sequence
@@ -64,7 +65,13 @@ class SubprocessRuntime(Lifecycle):
 
 
 def _errno(error: OSError) -> int:
-    return error.errno if error.errno is not None else 0
+    if error.errno is not None:
+        return error.errno
+    # A peer that closes the write end is reported with no errno:
+    # BrokenPipeError(), or ConnectionResetError("Connection lost") from drain.
+    if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+        return errno.EPIPE
+    return 0
 
 
 async def _write(process: asyncio.subprocess.Process, payload: str) -> None:
