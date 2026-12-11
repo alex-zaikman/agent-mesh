@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import socket
 import sys
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from pathlib import Path
 from agentmesh.broker.server import HOST
 from agentmesh.runtimes.daemon import DaemonRuntime
 from tests.toolkit.ports import ANY_FREE_PORT
-from tests.toolkit.processes import HUNG_TEST_GUARD, kill
+from tests.toolkit.processes import HUNG_TEST_GUARD, kill, wait_through_guard
 
 STARTUP_TIMEOUT = 8.0
 WAKE_TIMEOUT = 8.0
@@ -76,6 +77,15 @@ class DaemonProgram:
         writer.write(json.dumps([kind, *args]).encode() + b"\n")
         await writer.drain()
 
+    async def queue_reply_before_poll(self, reply: bytes) -> None:
+        """Hold this event-loop turn until the peer has sent the control bytes."""
+        with socket.create_server((HOST, ANY_FREE_PORT)) as listener:
+            listener.settimeout(HUNG_TEST_GUARD)
+            port = listener.getsockname()[1]
+            await self.command("reply and signal", reply.hex(), port)
+            confirmation, _ = listener.accept()
+            confirmation.close()
+
     async def observe(self, kind: str) -> dict[str, object]:
         """Get the next report and check its ordering."""
         report = await self._observations.get()
@@ -125,12 +135,11 @@ class DaemonProgram:
                 raise AssertionError("scenario tasks survived daemon teardown")
 
     async def _settle(self, work: asyncio.Future[object]) -> bool:
-        done, _ = await asyncio.wait((work,), timeout=HUNG_TEST_GUARD)
-        if done:
+        if await wait_through_guard(work):
             return True
         for pid in self._pids:
             kill(pid)
-        await asyncio.wait((work,), timeout=HUNG_TEST_GUARD)
+        await wait_through_guard(work)
         return False
 
 

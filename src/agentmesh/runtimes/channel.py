@@ -7,7 +7,7 @@ import contextlib
 import json
 from collections.abc import Callable
 from enum import StrEnum
-from socket import socket
+from socket import MSG_PEEK, socket
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 
@@ -83,20 +83,30 @@ class Channel:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         protocol: ChannelProtocol,
+        endpoint: socket,
     ) -> None:
         self._reader = reader
         self._writer = writer
         self._protocol = protocol
+        self._endpoint = endpoint
 
-    @property
-    def read_closed(self) -> bool:
-        """Return whether the peer has closed its reply stream."""
-        return self._protocol.read_closed
+    def input_fault(self) -> str | None:
+        """Detect data or EOF while the protocol has no reply pending."""
+        unsolicited = "unsolicited daemon reply"
+        if self._protocol.unread_bytes:
+            return unsolicited
+        if self._protocol.read_closed:
+            return CHANNEL_CLOSED
 
-    @property
-    def has_pending_input(self) -> bool:
-        """Return whether unread bytes have already arrived."""
-        return self._protocol.unread_bytes != 0
+        # A wake can run before the selector delivers data already at the socket.
+        # Peek without consuming it or taking ownership back from the transport.
+        try:
+            waiting = self._endpoint.recv(1, MSG_PEEK)
+        except BlockingIOError:
+            return None
+        except OSError:
+            return CHANNEL_CLOSED
+        return unsolicited if waiting else CHANNEL_CLOSED
 
     @classmethod
     async def open(cls, endpoint: socket, on_input: Callable[[], None]) -> Channel:
@@ -106,7 +116,10 @@ class Channel:
         protocol = ChannelProtocol(reader, on_input)
         transport, _ = await loop.create_connection(lambda: protocol, sock=endpoint)
         return cls(
-            reader, asyncio.StreamWriter(transport, protocol, reader, loop), protocol
+            reader,
+            asyncio.StreamWriter(transport, protocol, reader, loop),
+            protocol,
+            endpoint,
         )
 
     async def send(self, data: bytes) -> None:

@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from agentmesh.runtimes.channel import (
-    CHANNEL_CLOSED,
     Channel,
     ChannelError,
     Record,
@@ -116,7 +115,10 @@ class DaemonRuntime(Runtime):
         self._phase = DaemonPhase.IDLE
 
     async def wake(self, payload: str, *, receipt: asyncio.Event | None = None) -> None:
-        """Await completion and optionally signal a fresh event upon acceptance."""
+        """Await completion and optionally signal a fresh event upon acceptance.
+
+        Watch the wake task alongside the receipt, which can remain unset on failure.
+        """
         if (
             self._phase is not DaemonPhase.IDLE
             or self._active is not None
@@ -179,6 +181,11 @@ class DaemonRuntime(Runtime):
         channel = self._channel
         assert channel is not None
         async with asyncio.timeout(self._wake_timeout):
+            if self._status is not None:
+                raise ChannelError(_CHILD_EXITED)
+            fault = channel.input_fault()
+            if fault is not None:
+                raise ChannelError(fault)
             self._phase = DaemonPhase.WRITE
             self._turn = turn
             await channel.send(data)
@@ -192,8 +199,12 @@ class DaemonRuntime(Runtime):
 
     def _child_exited(self, _: asyncio.Task[int]) -> None:
         # Cancel blocked I/O even if another process still has the peer socket.
-        # A completed operation already has its result for the caller to handle.
-        if self._active is None or not self._active.done():
+        # A completed exchange is idle even if its caller has yet to resume.
+        if (
+            self._phase is DaemonPhase.IDLE
+            or self._active is None
+            or not self._active.done()
+        ):
             self._retire(_CHILD_EXITED)
 
     def _input_received(self) -> None:
@@ -208,10 +219,9 @@ class DaemonRuntime(Runtime):
             return self._retire(_CHILD_EXITED)
         channel = self._channel
         if channel is not None:
-            if channel.has_pending_input:
-                return self._retire("unsolicited daemon reply")
-            if channel.read_closed:
-                return self._retire(CHANNEL_CLOSED)
+            fault = channel.input_fault()
+            if fault is not None:
+                return self._retire(fault)
         return None
 
     async def _run(self, operation: asyncio.Task[None]) -> None:

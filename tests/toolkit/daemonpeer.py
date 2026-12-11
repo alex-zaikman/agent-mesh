@@ -84,6 +84,10 @@ class Peer:
                     self.reply(Record.DONE, id=self.turn)
                 case ["reply", raw]:
                     _write(bytes.fromhex(raw))
+                case ["reply and signal", raw, port]:
+                    _write(bytes.fromhex(raw))
+                    with socket.create_connection((sys.argv[1], port)):
+                        pass
                 case ["close replies"]:
                     self.close_replies()
                 case ["partial reply", raw]:

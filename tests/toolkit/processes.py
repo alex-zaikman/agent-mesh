@@ -16,37 +16,48 @@ from functools import wraps
 HUNG_TEST_GUARD = 30
 
 
+async def wait_through_guard(work: asyncio.Future[object]) -> bool:
+    """Wait for work under a wall-clock guard independent of loop.time()."""
+    loop = asyncio.get_running_loop()
+    expired = loop.create_future()
+    timer = threading.Timer(
+        HUNG_TEST_GUARD, loop.call_soon_threadsafe, args=(expired.cancel,)
+    )
+    timer.daemon = True
+    timer.start()
+    try:
+        done, _ = await asyncio.wait(
+            (work, expired), return_when=asyncio.FIRST_COMPLETED
+        )
+        return work in done
+    finally:
+        timer.cancel()
+        expired.cancel()
+
+
 def guard_process_test[**P, T](
     test: Callable[P, Awaitable[T]],
 ) -> Callable[P, Awaitable[T]]:
-    """Bound the test task itself, including waits on the runtime API."""
+    """Bound a scenario even if its task defers cancellation."""
 
     @wraps(test)
     async def guarded(*args: P.args, **kwargs: P.kwargs) -> T:
-        loop = asyncio.get_running_loop()
-        task = asyncio.current_task()
-        assert task is not None
-        tripped = threading.Event()
-
-        def expire() -> None:
-            tripped.set()
-            loop.call_soon_threadsafe(task.cancel)
-
-        timer = threading.Timer(HUNG_TEST_GUARD, expire)
-        timer.daemon = True
-        timer.start()
+        work = asyncio.ensure_future(test(*args, **kwargs))
         try:
-            return await test(*args, **kwargs)
-        except asyncio.CancelledError:
-            if tripped.is_set():
-                raise TimeoutError(
-                    "process test exceeded its hung-test guard"
-                ) from None
-            raise
+            if await wait_through_guard(work):
+                return work.result()
+            raise TimeoutError("process test exceeded its hung-test guard")
         finally:
-            timer.cancel()
+            if not work.done():
+                work.cancel()
+                work.add_done_callback(_observe_failure)
 
     return guarded
+
+
+def _observe_failure(work: asyncio.Future[object]) -> None:
+    if not work.cancelled():
+        work.exception()
 
 
 def kill(pid: int) -> None:

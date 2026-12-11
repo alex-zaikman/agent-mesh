@@ -17,6 +17,7 @@ from agentmesh.runtimes.daemon import (
 from agentmesh.runtimes.errors import LifecycleError
 from tests.toolkit.daemons import WAKE_TIMEOUT, DaemonProgram
 from tests.toolkit.processes import guard_process_test, is_running
+from tests.toolkit.tasks import CompletionGate
 
 
 class TestDaemonClosure:
@@ -99,52 +100,39 @@ class TestDaemonClosure:
 
     @guard_process_test
     async def test_parsed_done_wins_when_child_exit_is_observed_before_wake_returns(
-        self,
-        daemon: DaemonProgram,
-        ready_daemon: tuple[DaemonRuntime, int],
-        monkeypatch: pytest.MonkeyPatch,
+        self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
     ) -> None:
         runtime, pid = ready_daemon
-        child_exit = next(
-            task
-            for task in asyncio.all_tasks()
-            if getattr(task.get_coro(), "cr_code", None)
-            is asyncio.subprocess.Process.wait.__code__
-        )
-        parsed = asyncio.Event()
-        release = asyncio.Event()
-        wait = asyncio.wait
-
-        async def hold_wake_waiter(*args: object, **kwargs: object) -> object:
-            result = await wait(*args, **kwargs)
-            if asyncio.current_task() is turn:
-                parsed.set()
-                await release.wait()
-            return result
-
-        monkeypatch.setattr(asyncio, "wait", hold_wake_waiter)
+        gate = CompletionGate()
         receipt = asyncio.Event()
-        turn = daemon.task(runtime.wake("finishes", receipt=receipt))
+
+        async def wake() -> None:
+            with gate.hold_next_task():
+                await runtime.wake("finishes", receipt=receipt)
+
+        turn = daemon.task(wake())
         try:
             await daemon.command("read")
             await daemon.observe("turn")
             await daemon.command("accepted")
             await receipt.wait()
             await daemon.command("done")
-            await parsed.wait()
+            await gate.completed.wait()
 
-            await daemon.command("exit")
-            assert await child_exit == 17
+            await daemon.command("exit with descendant")
+            await daemon.observe("descendant")
+            closure = await runtime.wait_closed()
+            assert (closure.status, closure.interrupted) == (17, False)
             assert not turn.done()
+            assert not is_running(pid)
         finally:
-            release.set()
+            gate.release()
 
         await turn
-        closure = await runtime.wait_closed()
-        assert (closure.status, closure.interrupted) == (17, False)
-        assert not is_running(pid)
         with pytest.raises(LifecycleError):
             await runtime.wake("late")
+        await daemon.command("release")
+        await daemon.wait_peer_closed()
 
     @guard_process_test
     async def test_idle_reply_stream_eof_retires_the_live_child(
@@ -176,12 +164,46 @@ class TestDaemonClosure:
             await runtime.wake("never sent", receipt=receipt)
         assert not receipt.is_set()
 
+    @guard_process_test
+    async def test_queued_replies_cannot_complete_a_wake_before_selector_delivery(
+        self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
+    ) -> None:
+        runtime, pid = ready_daemon
+        receipt = asyncio.Event()
+        await daemon.queue_reply_before_poll(
+            b'{"type":"accepted","id":1}\n{"type":"done","id":1}\n'
+        )
+        with pytest.raises(LifecycleError):
+            await runtime.wake("never sent", receipt=receipt)
+        assert (await runtime.wait_closed()).reason == "unsolicited daemon reply"
+        assert not receipt.is_set()
+        assert not is_running(pid)
+
+    @guard_process_test
+    async def test_reply_at_exactly_the_inbound_limit_is_valid(
+        self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
+    ) -> None:
+        runtime, _ = ready_daemon
+        accepted = asyncio.Event()
+        wake = daemon.task(runtime.wake("turn", receipt=accepted))
+        await daemon.command("read")
+        await daemon.observe("turn")
+        reply = b'{"type":"accepted","id":1}'.ljust(MAX_ENVELOPE_BYTES - 1) + b"\n"
+        await daemon.command("reply", reply.hex())
+        await accepted.wait()
+        await daemon.command("done")
+        await wake
+
     @pytest.mark.parametrize(
         ("command", "reply", "message"),
         [
             ("reply", b"invalid\n", "malformed reply"),
             ("reply", b"\xff\n", "malformed reply"),
-            ("reply", b"x" * MAX_ENVELOPE_BYTES + b"\n", "byte limit"),
+            (
+                "reply",
+                b'{"type":"accepted","id":1}'.ljust(MAX_ENVELOPE_BYTES) + b"\n",
+                "byte limit",
+            ),
             ("reply", b'{"type":"accepted","id":true}\n', "expected accepted"),
             ("reply", b'{"type":"accepted","id":2}\n', "expected accepted"),
             ("reply", b'{"type":"done","id":1}\n', "expected accepted"),
