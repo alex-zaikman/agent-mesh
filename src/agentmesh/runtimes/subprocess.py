@@ -16,7 +16,7 @@ from agentmesh.runtimes.lifecycle import Lifecycle
 logger = logging.getLogger(__name__)
 
 
-class SubprocessRuntime:
+class SubprocessRuntime(Lifecycle):
     """Wake by running `argv` once and writing the payload to its stdin."""
 
     def __init__(
@@ -32,16 +32,7 @@ class SubprocessRuntime:
         self._argv = tuple(argv)
         self._env = dict(env)
         self._stop_timeout = stop_timeout
-        self._lifecycle = Lifecycle(self._run)
-
-    async def start(self) -> None:
-        await self._lifecycle.start()
-
-    async def wake(self, payload: str) -> None:
-        await self._lifecycle.wake(payload)
-
-    async def stop(self) -> None:
-        await self._lifecycle.stop()
+        super().__init__(self._run)
 
     async def _run(self, payload: str) -> None:
         try:

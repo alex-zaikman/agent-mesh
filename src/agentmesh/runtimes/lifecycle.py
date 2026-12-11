@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
 from enum import Enum, auto
+from types import TracebackType
+from typing import Self
 
 from agentmesh.runtimes.errors import LifecycleError
 
@@ -68,6 +70,20 @@ class Lifecycle:
             self._shutdown = asyncio.create_task(self._close())
         await _join(self._shutdown)
 
+    async def __aenter__(self) -> Self:
+        """Start this runtime and return it."""
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Stop this runtime without hiding the block's outcome."""
+        await self.stop()
+
     async def _close(self) -> None:
         try:
             active = self._active
@@ -91,14 +107,21 @@ async def _drive(
             captured = error
             cancel()
     failure = _failure(task)
+    # `shield` also fails when the turn itself is cancelled. That belongs to
+    # this caller only when the wake task was cancelled.
     if captured is not None:
-        if stopped_turn():
+        if stopped_turn() and not _caller_cancelled():
             raise LifecycleError("runtime stopped during the turn")
         raise captured
     if failure is not None:
         raise failure
     if task.cancelled():
         raise LifecycleError("runtime stopped during the turn")
+
+
+def _caller_cancelled() -> bool:
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() != 0
 
 
 def _failure(task: asyncio.Task[None]) -> BaseException | None:

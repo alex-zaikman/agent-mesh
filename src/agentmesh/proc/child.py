@@ -194,7 +194,10 @@ async def _shielded(task: asyncio.Task[object]) -> None:
             await asyncio.shield(task)
         except asyncio.CancelledError as error:
             cancelled = error
+    if cancelled is not None:
+        if not task.cancelled():
+            # A drain or reap failure must not replace the caller's cancellation.
+            task.exception()
+        raise cancelled
     if not task.cancelled():
         task.result()
-    if cancelled is not None:
-        raise cancelled

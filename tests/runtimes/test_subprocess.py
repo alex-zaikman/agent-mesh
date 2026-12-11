@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from agentmesh.contract.wire import UnknownFields
-from agentmesh.runtimes.errors import ExitError, InputError, LaunchError
+from agentmesh.runtimes.errors import ExitError, InputError, LaunchError, LifecycleError
 from agentmesh.runtimes.subprocess import SubprocessRuntime, logger
 from tests.toolkit.children import agent_program
 from tests.toolkit.environment import WIRE_UNKNOWN_FIELDS
@@ -164,6 +164,88 @@ class TestSubprocessRuntime:
             await runtime.wake("yes")
 
         assert [inv.stdin for inv in program.invocations()] == ["yes"]
+
+    async def test_another_task_runs_while_the_child_blocks_the_turn(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            program.set_mode("hold")
+            runtime = SubprocessRuntime(program.argv(), {}, 0.0)
+            steps: list[str] = []
+
+            async def other() -> None:
+                steps.append("other")
+
+            async with runtime:
+                wake = asyncio.create_task(runtime.wake("held"))
+                pid = await program.started()
+                companion = asyncio.create_task(other())
+                await companion
+                assert (wake.done(), is_running(pid), steps) == (
+                    False,
+                    True,
+                    ["other"],
+                )
+            outcome = await asyncio.gather(wake, return_exceptions=True)
+            assert len(outcome) == 1
+            assert isinstance(outcome[0], LifecycleError)
+            assert str(outcome[0]) == "runtime stopped during the turn"
+            assert not is_running(pid)
+
+    async def test_stop_reaps_a_blocked_child_while_another_task_runs(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            program.set_mode("hold")
+            runtime = SubprocessRuntime(program.argv(), {}, 0.0)
+            await runtime.start()
+            steps: list[str] = []
+
+            async def other() -> None:
+                steps.append("other")
+
+            wake = asyncio.create_task(runtime.wake("held"))
+            pid = await program.started()
+            companion = asyncio.create_task(other())
+            await companion
+            assert (wake.done(), is_running(pid), steps) == (False, True, ["other"])
+            await runtime.stop()
+            outcome = await asyncio.gather(wake, return_exceptions=True)
+            assert len(outcome) == 1
+            assert isinstance(outcome[0], LifecycleError)
+            assert str(outcome[0]) == "runtime stopped during the turn"
+            assert not is_running(pid)
+
+    async def test_cancelling_the_block_reaps_the_child_and_rejects_a_later_wake(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            agent_program(tmp_path) as program,
+        ):
+            program.set_mode("hold")
+            runtime = SubprocessRuntime(program.argv(), {}, 0.0)
+
+            async def session() -> None:
+                async with runtime:
+                    await runtime.wake(_BLOCKED)
+
+            task = asyncio.create_task(session())
+            pid = await program.started()
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert not is_running(pid)
+            with pytest.raises(LifecycleError):
+                await runtime.wake("late")
 
     @pytest.mark.parametrize("argv", [[], ["agent"]], ids=["empty", "relative"])
     def test_argv_must_start_with_an_absolute_path(self, argv: list[str]) -> None:

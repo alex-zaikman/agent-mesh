@@ -1,11 +1,11 @@
-"""An in-process turn validates with the caller's model, then runs the handler."""
+"""An in-process turn awaits an async handler after the model accepts the payload."""
 
 from __future__ import annotations
 
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from agentmesh.runtimes.handler import InProcessRuntime
+from agentmesh.runtimes.handler import InProcessRuntime, in_process
 from tests.toolkit.checks import failure_types
 
 
@@ -48,3 +48,10 @@ class TestInProcessRuntime:
         await runtime.wake('{"text": "good"}')
 
         assert received == [Note(text="bad"), Note(text="good")]
+
+    def test_plain_function_is_rejected(self) -> None:
+        def handle(_note: Note) -> None:
+            return None
+
+        with pytest.raises(TypeError, match="handler must be an async function"):
+            in_process(Note)(handle)

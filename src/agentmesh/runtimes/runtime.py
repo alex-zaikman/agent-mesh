@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from types import TracebackType
+from typing import Protocol, Self
 
 
 class Runtime(Protocol):
@@ -16,3 +17,14 @@ class Runtime(Protocol):
 
     async def stop(self) -> None:
         """Cancel the active turn, wait for cleanup, and refuse later turns."""
+
+    async def __aenter__(self) -> Self:
+        """Start this runtime and return it."""
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Stop this runtime without hiding the block's outcome."""

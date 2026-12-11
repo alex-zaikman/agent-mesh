@@ -145,20 +145,42 @@ class TestRuntimeLifecycle:
             await runtime.wake(_payload("late"))
 
     async def test_stop_and_a_cancelled_wake_cancel_the_turn_once(self) -> None:
-        held = Hold[Note]()
-        runtime = InProcessRuntime(Note, held)
+        entered = asyncio.Event()
+        cleaning = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cancellations: list[asyncio.CancelledError] = []
+
+        async def handler(_note: Note) -> None:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as error:
+                cancellations.append(error)
+                cleaning.set()
+                await release_cleanup.wait()
+                raise
+
+        runtime = InProcessRuntime(Note, handler)
         await runtime.start()
         wake = asyncio.create_task(runtime.wake(_payload("held")))
-        await held.entered.wait()
+        await entered.wait()
         wake.cancel()
-        for _ in range(8):
-            await asyncio.sleep(0)
-        stopping = asyncio.create_task(runtime.stop())
+        await cleaning.wait()
+
+        reached_stop = asyncio.Event()
+
+        async def call_stop() -> None:
+            reached_stop.set()
+            await runtime.stop()
+
+        stopping = asyncio.create_task(call_stop())
+        await reached_stop.wait()
+        assert (wake.done(), stopping.done(), len(cancellations)) == (False, False, 1)
+        release_cleanup.set()
         results = await asyncio.gather(wake, stopping, return_exceptions=True)
 
         assert isinstance(results[0], asyncio.CancelledError)
         assert results[1] is None
-        assert (held.entries, held.cancellations) == (1, 1)
+        assert len(cancellations) == 1
         with pytest.raises(LifecycleError):
             await runtime.wake(_payload("late"))
-        assert held.entries == 1
