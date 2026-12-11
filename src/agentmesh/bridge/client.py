@@ -1,0 +1,220 @@
+"""Correlate requests and replies on one Unix connection to a sidecar."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from pydantic import BaseModel
+
+from agentmesh.bridge.errors import (
+    BridgeClosed,
+    BridgeError,
+    BridgeProtocolError,
+    RemoteFailure,
+    WaitPending,
+)
+from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.protocol import (
+    FRAME_END,
+    MAX_FRAME_BYTES,
+    Delivery,
+    Failure,
+    Response,
+    Send,
+    Sent,
+    Wait,
+    decode_response,
+    encode_frame,
+)
+from agentmesh.contract.wire import MAX_COUNT, UnknownFields
+from agentmesh.settings.wire import WireSettings
+
+
+@dataclass
+class PendingRequest:
+    """A dispatched request and the only reply kind that can satisfy it."""
+
+    reply_type: type[Sent | Delivery]
+    outcome: asyncio.Future[Response | BridgeError]
+
+
+class BridgeClient:
+    """Send text and wait for deliveries on one sidecar connection."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        unknown_fields: UnknownFields,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._unknown_fields = unknown_fields
+        self._writes = asyncio.Lock()
+        self._pending: dict[int, PendingRequest] = {}
+        self._next_id = 0
+        self._waiting = False
+        self._terminal: BridgeError | None = None
+        self._cleanup: asyncio.Task[None] | None = None
+        self._receive = asyncio.create_task(self._receive_replies())
+
+    @classmethod
+    async def open(cls, path: str | Path, *, settings: WireSettings) -> BridgeClient:
+        """Open a Unix socket using a snapshot of the process wire settings."""
+        try:
+            reader, writer = await asyncio.open_unix_connection(
+                path, limit=MAX_FRAME_BYTES
+            )
+        except OSError:
+            raise BridgeClosed("could not connect to the sidecar") from None
+        return cls(reader, writer, settings.unknown_fields)
+
+    @property
+    def closed(self) -> bool:
+        """Report whether the connection has stopped accepting requests."""
+        return self._terminal is not None
+
+    async def send(self, target: str, payload: str, *, done: bool = False) -> UUID:
+        """Send text through the sidecar and return its published message ID."""
+        request = Send(
+            id=self._allocate_id(), target=target, payload=payload, done=done
+        )
+        return (await self._exchange(request, Sent)).message_id
+
+    async def send_model(
+        self, target: str, model: BaseModel, *, done: bool = False
+    ) -> UUID:
+        """Serialize a model as text and send it through the sidecar."""
+        return await self.send(target, model.model_dump_json(), done=done)
+
+    async def wait(self, timeout: float | None = None) -> Envelope | None:
+        """Wait for the next delivery, or return None on a sidecar timeout."""
+        self._require_open()
+        if self._waiting:
+            raise WaitPending("a wait is already pending")
+        request = Wait(id=self._allocate_id(), timeout=timeout)
+        self._waiting = True
+        try:
+            return (await self._exchange(request, Delivery)).message
+        finally:
+            self._waiting = False
+
+    async def close(self) -> None:
+        """Close the socket and join its cleanup."""
+        await asyncio.shield(self._retire(BridgeClosed("sidecar connection closed")))
+
+    def _require_open(self) -> None:
+        if self._terminal is not None:
+            raise type(self._terminal)(str(self._terminal))
+
+    def _allocate_id(self) -> int:
+        self._require_open()
+        if self._next_id > MAX_COUNT:
+            failure = BridgeClosed("sidecar request IDs exhausted")
+            self._retire(failure)
+            raise failure
+        request_id = self._next_id
+        self._next_id += 1
+        return request_id
+
+    async def _exchange[Reply: (Sent, Delivery)](
+        self, request: Send | Wait, reply_type: type[Reply]
+    ) -> Reply:
+        frame = encode_frame(request)
+        outcome: asyncio.Future[Response | BridgeError] | None = None
+        try:
+            async with self._writes:
+                self._require_open()
+                outcome = asyncio.get_running_loop().create_future()
+                self._pending[request.id] = PendingRequest(reply_type, outcome)
+                try:
+                    self._writer.write(frame)
+                    await self._writer.drain()
+                except OSError:
+                    self._retire(BridgeClosed("sidecar connection lost while writing"))
+            reply = await asyncio.shield(outcome)
+        except asyncio.CancelledError:
+            if outcome is not None and not outcome.done():
+                self._retire(BridgeClosed("sidecar request cancelled after dispatch"))
+            raise
+        if isinstance(reply, BridgeError):
+            if isinstance(request, Send):
+                raise type(reply)(f"{reply}; send may already have been published")
+            raise type(reply)(str(reply))
+        if isinstance(reply, Failure):
+            raise RemoteFailure(reply.code, reply.detail)
+        assert isinstance(reply, reply_type)
+        return reply
+
+    async def _receive_replies(self) -> None:
+        try:
+            while True:
+                line = await self._reader.readuntil(FRAME_END)
+                reply = decode_response(line, self._unknown_fields)
+                self._deliver(reply)
+        except asyncio.IncompleteReadError as error:
+            reason = (
+                BridgeProtocolError("sidecar closed mid-frame")
+                if error.partial
+                else BridgeClosed("sidecar closed the connection")
+            )
+        except asyncio.LimitOverrunError:
+            reason = BridgeProtocolError("sidecar frame exceeds the byte limit")
+        except ProtocolError:
+            reason = BridgeProtocolError("invalid sidecar reply frame")
+        except BridgeProtocolError as error:
+            reason = error
+        except OSError:
+            reason = BridgeClosed("sidecar connection lost while reading")
+        self._retire(reason)
+
+    def _deliver(self, reply: Response) -> None:
+        if reply.id is None:
+            return
+        pending = self._pending.get(reply.id)
+        if pending is None:
+            raise BridgeProtocolError("sidecar replied to an unknown request")
+        if not isinstance(reply, (Failure, pending.reply_type)):
+            raise BridgeProtocolError("sidecar replied with the wrong frame type")
+        del self._pending[reply.id]
+        pending.outcome.set_result(reply)
+
+    def _retire(self, reason: BridgeError) -> asyncio.Task[None]:
+        if self._cleanup is None:
+            self._terminal = reason
+            for pending in self._pending.values():
+                pending.outcome.set_result(reason)
+            self._pending.clear()
+            self._writer.transport.abort()
+            self._cleanup = asyncio.create_task(self._finish_close())
+        return self._cleanup
+
+    async def _finish_close(self) -> None:
+        self._receive.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._receive
+        with suppress(OSError):
+            await self._writer.wait_closed()
+
+
+@asynccontextmanager
+async def connect(path: str | Path) -> AsyncGenerator[BridgeClient]:
+    """Open an agent's sidecar socket and close it on exit."""
+    client = await BridgeClient.open(path, settings=WireSettings())
+    try:
+        yield client
+    finally:
+        await client.close()
+
+
+def parse_payload[Model: BaseModel](
+    message: Envelope, model_type: type[Model]
+) -> Model:
+    """Validate a delivered text payload using the caller's model."""
+    return model_type.model_validate_json(message.payload)

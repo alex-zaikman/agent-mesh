@@ -53,6 +53,23 @@ heartbeats during long turns, and stops message loops. NATS credentials and
 master secrets never enter the agent's sandbox; the sidecar injects only
 short-lived, scoped task credentials.
 
+### Connect a harness over MCP
+
+Install the `agent-mesh[mcp]` extra. Register `agent-mesh-mcp` as a stdio
+server with arguments `["--socket", "/path/to/agent.sock"]`, using the Unix
+socket assigned by the launcher. The launcher supplies role instructions
+separately.
+
+- `send_message` accepts a target, a text payload, and an optional `done`
+  flag. It returns the message ID or a tool error if the sidecar refuses it.
+- `wait_for_message` returns the next envelope. The timeout is in seconds.
+  Pass zero to poll, omit it for an indefinite wait, or pass a finite value
+  below your harness's tool deadline. An expired wait returns a null message.
+
+Python clients can use `agentmesh.bridge.client.connect` without the MCP
+extra. The sidecar socket schema is available as
+`agentmesh.contract.protocol.wire_schema()`.
+
 ### Topologies
 
 Point-to-point, broadcast channels with replay, load-balanced worker pools,
