@@ -81,3 +81,27 @@ class TestDaemonContext:
         assert not is_running(pid)
         with pytest.raises(LifecycleError):
             await runtime.wake("late")
+
+    @guard_process_test
+    async def test_body_cancellation_reaps_an_idle_child(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime()
+        entered = asyncio.Event()
+
+        async def session() -> None:
+            async with runtime:
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = daemon.task(session())
+        pid = int((await daemon.observe("started"))["pid"])
+        await daemon.command("ready")
+        await entered.wait()
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not is_running(pid)
+        with pytest.raises(LifecycleError):
+            await runtime.wake("late")

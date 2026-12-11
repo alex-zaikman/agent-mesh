@@ -49,7 +49,9 @@ def encode_wake(turn: int, payload: str) -> bytes:
 class ChannelProtocol(asyncio.StreamReaderProtocol):
     """Track incoming data and EOF between reads."""
 
-    def __init__(self, reader: asyncio.StreamReader, on_input: Callable[[], None]):
+    def __init__(
+        self, reader: asyncio.StreamReader, on_input: Callable[[], None]
+    ) -> None:
         super().__init__(reader)
         self._on_input = on_input
         self.unread_bytes = 0

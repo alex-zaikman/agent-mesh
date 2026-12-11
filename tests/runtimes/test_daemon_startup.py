@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from agentmesh.proc.child import spawn
+from agentmesh.runtimes import launch
 from agentmesh.runtimes.daemon import DaemonError, DaemonPhase, DaemonRuntime
 from agentmesh.runtimes.errors import LaunchError, LifecycleError
 from tests.toolkit.daemons import STARTUP_TIMEOUT, WAKE_TIMEOUT, DaemonProgram
@@ -81,6 +83,34 @@ class TestDaemonStartup:
         with pytest.raises(DaemonError, match="startup: deadline expired"):
             await start
         assert endpoint.fileno() == -1
+        assert not is_running(pid)
+
+    @guard_process_test
+    async def test_startup_deadline_includes_pending_process_handoff(
+        self,
+        daemon: DaemonProgram,
+        advance_deadline: Callable[[float], None],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        handoff = asyncio.Event()
+
+        async def hold_handoff() -> None:
+            handoff.set()
+            await asyncio.Event().wait()
+
+        async def gated_spawn(
+            *args: object, **kwargs: object
+        ) -> asyncio.subprocess.Process:
+            return await spawn(*args, **kwargs, handoff=hold_handoff)
+
+        monkeypatch.setattr(launch, "spawn", gated_spawn)
+        runtime = daemon.runtime()
+        start = daemon.task(runtime.start())
+        pid = int((await daemon.started(start))["pid"])
+        await handoff.wait()
+        advance_deadline(STARTUP_TIMEOUT)
+        with pytest.raises(DaemonError, match="startup: deadline expired"):
+            await start
         assert not is_running(pid)
 
     @guard_process_test

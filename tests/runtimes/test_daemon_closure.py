@@ -336,6 +336,36 @@ class TestDaemonClosure:
         assert daemon.turns == [{"kind": "turn", **observation}]
 
     @guard_process_test
+    async def test_cancellation_during_failure_cleanup_reports_interruption(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime(stop_timeout=WAKE_TIMEOUT)
+        start = daemon.task(runtime.start())
+        pid = int((await daemon.started(start))["pid"])
+        await daemon.command("park on stop")
+        await daemon.observe("armed")
+        await daemon.command("ready")
+        await start
+
+        receipt = asyncio.Event()
+        wake = daemon.task(runtime.wake("once", receipt=receipt))
+        await daemon.command("read")
+        await daemon.observe("turn")
+        await daemon.command("accepted")
+        await receipt.wait()
+        await daemon.command("reply", b'{"type":"done","id":2}\n'.hex())
+        await daemon.observe("stopping")
+        wake.cancel()
+        await daemon.command("release")
+
+        with pytest.raises(asyncio.CancelledError) as cancellation:
+            await wake
+        assert not is_running(pid)
+        closure = await runtime.wait_closed()
+        assert closure.interrupted
+        assert str(closure) in cancellation.value.__notes__
+
+    @guard_process_test
     async def test_concurrent_stop_and_repeated_cancellation_join_one_cleanup(
         self, daemon: DaemonProgram
     ) -> None:

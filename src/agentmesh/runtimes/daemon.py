@@ -26,6 +26,7 @@ from agentmesh.runtimes.runtime import Runtime
 logger = logging.getLogger(__name__)
 
 _CHILD_EXITED = "child exited"
+_WAKE_REJECTED = "daemon is not accepting a turn"
 
 
 class DaemonPhase(StrEnum):
@@ -110,7 +111,7 @@ class DaemonRuntime(Runtime):
         await self._run(asyncio.create_task(self._start()))
         shutdown = self._shutdown_if_unavailable()
         if shutdown is not None:
-            await join_shutdown(shutdown)
+            await self._finish_shutdown(shutdown)
             self._raise_closed()
         self._phase = DaemonPhase.IDLE
 
@@ -124,11 +125,11 @@ class DaemonRuntime(Runtime):
             or self._active is not None
             or self._shutdown is not None
         ):
-            raise LifecycleError("daemon is not accepting a turn")
+            raise LifecycleError(_WAKE_REJECTED)
         shutdown = self._shutdown_if_unavailable()
         if shutdown is not None:
-            await join_shutdown(shutdown)
-            raise LifecycleError("daemon is not accepting a turn")
+            await self._finish_shutdown(shutdown)
+            raise LifecycleError(_WAKE_REJECTED)
         if receipt is not None and receipt.is_set():
             raise ValueError("receipt must be unset")
 
@@ -137,11 +138,11 @@ class DaemonRuntime(Runtime):
         await self._run(asyncio.create_task(self._exchange(turn, data, receipt)))
         shutdown = self._shutdown_if_unavailable()
         if shutdown is not None:
-            await join_shutdown(shutdown)
+            await self._finish_shutdown(shutdown)
 
     async def stop(self) -> None:
         """Close admission and wait for the shared shutdown."""
-        await join_shutdown(self._retire("stop requested", requested=True))
+        await self._finish_shutdown(self._retire("stop requested", requested=True))
 
     async def wait_closed(self) -> DaemonClosure:
         """Observe closure after cleanup without affecting the daemon."""
@@ -228,11 +229,8 @@ class DaemonRuntime(Runtime):
         self._active = operation
         try:
             await asyncio.wait((operation,))
-            if operation.cancelled():
-                assert self._shutdown is not None
-                await join_shutdown(self._shutdown)
-                self._raise_closed()
-            operation.result()
+            if not operation.cancelled():
+                operation.result()
         except asyncio.CancelledError as error:
             if self._phase is DaemonPhase.IDLE and self._shutdown is None:
                 operation.cancel()
@@ -246,14 +244,25 @@ class DaemonRuntime(Runtime):
                 error.add_note(str(self._closure))
             raise
         except LaunchError:
-            await join_shutdown(self._retire("launch failed"))
+            await self._finish_shutdown(self._retire("launch failed"))
             raise
         except (TimeoutError, ChannelError, OSError, ValueError) as error:
             reason = _failure_reason(error)
-            await join_shutdown(self._retire(reason))
+            await self._finish_shutdown(self._retire(reason))
             self._raise_closed()
         finally:
             self._active = None
+        if operation.cancelled():
+            assert self._shutdown is not None
+            await self._finish_shutdown(self._shutdown)
+            self._raise_closed()
+
+    async def _finish_shutdown(self, shutdown: asyncio.Task[None]) -> None:
+        try:
+            await join_shutdown(shutdown)
+        except asyncio.CancelledError as error:
+            error.add_note(str(self._closure))
+            raise
 
     def _retire(self, reason: str, *, requested: bool = False) -> asyncio.Task[None]:
         if self._shutdown is None:
