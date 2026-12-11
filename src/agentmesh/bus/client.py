@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import nats
-from nats.aio.client import DEFAULT_FLUSH_TIMEOUT, _default_error_callback
+from nats.aio.client import (
+    DEFAULT_FLUSH_TIMEOUT,
+    DEFAULT_INBOX_PREFIX,
+    _default_error_callback,
+)
 from nats.aio.msg import Msg
 from nats.aio.subscription import Subscription as NatsSubscription
 from nats.js import JetStreamContext
@@ -157,6 +161,7 @@ async def connect(
     user: str | None = None,
     password: str | None = None,
     token: str | None = None,
+    inbox_prefix: str | None = None,
     on_disconnect: Callable[[ConnectionState], Awaitable[None]] | None = None,
     reconnect: bool = True,
 ) -> AsyncGenerator[Connection]:
@@ -179,6 +184,7 @@ async def connect(
             allow_reconnect=reconnect,
             # The library's own forced flush waits forever when this is unset.
             flush_timeout=DEFAULT_FLUSH_TIMEOUT,
+            inbox_prefix=DEFAULT_INBOX_PREFIX if inbox_prefix is None else inbox_prefix,
         )
         opened = True
         callbacks.accept(client)

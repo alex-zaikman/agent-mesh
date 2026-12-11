@@ -17,6 +17,7 @@ from agentmesh.broker.server import (
     HOST,
     RunningServer,
     ServerInfo,
+    ServerLog,
     local_server,
     logger,
     server_info,
@@ -29,6 +30,18 @@ from tests.toolkit.servers import hold_open, pinned
 
 
 class TestLocalServer:
+    async def test_a_buffered_line_is_kept_when_the_wait_times_out(self) -> None:
+        log = ServerLog()
+        waiting = asyncio.create_task(log.until(0, ("Reloaded",), 0.2))
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if log._waiters:
+                break
+        assert log._waiters
+        # Buffered without waking the waiter: the deadline then wins the race.
+        log._lines.append("Reloaded server configuration")
+        assert await waiting == "Reloaded server configuration"
+
     async def test_started_server_answers_with_the_pinned_version_on_loopback(
         self, nats_server: RunningServer
     ) -> None:

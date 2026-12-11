@@ -97,3 +97,8 @@ source_modules = [
     "agentmesh.steering",
 ]
 forbidden_modules = ["nats"]
+# Spawner wires bus to broker. The layers already allow that import.
+# The chain through bus is not a second user of nats.
+ignore_imports = [
+    "agentmesh.spawner.** -> agentmesh.bus.**",
+]

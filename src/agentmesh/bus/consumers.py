@@ -10,9 +10,10 @@ from enum import StrEnum
 from nats.aio.client import DEFAULT_FLUSH_TIMEOUT
 from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, Header, StatusCode
+from nats.js.errors import NotFoundError
 
 from agentmesh.bus.client import Connection, _absent, _call, _jetstream
-from agentmesh.bus.errors import Rejected, Timeout
+from agentmesh.bus.errors import Rejected, Timeout, failure
 
 _NANOSECONDS = 1_000_000_000
 _NOTHING = (StatusCode.NO_MESSAGES, StatusCode.REQUEST_TIMEOUT)
@@ -176,6 +177,71 @@ async def _create_consumer(
     await _call(
         jetstream._api_request(subject, json.dumps(request).encode(), timeout=timeout)
     )
+
+
+@dataclass(frozen=True)
+class ConsumerView:
+    """The fields that decide whether a consumer is one durable pull."""
+
+    durable: str | None
+    ack_policy: str | None
+    deliver_subject: str | None
+    filters: tuple[str, ...]
+
+
+async def consumer_view(
+    connection: Connection,
+    stream: str,
+    durable: str,
+    *,
+    timeout: float,
+) -> ConsumerView:
+    """Return the live durable name, ack policy, deliver subject, and filters."""
+    info = await _call(
+        _jetstream(connection, timeout).consumer_info(stream, durable, timeout=timeout)
+    )
+    config = info.config
+    filters: list[str] = []
+    if config.filter_subject:
+        filters.append(config.filter_subject)
+    if config.filter_subjects:
+        filters.extend(
+            subject for subject in config.filter_subjects if subject not in filters
+        )
+    return ConsumerView(
+        durable=config.durable_name,
+        ack_policy=_ack_policy(config.ack_policy),
+        deliver_subject=config.deliver_subject,
+        filters=tuple(filters),
+    )
+
+
+def _ack_policy(policy: AckPolicy | str | None) -> str | None:
+    if isinstance(policy, AckPolicy):
+        return policy.value
+    return policy
+
+
+async def delete_consumer(
+    connection: Connection,
+    stream: str,
+    durable: str,
+    *,
+    timeout: float,
+) -> None:
+    """Delete the durable consumer `durable` from `stream`.
+
+    A consumer that is already gone is a successful delete.
+    """
+    try:
+        await _jetstream(connection, timeout).delete_consumer(stream, durable)
+    except NotFoundError:
+        return
+    except Exception as error:
+        translated = failure(error)
+        if translated is None:
+            raise
+        raise translated from error
 
 
 async def bind_consumer(
