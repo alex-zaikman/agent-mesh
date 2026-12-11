@@ -57,8 +57,18 @@ class Peer:
         self.report("channel closed", eof=os.read(0, 1) == b"")
         os._exit(0)
 
+    def close_replies(self) -> None:
+        with socket.socket(fileno=os.dup(1)) as endpoint:
+            endpoint.shutdown(socket.SHUT_WR)
+
     def run(self) -> None:
-        self.report("started", pid=os.getpid(), pgid=os.getpgrp(), env=dict(os.environ))
+        self.report(
+            "started",
+            pid=os.getpid(),
+            pgid=os.getpgrp(),
+            env=dict(os.environ),
+            stdio_blocking=[os.get_blocking(0), os.get_blocking(1)],
+        )
         for line in self.commands:
             match json.loads(line):
                 case ["ready"]:
@@ -74,10 +84,11 @@ class Peer:
                     self.reply(Record.DONE, id=self.turn)
                 case ["reply", raw]:
                     _write(bytes.fromhex(raw))
+                case ["close replies"]:
+                    self.close_replies()
                 case ["partial reply", raw]:
                     _write(bytes.fromhex(raw))
-                    with socket.socket(fileno=os.dup(1)) as endpoint:
-                        endpoint.shutdown(socket.SHUT_WR)
+                    self.close_replies()
                 case ["park on stop"]:
                     signal.signal(signal.SIGTERM, self.park_on_stop)
                     self.report("armed")

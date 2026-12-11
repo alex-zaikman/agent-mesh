@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import math
 import socket
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -48,56 +50,109 @@ class TestDaemonStartup:
 
     @guard_process_test
     async def test_stream_setup_failure_closes_endpoint_and_reaps_child(
-        self, daemon: DaemonProgram, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        runtime = daemon.runtime()
-        pid = daemon.task(daemon.observe("started"))
-        endpoints: list[socket.socket] = []
-        loop = asyncio.get_running_loop()
-        connect = loop.create_connection
-
-        async def refuse_socket(*args: object, **kwargs: object) -> object:
-            endpoint = kwargs.get("sock")
-            if (
-                isinstance(endpoint, socket.socket)
-                and endpoint.family == socket.AF_UNIX
-            ):
-                endpoints.append(endpoint)
-                await pid
-                raise OSError("failed to register the socket")
-            return await connect(*args, **kwargs)
-
-        monkeypatch.setattr(loop, "create_connection", refuse_socket)
-        with pytest.raises(DaemonError, match="startup: control channel failed"):
-            await runtime.start()
-        assert [endpoint.fileno() for endpoint in endpoints] == [-1]
-        assert not is_running(int((await pid)["pid"]))
-
-    @pytest.mark.parametrize("action", ["exit", "cancel", "stop"])
-    @guard_process_test
-    async def test_startup_failure_retires_the_instance(
-        self, daemon: DaemonProgram, action: str
+        self,
+        daemon: DaemonProgram,
+        stream_setup: tuple[asyncio.Future[socket.socket], asyncio.Future[None]],
     ) -> None:
         runtime = daemon.runtime()
         start = daemon.task(runtime.start())
-        pid = int((await daemon.observe("started"))["pid"])
-        match action:
-            case "exit":
-                await daemon.command("exit")
-                with pytest.raises(DaemonError, match="startup"):
-                    await start
-            case "cancel":
-                start.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await start
-            case "stop":
-                await runtime.stop()
-                with pytest.raises(LifecycleError, match="startup"):
-                    await start
+        pid = int((await daemon.started(start))["pid"])
+        entered, release = stream_setup
+        endpoint = await entered
+        release.set_exception(OSError("failed to register the socket"))
+        with pytest.raises(DaemonError, match="startup: control channel failed"):
+            await start
+        assert endpoint.fileno() == -1
         assert not is_running(pid)
-        assert (await runtime.wait_closed()).requested == (action == "stop")
+
+    @guard_process_test
+    async def test_stream_setup_counts_toward_the_startup_deadline(
+        self,
+        daemon: DaemonProgram,
+        stream_setup: tuple[asyncio.Future[socket.socket], asyncio.Future[None]],
+        advance_deadline: Callable[[float], None],
+    ) -> None:
+        runtime = daemon.runtime()
+        start = daemon.task(runtime.start())
+        pid = int((await daemon.started(start))["pid"])
+        entered, _ = stream_setup
+        endpoint = await entered
+        advance_deadline(STARTUP_TIMEOUT)
+        with pytest.raises(DaemonError, match="startup: deadline expired"):
+            await start
+        assert endpoint.fileno() == -1
+        assert not is_running(pid)
+
+    @guard_process_test
+    async def test_invalid_exec_arguments_report_launch_failure(self) -> None:
+        runtime = DaemonRuntime(
+            [sys.executable, "\0private-argument"],
+            {},
+            0,
+            startup_timeout=STARTUP_TIMEOUT,
+            wake_timeout=WAKE_TIMEOUT,
+        )
+        with pytest.raises(LaunchError) as failure:
+            await runtime.start()
+        assert failure.value.errno == errno.EINVAL
+        assert (await runtime.wait_closed()).reason == "launch failed"
+
+    @guard_process_test
+    async def test_host_socket_default_does_not_change_child_stdio(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime()
+        original = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(1.0)
+        try:
+            start = daemon.task(runtime.start())
+            assert (await daemon.started(start))["stdio_blocking"] == [True, True]
+            await daemon.command("ready")
+            await start
+        finally:
+            socket.setdefaulttimeout(original)
+
+    @guard_process_test
+    async def test_child_exit_before_readiness_retires_the_instance(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime()
+        start = daemon.task(runtime.start())
+        pid = int((await daemon.started(start))["pid"])
+        await daemon.command("exit")
+        with pytest.raises(DaemonError, match="startup"):
+            await start
+        assert not is_running(pid)
+        assert not (await runtime.wait_closed()).requested
         with pytest.raises(LifecycleError):
             await runtime.start()
+
+    @guard_process_test
+    async def test_startup_cancellation_reaps_the_child(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime()
+        start = daemon.task(runtime.start())
+        pid = int((await daemon.started(start))["pid"])
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        assert not is_running(pid)
+        with pytest.raises(LifecycleError):
+            await runtime.wake("late")
+
+    @guard_process_test
+    async def test_stop_wins_over_pending_readiness(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime()
+        start = daemon.task(runtime.start())
+        pid = int((await daemon.started(start))["pid"])
+        await runtime.stop()
+        with pytest.raises(LifecycleError, match="startup"):
+            await start
+        assert not is_running(pid)
+        assert (await runtime.wait_closed()).requested
         with pytest.raises(LifecycleError):
             await runtime.wake("late")
 

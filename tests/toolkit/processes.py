@@ -23,8 +23,28 @@ def guard_process_test[**P, T](
 
     @wraps(test)
     async def guarded(*args: P.args, **kwargs: P.kwargs) -> T:
-        async with asyncio.timeout(HUNG_TEST_GUARD):
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        assert task is not None
+        tripped = threading.Event()
+
+        def expire() -> None:
+            tripped.set()
+            loop.call_soon_threadsafe(task.cancel)
+
+        timer = threading.Timer(HUNG_TEST_GUARD, expire)
+        timer.daemon = True
+        timer.start()
+        try:
             return await test(*args, **kwargs)
+        except asyncio.CancelledError:
+            if tripped.is_set():
+                raise TimeoutError(
+                    "process test exceeded its hung-test guard"
+                ) from None
+            raise
+        finally:
+            timer.cancel()
 
     return guarded
 

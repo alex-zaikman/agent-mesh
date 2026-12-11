@@ -8,7 +8,12 @@ from collections.abc import Callable
 import pytest
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.runtimes.daemon import DaemonInterrupted, DaemonPhase, DaemonRuntime
+from agentmesh.runtimes.daemon import (
+    DaemonClosure,
+    DaemonInterrupted,
+    DaemonPhase,
+    DaemonRuntime,
+)
 from agentmesh.runtimes.errors import LifecycleError
 from tests.toolkit.daemons import WAKE_TIMEOUT, DaemonProgram
 from tests.toolkit.processes import guard_process_test, is_running
@@ -51,33 +56,37 @@ class TestDaemonClosure:
             await runtime.wake("late")
 
     @pytest.mark.parametrize(
-        ("receive_acceptance", "phase"),
-        [(False, DaemonPhase.ACCEPTANCE), (True, DaemonPhase.COMPLETION)],
+        ("gate", "phase", "accepted"),
+        [
+            (("exit with descendant",), DaemonPhase.ACCEPTANCE, False),
+            (("accepted", "exit with descendant"), DaemonPhase.COMPLETION, True),
+        ],
     )
     @guard_process_test
     async def test_direct_child_exit_interrupts_even_with_inherited_stdio(
         self,
         daemon: DaemonProgram,
         ready_daemon: tuple[DaemonRuntime, int],
-        receive_acceptance: bool,
+        gate: tuple[str, ...],
         phase: DaemonPhase,
+        accepted: bool,
     ) -> None:
         runtime, pid = ready_daemon
         receipt = asyncio.Event()
         turn = daemon.task(runtime.wake("once", receipt=receipt))
         await daemon.command("read")
         observation = await daemon.observe("turn")
-        if receive_acceptance:
-            await daemon.command("accepted")
+        for command in gate[:-1]:
+            await daemon.command(command)
             await receipt.wait()
-        await daemon.command("exit with descendant")
+        await daemon.command(gate[-1])
         descendant = int((await daemon.observe("descendant"))["pid"])
 
         with pytest.raises(DaemonInterrupted) as interrupted:
             await turn
         assert interrupted.value.closure.phase is phase
         assert interrupted.value.closure.status == 17
-        assert receipt.is_set() == receive_acceptance
+        assert receipt.is_set() == accepted
         assert not is_running(pid)
         assert is_running(descendant)
         with pytest.raises(LifecycleError):
@@ -89,25 +98,83 @@ class TestDaemonClosure:
         await daemon.wait_peer_closed()
 
     @guard_process_test
-    async def test_done_before_exit_completes_the_turn(
-        self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
+    async def test_parsed_done_wins_when_child_exit_is_observed_before_wake_returns(
+        self,
+        daemon: DaemonProgram,
+        ready_daemon: tuple[DaemonRuntime, int],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         runtime, pid = ready_daemon
+        child_exit = next(
+            task
+            for task in asyncio.all_tasks()
+            if getattr(task.get_coro(), "cr_code", None)
+            is asyncio.subprocess.Process.wait.__code__
+        )
+        parsed = asyncio.Event()
+        release = asyncio.Event()
+        wait = asyncio.wait
+
+        async def hold_wake_waiter(*args: object, **kwargs: object) -> object:
+            result = await wait(*args, **kwargs)
+            if asyncio.current_task() is turn:
+                parsed.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(asyncio, "wait", hold_wake_waiter)
         receipt = asyncio.Event()
         turn = daemon.task(runtime.wake("finishes", receipt=receipt))
-        await daemon.command("read")
-        await daemon.observe("turn")
-        await daemon.command("accepted")
-        await receipt.wait()
-        await daemon.command("done")
-        await turn
+        try:
+            await daemon.command("read")
+            await daemon.observe("turn")
+            await daemon.command("accepted")
+            await receipt.wait()
+            await daemon.command("done")
+            await parsed.wait()
 
-        await daemon.command("exit")
+            await daemon.command("exit")
+            assert await child_exit == 17
+            assert not turn.done()
+        finally:
+            release.set()
+
+        await turn
         closure = await runtime.wait_closed()
         assert (closure.status, closure.interrupted) == (17, False)
         assert not is_running(pid)
         with pytest.raises(LifecycleError):
             await runtime.wake("late")
+
+    @guard_process_test
+    async def test_idle_reply_stream_eof_retires_the_live_child(
+        self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
+    ) -> None:
+        runtime, pid = ready_daemon
+        await daemon.command("close replies")
+        closure = await runtime.wait_closed()
+        assert (closure.phase, closure.reason, closure.interrupted) == (
+            DaemonPhase.IDLE,
+            "control channel closed",
+            False,
+        )
+        assert not is_running(pid)
+
+    @guard_process_test
+    async def test_unsolicited_replies_are_rejected_before_the_next_wake(
+        self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
+    ) -> None:
+        runtime, pid = ready_daemon
+        advance = b'{"type":"accepted","id":1}\n{"type":"done","id":1}\n'
+        await daemon.command("reply", advance.hex())
+
+        closure = await runtime.wait_closed()
+        assert closure.reason == "unsolicited daemon reply"
+        assert not is_running(pid)
+        receipt = asyncio.Event()
+        with pytest.raises(LifecycleError):
+            await runtime.wake("never sent", receipt=receipt)
+        assert not receipt.is_set()
 
     @pytest.mark.parametrize(
         ("command", "reply", "message"),
@@ -143,6 +210,28 @@ class TestDaemonClosure:
         assert not is_running(pid)
         with pytest.raises(LifecycleError):
             await runtime.wake("late")
+
+    @guard_process_test
+    async def test_protocol_diagnostics_omit_payload_and_raw_reply(
+        self,
+        daemon: DaemonProgram,
+        ready_daemon: tuple[DaemonRuntime, int],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        runtime, _ = ready_daemon
+        payload = "private-payload-marker"
+        raw_reply = b"private-reply-marker"
+        turn = daemon.task(runtime.wake(payload))
+        await daemon.command("read")
+        await daemon.observe("turn")
+        await daemon.command("reply", (raw_reply + b"\n").hex())
+
+        with pytest.raises(DaemonInterrupted, match="malformed reply") as failure:
+            await turn
+        assert "malformed reply" in caplog.text
+        diagnostics = f"{failure.value} {caplog.text}"
+        assert payload not in diagnostics
+        assert raw_reply.decode() not in diagnostics
 
     @guard_process_test
     async def test_stale_completion_interrupts_the_current_turn(
@@ -245,6 +334,20 @@ class TestDaemonClosure:
         first = daemon.task(runtime.stop())
         await daemon.observe("stopping")
 
+        observer_entered = asyncio.Queue[None]()
+
+        async def observe_closure() -> DaemonClosure:
+            observer_entered.put_nowait(None)
+            return await runtime.wait_closed()
+
+        cancelled_observer = daemon.task(observe_closure())
+        observer = daemon.task(observe_closure())
+        await observer_entered.get()
+        await observer_entered.get()
+        cancelled_observer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_observer
+
         joined = asyncio.Event()
 
         async def stop_again() -> None:
@@ -263,6 +366,7 @@ class TestDaemonClosure:
                 assert not first.done()
                 assert not second.done()
                 assert not turn.done()
+                assert not observer.done()
         finally:
             await daemon.command("release")
 
@@ -273,7 +377,7 @@ class TestDaemonClosure:
         with pytest.raises(DaemonInterrupted) as interrupted:
             await turn
         assert interrupted.value.closure.requested
-        assert await runtime.wait_closed() == interrupted.value.closure
+        assert await observer == interrupted.value.closure
 
     @guard_process_test
     async def test_stop_grace_kills_a_child_that_does_not_exit(

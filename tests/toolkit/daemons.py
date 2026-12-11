@@ -13,7 +13,7 @@ from pathlib import Path
 from agentmesh.broker.server import HOST
 from agentmesh.runtimes.daemon import DaemonRuntime
 from tests.toolkit.ports import ANY_FREE_PORT
-from tests.toolkit.processes import kill
+from tests.toolkit.processes import HUNG_TEST_GUARD, kill
 
 STARTUP_TIMEOUT = 8.0
 WAKE_TIMEOUT = 8.0
@@ -31,6 +31,7 @@ class DaemonProgram:
         self._observations: asyncio.Queue[dict[str, object]] = asyncio.Queue()
         self.turns: list[dict[str, object]] = []
         self._descendant: int | None = None
+        self._pids: set[int] = set()
         self._runtimes: list[DaemonRuntime] = []
         self._tasks: list[asyncio.Task[object]] = []
 
@@ -60,6 +61,15 @@ class DaemonProgram:
         self._tasks.append(task)
         return task
 
+    async def started(self, start: asyncio.Task[None]) -> dict[str, object]:
+        """Get the startup report or surface a failure before the peer connects."""
+        observation = self.task(self.observe("started"))
+        await asyncio.wait((start, observation), return_when=asyncio.FIRST_COMPLETED)
+        if start.done():
+            start.result()
+            raise AssertionError("runtime start completed before the ready gate")
+        return await observation
+
     async def command(self, kind: str, *args: object) -> None:
         """Release one gate or tell the sample daemon which fault to inject."""
         writer = await asyncio.shield(self._writer)
@@ -84,6 +94,8 @@ class DaemonProgram:
             async for data in reader:
                 report = json.loads(data)
                 match report["kind"]:
+                    case "started":
+                        self._pids.add(report["pid"])
                     case "descendant":
                         self._descendant = report["pid"]
                     case "turn":
@@ -100,13 +112,26 @@ class DaemonProgram:
         if not self._peer_closed.is_set() and self._descendant is not None:
             kill(self._descendant)
         try:
-            for runtime in self._runtimes:
-                await runtime.stop()
+            stopping = asyncio.gather(*(runtime.stop() for runtime in self._runtimes))
+            if not await self._settle(stopping):
+                raise AssertionError("daemon teardown exceeded the hung-test guard")
+            stopping.result()
         finally:
             for task in self._tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+            tasks = asyncio.gather(*self._tasks, return_exceptions=True)
+            if not await self._settle(tasks):
+                raise AssertionError("scenario tasks survived daemon teardown")
+
+    async def _settle(self, work: asyncio.Future[object]) -> bool:
+        done, _ = await asyncio.wait((work,), timeout=HUNG_TEST_GUARD)
+        if done:
+            return True
+        for pid in self._pids:
+            kill(pid)
+        await asyncio.wait((work,), timeout=HUNG_TEST_GUARD)
+        return False
 
 
 @asynccontextmanager

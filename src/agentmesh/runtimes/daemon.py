@@ -4,20 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import math
 import socket
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from agentmesh.runtimes.channel import Channel, ChannelError, Record, encode_wake
+from agentmesh.runtimes.channel import (
+    CHANNEL_CLOSED,
+    Channel,
+    ChannelError,
+    Record,
+    encode_wake,
+)
 from agentmesh.runtimes.errors import LaunchError, LifecycleError
 from agentmesh.runtimes.launch import Child
 from agentmesh.runtimes.lifecycle import join_operation, join_shutdown
 from agentmesh.runtimes.runtime import Runtime
 
 logger = logging.getLogger(__name__)
+
+_CHILD_EXITED = "child exited"
 
 
 class DaemonPhase(StrEnum):
@@ -33,7 +42,7 @@ class DaemonPhase(StrEnum):
 
 @dataclass(frozen=True)
 class DaemonClosure:
-    """Why admission closed, with the exit status if known at that point."""
+    """Why admission closed, with the exit status of the reaped child."""
 
     requested: bool
     phase: DaemonPhase
@@ -100,8 +109,9 @@ class DaemonRuntime(Runtime):
             raise LifecycleError("daemon cannot start")
         self._phase = DaemonPhase.STARTUP
         await self._run(asyncio.create_task(self._start()))
-        if self._shutdown is not None or self._status is not None:
-            await join_shutdown(self._retire("child exited"))
+        shutdown = self._shutdown_if_unavailable()
+        if shutdown is not None:
+            await join_shutdown(shutdown)
             self._raise_closed()
         self._phase = DaemonPhase.IDLE
 
@@ -113,8 +123,9 @@ class DaemonRuntime(Runtime):
             or self._shutdown is not None
         ):
             raise LifecycleError("daemon is not accepting a turn")
-        if self._status is not None:
-            await join_shutdown(self._retire("child exited"))
+        shutdown = self._shutdown_if_unavailable()
+        if shutdown is not None:
+            await join_shutdown(shutdown)
             raise LifecycleError("daemon is not accepting a turn")
         if receipt is not None and receipt.is_set():
             raise ValueError("receipt must be unset")
@@ -122,8 +133,9 @@ class DaemonRuntime(Runtime):
         turn = self._turn + 1
         data = encode_wake(turn, payload)
         await self._run(asyncio.create_task(self._exchange(turn, data, receipt)))
-        if self._shutdown is not None or self._status is not None:
-            await join_shutdown(self._retire("child exited"))
+        shutdown = self._shutdown_if_unavailable()
+        if shutdown is not None:
+            await join_shutdown(shutdown)
 
     async def stop(self) -> None:
         """Close admission and wait for the shared shutdown."""
@@ -132,8 +144,9 @@ class DaemonRuntime(Runtime):
     async def wait_closed(self) -> DaemonClosure:
         """Observe closure after cleanup without affecting the daemon."""
         await self._closing.wait()
-        assert self._shutdown is not None and self._closure is not None
+        assert self._shutdown is not None
         await asyncio.shield(self._shutdown)
+        assert self._closure is not None
         return self._closure
 
     @property
@@ -145,12 +158,16 @@ class DaemonRuntime(Runtime):
             endpoint, peer = socket.socketpair(socket.AF_UNIX)
             try:
                 with peer:
+                    # The host's default socket timeout must not affect child stdio.
+                    peer.setblocking(True)
                     fd = peer.fileno()
-                    process = await self._child.spawn(fd, fd)
-                self._process = process
-                self._exit = asyncio.create_task(process.wait())
+                    try:
+                        self._process = await self._child.spawn(fd, fd)
+                    except ValueError:
+                        raise LaunchError(errno.EINVAL) from None
+                self._exit = asyncio.create_task(self._process.wait())
                 self._exit.add_done_callback(self._child_exited)
-                self._channel = await Channel.open(endpoint)
+                self._channel = await Channel.open(endpoint, self._input_received)
             finally:
                 if self._channel is None:
                     endpoint.close()
@@ -177,7 +194,25 @@ class DaemonRuntime(Runtime):
         # Cancel blocked I/O even if another process still has the peer socket.
         # A completed operation already has its result for the caller to handle.
         if self._active is None or not self._active.done():
-            self._retire("child exited")
+            self._retire(_CHILD_EXITED)
+
+    def _input_received(self) -> None:
+        # Only startup and an active wake have pending replies.
+        if self._phase is DaemonPhase.IDLE:
+            self._shutdown_if_unavailable()
+
+    def _shutdown_if_unavailable(self) -> asyncio.Task[None] | None:
+        if self._shutdown is not None:
+            return self._shutdown
+        if self._status is not None:
+            return self._retire(_CHILD_EXITED)
+        channel = self._channel
+        if channel is not None:
+            if channel.has_pending_input:
+                return self._retire("unsolicited daemon reply")
+            if channel.read_closed:
+                return self._retire(CHANNEL_CLOSED)
+        return None
 
     async def _run(self, operation: asyncio.Task[None]) -> None:
         self._active = operation
@@ -192,8 +227,7 @@ class DaemonRuntime(Runtime):
             if self._phase is DaemonPhase.IDLE and self._shutdown is None:
                 operation.cancel()
                 await join_operation(operation)
-                if self._status is not None:
-                    self._retire("child exited")
+                self._shutdown_if_unavailable()
             else:
                 self._retire("caller cancelled")
             if self._shutdown is not None:
@@ -214,8 +248,6 @@ class DaemonRuntime(Runtime):
     def _retire(self, reason: str, *, requested: bool = False) -> asyncio.Task[None]:
         if self._shutdown is None:
             self._closure = DaemonClosure(requested, self._phase, reason, self._status)
-            if not requested:
-                logger.warning("daemon closed during %s", self._closure)
             operation = self._active
             if operation is not None and not operation.done():
                 operation.cancel()
@@ -242,6 +274,10 @@ class DaemonRuntime(Runtime):
                 await self._child.stop(self._process)
             if self._exit is not None:
                 await self._exit
+        assert self._closure is not None
+        self._closure = replace(self._closure, status=self._status)
+        if not self._closure.requested:
+            logger.warning("daemon closed during %s", self._closure)
 
 
 def _require_deadline(name: str, timeout: float) -> None:

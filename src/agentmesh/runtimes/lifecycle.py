@@ -132,7 +132,7 @@ async def join_operation(task: asyncio.Task[None]) -> None:
     """Wait until `task` finishes and retrieve its outcome without raising it."""
     while not task.done():
         try:
-            await asyncio.shield(task)
+            await asyncio.wait((task,))
         except asyncio.CancelledError:
             continue
     if not task.cancelled():

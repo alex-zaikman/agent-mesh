@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import Callable
 from enum import StrEnum
 from socket import socket
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+
+CHANNEL_CLOSED = "control channel closed"
 
 
 class Record(StrEnum):
@@ -43,20 +46,68 @@ def encode_wake(turn: int, payload: str) -> bytes:
     raise ValueError("wake record exceeds the byte limit")
 
 
+class ChannelProtocol(asyncio.StreamReaderProtocol):
+    """Track incoming data and EOF between reads."""
+
+    def __init__(self, reader: asyncio.StreamReader, on_input: Callable[[], None]):
+        super().__init__(reader)
+        self._on_input = on_input
+        self.unread_bytes = 0
+        self.read_closed = False
+
+    def data_received(self, data: bytes) -> None:
+        super().data_received(data)
+        self.unread_bytes += len(data)
+        self._on_input()
+
+    def eof_received(self) -> bool | None:
+        keep_open = super().eof_received()
+        self._end_reading()
+        return keep_open
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        super().connection_lost(exc)
+        self._end_reading()
+
+    def _end_reading(self) -> None:
+        if not self.read_closed:
+            self.read_closed = True
+            self._on_input()
+
+
 class Channel:
     """Own the runtime endpoint after asyncio takes the socket."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        protocol: ChannelProtocol,
+    ) -> None:
         self._reader = reader
         self._writer = writer
+        self._protocol = protocol
+
+    @property
+    def read_closed(self) -> bool:
+        """Return whether the peer has closed its reply stream."""
+        return self._protocol.read_closed
+
+    @property
+    def has_pending_input(self) -> bool:
+        """Return whether unread bytes have already arrived."""
+        return self._protocol.unread_bytes != 0
 
     @classmethod
-    async def open(cls, endpoint: socket) -> Channel:
+    async def open(cls, endpoint: socket, on_input: Callable[[], None]) -> Channel:
         """Attach streams to the runtime endpoint."""
-        reader, writer = await asyncio.open_connection(
-            sock=endpoint, limit=MAX_ENVELOPE_BYTES - 1
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=MAX_ENVELOPE_BYTES - 1)
+        protocol = ChannelProtocol(reader, on_input)
+        transport, _ = await loop.create_connection(lambda: protocol, sock=endpoint)
+        return cls(
+            reader, asyncio.StreamWriter(transport, protocol, reader, loop), protocol
         )
-        return cls(reader, writer)
 
     async def send(self, data: bytes) -> None:
         """Write a prevalidated wake and wait for flow control."""
@@ -68,9 +119,10 @@ class Channel:
         try:
             data = await self._reader.readuntil()
         except asyncio.IncompleteReadError:
-            raise ChannelError("control channel closed") from None
+            raise ChannelError(CHANNEL_CLOSED) from None
         except asyncio.LimitOverrunError:
             raise ChannelError("reply exceeds the byte limit") from None
+        self._protocol.unread_bytes -= len(data)
         try:
             value: object = json.loads(data.decode("utf-8"), object_pairs_hook=_object)
         except ValueError, RecursionError:
