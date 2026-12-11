@@ -323,7 +323,15 @@ class Directory:
         try:
             await asyncio.wait_for(asyncio.shield(flight.watched), bound)
         except TimeoutError as error:
-            raise Unconfirmed("reload was not confirmed") from error
+            # The watch can finish in the same turn the deadline cancels
+            # this wait. A timeout must not hide a reload the server finished.
+            if not flight.watched.done():
+                raise Unconfirmed("reload was not confirmed") from error
+        self._land(flight)
+
+    def _land(self, flight: _Flight) -> None:
+        try:
+            flight.watched.result()
         except ReloadRejected:
             self._flight = None
             self._intended = flight.previous

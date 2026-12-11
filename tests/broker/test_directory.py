@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
-from agentmesh.broker.errors import NotIssued, Unconfirmed
+from agentmesh.broker.directory import Directory, _Flight
+from agentmesh.broker.errors import NotIssued, ReloadRejected, Unconfirmed
+from agentmesh.broker.server import RunningServer, ServerLog
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
@@ -15,7 +18,52 @@ from tests.broker.kit import Mesh, mesh_test
 _REFUSED = "[Aa]uthorization [Vv]iolation"
 
 
+async def _finish() -> None:
+    return None
+
+
+async def _reject() -> None:
+    raise ReloadRejected("refused")
+
+
+def _idle_server() -> RunningServer:
+    return RunningServer(
+        url="nats://127.0.0.1:1",
+        port=1,
+        pid=1,
+        store_dir=None,
+        config_path=Path("."),
+        ready_timeout=5,
+        log=ServerLog(),
+    )
+
+
 class TestDirectory:
+    async def test_a_watch_that_finishes_as_the_deadline_fires_is_adopted(
+        self,
+    ) -> None:
+        directory = Directory(_idle_server())
+        directory._install(SpawnContract("ghost"), "ghost-pass")
+        watched = asyncio.create_task(_finish())
+        directory._flight = _Flight(directory._known, directory._intended, watched)
+        await directory._join(0)
+        assert not directory.pending()
+        assert directory.credential("ghost").password == "ghost-pass"
+
+    async def test_a_rejected_watch_that_finishes_on_the_deadline_rolls_back(
+        self,
+    ) -> None:
+        directory = Directory(_idle_server())
+        directory._install(SpawnContract("ghost"), "ghost-pass")
+        previous = directory._known
+        watched = asyncio.create_task(_reject())
+        directory._flight = _Flight(previous, directory._intended, watched)
+        with pytest.raises(ReloadRejected):
+            await directory._join(0)
+        assert not directory.pending()
+        with pytest.raises(NotIssued):
+            directory.credential("ghost")
+
     @mesh_test()
     async def test_allowed_publish_is_delivered_and_a_denied_one_is_not(
         self, mesh: Mesh
