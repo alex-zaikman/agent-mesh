@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID
 
 from aiolimiter import AsyncLimiter
+from anyio import CancelScope, current_time
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
@@ -25,13 +26,15 @@ from mcp.types import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agentmesh.bridge.client import BridgeClient
-from agentmesh.bridge.errors import BridgeError, RemoteFailure
+from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
+from agentmesh.bridge.stdio import mcp_output
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import FailureCode, WaitTimeout
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
+STDOUT_DRAIN_GRACE = 0.25
 
 
 class ToolArguments(BaseModel):
@@ -161,20 +164,24 @@ class Shim:
         self, _context: ServerRequestContext[None], params: CallToolRequestParams
     ) -> CallToolResult:
         """Validate and run one MCP operation."""
+        definition = self._tools.get(params.name)
+        if definition is None:
+            raise MCPError(code=INVALID_PARAMS, message="Unknown tool")
         if not self._budget.has_capacity():
             return _error(
                 "Tool call rate limit reached. Wait briefly before trying again."
             )
         await self._budget.acquire()
-        definition = self._tools.get(params.name)
-        if definition is None:
-            raise MCPError(code=INVALID_PARAMS, message="Unknown tool")
         try:
             result = await definition.invoke(params.arguments or {})
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except RemoteFailure as error:
             return _remote_error(error.code)
+        except SendUnconfirmed as error:
+            return _error(
+                f"{error} Confirm whether the recipient received it before retrying."
+            )
         except ProtocolError:
             return _error(
                 "The request could not be encoded within the sidecar wire limits."
@@ -239,8 +246,11 @@ async def serve(path: Path, settings: WireSettings) -> None:
     server = Server(
         "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
     )
-    try:
-        async with stdio_server() as (reader, writer):
-            await server.run(reader, writer, server.create_initialization_options())
-    finally:
-        await shim.close()
+    with mcp_output() as output, CancelScope() as transport:
+        async with stdio_server(stdout=output) as (reader, writer):
+            try:
+                await server.run(reader, writer, server.create_initialization_options())
+            finally:
+                await shim.close()
+                # The SDK can still be writing a reply after it observes stdin EOF.
+                transport.deadline = current_time() + STDOUT_DRAIN_GRACE

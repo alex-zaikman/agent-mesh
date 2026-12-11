@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bridge.errors import BridgeClosed
+from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Wait, encode_frame
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.messages import a_delivery, a_send, a_sent, sized
@@ -53,8 +53,9 @@ class TestBackpressure:
                 send = peer.task(bridge.send(a_send().target, payload))
                 await readable.wait()
                 link.abort()
-            with pytest.raises(BridgeClosed, match="may already have been published"):
+            with pytest.raises(SendUnconfirmed) as error:
                 await send
+            assert isinstance(error.value.reason, BridgeClosed)
 
 
 async def _begin_wait(bridge: BridgeClient, entered: asyncio.Event) -> None:

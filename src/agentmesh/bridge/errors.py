@@ -17,6 +17,14 @@ class BridgeProtocolError(BridgeError):
     """The peer broke the wire protocol and the connection was retired."""
 
 
+class SendUnconfirmed(BridgeError):
+    """A dispatched send lost its acknowledgement and may have published."""
+
+    def __init__(self, reason: BridgeError) -> None:
+        self.reason = reason
+        super().__init__(f"{reason}. The send may already have been published.")
+
+
 class WaitPending(BridgeError):
     """This connection already has an outstanding wait."""
 

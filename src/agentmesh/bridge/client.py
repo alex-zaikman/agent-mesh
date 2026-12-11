@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from agentmesh.bridge.errors import (
     BridgeError,
     BridgeProtocolError,
     RemoteFailure,
+    SendUnconfirmed,
     WaitPending,
 )
 from agentmesh.contract.envelope import Envelope
@@ -34,6 +36,8 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.wire import MAX_COUNT, UnknownFields
 from agentmesh.settings.wire import WireSettings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -147,10 +151,7 @@ class BridgeClient:
             raise
         if isinstance(reply, BridgeError):
             if isinstance(request, Send):
-                raise type(reply)(
-                    f"{reply}. The send may already have been published. "
-                    "Confirm whether the recipient received it before retrying."
-                )
+                raise SendUnconfirmed(type(reply)(str(reply)))
             raise type(reply)(str(reply))
         if isinstance(reply, Failure):
             raise RemoteFailure(reply.code, reply.detail)
@@ -193,6 +194,8 @@ class BridgeClient:
     def _retire(self, reason: BridgeError) -> asyncio.Task[None]:
         if self._cleanup is None:
             self._terminal = reason
+            if isinstance(reason, BridgeProtocolError):
+                logger.warning("Sidecar connection retired: %s", reason)
             for pending in self._pending.values():
                 pending.outcome.set_result(reason)
             self._pending.clear()

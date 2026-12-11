@@ -21,6 +21,7 @@ dependencies = [
 [package.optional-dependencies]
 mcp = [
     { name = "aiolimiter" },
+    { name = "anyio" },
     { name = "mcp" },
 ]
 
@@ -42,6 +43,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiolimiter", marker = "extra == 'mcp'", specifier = "==1.3.0" },
+    { name = "anyio", marker = "extra == 'mcp'", specifier = ">=4.16.0,<5" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = "==2.3.0" },
     { name = "nats-py", specifier = ">=2.17.0" },
     { name = "pydantic", specifier = ">=2.12.5" },

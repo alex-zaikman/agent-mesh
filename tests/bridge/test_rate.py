@@ -7,9 +7,11 @@ from typing import cast
 
 import pytest
 from mcp.server import ServerRequestContext
-from mcp.types import CallToolRequestParams
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS, CallToolRequestParams
 
 from agentmesh.bridge.mcp import CALLS_PER_SECOND, Shim
+from agentmesh.contract.protocol import Wait
 from agentmesh.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.messages import a_delivery
@@ -33,24 +35,39 @@ class TestRateLimit:
         valid = CallToolRequestParams(name="wait_for_message", arguments={"timeout": 0})
 
         try:
-            for _ in range(CALLS_PER_SECOND):
+            called = peer.task(shim.call_tool(context, valid))
+            link = await peer.connection()
+            request = await link.request()
+            await link.reply(a_delivery(id=request.id, message=None))
+            assert (await called).structured_content == {"message": None}
+
+            for _ in range(CALLS_PER_SECOND - 1):
                 result = await shim.call_tool(context, invalid)
                 assert result.is_error and result.content[0].text.startswith(
                     "Invalid tool arguments."
                 )
+            now += 0.5 / CALLS_PER_SECOND
             limited = await shim.call_tool(context, valid)
             assert (
                 limited.is_error
                 and limited.content[0].text
                 == "Tool call rate limit reached. Wait briefly before trying again."
             )
-            assert not peer.links
+            with pytest.raises(MCPError) as error:
+                await shim.call_tool(
+                    context, CallToolRequestParams(name="list_participants")
+                )
+            assert error.value.code == INVALID_PARAMS
 
-            now += 1
-            called = peer.task(shim.call_tool(context, valid))
-            link = await peer.connection()
+            now += 0.75 / CALLS_PER_SECOND
+            poll = CallToolRequestParams(
+                name="wait_for_message", arguments={"timeout": 1}
+            )
+            called = peer.task(shim.call_tool(context, poll))
             request = await link.request()
+            assert request == Wait(id=request.id, timeout=1)
             await link.reply(a_delivery(id=request.id, message=None))
             assert (await called).structured_content == {"message": None}
+            assert (await shim.call_tool(context, valid)).is_error
         finally:
             await shim.close()

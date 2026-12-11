@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from enum import StrEnum
 
@@ -11,7 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError
+from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
 from agentmesh.contract.protocol import FRAME_END, MAX_FRAME_BYTES, encode_frame
 from tests.toolkit.bridgepeer import SidecarLink, SidecarPeer, sidecar_peer
 from tests.toolkit.messages import a_delivery, a_sent, an_envelope, padded, wire_line
@@ -65,7 +66,14 @@ class TestLifecycle:
         [
             pytest.param(lambda _: b"?" + FRAME_END, id="bad-json"),
             pytest.param(
-                lambda _: b"x" * MAX_FRAME_BYTES + FRAME_END, id="one-byte-over"
+                lambda request_id: (
+                    padded(
+                        encode_frame(a_delivery(id=request_id)).removesuffix(FRAME_END),
+                        MAX_FRAME_BYTES,
+                    )
+                    + FRAME_END
+                ),
+                id="one-byte-over",
             ),
             pytest.param(
                 lambda _: b"x" * (MAX_FRAME_BYTES + 1) + FRAME_END, id="stream-overrun"
@@ -129,9 +137,31 @@ class TestLifecycle:
             wait.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await wait
-            with pytest.raises(BridgeClosed, match="may already have been published"):
+            with pytest.raises(SendUnconfirmed) as error:
                 await sent
+            assert isinstance(error.value.reason, BridgeClosed)
             assert await link.reader.read() == b""
+
+    @guard_process_test
+    async def test_duplicate_reply_on_an_idle_socket_leaves_a_diagnostic(
+        self, peer: SidecarPeer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            sent = peer.task(bridge.send("reviewer", "draft"))
+            request = await link.request()
+            receipt = a_sent(id=request.id)
+            await link.reply(receipt)
+            assert await sent == receipt.message_id
+            await link.reply(receipt)
+            assert await link.reader.read() == b""
+            assert caplog.record_tuples == [
+                (
+                    "agentmesh.bridge.client",
+                    logging.WARNING,
+                    "Sidecar connection retired: sidecar replied to an unknown request",
+                )
+            ]
 
     @guard_process_test
     async def test_nested_unknown_fields_are_rejected_by_default(

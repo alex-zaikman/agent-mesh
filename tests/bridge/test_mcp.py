@@ -10,10 +10,11 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 from agentmesh.contract.protocol import FailureCode, Send, Wait
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.mcpprocess import launch_shim, shim_parameters
-from tests.toolkit.messages import a_delivery, a_failure, a_sent
+from tests.toolkit.messages import a_delivery, a_failure, a_sent, an_envelope
 from tests.toolkit.processes import guard_process_test
 
 SEND = "send_message"
@@ -189,3 +190,22 @@ class TestMCP:
             assert await host.process.wait() == 0
             for line in (await host.stdout.read()).splitlines():
                 assert json.loads(line)["jsonrpc"] == "2.0"
+
+    @guard_process_test
+    async def test_eof_releases_socket_and_process_with_blocked_stdout(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with launch_shim(peer.path) as host:
+            await host.initialize()
+            with host.pause_stdout() as readable:
+                await host.send(
+                    "tools/call", {"name": WAIT, "arguments": {}}, request_id=1
+                )
+                link = await peer.connection()
+                request = await link.request()
+                envelope = an_envelope(payload="x" * (MAX_ENVELOPE_BYTES // 2))
+                await link.reply(a_delivery(id=request.id, message=envelope))
+                await readable.wait()
+                host.stdin.close()
+                assert await link.reader.read() == b""
+                assert await host.process.wait() == 0

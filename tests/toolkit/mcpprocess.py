@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sysconfig
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from mcp.client.stdio import StdioServerParameters
+
+from tests.toolkit.processes import pause_stream_reads
 
 
 def shim_parameters(path: Path) -> StdioServerParameters:
@@ -29,10 +32,18 @@ class MCPProcess:
         process: asyncio.subprocess.Process,
         stdin: asyncio.StreamWriter,
         stdout: asyncio.StreamReader,
+        transport: asyncio.ReadTransport,
+        output_fd: int,
     ) -> None:
         self.process = process
         self.stdin = stdin
         self.stdout = stdout
+        self._transport = transport
+        self._output_fd = output_fd
+
+    def pause_stdout(self) -> AbstractContextManager[asyncio.Event]:
+        """Stop draining stdout and signal when the child begins its reply."""
+        return pause_stream_reads(self._transport, self._output_fd)
 
     async def send(
         self, method: str, params: dict[str, Any], *, request_id: int | None = None
@@ -70,16 +81,30 @@ class MCPProcess:
 async def launch_shim(path: Path) -> AsyncGenerator[MCPProcess]:
     """Launch the installed command with real pipes, always reaping it."""
     parameters = shim_parameters(path)
-    process = await asyncio.create_subprocess_exec(
-        parameters.command,
-        *parameters.args,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-    )
-    try:
-        assert process.stdin is not None and process.stdout is not None
-        yield MCPProcess(process, process.stdin, process.stdout)
-    finally:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
+    read_fd, write_fd = os.pipe()
+    with (
+        os.fdopen(read_fd, "rb", buffering=0) as output,
+        os.fdopen(write_fd, "wb", buffering=0) as child_stdout,
+    ):
+        process = await asyncio.create_subprocess_exec(
+            parameters.command,
+            *parameters.args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=child_stdout,
+        )
+        child_stdout.close()
+        try:
+            assert process.stdin is not None
+            reader = asyncio.StreamReader()
+            transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader), output
+            )
+            try:
+                yield MCPProcess(process, process.stdin, reader, transport, read_fd)
+            finally:
+                transport.close()
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.wait()

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import os
-from collections.abc import AsyncGenerator, Coroutine, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncGenerator, Coroutine
+from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -18,6 +17,7 @@ from agentmesh.contract.protocol import (
     decode_request,
     encode_frame,
 )
+from tests.toolkit.processes import pause_stream_reads
 
 
 class SidecarLink:
@@ -42,22 +42,10 @@ class SidecarLink:
         self.writer.write(data)
         await self.writer.drain()
 
-    @contextmanager
-    def pause_reads(self) -> Iterator[asyncio.Event]:
+    def pause_reads(self) -> AbstractContextManager[asyncio.Event]:
         """Hold back socket reads and observe when the first bytes arrive."""
-        loop = asyncio.get_running_loop()
-        transport = self.writer.transport
         socket = self.writer.get_extra_info("socket")
-        descriptor = os.dup(socket.fileno())
-        readable = asyncio.Event()
-        transport.pause_reading()
-        try:
-            loop.add_reader(descriptor, readable.set)
-            yield readable
-        finally:
-            loop.remove_reader(descriptor)
-            os.close(descriptor)
-            transport.resume_reading()
+        return pause_stream_reads(self.writer.transport, socket.fileno())
 
     def abort(self) -> None:
         """Lose the connection while the sender may still be draining."""
