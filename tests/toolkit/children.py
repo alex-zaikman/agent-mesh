@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import signal
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,6 +14,7 @@ from string import Template
 
 from agentmesh.broker.server import HOST
 from tests.toolkit.ports import ANY_FREE_PORT
+from tests.toolkit.processes import kill
 
 _SCRIPT = Template("""\
 #!$python -I
@@ -119,8 +118,7 @@ class Program:
     def kill(self) -> None:
         """Kill every child that started, if it still runs."""
         for pid in self._pids:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+            kill(pid)
 
     async def receive(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter

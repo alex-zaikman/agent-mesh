@@ -20,6 +20,8 @@ class Runtime(Protocol):
 
     async def __aenter__(self) -> Self:
         """Start this runtime and return it."""
+        await self.start()
+        return self
 
     async def __aexit__(
         self,
@@ -28,3 +30,4 @@ class Runtime(Protocol):
         traceback: TracebackType | None,
     ) -> None:
         """Stop this runtime without hiding the block's outcome."""
+        await self.stop()

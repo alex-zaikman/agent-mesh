@@ -2,16 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
+from functools import wraps
 
 # Seconds after which a test that waits on a process or a local peer gives
 # up. A guard against a hung test, never the proof of an outcome.
 HUNG_TEST_GUARD = 30
+
+
+def guard_process_test[**P, T](
+    test: Callable[P, Awaitable[T]],
+) -> Callable[P, Awaitable[T]]:
+    """Bound the test task itself, including waits on the runtime API."""
+
+    @wraps(test)
+    async def guarded(*args: P.args, **kwargs: P.kwargs) -> T:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            return await test(*args, **kwargs)
+
+    return guarded
+
+
+def kill(pid: int) -> None:
+    """Kill a fixture process if it still exists."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 def is_running(pid: int) -> bool:
