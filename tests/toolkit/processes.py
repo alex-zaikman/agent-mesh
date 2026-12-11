@@ -7,13 +7,31 @@ import contextlib
 import os
 import signal
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from functools import wraps
 
 # Seconds after which a test that waits on a process or a local peer gives
 # up. A guard against a hung test, never the proof of an outcome.
 HUNG_TEST_GUARD = 30
+
+
+@contextlib.contextmanager
+def pause_stream_reads(
+    transport: asyncio.ReadTransport, fd: int
+) -> Generator[asyncio.Event]:
+    """Pause the reader and signal when unread data arrives in the kernel."""
+    loop = asyncio.get_running_loop()
+    descriptor = os.dup(fd)
+    readable = asyncio.Event()
+    transport.pause_reading()
+    try:
+        loop.add_reader(descriptor, readable.set)
+        yield readable
+    finally:
+        loop.remove_reader(descriptor)
+        os.close(descriptor)
+        transport.resume_reading()
 
 
 async def wait_through_guard(work: asyncio.Future[object]) -> bool:

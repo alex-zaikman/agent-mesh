@@ -1,0 +1,256 @@
+"""Expose the bridge's message operations to local MCP harnesses."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from aiolimiter import AsyncLimiter
+from anyio import CancelScope, current_time
+from mcp.server import Server, ServerRequestContext
+from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    INVALID_PARAMS,
+    CallToolRequestParams,
+    CallToolResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    TextContent,
+    Tool,
+)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from agentmesh.bridge.client import BridgeClient
+from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
+from agentmesh.bridge.stdio import mcp_output
+from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.protocol import FailureCode, WaitTimeout
+from agentmesh.settings.wire import WireSettings
+
+CALLS_PER_SECOND = 20
+STDOUT_DRAIN_GRACE = 0.25
+
+
+class ToolArguments(BaseModel):
+    """Validate raw MCP arguments without coercing or echoing caller data."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+
+class SendArguments(ToolArguments):
+    """Address one agent or one configured subject."""
+
+    target: str = Field(description="A permitted agent name or a concrete subject.")
+    payload: str = Field(description="The message as text.")
+    done: bool = Field(
+        default=False, description="Set true to signal that the exchange is complete."
+    )
+
+
+class WaitArguments(ToolArguments):
+    """Wait up to the supplied number of seconds."""
+
+    timeout: WaitTimeout | None = Field(
+        default=None,
+        description="Nonnegative seconds, zero to poll, or null to wait indefinitely.",
+    )
+
+
+class SendResult(BaseModel):
+    """Identify the published message."""
+
+    message_id: UUID
+
+
+class WaitResult(BaseModel):
+    """Return a delivery, or null after a timeout."""
+
+    message: Envelope | None
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    """Pair the advertised schema with its validated implementation."""
+
+    schema: Tool
+    invoke: Callable[[dict[str, object]], Awaitable[BaseModel]]
+
+
+def _define[Arguments: ToolArguments, Result: BaseModel](
+    name: str,
+    description: str,
+    arguments: type[Arguments],
+    result: type[Result],
+    handler: Callable[[Arguments], Awaitable[Result]],
+) -> ToolDefinition:
+    async def invoke(raw: dict[str, object]) -> BaseModel:
+        return await handler(arguments.model_validate(raw))
+
+    return ToolDefinition(
+        Tool(
+            name=name,
+            description=description,
+            input_schema=arguments.model_json_schema(),
+            output_schema=result.model_json_schema(mode="serialization"),
+        ),
+        invoke,
+    )
+
+
+class Shim:
+    """Own tool dispatch and lazily connect to the assigned sidecar."""
+
+    def __init__(self, path: Path, settings: WireSettings) -> None:
+        self._path = path
+        self._settings = settings
+        self._lifecycle = asyncio.Lock()
+        self._client: BridgeClient | None = None
+        self._budget = AsyncLimiter(CALLS_PER_SECOND, 1)
+        definitions = (
+            _define(
+                "send_message",
+                "Send text to an agent or a named subject and return its message ID.",
+                SendArguments,
+                SendResult,
+                self._send,
+            ),
+            _define(
+                "wait_for_message",
+                "Receive the next message. Set a timeout in seconds, or use zero to poll.",
+                WaitArguments,
+                WaitResult,
+                self._wait,
+            ),
+        )
+        self._tools = {definition.schema.name: definition for definition in definitions}
+
+    async def _connection(self) -> BridgeClient:
+        async with self._lifecycle:
+            if self._client is not None:
+                if not self._client.closed:
+                    return self._client
+                await self._client.close()
+            self._client = await BridgeClient.open(self._path, settings=self._settings)
+            return self._client
+
+    async def _send(self, arguments: SendArguments) -> SendResult:
+        client = await self._connection()
+        message_id = await client.send(
+            arguments.target, arguments.payload, done=arguments.done
+        )
+        return SendResult(message_id=message_id)
+
+    async def _wait(self, arguments: WaitArguments) -> WaitResult:
+        client = await self._connection()
+        return WaitResult(message=await client.wait(arguments.timeout))
+
+    async def list_tools(
+        self,
+        _context: ServerRequestContext[None],
+        _params: PaginatedRequestParams | None,
+    ) -> ListToolsResult:
+        """Advertise a stable tool catalog without connecting to the sidecar."""
+        return ListToolsResult(
+            tools=[definition.schema for definition in self._tools.values()]
+        )
+
+    async def call_tool(
+        self, _context: ServerRequestContext[None], params: CallToolRequestParams
+    ) -> CallToolResult:
+        """Validate and run one MCP operation."""
+        definition = self._tools.get(params.name)
+        if definition is None:
+            raise MCPError(code=INVALID_PARAMS, message="Unknown tool")
+        if not self._budget.has_capacity():
+            return _error(
+                "Tool call rate limit reached. Wait briefly before trying again."
+            )
+        await self._budget.acquire()
+        try:
+            result = await definition.invoke(params.arguments or {})
+        except ValidationError as error:
+            return _invalid_arguments(definition.schema, error)
+        except RemoteFailure as error:
+            return _remote_error(error.code)
+        except SendUnconfirmed as error:
+            return _error(
+                f"{error} Confirm whether the recipient received it before retrying."
+            )
+        except ProtocolError:
+            return _error(
+                "The request could not be encoded within the sidecar wire limits."
+            )
+        except BridgeError as error:
+            return _error(str(error))
+
+        data = result.model_dump(mode="json")
+        return CallToolResult(
+            content=[
+                TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
+            ],
+            structured_content=data,
+        )
+
+    async def close(self) -> None:
+        """Release the owned socket once the MCP server has stopped."""
+        if self._client is not None:
+            await self._client.close()
+
+
+def _error(message: str) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)], is_error=True
+    )
+
+
+def _invalid_arguments(tool: Tool, error: ValidationError) -> CallToolResult:
+    fields = tool.input_schema["properties"]
+    problems = error.errors(
+        include_input=False, include_context=False, include_url=False
+    )
+    hints: dict[str, str] = {}
+    for problem in problems:
+        if problem["type"] == "extra_forbidden":
+            hints["extra"] = "Remove arguments absent from the tool schema."
+        elif (
+            problem["loc"]
+            and isinstance(field := problem["loc"][0], str)
+            and field in fields
+        ):
+            hints[field] = (
+                f"{field}: {fields[field].get('description', 'Check the tool schema.')}"
+            )
+    return _error(" ".join(("Invalid tool arguments.", *hints.values())))
+
+
+def _remote_error(code: FailureCode) -> CallToolResult:
+    match code:
+        case FailureCode.SEND_REFUSED:
+            hint = "Choose a permitted target."
+        case FailureCode.INVALID_REQUEST:
+            hint = "Check the tool arguments and message size before trying again."
+        case FailureCode.INTERNAL:
+            hint = "Check that the sidecar is healthy before trying again."
+    return _error(f"Sidecar request failed ({code}). {hint}")
+
+
+async def serve(path: Path, settings: WireSettings) -> None:
+    """Serve stdio until the harness closes its input."""
+    shim = Shim(path, settings)
+    server = Server(
+        "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
+    )
+    with mcp_output() as output, CancelScope() as transport:
+        async with stdio_server(stdout=output) as (reader, writer):
+            try:
+                await server.run(reader, writer, server.create_initialization_options())
+            finally:
+                await shim.close()
+                # The SDK can still be writing a reply after it observes stdin EOF.
+                transport.deadline = current_time() + STDOUT_DRAIN_GRACE

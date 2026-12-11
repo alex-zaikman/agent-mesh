@@ -1,0 +1,141 @@
+"""Deliveries, typed payloads, and correlation over a real sidecar socket."""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from agentmesh.bridge.client import connect, parse_payload
+from agentmesh.bridge.errors import RemoteFailure, WaitPending
+from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.protocol import (
+    MAX_FRAME_BYTES,
+    Delivery,
+    Failure,
+    FailureCode,
+    Send,
+    Sent,
+    Wait,
+)
+from tests.toolkit.bridgepeer import SidecarPeer
+from tests.toolkit.processes import guard_process_test
+
+
+class Memo(BaseModel):
+    text: str
+
+
+class TestExchange:
+    @guard_process_test
+    async def test_model_payload_round_trips_through_the_real_socket(
+        self, peer: SidecarPeer
+    ) -> None:
+        model = Memo(text="one\n雪")
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            sent = peer.task(bridge.send_model("reviewer", model, done=True))
+            request = await link.request()
+            assert request == Send(
+                id=request.id,
+                target="reviewer",
+                payload=model.model_dump_json(),
+                done=True,
+            )
+            message_id = uuid4()
+            await link.reply(Sent(id=request.id, message_id=message_id))
+            assert await sent == message_id
+
+            wait = peer.task(bridge.wait())
+            request = await link.request()
+            assert request == Wait(id=request.id)
+            delivered = Envelope(
+                sender="reviewer",
+                target="agent.author",
+                payload=model.model_dump_json(),
+            )
+            await link.reply(Delivery(id=request.id, message=delivered))
+            assert await wait == delivered
+            assert parse_payload(delivered, Memo) == model
+
+    @guard_process_test
+    async def test_sends_can_finish_out_of_order_during_a_wait(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            waiting = peer.task(bridge.wait())
+            wait_request = await link.request()
+            first = peer.task(bridge.send("a", "one"))
+            first_request = await link.request()
+            second = peer.task(bridge.send("b", "two"))
+            second_request = await link.request()
+
+            with pytest.raises(WaitPending):
+                await bridge.wait()
+            await link.reply(
+                Failure(
+                    id=None, code=FailureCode.INVALID_REQUEST, detail="unattributed"
+                )
+            )
+            second_id, first_id = uuid4(), uuid4()
+            await link.reply(Sent(id=second_request.id, message_id=second_id))
+            assert await second == second_id
+            assert not first.done()
+            assert not waiting.done()
+            await link.reply(Sent(id=first_request.id, message_id=first_id))
+            await link.reply(Delivery(id=wait_request.id, message=None))
+            assert await first == first_id
+            assert await waiting is None
+
+    @guard_process_test
+    async def test_refusal_leaves_the_connection_usable(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            sent = peer.task(bridge.send("denied", "hello"))
+            request = await link.request()
+            await link.reply(
+                Failure(
+                    id=request.id, code=FailureCode.SEND_REFUSED, detail="target denied"
+                )
+            )
+            with pytest.raises(RemoteFailure) as error:
+                await sent
+            assert (error.value.code, error.value.detail) == (
+                FailureCode.SEND_REFUSED,
+                "target denied",
+            )
+
+            wait = peer.task(bridge.wait(0))
+            request = await link.request()
+            assert request == Wait(id=request.id, timeout=0)
+            await link.reply(Delivery(id=request.id, message=None))
+            assert await wait is None
+
+    @guard_process_test
+    async def test_local_validation_does_not_write_a_frame(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            with pytest.raises(ValidationError):
+                await bridge.wait(float("inf"))
+            with pytest.raises(ProtocolError):
+                await bridge.send("reviewer", "x" * MAX_FRAME_BYTES)
+            with pytest.raises(ValidationError):
+                parse_payload(
+                    Envelope(
+                        sender="author", target="agent.reviewer", payload='{"text": 1}'
+                    ),
+                    Memo,
+                )
+
+            wait = peer.task(bridge.wait(0))
+            request = await link.request()
+            assert request == Wait(id=request.id, timeout=0)
+            await link.reply(Delivery(id=request.id, message=None))
+            assert await wait is None

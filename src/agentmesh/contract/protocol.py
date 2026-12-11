@@ -32,6 +32,8 @@ MAX_DETAIL_CHARS = 1000
 
 FRAME_END = b"\n"
 
+WaitTimeout = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+
 
 class FailureCode(StrEnum):
     """Why the sidecar could not complete a request."""
@@ -66,7 +68,7 @@ class Wait(Frame):
     type: Literal["wait"] = "wait"
     id: Count
     # `None` waits without a limit.
-    timeout: Annotated[float, Field(ge=0)] | None = None
+    timeout: WaitTimeout | None = None
 
 
 class Sent(Frame):
