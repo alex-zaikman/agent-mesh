@@ -4,8 +4,12 @@
 default:
     @just --list
 
-# Install the project, its dev tools, the git hooks, and the pinned nats-server
+# Install the project, its dev tools, the git hooks, and the pinned nats-server.
+# `.python-version` names the 3.14 series. uv treats an older patch of that
+# series as a match, then rejects it for requires-python, so install the
+# current patch before creating the environment.
 install:
+    uv python install 3.14 --upgrade --no-bin
     uv sync --locked
     uv run pre-commit install
     uv run python -m tests.toolkit.binary
