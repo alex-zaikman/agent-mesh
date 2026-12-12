@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from agentmesh.credentials.grants import GrantDenied
 from agentmesh.credentials.journal import Action, MutationJournal
 from tests.credentials.journalcases import competing_grants, intent, race_claims
-from tests.toolkit.databases import local_database
+from tests.toolkit.databases import local_database, single_connection_engine
 
 type State = Literal["unclaimed", "active", "revoking"]
 
@@ -103,3 +103,41 @@ class TestMutationJournal:
                 journal.acknowledge(attach.request_id, "different-receipt")
         with closing(MutationJournal(journal_url)) as reopened:
             assert reopened.load(attach.request_id) == (attach, receipt_id)
+
+    def test_returns_connections_after_commits_and_rollbacks(
+        self, journal_url: URL
+    ) -> None:
+        grant, _ = competing_grants()
+        attach = intent(Action.ATTACH, grant)
+        duplicate_detach = attach.model_copy(update={"action": Action.DETACH})
+        with (
+            single_connection_engine(journal_url) as (engine, pool),
+            closing(MutationJournal(engine)) as journal,
+        ):
+            journal.record(attach)
+            assert pool.checkedout() == 0
+
+            with pytest.raises(IntegrityError):
+                journal.record(duplicate_detach)
+            assert pool.checkedout() == 0
+
+            journal.require_attachable(grant)
+            assert pool.checkedout() == 0
+
+    def test_close_preserves_the_callers_engine_pool(self, journal_url: URL) -> None:
+        with single_connection_engine(journal_url) as (engine, pool):
+            with closing(MutationJournal(engine)) as journal:
+                assert journal.requests() == set()
+
+            assert engine.pool is pool
+            with closing(MutationJournal(engine)) as reopened:
+                assert reopened.requests() == set()
+
+    def test_closed_journal_cannot_open_a_new_connection(
+        self, journal_url: URL
+    ) -> None:
+        with closing(MutationJournal(journal_url)) as journal:
+            assert journal.requests() == set()
+
+        with pytest.raises(RuntimeError, match="journal is closed"):
+            journal.requests()

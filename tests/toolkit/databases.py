@@ -7,8 +7,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, Engine, create_engine
 from sqlalchemy.engine import make_url
+from sqlalchemy.pool import QueuePool
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 
@@ -32,5 +33,17 @@ def postgres_schema(database_url: str) -> Iterator[URL]:
         finally:
             with engine.begin() as connection:
                 connection.execute(DropSchema(schema, cascade=True))
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def single_connection_engine(database_url: URL) -> Iterator[tuple[Engine, QueuePool]]:
+    """Make checked-out connection leaks observable without waiting on a timeout."""
+    engine = create_engine(database_url, pool_size=1, max_overflow=0, pool_timeout=0)
+    pool = engine.pool
+    assert isinstance(pool, QueuePool)
+    try:
+        yield engine, pool
     finally:
         engine.dispose()

@@ -6,7 +6,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, PositiveInt
-from sqlalchemy import URL, create_engine, select, update
+from sqlalchemy import URL, Engine, create_engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -109,20 +109,35 @@ class MutationRecord(JournalTable):
 
 
 class MutationJournal:
-    """Store intents and receipts for one gateway at a trusted database URL."""
+    """Store intents and receipts for one gateway in a trusted database."""
 
-    def __init__(self, database_url: str | URL) -> None:
-        self._engine = create_engine(database_url, hide_parameters=True)
+    def __init__(self, database: str | URL | Engine) -> None:
+        self._owned_engine: Engine | None = None
+        if isinstance(database, Engine):
+            engine = database
+        else:
+            engine = create_engine(database, pool_pre_ping=True, hide_parameters=True)
+            self._owned_engine = engine
+
+        self._session_factory: sessionmaker[Session] | None = sessionmaker(engine)
         try:
-            JournalTable.metadata.create_all(self._engine)
+            JournalTable.metadata.create_all(engine)
         except Exception:
             self.close()
             raise
-        self._sessions = sessionmaker(self._engine)
 
     def close(self) -> None:
-        """Dispose of the database connection pool."""
-        self._engine.dispose()
+        """End this journal's lifetime and dispose of any pool it owns."""
+        self._session_factory = None
+        if self._owned_engine is not None:
+            self._owned_engine.dispose()
+            self._owned_engine = None
+
+    @property
+    def _sessions(self) -> sessionmaker[Session]:
+        if self._session_factory is None:
+            raise RuntimeError("the credential journal is closed")
+        return self._session_factory
 
     def record(self, mutation: Mutation) -> None:
         """Commit the grant decision and immutable intent in one transaction."""
