@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from os import getenv
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import URL, Engine, create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import QueuePool
@@ -47,3 +49,12 @@ def single_connection_engine(database_url: URL) -> Iterator[tuple[Engine, QueueP
         yield engine, pool
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def journal_url(tmp_path: Path) -> Iterator[URL]:
+    if postgres_url := getenv("AGENT_MESH_TEST_POSTGRES_URL"):
+        with postgres_schema(postgres_url) as isolated_url:
+            yield isolated_url
+    else:
+        yield local_database(tmp_path / "journal.db")

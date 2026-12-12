@@ -7,8 +7,8 @@ from datetime import timedelta
 import pytest
 
 from agentmesh.credentials.grants import GrantDenied, GrantPolicy, TaskBinding
-from tests.credentials.kit import DEADLINE, PROFILE, PROVIDER
 from tests.toolkit.clock import Clock
+from tests.toolkit.grants import DEADLINE, PROFILE, PROVIDER
 
 
 class TestGrantPolicy:

@@ -23,7 +23,7 @@ from agentmesh.credentials.grants import (
     SandboxIdentity,
     TaskBinding,
 )
-from agentmesh.credentials.journal import Action, Mutation, MutationJournal
+from agentmesh.credentials.journal import Action, Journal, Mutation
 from agentmesh.settings.credentials import OpenShellSettings
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ class OpenShellCredentials:
     def __init__(
         self,
         channel: Channel,
-        journal: MutationJournal,
+        journal: Journal,
         *,
         settings: OpenShellSettings | None = None,
         clock: Callable[[tzinfo], datetime] = datetime.now,

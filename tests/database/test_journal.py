@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -14,10 +13,12 @@ from sqlalchemy import URL
 from sqlalchemy.exc import IntegrityError
 
 from agentmesh.credentials.grants import GrantDenied
-from agentmesh.credentials.journal import Action, MutationJournal
-from agentmesh.settings.credentials import CredentialDatabaseSettings
-from tests.credentials.journalcases import competing_grants, intent, race_claims
+from agentmesh.credentials.journal import Action
+from agentmesh.database.journal import open_journal
+from agentmesh.settings.database import DatabaseSettings
+from tests.database.journalcases import race_claims
 from tests.toolkit.databases import local_database, single_connection_engine
+from tests.toolkit.grants import competing_grants, intent
 
 type State = Literal["unclaimed", "active", "revoking"]
 
@@ -38,7 +39,7 @@ class TestMutationJournal:
             for action, other in operations:
                 grant = grants[other]
                 record = intent(action, grant)
-                with closing(MutationJournal(database_url)) as journal:
+                with open_journal(database_url) as journal:
                     match action, state, grant.id == owner:
                         case Action.ATTACH, "unclaimed", _:
                             state, owner = "active", grant.id
@@ -55,7 +56,7 @@ class TestMutationJournal:
                             continue
                     journal.record(record)
                     records.append(record)
-                with closing(MutationJournal(database_url)) as reopened:
+                with open_journal(database_url) as reopened:
                     assert reopened.load(record.request_id) == (record, None)
                     assert reopened.requests() == {row.request_id for row in records}
 
@@ -83,7 +84,7 @@ class TestMutationJournal:
         grant, _ = competing_grants()
         attach = intent(Action.ATTACH, grant)
         detach = attach.model_copy(update={"action": Action.DETACH})
-        with closing(MutationJournal(journal_url)) as journal:
+        with open_journal(journal_url) as journal:
             journal.record(attach)
             with pytest.raises(IntegrityError):
                 journal.record(detach)
@@ -96,13 +97,13 @@ class TestMutationJournal:
         grant, _ = competing_grants()
         attach = intent(Action.ATTACH, grant)
         receipt_id = "receipt"
-        with closing(MutationJournal(journal_url)) as journal:
+        with open_journal(journal_url) as journal:
             journal.record(attach)
             journal.acknowledge(attach.request_id, receipt_id)
             journal.acknowledge(attach.request_id, receipt_id)
             with pytest.raises(ValueError, match="receipt does not match"):
                 journal.acknowledge(attach.request_id, "different-receipt")
-        with closing(MutationJournal(journal_url)) as reopened:
+        with open_journal(journal_url) as reopened:
             assert reopened.load(attach.request_id) == (attach, receipt_id)
 
     def test_returns_connections_after_commits_and_rollbacks(
@@ -113,7 +114,7 @@ class TestMutationJournal:
         duplicate_detach = attach.model_copy(update={"action": Action.DETACH})
         with (
             single_connection_engine(journal_url) as (engine, pool),
-            closing(MutationJournal(engine)) as journal,
+            open_journal(engine) as journal,
         ):
             journal.record(attach)
             assert pool.checkedout() == 0
@@ -127,17 +128,17 @@ class TestMutationJournal:
 
     def test_close_preserves_the_callers_engine_pool(self, journal_url: URL) -> None:
         with single_connection_engine(journal_url) as (engine, pool):
-            with closing(MutationJournal(engine)) as journal:
+            with open_journal(engine) as journal:
                 assert journal.requests() == set()
 
             assert engine.pool is pool
-            with closing(MutationJournal(engine)) as reopened:
+            with open_journal(engine) as reopened:
                 assert reopened.requests() == set()
 
     def test_closed_journal_cannot_open_a_new_connection(
         self, journal_url: URL
     ) -> None:
-        with closing(MutationJournal(journal_url)) as journal:
+        with open_journal(journal_url) as journal:
             assert journal.requests() == set()
 
         with pytest.raises(RuntimeError, match="journal is closed"):
@@ -148,12 +149,12 @@ class TestMutationJournal:
     ) -> None:
         grant, _ = competing_grants()
         attach = intent(Action.ATTACH, grant)
-        with closing(MutationJournal(journal_url)) as journal:
+        with open_journal(journal_url) as journal:
             journal.record(attach)
         monkeypatch.setenv(
-            CredentialDatabaseSettings.env_var("database_url"),
+            DatabaseSettings.env_var("database_url"),
             journal_url.render_as_string(hide_password=False),
         )
 
-        with closing(MutationJournal()) as configured:
+        with open_journal() as configured:
             assert configured.load(attach.request_id) == (attach, None)

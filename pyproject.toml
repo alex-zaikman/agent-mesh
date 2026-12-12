@@ -90,6 +90,7 @@ exhaustive = true
 layers = [
     "spawner",
     "sidecar | steering",
+    "database",
     "bus | broker | credentials | runtimes | bridge",
     "logs | proc",
     "settings",
@@ -106,6 +107,7 @@ source_modules = [
     "agentmesh.broker",
     "agentmesh.contract",
     "agentmesh.credentials",
+    "agentmesh.database",
     "agentmesh.logs",
     "agentmesh.proc",
     "agentmesh.runtimes",
@@ -120,3 +122,11 @@ forbidden_modules = ["nats"]
 ignore_imports = [
     "agentmesh.spawner.** -> agentmesh.bus.**",
 ]
+
+[[tool.importlinter.contracts]]
+name = "Only the database package imports SQLAlchemy"
+type = "forbidden"
+source_modules = ["agentmesh"]
+forbidden_modules = ["sqlalchemy"]
+allow_indirect_imports = true
+ignore_imports = ["agentmesh.database.** -> sqlalchemy"]

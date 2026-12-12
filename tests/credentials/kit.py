@@ -4,23 +4,21 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from uuid import UUID
 
 from grpc.aio import Channel
 from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
-from sqlalchemy import URL
+from sqlalchemy import URL, Engine
 
 from agentmesh.credentials.grants import Grant
-from agentmesh.credentials.journal import Action, MutationJournal
+from agentmesh.credentials.journal import Action, Journal
 from agentmesh.credentials.openshell import OpenShellCredentials
+from agentmesh.database.connection import open_engine
+from agentmesh.database.journal import MutationJournal, open_journal
 from tests.toolkit.clock import Clock
 from tests.toolkit.openshellpeer import Failure, OpenShellPeer
 
-DEADLINE = datetime(2030, 1, 1, tzinfo=UTC)
-PROFILE = "repo-pr"
-PROVIDER = "configured-app"
 INITIAL_VERSION = 4
 RECEIPT_ID = "gateway-receipt"
 
@@ -34,15 +32,16 @@ class CredentialHarness:
     clock: Clock
     grant: Grant
 
-    def journal(self) -> MutationJournal:
-        return self.journals.enter_context(closing(MutationJournal(self.journal_url)))
+    def journal(self) -> Journal:
+        return self.journals.enter_context(open_journal(self.journal_url))
 
     def client(self) -> OpenShellCredentials:
         return OpenShellCredentials(self.channel, self.journal(), clock=self.clock)
 
     def deadline_client(self) -> OpenShellCredentials:
+        engine = self.journals.enter_context(open_engine(self.journal_url))
         journal = self.journals.enter_context(
-            closing(DeadlineOnOwnershipRead(self.journal_url, self.clock))
+            closing(DeadlineOnOwnershipRead(engine, self.clock))
         )
         return OpenShellCredentials(self.channel, journal, clock=self.clock)
 
@@ -165,8 +164,8 @@ class CredentialHarness:
 class DeadlineOnOwnershipRead(MutationJournal):
     """Advance a controlled clock as the real ownership read finishes."""
 
-    def __init__(self, database_url: URL, clock: Clock) -> None:
-        super().__init__(database_url)
+    def __init__(self, engine: Engine, clock: Clock) -> None:
+        super().__init__(engine)
         self.clock = clock
 
     def require_attachable(self, grant: Grant) -> None:

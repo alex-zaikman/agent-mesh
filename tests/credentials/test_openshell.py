@@ -20,12 +20,11 @@ from agentmesh.credentials.openshell import (
     VersionConflict,
 )
 from tests.credentials.kit import (
-    DEADLINE,
     INITIAL_VERSION,
-    PROVIDER,
     RECEIPT_ID,
     CredentialHarness,
 )
+from tests.toolkit.grants import DEADLINE, PROVIDER
 from tests.toolkit.openshellpeer import Failure
 
 type PrepareIntent = Callable[[CredentialHarness], Awaitable[UUID]]

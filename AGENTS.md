@@ -42,6 +42,7 @@ src/agentmesh/
 ├── steering/     # bridges for people to observe and steer (e.g. Slack)
 ├── bus/          # NATS and JetStream client access; the only user of `nats`
 ├── broker/       # NATS server administration and per-agent permissions
+├── database/     # SQLAlchemy persistence and connection lifecycle
 ├── credentials/  # short-lived task credentials; master secrets stay here
 ├── runtimes/     # ways to run an agent: in-process, subprocess, MicroVM
 ├── bridge/       # agent side of the sidecar link; runs inside the sandbox

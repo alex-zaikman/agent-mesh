@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from contextlib import ExitStack
 from datetime import timedelta
-from os import getenv
-from pathlib import Path
 
 import pytest
 from sqlalchemy import URL
@@ -17,9 +15,9 @@ from agentmesh.credentials.grants import (
     SandboxIdentity,
     TaskBinding,
 )
-from tests.credentials.kit import DEADLINE, PROFILE, PROVIDER, CredentialHarness
+from tests.credentials.kit import CredentialHarness
 from tests.toolkit.clock import Clock
-from tests.toolkit.databases import local_database, postgres_schema
+from tests.toolkit.grants import DEADLINE, PROFILE, PROVIDER
 from tests.toolkit.openshellpeer import serve_openshell
 
 
@@ -57,15 +55,6 @@ def grant(policy: GrantPolicy, binding: TaskBinding) -> Grant:
         deadline=DEADLINE,
         supervised=True,
     )
-
-
-@pytest.fixture
-def journal_url(tmp_path: Path) -> Iterator[URL]:
-    if postgres_url := getenv("AGENT_MESH_TEST_POSTGRES_URL"):
-        with postgres_schema(postgres_url) as isolated_url:
-            yield isolated_url
-    else:
-        yield local_database(tmp_path / "journal.db")
 
 
 @pytest.fixture
