@@ -22,6 +22,7 @@ from string import Template
 import pytest
 
 from agentmesh.broker.server import GREETING_PREFIX, HOST, LISTENING_ON
+from tests.toolkit.binary import NATS_SERVER
 from tests.toolkit.ports import ANY_FREE_PORT
 
 STARTED = "started"
@@ -153,3 +154,11 @@ async def _installed(
         reports.close()
         reports.close_clients()
         await reports.wait_closed()
+
+
+@pytest.fixture
+async def reporting_broker(tmp_path: Path) -> AsyncIterator[StandIn]:
+    """Report the PID before exec into the pinned real broker."""
+    exec_broker = f"import sys; os.execv({str(NATS_SERVER.resolve())!r}, [{str(NATS_SERVER)!r}, *sys.argv[1:]])"
+    async with _installed(tmp_path / "reporting-server", "", exec_broker) as reporter:
+        yield reporter

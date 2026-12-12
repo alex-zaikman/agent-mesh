@@ -70,6 +70,11 @@ class SpawnContract:
             _subscriptions(subjects, durable=durable, queue_group=queue_group),
         )
 
+    def require_core(self) -> None:
+        """Reject a durable contract at a Core-only entry point."""
+        if self.durable:
+            raise ContractError("the Core sidecar requires a non-durable contract")
+
     def send_subject(self, target: str) -> str:
         """Return the subject to publish to, if `can_talk_to` allows `target`."""
         subject = target_subject(target)

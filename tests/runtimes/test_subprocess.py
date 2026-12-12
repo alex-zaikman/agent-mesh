@@ -9,10 +9,13 @@ import math
 import os
 import traceback
 from pathlib import Path
+from uuid import uuid7
 
 import pytest
 
+from agentmesh.contract.trace import CORRELATION_ENV
 from agentmesh.contract.wire import UnknownFields
+from agentmesh.logs.context import correlation
 from agentmesh.runtimes.errors import ExitError, InputError, LaunchError, LifecycleError
 from agentmesh.runtimes.subprocess import SubprocessRuntime, logger
 from tests.toolkit.children import agent_program
@@ -256,3 +259,21 @@ class TestSubprocessRuntime:
     def test_stop_timeout_must_be_finite_and_nonnegative(self, timeout: float) -> None:
         with pytest.raises(ValueError):
             SubprocessRuntime(["/agent"], {}, timeout)
+
+
+async def test_child_environment_tracks_each_turn_without_leaking(
+    tmp_path: Path,
+) -> None:
+    async with asyncio.timeout(HUNG_TEST_GUARD), agent_program(tmp_path) as program:
+        program.set_mode("echo")
+        identifier = uuid7()
+        async with SubprocessRuntime(
+            program.argv(), {CORRELATION_ENV: "stale"}, 5
+        ) as runtime:
+            with correlation(identifier):
+                await runtime.wake("first")
+            await runtime.wake("second")
+        scoped, independent = program.invocations()
+        assert (scoped.stdin, scoped.env[CORRELATION_ENV]) == ("first", str(identifier))
+        assert independent.stdin == "second"
+        assert CORRELATION_ENV not in independent.env

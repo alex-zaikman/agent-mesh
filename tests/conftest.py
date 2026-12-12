@@ -10,6 +10,8 @@ pytest_plugins = [
     "tests.toolkit.databases",
     "tests.toolkit.executables",
     "tests.toolkit.servers",
+    "tests.toolkit.meshes",
+    "tests.toolkit.daemons",
     "tests.toolkit.clients",
     "tests.toolkit.streams",
 ]

@@ -35,16 +35,21 @@ class TestMCP:
             )
             link = await peer.connection()
             requests = [await link.request(), await link.request()]
-            replies = {request.target: a_sent(id=request.id) for request in requests}
+            replies = {
+                request.target: a_sent(
+                    id=request.id, correlation_id=request.correlation_id
+                )
+                for request in requests
+            }
             assert len(peer.links) == 1
             await link.reply(replies["author"])
             await link.reply(replies["reviewer"])
-            assert (await first).structured_content == {
-                "message_id": str(replies["reviewer"].message_id)
-            }
-            assert (await second).structured_content == {
-                "message_id": str(replies["author"].message_id)
-            }
+            assert (await first).structured_content == replies[
+                "reviewer"
+            ].receipt.model_dump(mode="json")
+            assert (await second).structured_content == replies[
+                "author"
+            ].receipt.model_dump(mode="json")
 
     @guard_process_test
     async def test_stdio_tools_advertise_and_return_the_same_shapes(
@@ -62,13 +67,18 @@ class TestMCP:
             )
             link = await peer.connection()
             request = await link.request()
+            assert isinstance(request, Send)
             assert request == Send(
-                id=request.id, target="reviewer", payload="draft", done=True
+                id=request.id,
+                correlation_id=request.correlation_id,
+                target="reviewer",
+                payload="draft",
+                done=True,
             )
-            sent = a_sent(id=request.id)
+            sent = a_sent(id=request.id, correlation_id=request.correlation_id)
             await link.reply(sent)
             result = await send
-            assert result.structured_content == {"message_id": str(sent.message_id)}
+            assert result.structured_content == sent.receipt.model_dump(mode="json")
             assert json.loads(result.content[0].text) == result.structured_content
             Draft202012Validator(tools[0].output_schema).validate(
                 result.structured_content
@@ -95,7 +105,7 @@ class TestMCP:
             invalid = await client.call_tool(WAIT, {"timeout": "null", "id": "secret"})
             assert invalid.is_error
             assert invalid.content[0].text == (
-                "Invalid tool arguments. timeout: Nonnegative seconds, zero to poll, or null to wait indefinitely. "
+                "Invalid tool arguments. timeout: Nonnegative seconds, zero to poll, or null to use the default. "
                 "Remove arguments absent from the tool schema."
             )
             with pytest.raises(MCPError) as error:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -67,3 +67,19 @@ class HeldTurns:
             result.append(await self.started.get())
             self.release.release()
         return result
+
+
+class SettlingRuntime(Runtime):
+    """A custom runtime whose wake can finish normally after handling cancellation."""
+
+    def __init__(self, handler: Callable[[str], Awaitable[None]]) -> None:
+        self._handler = handler
+
+    async def start(self) -> None:
+        pass
+
+    async def wake(self, payload: str) -> None:
+        await self._handler(payload)
+
+    async def stop(self) -> None:
+        pass

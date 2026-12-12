@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
     asynccontextmanager,
-    contextmanager,
     suppress,
 )
 from pathlib import Path
 from socket import MSG_PEEK
-from tempfile import TemporaryDirectory
 
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.server import RunningServer
@@ -34,6 +32,7 @@ from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
 from agentmesh.sidecar.supervisor import Supervisor
+from agentmesh.spawner.paths import socket_path
 from tests.toolkit.messages import a_failure, a_wait, an_envelope, sized
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
 
@@ -131,7 +130,9 @@ class WirePeer:
 
     async def start_wait(self, timeout: float | None = None) -> None:
         """Confirm intake by observing rejection of a concurrent wait."""
-        await self.send(a_wait(timeout=timeout), a_wait(id=2))
+        await self.send(
+            (a_wait() if timeout is None else a_wait(timeout=timeout)), a_wait(id=2)
+        )
         assert await self.reply() == pending_failure(2)
 
     async def raw(self, data: bytes) -> None:
@@ -169,10 +170,3 @@ async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
         writer.transport.abort()
         with suppress(OSError):
             await writer.wait_closed()
-
-
-@contextmanager
-def socket_path() -> Iterator[Path]:
-    """Allocate a private path within the platform's Unix socket length limit."""
-    with TemporaryDirectory(prefix="mesh-") as directory:
-        yield Path(directory) / "sidecar.sock"

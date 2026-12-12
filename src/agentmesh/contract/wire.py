@@ -26,6 +26,8 @@ from agentmesh.contract.errors import ProtocolError
 # The largest integer every JSON reader holds exactly.
 MAX_COUNT = 2**53 - 1
 
+WIRE_VERSION = 2
+
 Count = Annotated[int, Field(ge=0, le=MAX_COUNT)]
 
 

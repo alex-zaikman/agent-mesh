@@ -10,11 +10,12 @@ password works.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import signal
 from collections.abc import AsyncGenerator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 
 from agentmesh.broker.errors import (
@@ -25,6 +26,9 @@ from agentmesh.broker.errors import (
 )
 from agentmesh.broker.server import RunningServer, quoted, write_config
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.proc.tasks import retrieve_failure
+
+logger = logging.getLogger(__name__)
 
 _OPERATOR = "_operator"
 _CONFIRMED = "Reloaded server configuration"
@@ -74,6 +78,7 @@ class _Flight:
     previous: _State
     written: _State
     watched: asyncio.Task[None]
+    deadline: float = float("inf")
 
 
 class Directory:
@@ -193,7 +198,9 @@ class Directory:
     async def _editing(self, wait: float | None) -> AsyncGenerator[None]:
         """Hold the directory while one change is decided and published."""
         async with self._lock:
-            await self._settle(wait)
+            # The rejected edit belongs to the caller that published it.
+            with suppress(ReloadRejected):
+                await self._settle(wait)
             yield
 
     def _refuse_reused_password(self, name: str, password: str | None) -> None:
@@ -266,6 +273,11 @@ class Directory:
             ),
         )
 
+    async def settle(self) -> None:
+        """Collect one pending reload before modifying credentials again."""
+        async with self._lock:
+            await self._settle(None)
+
     async def _settle(self, wait: float | None) -> None:
         """Wait out a reload this caller did not start.
 
@@ -280,8 +292,13 @@ class Directory:
         self._write(previous, written)
         start = self._signal(previous)
         watched = asyncio.create_task(self._watch(start))
-        watched.add_done_callback(_retrieved)
-        self._flight = _Flight(previous, written, watched)
+        watched.add_done_callback(retrieve_failure)
+        self._flight = _Flight(
+            previous,
+            written,
+            watched,
+            asyncio.get_running_loop().time() + self._server.ready_timeout,
+        )
         await self._join(wait)
 
     def _write(self, previous: _State, written: _State) -> None:
@@ -310,9 +327,14 @@ class Directory:
             except TimeoutError:
                 continue
             if line is None:
+                logger.warning(
+                    "Broker credential reload could not settle before server exit"
+                )
                 raise ServerStopped("server closed its output")
             if _REJECTED in line:
+                logger.warning("Broker credential reload rejected")
                 raise ReloadRejected(line)
+            logger.info("Broker credential reload confirmed")
             return
 
     async def _join(self, wait: float | None) -> None:
@@ -320,8 +342,11 @@ class Directory:
         if flight is None:
             return
         bound = self._server.ready_timeout if wait is None else wait
+        bound = min(bound, max(0, flight.deadline - asyncio.get_running_loop().time()))
         try:
             await asyncio.wait_for(asyncio.shield(flight.watched), bound)
+        except ReloadRejected, ServerStopped:
+            pass
         except TimeoutError as error:
             # The watch can finish in the same turn the deadline cancels
             # this wait. A timeout must not hide a reload the server finished.
@@ -332,19 +357,13 @@ class Directory:
     def _land(self, flight: _Flight) -> None:
         try:
             flight.watched.result()
-        except ReloadRejected:
+        except ReloadRejected, ServerStopped:
             self._flight = None
             self._intended = flight.previous
             raise
         self._flight = None
         self._known = flight.written
         self._intended = flight.written
-
-
-def _retrieved(watched: asyncio.Task[None]) -> None:
-    """Mark the watch's exception seen so a caller who left does not warn."""
-    if not watched.cancelled():
-        watched.exception()
 
 
 def _inbox(name: str) -> str:

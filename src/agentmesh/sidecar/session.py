@@ -20,6 +20,7 @@ from agentmesh.contract.protocol import (
     decode_request,
     encode_frame,
 )
+from agentmesh.logs.context import correlation
 from agentmesh.sidecar.link import AgentLink
 
 INVALID_FRAME = Failure(
@@ -135,7 +136,8 @@ class Session:
                 request = await self._send_queue.take()
                 if not self._connected():
                     return
-                response = await self._link.send(request)
+                with correlation(request.correlation_id):
+                    response = await self._link.send(request)
                 self._reply(response)
         except BusError, OSError, asyncio.QueueFull:
             # Losing the flush after publication leaves the send unconfirmed.

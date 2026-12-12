@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 from pathlib import Path
 
 from pydantic import ValidationError
 
+from agentmesh.logs.context import child_correlation
 from agentmesh.settings.wire import WireSettings
 
 
@@ -31,4 +33,5 @@ def main() -> None:
     except ValidationError:
         parser.exit(2, "Invalid agent-mesh wire settings.\n")
 
-    asyncio.run(serve(args.socket, settings))
+    with child_correlation(os.environ):
+        asyncio.run(serve(args.socket, settings))

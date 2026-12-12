@@ -149,12 +149,14 @@ class TestLifetime:
                 published = decode_envelope(await broker.published)
                 assert published == an_envelope(
                     id=published.id,
+                    correlation_id=published.correlation_id,
                     sender="worker",
                     target="agent.other",
                     payload="lost confirmation",
                 )
                 broker.drop.set()
                 assert isinstance((await sending).reason, BridgeClosed)
+                assert (await sending).correlation_id == published.correlation_id
                 assert not path.exists()
 
     async def test_backpressured_broker_reset_releases_other_sockets(

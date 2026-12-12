@@ -150,9 +150,9 @@ class TestLifecycle:
             link = await peer.connection()
             sent = peer.task(bridge.send("reviewer", "draft"))
             request = await link.request()
-            receipt = a_sent(id=request.id)
+            receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
             await link.reply(receipt)
-            assert await sent == receipt.message_id
+            assert await sent == receipt.receipt
             await link.reply(receipt)
             assert await link.reader.read() == b""
             assert caplog.record_tuples == [
@@ -214,9 +214,9 @@ async def _exercise(
     elif action is Action.SEND:
         sent = peer.task(bridge.send("reviewer", "draft"))
         request = await link.request()
-        reply = a_sent(id=request.id)
+        reply = a_sent(id=request.id, correlation_id=request.correlation_id)
         await link.reply(reply)
-        assert await sent == reply.message_id
+        assert await sent == reply.receipt
     else:
         wait = peer.task(bridge.wait())
         await link.request()

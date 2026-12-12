@@ -16,6 +16,7 @@ from pydantic import Field, TypeAdapter
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
+    WIRE_VERSION,
     Count,
     UnknownFields,
     WireModel,
@@ -24,7 +25,7 @@ from agentmesh.contract.wire import (
     exactly,
 )
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = WIRE_VERSION
 # Newline included. Large enough for a delivery of the largest envelope.
 MAX_FRAME_BYTES = 1024 * 1024
 # Small enough that a failure always fits in a frame.
@@ -57,6 +58,7 @@ class Send(Frame):
     type: Literal["send"] = "send"
     id: Count
     # An agent name or a subject; the sidecar applies the contract's rules.
+    correlation_id: UUID
     target: str
     payload: str
     done: bool = False
@@ -67,8 +69,14 @@ class Wait(Frame):
 
     type: Literal["wait"] = "wait"
     id: Count
-    # `None` waits without a limit.
-    timeout: WaitTimeout | None = None
+    timeout: WaitTimeout
+
+
+class SendReceipt(WireModel):
+    """Identify the message and the request it belongs to."""
+
+    message_id: UUID
+    correlation_id: UUID
 
 
 class Sent(Frame):
@@ -76,7 +84,7 @@ class Sent(Frame):
 
     type: Literal["sent"] = "sent"
     id: Count
-    message_id: UUID
+    receipt: SendReceipt
 
 
 class Delivery(Frame):

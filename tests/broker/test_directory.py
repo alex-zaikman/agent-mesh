@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
+from uuid import uuid7
 
 import pytest
 
 from agentmesh.broker.directory import Directory, _Flight
+from agentmesh.broker.directory import logger as directory_log
 from agentmesh.broker.errors import NotIssued, ReloadRejected, Unconfirmed
 from agentmesh.broker.server import RunningServer, ServerLog
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.logs.context import ContextFilter, correlation, log_identity
 from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
-from tests.broker.kit import Mesh, mesh_test
+from tests.broker.kit import Mesh, mesh_test, stage
 
 _REFUSED = "[Aa]uthorization [Vv]iolation"
 
@@ -50,8 +54,10 @@ class TestDirectory:
         assert not directory.pending()
         assert directory.credential("ghost").password == "ghost-pass"
 
-    async def test_a_rejected_watch_that_finishes_on_the_deadline_rolls_back(
+    @pytest.mark.parametrize("wait", [0, 1], ids=["deadline", "ordinary"])
+    async def test_a_rejected_watch_rolls_back(
         self,
+        wait: float,
     ) -> None:
         directory = Directory(_idle_server())
         directory._install(SpawnContract("ghost"), "ghost-pass")
@@ -59,7 +65,7 @@ class TestDirectory:
         watched = asyncio.create_task(_reject())
         directory._flight = _Flight(previous, directory._intended, watched)
         with pytest.raises(ReloadRejected):
-            await directory._join(0)
+            await directory._join(wait)
         assert not directory.pending()
         with pytest.raises(NotIssued):
             directory.credential("ghost")
@@ -284,3 +290,30 @@ class TestDirectory:
                 pass
         async with mesh.accepted(mesh.operator):
             pass
+
+    async def test_reload_watch_preserves_the_origin_after_a_timeout(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        request: pytest.FixtureRequest,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=directory_log.name)
+        filter_ = ContextFilter()
+        caplog.handler.addFilter(filter_)
+        request.addfinalizer(lambda: caplog.handler.removeFilter(filter_))
+        origin = uuid7()
+        async with stage() as mesh:
+            with (
+                correlation(origin),
+                log_identity(operation_id="originating-issue"),
+                pytest.raises(Unconfirmed),
+            ):
+                await mesh.issue(SpawnContract("late"), wait=0)
+            await mesh.directory.settle()
+        records = [
+            record for record in caplog.records if record.name == directory_log.name
+        ]
+        assert [
+            (item.msg, item.correlation_id, item.operation_id) for item in records
+        ] == [
+            ("Broker credential reload confirmed", str(origin), "originating-issue"),
+        ]

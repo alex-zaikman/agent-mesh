@@ -12,7 +12,7 @@ from agentmesh.bus.client import Connection, Message, Subscription
 from agentmesh.bus.errors import ConnectionClosed, InvalidSubject, PayloadTooLarge
 from agentmesh.contract.envelope import Envelope, decode_envelope, encode_envelope
 from agentmesh.contract.errors import ContractError, ProtocolError, SendRefused
-from agentmesh.contract.protocol import Failure, FailureCode, Send, Sent
+from agentmesh.contract.protocol import Failure, FailureCode, Send, SendReceipt, Sent
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.wire import MAX_COUNT, UnknownFields
 
@@ -120,6 +120,7 @@ class AgentLink:
         try:
             subject = self._contract.send_subject(request.target)
             envelope = Envelope(
+                correlation_id=request.correlation_id,
                 sender=self._contract.name,
                 target=subject,
                 payload=request.payload,
@@ -156,4 +157,9 @@ class AgentLink:
             )
 
         await self._bus.flush()
-        return Sent(id=request.id, message_id=envelope.id)
+        return Sent(
+            id=request.id,
+            receipt=SendReceipt(
+                message_id=envelope.id, correlation_id=envelope.correlation_id
+            ),
+        )

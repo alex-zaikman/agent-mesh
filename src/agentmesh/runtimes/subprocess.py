@@ -27,7 +27,7 @@ class SubprocessRuntime(Lifecycle):
 
     async def _run(self, payload: str) -> None:
         process = await self._child.spawn(
-            asyncio.subprocess.PIPE, asyncio.subprocess.DEVNULL
+            asyncio.subprocess.PIPE, asyncio.subprocess.DEVNULL, one_shot=True
         )
         try:
             await _write(process, payload)

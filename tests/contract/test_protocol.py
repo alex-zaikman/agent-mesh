@@ -68,19 +68,21 @@ class TestWireProtocol:
         [
             pytest.param(
                 a_send(id=1, target="worker-1", payload="hello"),
-                b'{"v":1,"type":"send","id":1,"target":"worker-1",'
+                b'{"v":2,"type":"send","id":1,'
+                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","target":"worker-1",'
                 b'"payload":"hello","done":false}\n',
                 id="send",
             ),
             pytest.param(
                 a_sent(id=1, message_id=KNOWN_ID),
-                b'{"v":1,"type":"sent","id":1,'
-                b'"message_id":"01a258c6-89b3-7527-854f-558b3f537cf6"}\n',
+                b'{"v":2,"type":"sent","id":1,"receipt":{'
+                b'"message_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6"}}\n',
                 id="sent",
             ),
             pytest.param(
                 a_wait(id=2, timeout=30.0),
-                b'{"v":1,"type":"wait","id":2,"timeout":30.0}\n',
+                b'{"v":2,"type":"wait","id":2,"timeout":30.0}\n',
                 id="wait",
             ),
             pytest.param(
@@ -94,8 +96,9 @@ class TestWireProtocol:
                         hops=1,
                     ),
                 ),
-                b'{"v":1,"type":"delivery","id":2,"message":{"v":1,'
-                b'"id":"01a258c6-89b3-7527-854f-558b3f537cf6","sender":"worker-1",'
+                b'{"v":2,"type":"delivery","id":2,"message":{"v":2,'
+                b'"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","sender":"worker-1",'
                 b'"target":"agent.coordinator","payload":"hi","hops":1,"done":false}}\n',
                 id="delivery",
             ),
@@ -105,7 +108,7 @@ class TestWireProtocol:
                     code=FailureCode.SEND_REFUSED,
                     detail="'coordinator' may not send to 'agent.worker-2'",
                 ),
-                b'{"v":1,"type":"failure","id":1,"code":"send_refused",'
+                b'{"v":2,"type":"failure","id":1,"code":"send_refused",'
                 b"\"detail\":\"'coordinator' may not send to 'agent.worker-2'\"}\n",
                 id="failure",
             ),
@@ -121,7 +124,6 @@ class TestWireProtocol:
             pytest.param(a_send(done=True), id="send-done"),
             pytest.param(a_wait(timeout=30.0), id="wait-30"),
             pytest.param(a_wait(timeout=0.0), id="wait-zero"),
-            pytest.param(a_wait(timeout=None), id="wait-no-limit"),
         ],
     )
     def test_request_round_trips(self, request_frame: Frame) -> None:
@@ -429,7 +431,7 @@ class TestWireProtocol:
                 id="request-missing-field",
             ),
             pytest.param(
-                wire_line(a_send(), v=2), decode_request, id="request-unknown-version"
+                wire_line(a_send(), v=1), decode_request, id="request-unknown-version"
             ),
             pytest.param(
                 wire_line(a_sent(), id="1"), decode_response, id="response-wrong-type"
@@ -440,7 +442,7 @@ class TestWireProtocol:
                 id="response-missing-field",
             ),
             pytest.param(
-                wire_line(a_sent(), v=2), decode_response, id="response-unknown-version"
+                wire_line(a_sent(), v=1), decode_response, id="response-unknown-version"
             ),
             pytest.param(
                 wire_line(

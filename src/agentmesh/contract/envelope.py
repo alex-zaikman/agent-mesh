@@ -8,6 +8,7 @@ from pydantic import Field, TypeAdapter, field_validator
 
 from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
 from agentmesh.contract.wire import (
+    WIRE_VERSION,
     Count,
     UnknownFields,
     WireModel,
@@ -16,7 +17,7 @@ from agentmesh.contract.wire import (
     exactly,
 )
 
-ENVELOPE_VERSION = 1
+ENVELOPE_VERSION = WIRE_VERSION
 # A NATS server accepts 1 MiB by default, headers included.
 MAX_ENVELOPE_BYTES = 512 * 1024
 
@@ -27,6 +28,7 @@ class Envelope(WireModel):
     v: int = exactly(ENVELOPE_VERSION)
     # Version 7 sorts by creation time.
     id: UUID = Field(default_factory=uuid7)
+    correlation_id: UUID
     sender: str
     target: str
     payload: str

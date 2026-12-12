@@ -11,6 +11,8 @@ from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
+import pytest
+
 from agentmesh.broker.server import HOST
 from agentmesh.runtimes.daemon import DaemonRuntime
 from tests.toolkit.ports import ANY_FREE_PORT
@@ -196,3 +198,9 @@ async def daemon_program() -> AsyncIterator[DaemonProgram]:
             server.close_clients()
             with contextlib.suppress(ConnectionResetError):
                 await server.wait_closed()
+
+
+@pytest.fixture
+async def daemon() -> AsyncIterator[DaemonProgram]:
+    async with daemon_program() as program:
+        yield program
