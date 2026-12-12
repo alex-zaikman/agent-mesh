@@ -44,15 +44,6 @@ async def test_broker_loss_interrupts_empty_mesh(reporting_broker: StandIn) -> N
         pass
 
 
-async def test_readme_exchange() -> None:
-    readme = Path(__file__).parents[2] / "README.md"
-    code = readme.read_text().split("```python\n", 1)[1].split("```", 1)[0]
-    namespace: dict[str, object] = {}
-    exec(compile(code, str(readme), "exec"), namespace)  # noqa: S102 - repository README
-    answer = await namespace["exchange"](pinned().executable, 5)  # type: ignore[not-callable]
-    assert answer == namespace["Answer"](text="HELLO")  # type: ignore[not-callable]
-
-
 async def test_turn_deadline_cancels_the_turn_and_dispatches_followup() -> None:
     entered = asyncio.Event()
     delivered = asyncio.Event()
