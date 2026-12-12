@@ -70,6 +70,13 @@ Python clients can use `agentmesh.bridge.client.connect` without the MCP
 extra. The sidecar socket schema is available as
 `agentmesh.contract.protocol.wire_schema()`.
 
+### Task credential journal
+
+The trusted supervisor supplies a SQLAlchemy database URL to
+`agentmesh.credentials.journal.MutationJournal`. Use `sqlite:///agentmesh.db`
+for local development. For PostgreSQL, install `agent-mesh[postgres]` and
+pass a `postgresql+psycopg` URL for the gateway’s journal database or schema.
+
 ### Topologies
 
 Point-to-point, broadcast channels with replay, load-balanced worker pools,

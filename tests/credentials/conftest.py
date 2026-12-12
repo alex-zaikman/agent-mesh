@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import ExitStack
 from datetime import timedelta
+from os import getenv
 from pathlib import Path
 
 import pytest
+from sqlalchemy import URL
 
 from agentmesh.credentials.grants import (
     Grant,
@@ -16,6 +19,7 @@ from agentmesh.credentials.grants import (
 )
 from tests.credentials.kit import DEADLINE, PROFILE, PROVIDER, CredentialHarness
 from tests.toolkit.clock import Clock
+from tests.toolkit.databases import local_database, postgres_schema
 from tests.toolkit.openshellpeer import serve_openshell
 
 
@@ -56,8 +60,18 @@ def grant(policy: GrantPolicy, binding: TaskBinding) -> Grant:
 
 
 @pytest.fixture
+def journal_url(tmp_path: Path) -> Iterator[URL]:
+    if postgres_url := getenv("AGENT_MESH_TEST_POSTGRES_URL"):
+        with postgres_schema(postgres_url) as isolated_url:
+            yield isolated_url
+    else:
+        yield local_database(tmp_path / "journal.db")
+
+
+@pytest.fixture
 async def harness(
-    tmp_path: Path, clock: Clock, grant: Grant
+    journal_url: URL, clock: Clock, grant: Grant
 ) -> AsyncIterator[CredentialHarness]:
     async with serve_openshell() as (peer, channel):
-        yield CredentialHarness(peer, channel, tmp_path / "journal.db", clock, grant)
+        with ExitStack() as journals:
+            yield CredentialHarness(peer, channel, journal_url, journals, clock, grant)

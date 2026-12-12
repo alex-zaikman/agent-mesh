@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from uuid import UUID
 
 from grpc.aio import Channel
 from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
+from sqlalchemy import URL
 
 from agentmesh.credentials.grants import Grant
 from agentmesh.credentials.journal import Action, MutationJournal
@@ -28,15 +29,22 @@ RECEIPT_ID = "gateway-receipt"
 class CredentialHarness:
     peer: OpenShellPeer
     channel: Channel
-    journal_path: Path
+    journal_url: URL
+    journals: ExitStack
     clock: Clock
     grant: Grant
 
     def journal(self) -> MutationJournal:
-        return MutationJournal(self.journal_path)
+        return self.journals.enter_context(closing(MutationJournal(self.journal_url)))
 
     def client(self) -> OpenShellCredentials:
         return OpenShellCredentials(self.channel, self.journal(), clock=self.clock)
+
+    def deadline_client(self) -> OpenShellCredentials:
+        journal = self.journals.enter_context(
+            closing(DeadlineOnOwnershipRead(self.journal_url, self.clock))
+        )
+        return OpenShellCredentials(self.channel, journal, clock=self.clock)
 
     def snapshot(
         self,
@@ -157,8 +165,8 @@ class CredentialHarness:
 class DeadlineOnOwnershipRead(MutationJournal):
     """Advance a controlled clock as the real ownership read finishes."""
 
-    def __init__(self, path: Path, clock: Clock) -> None:
-        super().__init__(path)
+    def __init__(self, database_url: URL, clock: Clock) -> None:
+        super().__init__(database_url)
         self.clock = clock
 
     def require_attachable(self, grant: Grant) -> None:

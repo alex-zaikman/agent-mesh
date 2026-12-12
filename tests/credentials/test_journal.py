@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
-from uuid import uuid4
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from sqlalchemy import URL
+from sqlalchemy.exc import IntegrityError
 
-from agentmesh.credentials.grants import (
-    Grant,
-    GrantDenied,
-    SandboxIdentity,
-    TaskBinding,
-)
-from agentmesh.credentials.journal import Action, Mutation, MutationJournal
-from tests.credentials.kit import DEADLINE, PROFILE, PROVIDER
+from agentmesh.credentials.grants import GrantDenied
+from agentmesh.credentials.journal import Action, MutationJournal
+from tests.credentials.journalcases import competing_grants, intent, race_claims
+from tests.toolkit.databases import local_database
 
 type State = Literal["unclaimed", "active", "revoking"]
 
@@ -30,48 +28,78 @@ class TestMutationJournal:
     def test_ownership_and_revocation_survive_reopen(
         self, operations: list[tuple[Action, bool]]
     ) -> None:
-        sandbox = SandboxIdentity(
-            workspace="workspace", name="dedicated", id="sandbox-id"
-        )
-        binding = TaskBinding(task_id="task", agent_id="agent", sandbox=sandbox)
-        grants = (
-            Grant(
-                binding=binding, profile=PROFILE, provider=PROVIDER, deadline=DEADLINE
-            ),
-            Grant(
-                binding=binding, profile=PROFILE, provider=PROVIDER, deadline=DEADLINE
-            ),
-        )
+        grants = competing_grants()
         owner = None
         state: State = "unclaimed"
         records = []
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "grants.db"
+            database_url = local_database(Path(directory) / "grants.db")
             for action, other in operations:
                 grant = grants[other]
-                record = Mutation(
-                    request_id=uuid4(),
-                    action=action,
-                    grant=grant,
-                    resource_version=1,
-                    recorded_at=DEADLINE,
-                )
-                journal = MutationJournal(path)
-                match action, state, grant.id == owner:
-                    case Action.ATTACH, "unclaimed", _:
-                        state, owner = "active", grant.id
-                    case Action.ATTACH, "active", True:
-                        pass
-                    case Action.DETACH, ("active" | "revoking"), True:
-                        state = "revoking"
-                    case _:
-                        with pytest.raises(GrantDenied):
-                            journal.record(record)
-                        assert journal.requests() == tuple(
-                            row.request_id for row in records
-                        )
-                        continue
-                journal.record(record)
-                records.append(record)
-                assert MutationJournal(path).load(record.request_id) == (record, None)
-                assert journal.requests() == tuple(row.request_id for row in records)
+                record = intent(action, grant)
+                with closing(MutationJournal(database_url)) as journal:
+                    match action, state, grant.id == owner:
+                        case Action.ATTACH, "unclaimed", _:
+                            state, owner = "active", grant.id
+                        case Action.ATTACH, "active", True:
+                            pass
+                        case Action.DETACH, ("active" | "revoking"), True:
+                            state = "revoking"
+                        case _:
+                            with pytest.raises(GrantDenied):
+                                journal.record(record)
+                            assert journal.requests() == {
+                                row.request_id for row in records
+                            }
+                            continue
+                    journal.record(record)
+                    records.append(record)
+                with closing(MutationJournal(database_url)) as reopened:
+                    assert reopened.load(record.request_id) == (record, None)
+                    assert reopened.requests() == {row.request_id for row in records}
+
+    def test_concurrent_claims_commit_only_the_winning_grant(
+        self, journal_url: URL
+    ) -> None:
+        first, second = competing_grants()
+        accepted, persisted = race_claims(
+            journal_url, intent(Action.ATTACH, first), intent(Action.ATTACH, second)
+        )
+        assert len(accepted) == 1
+        assert persisted == accepted
+
+    def test_concurrent_claims_from_one_grant_record_both_requests(
+        self, journal_url: URL
+    ) -> None:
+        grant, _ = competing_grants()
+        first, second = intent(Action.ATTACH, grant), intent(Action.ATTACH, grant)
+        accepted, persisted = race_claims(journal_url, first, second)
+        assert accepted == persisted == {first.request_id, second.request_id}
+
+    def test_duplicate_request_rolls_back_its_revocation(
+        self, journal_url: URL
+    ) -> None:
+        grant, _ = competing_grants()
+        attach = intent(Action.ATTACH, grant)
+        detach = attach.model_copy(update={"action": Action.DETACH})
+        with closing(MutationJournal(journal_url)) as journal:
+            journal.record(attach)
+            with pytest.raises(IntegrityError):
+                journal.record(detach)
+            journal.require_attachable(grant)
+            assert journal.load(attach.request_id) == (attach, None)
+
+    def test_replayed_acknowledgement_cannot_replace_an_existing_receipt(
+        self, journal_url: URL
+    ) -> None:
+        grant, _ = competing_grants()
+        attach = intent(Action.ATTACH, grant)
+        receipt_id = "receipt"
+        with closing(MutationJournal(journal_url)) as journal:
+            journal.record(attach)
+            journal.acknowledge(attach.request_id, receipt_id)
+            journal.acknowledge(attach.request_id, receipt_id)
+            with pytest.raises(ValueError, match="receipt does not match"):
+                journal.acknowledge(attach.request_id, "different-receipt")
+        with closing(MutationJournal(journal_url)) as reopened:
+            assert reopened.load(attach.request_id) == (attach, receipt_id)

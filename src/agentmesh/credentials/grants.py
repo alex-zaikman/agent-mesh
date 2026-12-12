@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -59,11 +59,6 @@ class Grant(BaseModel):
             raise GrantDenied("the credential grant does not match the task binding")
 
 
-def utc_now() -> datetime:
-    """Read the current UTC time."""
-    return datetime.now(UTC)
-
-
 class GrantPolicy:
     """Resolve approved profiles to provider instances in one gateway workspace."""
 
@@ -72,7 +67,7 @@ class GrantPolicy:
         workspace: str,
         profiles: Mapping[str, str],
         *,
-        clock: Callable[[], datetime] = utc_now,
+        clock: Callable[[tzinfo], datetime] = datetime.now,
     ) -> None:
         if not workspace:
             raise ValueError("the credential policy requires a workspace")
@@ -90,20 +85,27 @@ class GrantPolicy:
         supervised: bool,
     ) -> Grant:
         """Issue a grant from a trusted assignment and a requested profile."""
-        if not supervised:
-            raise GrantDenied("credential grants require a trusted supervisor")
-        if binding.sandbox.workspace != self._workspace:
-            raise GrantDenied("the sandbox is outside the credential policy workspace")
-        if requested_profile != approved_profile or not (
-            provider := self._profiles.get(approved_profile)
+        match (
+            supervised,
+            binding.sandbox.workspace == self._workspace,
+            self._profiles.get(requested_profile),
         ):
-            raise GrantDenied("the requested credential profile is not approved")
-
-        grant = Grant(
-            binding=binding,
-            profile=approved_profile,
-            provider=provider,
-            deadline=deadline,
-        )
-        grant.require_live(self._clock())
-        return grant
+            case False, _, _:
+                raise GrantDenied("credential grants require a trusted supervisor")
+            case _, False, _:
+                raise GrantDenied(
+                    "the sandbox is outside the credential policy workspace"
+                )
+            case True, True, str(provider) if (
+                provider and requested_profile == approved_profile
+            ):
+                grant = Grant(
+                    binding=binding,
+                    profile=approved_profile,
+                    provider=provider,
+                    deadline=deadline,
+                )
+                grant.require_live(self._clock(UTC))
+                return grant
+            case _:
+                raise GrantDenied("the requested credential profile is not approved")

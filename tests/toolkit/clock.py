@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, tzinfo
 
 
 @dataclass
@@ -12,5 +12,5 @@ class Clock:
 
     now: datetime
 
-    def __call__(self) -> datetime:
-        return self.now
+    def __call__(self, timezone: tzinfo) -> datetime:
+        return self.now.astimezone(timezone)

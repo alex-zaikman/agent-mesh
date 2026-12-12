@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import sqlite3
-from contextlib import closing
 from enum import StrEnum
-from pathlib import Path
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, PositiveInt
+from sqlalchemy import URL, create_engine, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from agentmesh.credentials.grants import Grant, GrantDenied, SandboxIdentity
+from agentmesh.credentials.grants import Grant, GrantDenied
 
 
 class Action(StrEnum):
@@ -32,89 +32,147 @@ class Mutation(BaseModel):
     recorded_at: AwareDatetime
 
 
-class MutationJournal:
-    """Store intents and receipts for one gateway in a trusted SQLite file."""
+class JournalTable(DeclarativeBase):
+    """Declare the tables owned by the mutation journal."""
 
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS owners ("
-                "workspace TEXT NOT NULL, sandbox_id TEXT NOT NULL, grant_id TEXT NOT NULL, "
-                "revoking INTEGER NOT NULL, PRIMARY KEY (workspace, sandbox_id))"
+
+class SandboxOwner(JournalTable):
+    """Reserve one sandbox for one grant and track when revocation starts."""
+
+    __tablename__ = "owners"
+
+    workspace: Mapped[str] = mapped_column(primary_key=True)
+    sandbox_id: Mapped[str] = mapped_column(primary_key=True)
+    grant_id: Mapped[str]
+    revoking: Mapped[bool]
+
+    @classmethod
+    def claim(cls, db: Session, grant: Grant) -> None:
+        """Reserve an unclaimed sandbox or extend the owning grant's reservation."""
+        if cls._mark(db, grant, revoking=False):
+            return
+        sandbox = grant.binding.sandbox
+        identity = (sandbox.workspace, sandbox.id)
+        if db.get(cls, identity) is not None:
+            raise GrantDenied("the grant does not own an eligible sandbox")
+
+        # Another transaction can claim the sandbox between lookup and insert.
+        try:
+            with db.begin_nested():
+                db.add(
+                    cls(
+                        workspace=sandbox.workspace,
+                        sandbox_id=sandbox.id,
+                        grant_id=str(grant.id),
+                        revoking=False,
+                    )
+                )
+        except IntegrityError as error:
+            if cls._mark(db, grant, revoking=False):
+                return
+            if db.get(cls, identity) is None:
+                raise
+            raise GrantDenied("the grant does not own an eligible sandbox") from error
+
+    @classmethod
+    def begin_revocation(cls, db: Session, grant: Grant) -> None:
+        """Mark the owning grant as revoking in the current transaction."""
+        if not cls._mark(db, grant, revoking=True):
+            raise GrantDenied("the grant does not own an eligible sandbox")
+
+    @classmethod
+    def _mark(cls, db: Session, grant: Grant, *, revoking: bool) -> bool:
+        sandbox = grant.binding.sandbox
+        statement = (
+            update(cls)
+            .where(
+                cls.workspace == sandbox.workspace,
+                cls.sandbox_id == sandbox.id,
+                cls.grant_id == str(grant.id),
             )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS mutations ("
-                "request_id TEXT PRIMARY KEY, intent TEXT NOT NULL, receipt_id TEXT)"
-            )
+            .values(revoking=revoking)
+        )
+        if not revoking:
+            # Keep the ownership check and intent insertion serialized with revocation.
+            statement = statement.where(cls.revoking.is_(False))
+        return db.connection().execute(statement).rowcount == 1
+
+
+class MutationRecord(JournalTable):
+    """Store an immutable intent and its optional gateway receipt."""
+
+    __tablename__ = "mutations"
+
+    request_id: Mapped[str] = mapped_column(primary_key=True)
+    intent: Mapped[str]
+    receipt_id: Mapped[str | None]
+
+
+class MutationJournal:
+    """Store intents and receipts for one gateway at a trusted database URL."""
+
+    def __init__(self, database_url: str | URL) -> None:
+        self._engine = create_engine(database_url, hide_parameters=True)
+        try:
+            JournalTable.metadata.create_all(self._engine)
+        except Exception:
+            self.close()
+            raise
+        self._sessions = sessionmaker(self._engine)
+
+    def close(self) -> None:
+        """Dispose of the database connection pool."""
+        self._engine.dispose()
 
     def record(self, mutation: Mutation) -> None:
-        """Commit the immutable intent before any network mutation."""
-        with closing(sqlite3.connect(self._path)) as db, db:
-            grant = mutation.grant
-            key = _sandbox_key(grant.binding.sandbox)
-            grant_id = str(grant.id)
-            if mutation.action is Action.ATTACH:
-                owner = db.execute(
-                    "INSERT INTO owners VALUES (?, ?, ?, 0) "
-                    "ON CONFLICT (workspace, sandbox_id) DO UPDATE SET grant_id = excluded.grant_id "
-                    "WHERE owners.grant_id = excluded.grant_id AND owners.revoking = 0",
-                    (*key, grant_id),
+        """Commit the grant decision and immutable intent in one transaction."""
+        with self._sessions.begin() as db:
+            match mutation.action:
+                case Action.ATTACH:
+                    SandboxOwner.claim(db, mutation.grant)
+                case Action.DETACH:
+                    SandboxOwner.begin_revocation(db, mutation.grant)
+            db.add(
+                MutationRecord(
+                    request_id=str(mutation.request_id),
+                    intent=mutation.model_dump_json(),
                 )
-            else:
-                owner = db.execute(
-                    "UPDATE owners SET revoking = 1 "
-                    "WHERE workspace = ? AND sandbox_id = ? AND grant_id = ?",
-                    (*key, grant_id),
-                )
-            if owner.rowcount != 1:
-                raise GrantDenied("the grant does not own an eligible sandbox")
-            db.execute(
-                "INSERT INTO mutations (request_id, intent) VALUES (?, ?)",
-                (str(mutation.request_id), mutation.model_dump_json()),
             )
 
     def load(self, request_id: UUID) -> tuple[Mutation, str | None]:
         """Recover the original request and its receipt, if acknowledged."""
-        with closing(sqlite3.connect(self._path)) as db:
-            row = db.execute(
-                "SELECT intent, receipt_id FROM mutations WHERE request_id = ?",
-                (str(request_id),),
-            ).fetchone()
-        if row is None:
-            raise KeyError(request_id)
-        return Mutation.model_validate_json(row[0]), row[1]
+        with self._sessions() as db:
+            record = db.get(MutationRecord, str(request_id))
+            if record is None:
+                raise KeyError(request_id)
+            return Mutation.model_validate_json(record.intent), record.receipt_id
 
     def acknowledge(self, request_id: UUID, receipt_id: str) -> None:
-        """Record the receipt for future observations."""
-        with closing(sqlite3.connect(self._path)) as db, db:
-            updated = db.execute(
-                "UPDATE mutations SET receipt_id = ? WHERE request_id = ? "
-                "AND (receipt_id IS NULL OR receipt_id = ?)",
-                (receipt_id, str(request_id), receipt_id),
+        """Save the receipt if it agrees with any previously recorded receipt."""
+        statement = (
+            update(MutationRecord)
+            .where(
+                MutationRecord.request_id == str(request_id),
+                MutationRecord.receipt_id.is_(None)
+                | (MutationRecord.receipt_id == receipt_id),
             )
-            if updated.rowcount != 1:
+            .values(receipt_id=receipt_id)
+        )
+        with self._sessions.begin() as db:
+            if db.connection().execute(statement).rowcount != 1:
                 raise ValueError("gateway receipt does not match the journal")
 
     def require_attachable(self, grant: Grant) -> None:
         """Reject admission and attach replay after revocation starts."""
-        with closing(sqlite3.connect(self._path)) as db:
-            row = db.execute(
-                "SELECT revoking FROM owners "
-                "WHERE workspace = ? AND sandbox_id = ? AND grant_id = ?",
-                (*_sandbox_key(grant.binding.sandbox), str(grant.id)),
-            ).fetchone()
-        if row != (0,):
-            raise GrantDenied("the grant no longer owns an eligible sandbox")
+        sandbox = grant.binding.sandbox
+        with self._sessions() as db:
+            owner = db.get(SandboxOwner, (sandbox.workspace, sandbox.id))
+            if owner is None or owner.grant_id != str(grant.id) or owner.revoking:
+                raise GrantDenied("the grant no longer owns an eligible sandbox")
 
-    def requests(self) -> tuple[UUID, ...]:
-        """List recorded intents for recovery when a call was interrupted."""
-        with closing(sqlite3.connect(self._path)) as db:
-            rows = db.execute(
-                "SELECT request_id FROM mutations ORDER BY rowid"
-            ).fetchall()
-        return tuple(UUID(row[0]) for row in rows)
-
-
-def _sandbox_key(sandbox: SandboxIdentity) -> tuple[str, str]:
-    return sandbox.workspace, sandbox.id
+    def requests(self) -> frozenset[UUID]:
+        """Discover recorded intents after a supervisor restart."""
+        with self._sessions() as db:
+            return frozenset(
+                UUID(key) for key in db.scalars(select(MutationRecord.request_id))
+            )

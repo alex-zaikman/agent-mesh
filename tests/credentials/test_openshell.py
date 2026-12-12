@@ -15,7 +15,6 @@ from agentmesh.credentials.grants import CredentialError, GrantDenied, TaskBindi
 from agentmesh.credentials.journal import Action
 from agentmesh.credentials.openshell import (
     MINIMUM_REPLAY_WINDOW,
-    OpenShellCredentials,
     Readiness,
     ReconciliationRequired,
     VersionConflict,
@@ -26,7 +25,6 @@ from tests.credentials.kit import (
     PROVIDER,
     RECEIPT_ID,
     CredentialHarness,
-    DeadlineOnOwnershipRead,
 )
 from tests.toolkit.openshellpeer import Failure
 
@@ -82,7 +80,7 @@ class TestOpenShellCredentials:
         assert lost.value.code() is grpc.StatusCode.DEADLINE_EXCEEDED
 
         journal = harness.journal()
-        assert journal.requests()[-1] == request_id
+        assert request_id in journal.requests()
         assert journal.load(request_id)[1] is None
 
         advanced = INITIAL_VERSION + 1
@@ -162,7 +160,7 @@ class TestOpenShellCredentials:
         binding = change_binding(grant.binding)
         with pytest.raises(GrantDenied):
             await harness.client().prepare_attach(grant, binding)
-        assert harness.journal().requests() == ()
+        assert harness.journal().requests() == set()
 
     async def test_refuses_a_replacement_gateway_sandbox(
         self, harness: CredentialHarness
@@ -179,7 +177,7 @@ class TestOpenShellCredentials:
         grant = harness.grant
         with pytest.raises(GrantDenied):
             await harness.client().prepare_attach(grant, grant.binding)
-        assert harness.journal().requests() == ()
+        assert harness.journal().requests() == set()
 
     async def test_refuses_a_second_grant_for_the_dedicated_sandbox(
         self, harness: CredentialHarness
@@ -194,7 +192,7 @@ class TestOpenShellCredentials:
         harness.snapshot()
         with pytest.raises(GrantDenied):
             await harness.client().prepare_attach(other, other.binding)
-        assert harness.journal().requests() == (request_id,)
+        assert harness.journal().requests() == {request_id}
 
     async def test_refuses_to_send_an_attach_at_the_deadline(
         self, harness: CredentialHarness
@@ -323,8 +321,7 @@ class TestOpenShellCredentials:
     ) -> None:
         request_id = await harness.prepare_attachment()
         harness.snapshot()
-        journal = DeadlineOnOwnershipRead(harness.journal_path, harness.clock)
-        client = OpenShellCredentials(harness.channel, journal, clock=harness.clock)
+        client = harness.deadline_client()
 
         with pytest.raises(GrantDenied, match="expired"):
             await client.apply(request_id)
@@ -338,8 +335,7 @@ class TestOpenShellCredentials:
         harness.mutation(Action.ATTACH, request_id)
         await harness.client().apply(request_id)
         harness.status(Action.ATTACH, pb.PROVIDER_READINESS_STATE_READY)
-        journal = DeadlineOnOwnershipRead(harness.journal_path, harness.clock)
-        client = OpenShellCredentials(harness.channel, journal, clock=harness.clock)
+        client = harness.deadline_client()
 
         with pytest.raises(GrantDenied, match="expired"):
             await client.observe(request_id)

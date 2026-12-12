@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from asyncio import to_thread
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -21,7 +22,6 @@ from agentmesh.credentials.grants import (
     GrantDenied,
     SandboxIdentity,
     TaskBinding,
-    utc_now,
 )
 from agentmesh.credentials.journal import Action, Mutation, MutationJournal
 
@@ -60,7 +60,7 @@ class OpenShellCredentials:
         journal: MutationJournal,
         *,
         rpc_timeout: float = 30.0,
-        clock: Callable[[], datetime] = utc_now,
+        clock: Callable[[tzinfo], datetime] = datetime.now,
     ) -> None:
         self._stub: OpenShellAsyncStub = OpenShellStub(channel)
         self._journal = journal
@@ -69,92 +69,89 @@ class OpenShellCredentials:
 
     async def prepare_attach(self, grant: Grant, binding: TaskBinding) -> UUID:
         """Record an attach intent for a live grant on a dedicated sandbox."""
-        return await self._prepare(Action.ATTACH, grant, binding)
+        grant.require_binding(binding)
+        grant.require_live(self._clock(UTC))
+        version, providers = await self._snapshot(binding.sandbox)
+        now = self._clock(UTC)
+        grant.require_live(now)
+        if grant.provider in providers:
+            raise GrantDenied("the provider is already attached to this sandbox")
+        return await self._record(Action.ATTACH, grant, version, now)
 
     async def prepare_detach(self, grant: Grant, binding: TaskBinding) -> UUID:
         """Record a detach intent, including after the grant deadline."""
-        return await self._prepare(Action.DETACH, grant, binding)
-
-    async def _prepare(
-        self, action: Action, grant: Grant, binding: TaskBinding
-    ) -> UUID:
         grant.require_binding(binding)
-        if action is Action.ATTACH:
-            grant.require_live(self._clock())
-        version, providers = await self._snapshot(binding.sandbox)
-        if action is Action.ATTACH:
-            grant.require_live(self._clock())
-            if grant.provider in providers:
-                raise GrantDenied("the provider is already attached to this sandbox")
+        version, _ = await self._snapshot(binding.sandbox)
+        return await self._record(Action.DETACH, grant, version, self._clock(UTC))
+
+    async def _record(
+        self, action: Action, grant: Grant, version: int, now: datetime
+    ) -> UUID:
         mutation = Mutation(
             request_id=uuid4(),
             action=action,
             grant=grant,
             resource_version=version,
-            recorded_at=self._clock(),
+            recorded_at=now,
         )
-        self._journal.record(mutation)
+        await to_thread(self._journal.record, mutation)
         return mutation.request_id
 
     async def apply(self, request_id: UUID) -> None:
         """Submit a recorded intent or replay it verbatim if unacknowledged."""
-        mutation, receipt_id = self._journal.load(request_id)
+        mutation, receipt_id = await to_thread(self._journal.load, request_id)
         if receipt_id is not None:
             return
 
+        await self._require_replayable(mutation)
+        receipt = await self._submit(mutation)
+        self._check_receipt(mutation, receipt)
+        await to_thread(self._journal.acknowledge, request_id, receipt.receipt_id)
+
+    async def _require_replayable(self, mutation: Mutation) -> None:
         grant = mutation.grant
-        sandbox = grant.binding.sandbox
-        await self._snapshot(sandbox)
-        if mutation.action is Action.ATTACH:
-            self._journal.require_attachable(grant)
-        now = self._clock()
-        if mutation.action is Action.ATTACH:
-            grant.require_live(now)
+        await self._snapshot(grant.binding.sandbox)
+        match mutation.action:
+            case Action.ATTACH:
+                await to_thread(self._journal.require_attachable, grant)
+                now = self._clock(UTC)
+                grant.require_live(now)
+            case Action.DETACH:
+                now = self._clock(UTC)
         if not timedelta(0) <= now - mutation.recorded_at < MINIMUM_REPLAY_WINDOW:
             raise ReconciliationRequired(
                 "the provider request is outside its replay window"
             )
+
+    async def _submit(self, mutation: Mutation) -> pb.ProviderMutationReceipt:
+        grant = mutation.grant
+        sandbox = grant.binding.sandbox
         fields = {
             "sandbox": sandbox.name,
             "provider": grant.provider,
             "workspace_scope": dm.WorkspaceSelector(workspace=sandbox.workspace),
             "expected_resource_version": mutation.resource_version,
-            "request_id": str(request_id),
+            "request_id": str(mutation.request_id),
         }
         try:
-            if mutation.action is Action.ATTACH:
-                response = await self._stub.AttachSandboxProvider(
-                    pb.AttachSandboxProviderRequest(**fields), timeout=self._timeout
-                )
-                receipt = response.receipt
-            else:
-                response = await self._stub.DetachSandboxProvider(
-                    pb.DetachSandboxProviderRequest(**fields), timeout=self._timeout
-                )
-                receipt = response.receipt
+            match mutation.action:
+                case Action.ATTACH:
+                    response = await self._stub.AttachSandboxProvider(
+                        pb.AttachSandboxProviderRequest(**fields), timeout=self._timeout
+                    )
+                case Action.DETACH:
+                    response = await self._stub.DetachSandboxProvider(
+                        pb.DetachSandboxProviderRequest(**fields), timeout=self._timeout
+                    )
         except AioRpcError as error:
-            info = from_grpc_error(error).error_info
-            if info is None or info.domain != GATEWAY_ERROR_DOMAIN:
-                raise
-            if (
-                error.code() is StatusCode.ABORTED
-                and info.reason == "RESOURCE_VERSION_CONFLICT"
-            ):
-                raise VersionConflict("the sandbox version changed") from error
-            if info.reason in {
-                "REQUEST_OUTCOME_UNCERTAIN",
-                "CONFIG_OPERATION_STORAGE_UNCERTAIN",
-            }:
-                raise ReconciliationRequired(
-                    "the gateway could not confirm the mutation"
-                ) from error
+            if mapped := _mutation_error(error):
+                raise mapped from error
             raise
-        self._check_receipt(mutation, receipt)
-        self._journal.acknowledge(request_id, receipt.receipt_id)
+        return response.receipt
 
     async def observe(self, request_id: UUID) -> Readiness:
         """Check the exact receipt before admitting work or releasing the sandbox."""
-        mutation, receipt_id = self._journal.load(request_id)
+        mutation, receipt_id = await to_thread(self._journal.load, request_id)
         if receipt_id is None:
             return Readiness.PENDING
 
@@ -176,8 +173,8 @@ class OpenShellCredentials:
 
         match status.state, mutation.action:
             case pb.PROVIDER_READINESS_STATE_READY, Action.ATTACH:
-                self._journal.require_attachable(grant)
-                grant.require_live(self._clock())
+                await to_thread(self._journal.require_attachable, grant)
+                grant.require_live(self._clock(UTC))
                 return Readiness.READY
             case pb.PROVIDER_READINESS_STATE_REVOKED, Action.DETACH:
                 return Readiness.REVOKED
@@ -226,3 +223,16 @@ class OpenShellCredentials:
             or receipt.provider != mutation.grant.provider
         ):
             raise CredentialError("the gateway receipt does not match the mutation")
+
+
+def _mutation_error(error: AioRpcError) -> CredentialError | None:
+    info = from_grpc_error(error).error_info
+    if info is None or info.domain != GATEWAY_ERROR_DOMAIN:
+        return None
+    match error.code(), info.reason:
+        case StatusCode.ABORTED, "RESOURCE_VERSION_CONFLICT":
+            return VersionConflict("the sandbox version changed")
+        case _, "REQUEST_OUTCOME_UNCERTAIN" | "CONFIG_OPERATION_STORAGE_UNCERTAIN":
+            return ReconciliationRequired("the gateway could not confirm the mutation")
+        case _:
+            return None
