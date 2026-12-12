@@ -2,7 +2,7 @@
 
 A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
-a trusted sidecar per agent. See [README.md](README.md) for the design summary.
+a trusted sidecar per agent. See [README.md](README.md) for a project overview.
 
 Local design notes, if present, are in `docs/` (see
 [Documentation](#documentation)).

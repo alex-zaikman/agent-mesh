@@ -8,7 +8,7 @@ changes and what a change needs before it lands.
 Open an issue before writing code for anything beyond a small fix. The design
 is still settling, and an issue lets us agree on the approach first.
 
-Read [README.md](README.md) for the design and [AGENTS.md](AGENTS.md) for the
+Read [README.md](README.md) for an overview and [AGENTS.md](AGENTS.md) for the
 engineering rules. AGENTS.md is written for coding agents, but it is the
 authoritative rule book for human contributors too.
 
