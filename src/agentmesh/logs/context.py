@@ -28,14 +28,7 @@ def current_delivery() -> DeliveryContext | None:
 
 @contextmanager
 def message_context(message: Received) -> Generator[None]:
-    delivery = DeliveryContext(
-        message_id=message.id,
-        **{
-            key: getattr(message, key)
-            for key in DeliveryContext.model_fields
-            if key != "message_id"
-        },
-    )
+    delivery = DeliveryContext.model_validate(message, from_attributes=True)
     with (
         correlation(message.correlation_id, message_id=message.id),
         _delivery.set(delivery),

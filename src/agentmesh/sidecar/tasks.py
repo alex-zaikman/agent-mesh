@@ -37,7 +37,6 @@ from agentmesh.contract.protocol import (
     StorageRefused,
 )
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import name_token
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import current_correlation_id
 from agentmesh.sidecar.state import Incoming, Opening, Task, operation_key
@@ -128,7 +127,7 @@ class Tasks:
             payload=payload_text(payload),
             conversation=conversation or self._default,
             budget=self._budget.resolve(budget, self._ceiling),
-            delegates={name_token(k): v for k, v in (delegates or {}).items()},
+            delegates={} if delegates is None else delegates,
             operation_id=operation_id or uuid7(),
             correlation_id=current_correlation_id() or uuid7(),
         )

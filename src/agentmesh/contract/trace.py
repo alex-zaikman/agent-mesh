@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, PositiveInt
+from pydantic import BaseModel, ConfigDict
 
-from agentmesh.contract.conversation import Action, Status
+from agentmesh.contract.conversation import Actions, Kind, Status
+from agentmesh.contract.subjects import AgentName
+from agentmesh.contract.wire import Count, DeliveryAttempt
 
 DELIVERY_ENV = "AGENTMESH_DELIVERY"
 WAKE_DELIVERY_FIELD = "delivery"
@@ -25,12 +27,12 @@ class DeliveryContext(MessageRef):
 
     task_id: UUID
     operation_id: UUID
-    kind: str
-    hops: int
+    kind: Kind
+    hops: Count
     status: Status
-    actions: tuple[Action, ...]
-    sender: str
-    delivery_attempt: PositiveInt
+    actions: Actions
+    sender: AgentName
+    delivery_attempt: DeliveryAttempt
     in_reply_to: UUID | None
 
 

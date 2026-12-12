@@ -13,11 +13,12 @@ from uuid import UUID
 
 from pydantic import Field, TypeAdapter
 
-from agentmesh.contract.conversation import Action, Kind, Status
+from agentmesh.contract.conversation import Actions, Kind, Status
 from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
     Count,
+    DeliveryAttempt,
     UnknownFields,
     WireModel,
     decode,
@@ -103,7 +104,7 @@ class Refused(WireModel):
     correlation_id: UUID
     conversation_id: UUID | None
     task_id: UUID | None
-    actions: Annotated[tuple[Action, ...], Field(strict=False)] = ()
+    actions: Actions = ()
 
 
 class SendReceipt(WireModel):
@@ -115,7 +116,7 @@ class SendReceipt(WireModel):
     task_id: UUID
     conversation_id: UUID | None
     status: Status
-    actions: Annotated[tuple[Action, ...], Field(strict=False)] = ()
+    actions: Actions = ()
 
 
 class Sent(WireModel):
@@ -129,9 +130,14 @@ class Sent(WireModel):
 class Received(Message[UUID]):
     """Project the branch and current rights for this recipient."""
 
-    delivery_attempt: Annotated[int, Field(ge=1)]
-    actions: Annotated[tuple[Action, ...], Field(strict=False)]
+    delivery_attempt: DeliveryAttempt
+    actions: Actions
     status: Status
+
+    @property
+    def message_id(self) -> UUID:
+        """Expose the same parent reference as a handler delivery."""
+        return self.id
 
 
 class Delivery(WireModel):

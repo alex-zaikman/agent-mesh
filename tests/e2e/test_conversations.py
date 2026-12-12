@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid7
 
 import pytest
+from pydantic import ValidationError
 
 from agentmesh.bridge import correlation
 from agentmesh.bridge.client import connect
@@ -210,6 +211,24 @@ class TestConversations:
         assert (await a.reply(draft, "revision", "again")).code == Reason.KIND
         await a.reply(draft, "accept", "done")
         assert (await c.messages.get()).status == Status.CLOSED
+
+    async def test_invalid_delegate_is_rejected_before_opening_work(
+        self, mesh: Mesh
+    ) -> None:
+        author, worker = Participant(), Participant()
+        await author.spawn(mesh, "author", durable=False, can_talk_to=["worker"])
+        await worker.spawn(mesh, "worker", durable=False)
+        operation = uuid7()
+        with pytest.raises(ValidationError) as caught:
+            await author.send(
+                "worker",
+                "invalid",
+                operation_id=operation,
+                delegates={"agent.worker": presets.notification()},
+            )
+        assert caught.value.errors()[0]["loc"] == ("delegates", "agent.worker", "[key]")
+        await author.send("worker", "valid", operation_id=operation)
+        assert await worker.next() == "valid"
 
     async def test_child_inherits_limits_and_does_not_reopen_parent(
         self, mesh: Mesh

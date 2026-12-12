@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
@@ -13,7 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    field_serializer,
+    WrapSerializer,
     model_validator,
 )
 
@@ -29,11 +29,26 @@ def _name(value: str) -> str:
     return value
 
 
+def _distinct(choices: Sequence[str]) -> tuple[str, ...]:
+    if len(set(choices)) != len(choices):
+        raise ValueError("duplicate choice")
+    return tuple(choices)
+
+
 MAX_KIND_LENGTH = 64
 
-type Kind = Annotated[str, Field(max_length=MAX_KIND_LENGTH), AfterValidator(_name)]
-type Choices = Annotated[tuple[Kind, ...], Field(min_length=1, max_length=32)]
-type Limit = Annotated[Count, Field(strict=True, gt=0)]
+type Kind = Annotated[
+    str, Field(strict=True, max_length=MAX_KIND_LENGTH), AfterValidator(_name)
+]
+type Choices = Annotated[
+    Sequence[Kind], Field(min_length=1, max_length=32), AfterValidator(_distinct)
+]
+type FrozenMap[K, V] = Annotated[
+    Mapping[K, V],
+    AfterValidator(MappingProxyType),
+    WrapSerializer(lambda value, serialize: serialize(dict(value))),
+]
+type Limit = Annotated[Count, Field(gt=0)]
 
 
 class Status(StrEnum):
@@ -46,6 +61,9 @@ class Status(StrEnum):
 class Action(WireModel):
     kind: Kind
     target: str
+
+
+Actions = Annotated[tuple[Action, ...], Field(strict=False)]
 
 
 @dataclass(frozen=True)
@@ -83,16 +101,16 @@ class Conversation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     name: Kind
     start: Kind
-    rules: Mapping[Kind, Mapping[Role, Choices]]
+    rules: FrozenMap[Kind, FrozenMap[Role, Choices]]
     end: Choices
-    limits: Mapping[Kind, Limit] = Field(default_factory=dict)
+    limits: FrozenMap[Kind, Limit] = Field(default_factory=dict, validate_default=True)
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
         ends = set(self.end)
         known = self.rules.keys() | ends
-        if len(ends) != len(self.end) or self.rules.keys() & ends:
-            raise ValueError("endings must be distinct and have no outgoing rules")
+        if self.rules.keys() & ends:
+            raise ValueError("endings cannot have outgoing rules")
         if self.start not in known or self.limits.keys() - known:
             raise ValueError("unknown start or limit")
         if "requester" in self.rules.get(self.start, {}):
@@ -101,11 +119,13 @@ class Conversation(BaseModel):
         backward = {key: set() for key in known}
         for key, row in self.rules.items():
             if not row:
-                raise ValueError("empty rule")
-            for choices in row.values():
-                if len(set(choices)) != len(choices) or set(choices) - known:
-                    raise ValueError("duplicate or unknown choice")
+                raise ValueError(f"empty rule for {key}")
+            for role, choices in row.items():
                 for choice in choices:
+                    if choice not in known:
+                        raise ValueError(
+                            f"unknown choice {choice} in rules.{key}.{role}"
+                        )
                     forward[key].add(choice)
                     backward[choice].add(key)
         if (
@@ -113,25 +133,7 @@ class Conversation(BaseModel):
             or _reachable(backward, ends) != known
         ):
             raise ValueError("every kind must be reachable and lead to an ending")
-        object.__setattr__(
-            self,
-            "rules",
-            MappingProxyType(
-                {key: MappingProxyType(row) for key, row in self.rules.items()}
-            ),
-        )
-        object.__setattr__(self, "limits", MappingProxyType(self.limits))
         return self
-
-    @field_serializer("rules")
-    def serialize_rules(
-        self, value: Mapping[str, Mapping[Role, Choices]]
-    ) -> dict[str, dict[Role, Choices]]:
-        return {k: dict(v) for k, v in value.items()}
-
-    @field_serializer("limits")
-    def serialize_limits(self, value: Mapping[str, int]) -> dict[str, int]:
-        return dict(value)
 
     def evaluate(self, current: str, counts: Mapping[str, int], role: Role) -> Decision:
         if current in self.end:

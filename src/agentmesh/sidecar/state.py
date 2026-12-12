@@ -19,7 +19,7 @@ from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, encode_env
 from agentmesh.contract.errors import ProtocolError, SendRefused
 from agentmesh.contract.protocol import Delegation, Reason, Received, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import agent_subject
+from agentmesh.contract.subjects import AgentName, agent_subject
 
 # Limit repeated destinations in action snapshots passed through the environment.
 MAX_ROUTE_LENGTH = 1024
@@ -34,7 +34,7 @@ class Opening(BaseModel):
     target: str
     conversation: Conversation
     budget: Budget
-    delegates: dict[str, Conversation]
+    delegates: dict[AgentName, Conversation]
     correlation_id: UUID
     operation_id: UUID
     payload: str
@@ -142,7 +142,7 @@ class Task(BaseModel):
     created: float
     budget: Budget
     rules: Conversation
-    delegates: dict[str, Conversation]
+    delegates: dict[AgentName, Conversation]
     branches: dict[UUID, Branch] = Field(default_factory=dict)
     sends: dict[str, Publication] = Field(default_factory=dict)
     deliveries: dict[str, Admission] = Field(default_factory=dict)

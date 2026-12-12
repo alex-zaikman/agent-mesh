@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import pytest
+from pydantic import ValidationError
 
 from agentmesh.contract.conversation import Status
 from agentmesh.spawner import Budget, Conversation, presets
@@ -52,7 +53,27 @@ class TestConversations:
         assert rules.evaluate("submit", {}, "requester").status == Status.WAITING
         with pytest.raises(TypeError):
             rules.rules["submit"]["responder"] = ()
+        with pytest.raises(TypeError):
+            rules.limits["approve"] = 1
         assert Conversation.model_validate_json(rules.model_dump_json()) == rules
+
+    @pytest.mark.parametrize(
+        "choices",
+        [
+            pytest.param(["result", "alternate", "result"], id="duplicate"),
+            pytest.param({"result", "alternate"}, id="unordered"),
+            pytest.param([b"result", "alternate"], id="bytes"),
+        ],
+    )
+    def test_bad_choices_identify_the_rule_and_role(self, choices: object) -> None:
+        with pytest.raises(ValidationError) as caught:
+            Conversation(
+                name="approval",
+                start="submit",
+                rules={"submit": {"responder": choices}},
+                end=("result", "alternate"),
+            )
+        assert caught.value.errors()[0]["loc"][:3] == ("rules", "submit", "responder")
 
     @pytest.mark.parametrize(
         "changes",
@@ -60,11 +81,12 @@ class TestConversations:
             {"name": "bad.name"},
             {"start": "missing"},
             {"end": []},
+            {"end": ["result", "result"]},
+            {"rules": {"request": {}}},
             {"limits": {"invalid": 1}},
             {"limits": {"request": True}},
             {"rules": {"request": {"requester": ["result"]}}},
             {"rules": {"request": {"responder": []}}},
-            {"rules": {"request": {"responder": ["result", "result"]}}},
             {"rules": {"request": {"responder": ["result", "unknown"]}}},
             {
                 "rules": {

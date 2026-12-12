@@ -7,7 +7,7 @@ from uuid import UUID, uuid7
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
 from agentmesh.contract.conversation import Kind
-from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
+from agentmesh.contract.subjects import CONCRETE_SUBJECT, AgentName
 from agentmesh.contract.wire import (
     Count,
     UnknownFields,
@@ -30,7 +30,7 @@ class Message[Branch](WireModel):
 
     id: UUID = Field(default_factory=uuid7)
     correlation_id: UUID
-    sender: str
+    sender: AgentName
     target: str
     payload: str
     # How many agent turns the chain of messages has passed through.
@@ -41,13 +41,6 @@ class Message[Branch](WireModel):
     in_reply_to: UUID | None
     kind: Kind
     done: bool
-
-    @field_validator("sender")
-    @classmethod
-    def _sender_is_a_name(cls, sender: str) -> str:
-        if NAME_TOKEN.fullmatch(sender) is None:
-            raise ValueError("not a valid agent name")
-        return sender
 
     @field_validator("target")
     @classmethod

@@ -174,9 +174,7 @@ class BridgeClient:
             correlation_id=current_correlation_id() or uuid7(),
             operation_id=operation_id or uuid7(),
             conversation_id=parent.conversation_id,
-            in_reply_to=parent.id
-            if isinstance(parent, Received)
-            else parent.message_id,
+            in_reply_to=parent.message_id,
         )
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
