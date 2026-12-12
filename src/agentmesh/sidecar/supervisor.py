@@ -105,9 +105,9 @@ class Supervisor:
 
     def accepts_sessions(self) -> bool:
         """Accept connections for a candidate or ready runtime."""
-        return not self._stopped.is_set() and (
-            self._phase is Phase.STARTING or self.can_dispatch()
-        )
+        if self._phase is Phase.STARTING:
+            return not self._stopped.is_set()
+        return self.can_dispatch()
 
     def can_dispatch(self) -> bool:
         """Allow a bridge or wake to take a head only while ready."""
@@ -138,15 +138,16 @@ class Supervisor:
             failure = await self._generation(path, link, ready, close_sessions)
             if self._stopped.is_set():
                 return
-            if failure is not None:
-                if not ready.done():
-                    raise failure
-                self._phase = Phase.PAUSED
-                self._report_failure(NoticeKind.REPLACEMENT_FAILED, failure)
-                await self._retry.wait()
-                self._retry.clear()
-            else:
+            if failure is None:
                 self._phase = Phase.STARTING
+                continue
+            if not ready.done():
+                raise failure
+
+            self._phase = Phase.PAUSED
+            self._report_failure(NoticeKind.REPLACEMENT_FAILED, failure)
+            await self._retry.wait()
+            self._retry.clear()
 
     async def _generation(
         self,
@@ -169,6 +170,7 @@ class Supervisor:
                         closed = asyncio.create_task(runtime.wait_closed())
                         closed.add_done_callback(lambda _: link.changed.set())
                         if runtime.is_closing:
+                            # Close admission while the exit reason is still pending.
                             self._phase = Phase.RETIRING
                             return DaemonError(await closed)
 
