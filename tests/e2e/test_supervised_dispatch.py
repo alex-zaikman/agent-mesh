@@ -26,6 +26,7 @@ from agentmesh.sidecar.supervisor import (
 )
 from tests.toolkit.children import agent_program
 from tests.toolkit.messages import an_envelope
+from tests.toolkit.processes import guard_process_test
 from tests.toolkit.sidecars import Sidecars, socket_path, wire_peer
 from tests.toolkit.supervision import HeldTurns, launch, publish, work
 
@@ -35,6 +36,7 @@ TEAMMATE = SpawnContract("teammate", can_talk_to=("worker",))
 
 
 class TestSupervisedDispatch:
+    @guard_process_test
     async def test_overflow_keeps_connection_order_across_subjects_and_recovers_capacity(
         self, sidecars: Sidecars
     ) -> None:
@@ -68,6 +70,7 @@ class TestSupervisedDispatch:
                 assert await runner.finish(1) == ["later"]
                 assert runner.max_active == 1
 
+    @guard_process_test
     async def test_each_overlapping_broker_copy_can_wake_once(
         self, sidecars: Sidecars
     ) -> None:
@@ -84,6 +87,7 @@ class TestSupervisedDispatch:
                 )
                 assert await runner.finish(3) == ["overlap", "overlap", "marker"]
 
+    @guard_process_test
     async def test_a_reply_continues_its_turn_and_followup_waits_for_completion(
         self, sidecars: Sidecars
     ) -> None:
@@ -142,6 +146,7 @@ class TestSupervisedDispatch:
         ("error", "reason"),
         [(RuntimeError, "RuntimeError"), (asyncio.CancelledError, "CancelledError")],
     )
+    @guard_process_test
     async def test_failed_handler_releases_the_slot(
         self, sidecars: Sidecars, error: type[BaseException], reason: str
     ) -> None:
@@ -169,6 +174,7 @@ class TestSupervisedDispatch:
                 )
                 assert await handled.get() == "recovered"
 
+    @guard_process_test
     async def test_subprocess_receives_the_wake_payload_on_stdin(
         self, sidecars: Sidecars, tmp_path: Path
     ) -> None:
@@ -184,6 +190,7 @@ class TestSupervisedDispatch:
                         invocation.stdin for invocation in program.invocations()
                     ] == [first.payload]
 
+    @guard_process_test
     async def test_core_queue_group_and_direct_reply_route_independently(
         self, sidecars: Sidecars
     ) -> None:

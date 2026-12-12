@@ -14,6 +14,7 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.supervisor import StartedRuntime
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import a_delivery, a_send, a_wait, an_envelope
+from tests.toolkit.processes import guard_process_test
 from tests.toolkit.sidecars import Sidecars, large_delivery, socket_path, wire_peer
 from tests.toolkit.supervision import HeldTurns, launch, publish, work
 
@@ -23,6 +24,7 @@ AGENT = SpawnContract("worker", can_talk_to=(MARKER,))
 
 class TestSupervisedWait:
     @pytest.mark.parametrize("next_consumer", ["bridge", "runtime"])
+    @guard_process_test
     async def test_wait_behind_blocked_drain_yields_priority(
         self, sidecars: Sidecars, next_consumer: str
     ) -> None:
@@ -63,6 +65,7 @@ class TestSupervisedWait:
                         assert await runner.finish(1) == ["next"]
 
     @pytest.mark.parametrize("discard", ["expire", "disconnect"])
+    @guard_process_test
     async def test_unsubmitted_head_survives_a_wait_retired_during_startup(
         self, sidecars: Sidecars, discard: str
     ) -> None:

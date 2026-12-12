@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from agentmesh.bus.client import ConnectionState, Message, Subscription, connect
@@ -13,6 +13,7 @@ from agentmesh.bus.errors import ConnectionClosed
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.wire import WireSettings
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.session import Session
@@ -132,9 +133,10 @@ class Lifetime:
                 and not owner.done()
             ):
                 owner.cancel()
-                await asyncio.gather(owner, return_exceptions=True)
+                with suppress(asyncio.CancelledError):
+                    await join_shutdown(owner)
             else:
-                await owner
+                await join_shutdown(owner)
 
     def _stop(self) -> None:
         if self._stopped.is_set():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from agentmesh.bus.errors import (
     Timeout,
     failure,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectionState(StrEnum):
@@ -62,9 +65,11 @@ class CoreIngressClient(nats.NATS):
     ) -> None:
         # nats-py 2.17 looks up the subscription first and skips its pending
         # buffer when this hook returns None.
-        self._receive(
-            _message(super()._build_message(sid, subject, reply, data, headers))
-        )
+        message = _message(super()._build_message(sid, subject, reply, data, headers))
+        try:
+            self._receive(message)
+        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - caller callback
+            logger.warning("Core ingress callback failed: %s", type(error).__name__)
 
 
 class Subscription:
