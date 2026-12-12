@@ -9,16 +9,13 @@ from pydantic import Field, TypeAdapter, field_validator
 from agentmesh.contract.conversation import Kind
 from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
 from agentmesh.contract.wire import (
-    WIRE_VERSION,
     Count,
     UnknownFields,
     WireModel,
     decode,
     encode,
-    exactly,
 )
 
-ENVELOPE_VERSION = WIRE_VERSION
 # A NATS server accepts 1 MiB by default, headers included.
 MAX_ENVELOPE_BYTES = 512 * 1024
 
@@ -26,8 +23,6 @@ MAX_ENVELOPE_BYTES = 512 * 1024
 class Message[Branch](WireModel):
     """One message: who sent it, the subject it is for, and its text."""
 
-    v: int = exactly(ENVELOPE_VERSION)
-    # Version 7 sorts by creation time.
     id: UUID = Field(default_factory=uuid7)
     correlation_id: UUID
     sender: str

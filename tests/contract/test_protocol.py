@@ -68,21 +68,21 @@ class TestWireProtocol:
         [
             pytest.param(
                 a_send(id=1, target="worker-1", payload="hello"),
-                b'{"v":3,"type":"send","id":1,'
+                b'{"type":"send","id":1,'
                 b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","target":"worker-1",'
                 b'"payload":"hello","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":"01a258c6-89b3-7527-854f-558b3f537cf6","kind":"result","child":false}\n',
                 id="send",
             ),
             pytest.param(
                 a_sent(id=1, message_id=KNOWN_ID),
-                b'{"v":3,"type":"sent","id":1,"receipt":{'
+                b'{"type":"sent","id":1,"receipt":{'
                 b'"message_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","status":"closed","actions":[]}}\n',
                 id="sent",
             ),
             pytest.param(
                 a_wait(id=2, timeout=30.0),
-                b'{"v":3,"type":"wait","id":2,"timeout":30.0}\n',
+                b'{"type":"wait","id":2,"timeout":30.0}\n',
                 id="wait",
             ),
             pytest.param(
@@ -96,7 +96,7 @@ class TestWireProtocol:
                         hops=1,
                     ),
                 ),
-                b'{"v":3,"type":"delivery","id":2,"message":{"v":3,'
+                b'{"type":"delivery","id":2,"message":{'
                 b'"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","sender":"worker-1",'
                 b'"target":"agent.coordinator","payload":"hi","hops":1,"task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":null,"kind":"request","done":false,"delivery_attempt":1,"actions":[],"status":"waiting"}}\n',
@@ -108,7 +108,7 @@ class TestWireProtocol:
                     code=FailureCode.SEND_REFUSED,
                     detail="'coordinator' may not send to 'agent.worker-2'",
                 ),
-                b'{"v":3,"type":"failure","id":1,"code":"send_refused",'
+                b'{"type":"failure","id":1,"code":"send_refused",'
                 b"\"detail\":\"'coordinator' may not send to 'agent.worker-2'\"}\n",
                 id="failure",
             ),
@@ -211,8 +211,6 @@ class TestWireProtocol:
             *missing_each_field(a_wait()),
             pytest.param(wire_line(a_send(), extra=1), id="unknown-field"),
             pytest.param(wire_line(a_send(), type="shout"), id="unknown-type"),
-            pytest.param(wire_line(a_send(), v=9), id="v-9"),
-            pytest.param(wire_line(a_send(), v=True), id="v-true"),
             pytest.param(
                 wire_line(a_wait(), timeout=Raw(b"1e999")), id="timeout-1e999"
             ),
@@ -233,8 +231,6 @@ class TestWireProtocol:
             *missing_each_field(a_failure()),
             pytest.param(wire_line(a_sent(), extra=1), id="unknown-field"),
             pytest.param(wire_line(a_sent(), type="shout"), id="unknown-type"),
-            pytest.param(wire_line(a_sent(), v=9), id="v-9"),
-            pytest.param(wire_line(a_sent(), v=True), id="v-true"),
             pytest.param(
                 padded(wire_line(a_sent()), MAX_FRAME_BYTES + 1), id="over-the-limit"
             ),
@@ -265,7 +261,7 @@ class TestWireProtocol:
                 wire_line(a_send(), id=UNTRUSTED), decode_request, id="request-field"
             ),
             pytest.param(
-                wire_line(a_send(), v=UNTRUSTED, type=REMOVED),
+                wire_line(a_send(), payload=UNTRUSTED, type=REMOVED),
                 decode_request,
                 id="request-without-type",
             ),
@@ -429,18 +425,12 @@ class TestWireProtocol:
                 id="request-missing-field",
             ),
             pytest.param(
-                wire_line(a_send(), v=2), decode_request, id="request-unknown-version"
-            ),
-            pytest.param(
                 wire_line(a_sent(), id="1"), decode_response, id="response-wrong-type"
             ),
             pytest.param(
-                wire_line(a_sent(), v=REMOVED),
+                wire_line(a_sent(), receipt=REMOVED),
                 decode_response,
                 id="response-missing-field",
-            ),
-            pytest.param(
-                wire_line(a_sent(), v=2), decode_response, id="response-unknown-version"
             ),
             pytest.param(
                 wire_line(
@@ -465,7 +455,6 @@ class TestWireProtocol:
             {"conversation_id": None},
             {"in_reply_to": None},
             {"operation_id": None},
-            {"v": 2},
         ],
     )
     def test_missing_authority_or_ambiguous_action_is_rejected_even_in_ignore_mode(

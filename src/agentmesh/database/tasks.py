@@ -79,6 +79,6 @@ async def open_journal(store: Path | None) -> AsyncGenerator[Journal]:
     with TemporaryDirectory() as scratch:
         directory = (store or Path(scratch)) / "mesh-tasks"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        url = URL.create("sqlite", database=str(directory / "v3.sqlite"))
+        url = URL.create("sqlite", database=str(directory / "journal.sqlite"))
         with open_engine(url) as engine:
             yield Journal(engine)

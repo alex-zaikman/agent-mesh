@@ -1,4 +1,4 @@
-"""The protocol between an agent's bridge and its sidecar.
+"""Define messages between an agent's bridge and its sidecar.
 
 Each frame is one JSON object on one line, ended by a newline (JSON Lines).
 The bridge sends requests; the sidecar answers each with one reply that
@@ -17,16 +17,13 @@ from agentmesh.contract.conversation import Action, Kind, Status
 from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
-    WIRE_VERSION,
     Count,
     UnknownFields,
     WireModel,
     decode,
     encode,
-    exactly,
 )
 
-PROTOCOL_VERSION = WIRE_VERSION
 # Newline included. Large enough for a delivery of the largest envelope.
 MAX_FRAME_BYTES = 1024 * 1024
 # Small enough that a failure always fits in a frame.
@@ -54,13 +51,7 @@ STORAGE_REFUSED = (
 )
 
 
-class Frame(WireModel):
-    """The base of every frame: the protocol version comes first."""
-
-    v: int = exactly(PROTOCOL_VERSION)
-
-
-class Send(Frame):
+class Send(WireModel):
     """Reply to an admitted message or open a granted child."""
 
     type: Literal["send"] = "send"
@@ -81,7 +72,7 @@ class Send(Frame):
         return self
 
 
-class Wait(Frame):
+class Wait(WireModel):
     """Ask the sidecar for the next message, waiting up to `timeout` seconds."""
 
     type: Literal["wait"] = "wait"
@@ -126,7 +117,7 @@ class SendReceipt(WireModel):
     actions: Annotated[tuple[Action, ...], Field(strict=False)] = ()
 
 
-class Sent(Frame):
+class Sent(WireModel):
     """The sidecar published the message of a send."""
 
     type: Literal["sent"] = "sent"
@@ -142,7 +133,7 @@ class Received(Message[UUID]):
     status: Status
 
 
-class Delivery(Frame):
+class Delivery(WireModel):
     """Return the next message or a timeout."""
 
     type: Literal["delivery"] = "delivery"
@@ -150,20 +141,20 @@ class Delivery(Frame):
     message: Received | None
 
 
-class DurableDelivery(Frame):
+class DurableDelivery(WireModel):
     type: Literal["durable_delivery"] = "durable_delivery"
     id: Count
     message: Received
 
 
-class StorageRefused(Frame):
+class StorageRefused(WireModel):
     type: Literal["storage_refused"] = "storage_refused"
     operation_id: UUID
     id: Count
     message_id: UUID
 
 
-class Failure(Frame):
+class Failure(WireModel):
     """The sidecar could not complete a request."""
 
     type: Literal["failure"] = "failure"
@@ -178,6 +169,7 @@ type Response = Annotated[
     Sent | Delivery | DurableDelivery | StorageRefused | Failure,
     Field(discriminator="type"),
 ]
+type Frame = Request | Response
 
 # A union has no model config of its own, so it is given the wire config.
 _REQUEST = TypeAdapter(Request, config=WIRE_CONFIG)
