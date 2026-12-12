@@ -6,7 +6,7 @@ from contextlib import suppress
 
 import pytest
 
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
+from agentmesh.contract.envelope import encode_envelope
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
@@ -16,10 +16,13 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.messages import a_delivery, a_failure, a_wait, an_envelope, sized
-from tests.toolkit.sidecars import Sidecars, wire_peer
+from tests.toolkit.messages import a_delivery, a_failure, a_wait, an_envelope
+from tests.toolkit.sidecars import Sidecars, large_delivery, pending_failure, wire_peer
 
 AGENT = SpawnContract("worker")
+INVALID_FRAME = a_failure(
+    id=None, code=FailureCode.INVALID_REQUEST, detail="invalid request frame"
+)
 
 
 class TestWait:
@@ -34,12 +37,7 @@ class TestWait:
             observer as broker,
         ):
             with loop_clock() as clock:
-                await unix.send(a_wait(id=1, timeout=1), a_wait(id=2))
-                assert await unix.reply() == a_failure(
-                    id=2,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail="a wait is already pending",
-                )
+                await unix.start_wait(timeout=1)
                 clock.advance(2)
                 assert await unix.reply() == a_delivery(id=1, message=None)
 
@@ -67,11 +65,7 @@ class TestWait:
             await unix.raw(frame)
             if half_close:
                 unix.writer.write_eof()
-            assert await unix.reply() == a_failure(
-                id=None,
-                code=FailureCode.INVALID_REQUEST,
-                detail="invalid request frame",
-            )
+            assert await unix.reply() == INVALID_FRAME
             assert await unix.reader.read() == b""
 
     async def test_duplicate_active_id_retires_only_its_socket(
@@ -79,11 +73,7 @@ class TestWait:
     ) -> None:
         async with sidecars.serve(AGENT) as path, wire_peer(path) as unix:
             await unix.send(a_wait(), a_wait(timeout=0))
-            assert await unix.reply() == a_failure(
-                id=None,
-                code=FailureCode.INVALID_REQUEST,
-                detail="invalid request frame",
-            )
+            assert await unix.reply() == INVALID_FRAME
             assert await unix.reader.read() == b""
 
             async with wire_peer(path) as replacement:
@@ -94,9 +84,7 @@ class TestWait:
         self, sidecars: Sidecars
     ) -> None:
         observer = await sidecars.observer(publish=(AGENT.subject,))
-        large = sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope).model_copy(
-            update={"target": AGENT.subject}
-        )
+        large = large_delivery(AGENT.subject)
         next_message = an_envelope(target=AGENT.subject)
         async with sidecars.serve(AGENT) as path, observer as broker:
             async with wire_peer(path) as stalled:
@@ -125,9 +113,7 @@ class TestWait:
         self, sidecars: Sidecars
     ) -> None:
         observer = await sidecars.observer(publish=(AGENT.subject,))
-        large = sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope).model_copy(
-            update={"target": AGENT.subject}
-        )
+        large = large_delivery(AGENT.subject)
         async with sidecars.serve(AGENT) as path, observer as broker:
             async with wire_peer(path) as stalled:
                 with stalled.pause_reads() as readable:
@@ -135,11 +121,7 @@ class TestWait:
                     await broker.publish(AGENT.subject, encode_envelope(large))
                     await broker.flush()
                     await readable.wait()
-                    refusal = a_failure(
-                        id=MAX_FRAME_BYTES,
-                        code=FailureCode.INVALID_REQUEST,
-                        detail="a wait is already pending",
-                    )
+                    refusal = pending_failure(MAX_FRAME_BYTES)
                     count = MAX_FRAME_BYTES // len(encode_frame(refusal)) + 2_000
                     with suppress(OSError):
                         await stalled.send(

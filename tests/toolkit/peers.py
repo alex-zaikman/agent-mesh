@@ -272,9 +272,9 @@ class SidecarBroker:
 
 @contextlib.asynccontextmanager
 async def sidecar_broker(
-    *, stop_at_publish: bool = False
+    *, stop_at_publish: bool = False, hold_subscriptions: bool = False
 ) -> AsyncIterator[SidecarBroker]:
-    """Answer setup pings, then withhold publish confirmation until the peer drops."""
+    """Let tests stall the subscription or publish round trip."""
     broker = SidecarBroker(
         port=0,
         ready=asyncio.Event(),
@@ -298,6 +298,10 @@ async def sidecar_broker(
             while command.startswith(b"SUB "):
                 command = await reader.readline()
             assert command == b"PING\r\n"
+            if hold_subscriptions:
+                broker.ready.set()
+                assert await reader.read() == b""
+                return
             writer.write(_PONG)
             await writer.drain()
             broker.ready.set()

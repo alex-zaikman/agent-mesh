@@ -10,12 +10,12 @@ from pathlib import Path
 
 from agentmesh.bus.client import Connection, ConnectionState, Subscription, connect
 from agentmesh.bus.errors import ConnectionClosed
-from agentmesh.contract.envelope import decode_envelope
-from agentmesh.contract.errors import ContractError, ProtocolError
+from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.settings.wire import WireSettings
-from agentmesh.sidecar.session import AgentLink, Session
+from agentmesh.sidecar.link import AgentLink
+from agentmesh.sidecar.session import Session
 
 logger = logging.getLogger(__name__)
 
@@ -45,40 +45,54 @@ async def serve(
         reconnect=False,
         bounded_close=True,
     )
-    owner = asyncio.create_task(lifetime.run(contract, path, broker, WireSettings()))
-    owner.add_done_callback(lifetime.finished)
-    try:
-        await lifetime.ready.wait()
-        if owner.done():
-            await owner
+    async with lifetime.open(contract, path, broker, WireSettings()):
         yield
-    finally:
-        lifetime.stopped.set()
-        if not lifetime.ready.is_set():
-            owner.cancel()
-            await asyncio.gather(owner, return_exceptions=True)
-        else:
-            await owner
 
 
 class Lifetime:
     """Own the listener, all child tasks, and the connection through shutdown."""
 
     def __init__(self) -> None:
-        self.ready = asyncio.Event()
-        self.stopped = asyncio.Event()
+        self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._stopped = asyncio.Event()
 
-    def finished(self, owner: asyncio.Task[None]) -> None:
-        """Wake the startup caller if the owner exited before readiness."""
-        self.ready.set()
+    @asynccontextmanager
+    async def open(
+        self,
+        contract: SpawnContract,
+        path: Path,
+        broker: AbstractAsyncContextManager[Connection],
+        settings: WireSettings,
+    ) -> AsyncGenerator[None]:
+        """Hand over the ready socket and join its owner on exit."""
+        owner = asyncio.create_task(self._run(contract, path, broker, settings))
+        try:
+            await asyncio.wait(
+                (self._ready, owner), return_when=asyncio.FIRST_COMPLETED
+            )
+            if owner.done():
+                owner.result()
+                raise ConnectionClosed
+            yield
+        finally:
+            await self._stop(owner)
+
+    async def _stop(self, owner: asyncio.Task[None]) -> None:
+        """Cancel incomplete startup or let the running listener shut down."""
+        self._stopped.set()
+        if not self._ready.done() and not owner.done():
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+            return
+        await owner
 
     async def disconnected(self, state: ConnectionState) -> None:
         """Stop on the first broker-loss notice."""
-        if not self.stopped.is_set():
+        if not self._stopped.is_set():
             logger.warning("Sidecar broker connection closed")
-            self.stopped.set()
+            self._stopped.set()
 
-    async def run(
+    async def _run(
         self,
         contract: SpawnContract,
         path: Path,
@@ -101,7 +115,7 @@ class Lifetime:
         group = asyncio.TaskGroup()
 
         def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            if self.stopped.is_set():
+            if self._stopped.is_set():
                 writer.transport.abort()
                 return
             group.create_task(Session(reader, writer, link).run())
@@ -111,41 +125,24 @@ class Lifetime:
         server = await asyncio.start_unix_server(
             accept, path, limit=MAX_FRAME_BYTES, start_serving=False
         )
-        try:
-            async with group:
-                readers = [
-                    group.create_task(self._receive(sub, link)) for sub in subscriptions
-                ]
-                try:
-                    await server.start_serving()
-                    if not self.stopped.is_set():
-                        self.ready.set()
-                    await self.stopped.wait()
-                finally:
-                    self.stopped.set()
-                    server.close()
-                    server.abort_clients()
-                    for reader in readers:
-                        reader.cancel()
-        finally:
-            await server.wait_closed()
-        if not self.ready.is_set():
-            raise ConnectionClosed
+        async with server, group:
+            readers = [
+                group.create_task(self._receive(sub, link)) for sub in subscriptions
+            ]
+            try:
+                await server.start_serving()
+                if not self._stopped.is_set():
+                    self._ready.set_result(None)
+                await self._stopped.wait()
+            finally:
+                self._stopped.set()
+                server.close()
+                server.abort_clients()
+                for reader in readers:
+                    reader.cancel()
 
     async def _receive(self, subscription: Subscription, link: AgentLink) -> None:
         try:
-            while True:
-                message = await subscription.next(None)
-                try:
-                    envelope = decode_envelope(message.payload, link.unknown_fields)
-                except ProtocolError:
-                    logger.warning("Sidecar discarded an invalid broker envelope")
-                    continue
-                if envelope.target != message.subject:
-                    logger.warning(
-                        "Sidecar discarded a broker envelope with a mismatched target"
-                    )
-                    continue
-                await link.stage(envelope)
+            await link.receive(subscription)
         except ConnectionClosed:
             await self.disconnected(ConnectionState.CLOSED)

@@ -17,9 +17,12 @@ from tempfile import TemporaryDirectory
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, encode_envelope
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
+    Failure,
+    FailureCode,
     Request,
     Response,
     decode_response,
@@ -27,7 +30,23 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.service import serve
+from tests.toolkit.messages import a_failure, a_wait, an_envelope, sized
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
+
+
+def large_delivery(subject: str) -> Envelope:
+    """Build a delivery large enough to stall a paused Unix reader."""
+    return sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope).model_copy(
+        update={"target": subject}
+    )
+
+
+def pending_failure(request_id: int) -> Failure:
+    return a_failure(
+        id=request_id,
+        code=FailureCode.INVALID_REQUEST,
+        detail="a wait is already pending",
+    )
 
 
 class Sidecars:
@@ -82,6 +101,11 @@ class WirePeer:
     async def send(self, *requests: Request) -> None:
         """Submit frames in request order."""
         await self.raw(b"".join(map(encode_frame, requests)))
+
+    async def start_wait(self, timeout: float | None = None) -> None:
+        """Confirm intake by observing rejection of a concurrent wait."""
+        await self.send(a_wait(timeout=timeout), a_wait(id=2))
+        assert await self.reply() == pending_failure(2)
 
     async def raw(self, data: bytes) -> None:
         """Submit bytes without validation."""

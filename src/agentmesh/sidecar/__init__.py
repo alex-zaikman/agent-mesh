@@ -1,6 +1,7 @@
-"""The trusted daemon that runs beside each agent.
+"""Serve one agent's private Unix socket over Core NATS.
 
-Enforces the contract on every send, delivers messages, serves the bridge,
-wakes the agent, holds the turn lock, sends heartbeats during long turns, and
-stops message loops.
+The trusted host enters agentmesh.sidecar.service.serve with a SpawnContract,
+a fresh socket path and matching broker credentials. Once the context opens,
+connect the agent's Python bridge or MCP shim using only the socket path.
+Exiting the context stops the sidecar and removes the socket.
 """

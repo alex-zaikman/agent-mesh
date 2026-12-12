@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 from contextlib import AsyncExitStack, suppress
+from pathlib import Path
 
 import pytest
 
@@ -20,19 +21,18 @@ from agentmesh.contract.envelope import (
     encode_envelope,
 )
 from agentmesh.contract.errors import ContractError
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, FailureCode, encode_frame
+from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.service import serve
 from tests.toolkit.messages import (
     a_delivery,
-    a_failure,
     a_send,
     a_wait,
     an_envelope,
     sized,
 )
 from tests.toolkit.peers import sidecar_broker
-from tests.toolkit.sidecars import Sidecars, socket_path, wire_peer
+from tests.toolkit.sidecars import Sidecars, large_delivery, socket_path, wire_peer
 
 AGENT = SpawnContract("worker", can_talk_to=("other",))
 DROP_LOG = "Sidecar broker connection closed"
@@ -63,13 +63,32 @@ class TestLifetime:
                 await broker.closed.wait()
                 assert not occupied.exists()
 
+    async def test_cancel_startup_before_the_subscription_round_trip(self) -> None:
+        async def start(path: Path, url: str) -> None:
+            async with serve(AGENT, path, url):
+                pytest.fail("the socket opened before subscriptions were confirmed")
+
+        with socket_path() as path:
+            async with (
+                sidecar_broker(hold_subscriptions=True) as broker,
+                asyncio.TaskGroup() as group,
+            ):
+                starting = group.create_task(
+                    start(path, f"nats://{HOST}:{broker.port}")
+                )
+                await broker.ready.wait()
+                assert not path.exists()
+                starting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await starting
+                await broker.closed.wait()
+                assert not path.exists()
+
     async def test_stop_closes_every_socket_and_removes_its_path(
         self, sidecars: Sidecars, caplog: pytest.LogCaptureFixture
     ) -> None:
         observer = await sidecars.observer(publish=(AGENT.subject,))
-        large = sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope).model_copy(
-            update={"target": AGENT.subject}
-        )
+        large = large_delivery(AGENT.subject)
         async with AsyncExitStack() as sockets, observer as broker:
             async with sidecars.serve(AGENT) as path:
                 first = await sockets.enter_async_context(wire_peer(path))
@@ -81,12 +100,7 @@ class TestLifetime:
                 await pause.wait()
                 await second.send(a_wait(timeout=0))
                 assert await second.reply() == a_delivery(message=None)
-                await second.send(a_wait(), a_wait(id=2))
-                assert await second.reply() == a_failure(
-                    id=2,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail="a wait is already pending",
-                )
+                await second.start_wait()
 
             assert not path.exists()
             assert await second.reader.read() == b""
@@ -105,12 +119,7 @@ class TestLifetime:
             sidecars.serve(AGENT) as path,
             wire_peer(path) as pending,
         ):
-            await pending.send(a_wait(), a_wait(id=2))
-            assert await pending.reply() == a_failure(
-                id=2,
-                code=FailureCode.INVALID_REQUEST,
-                detail="a wait is already pending",
-            )
+            await pending.start_wait()
             os.kill(nats_server.pid, signal.SIGKILL)
             assert await pending.reader.read() == b""
             assert not path.exists()
@@ -158,12 +167,7 @@ class TestLifetime:
                 wire_peer(path) as pending,
                 AsyncExitStack() as senders,
             ):
-                await pending.send(a_wait(), a_wait(id=2))
-                assert await pending.reply() == a_failure(
-                    id=2,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail="a wait is already pending",
-                )
+                await pending.start_wait()
 
                 # Exceed the loopback TCP send window while the peer holds reads.
                 for _ in range(16):
