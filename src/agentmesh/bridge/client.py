@@ -54,11 +54,25 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PendingRequest:
-    """A dispatched request and the only reply kind that can satisfy it."""
+    """A dispatched request awaiting a matching reply."""
 
     reply_type: type[Sent | Delivery]
     outcome: asyncio.Future[Response | BridgeError]
     correlation_id: UUID | None
+
+    def validate_reply(self, reply: Response) -> None:
+        """Reject a frame that belongs to a different operation or conversation."""
+        if self.reply_type is Delivery:
+            accepted = (Failure, Delivery, DurableDelivery)
+        else:
+            accepted = (Failure, Sent, StorageRefused)
+        if not isinstance(reply, accepted):
+            raise BridgeProtocolError("sidecar replied with the wrong frame type")
+        if (
+            isinstance(reply, Sent)
+            and reply.receipt.correlation_id != self.correlation_id
+        ):
+            raise BridgeProtocolError("sidecar returned a different correlation ID")
 
 
 class BridgeClient:
@@ -288,17 +302,7 @@ class BridgeClient:
         pending = self._pending.get(reply.id)
         if pending is None:
             raise BridgeProtocolError("sidecar replied to an unknown request")
-        if not (
-            isinstance(reply, (Failure, pending.reply_type))
-            or (pending.reply_type is Delivery and isinstance(reply, DurableDelivery))
-            or (pending.reply_type is Sent and isinstance(reply, StorageRefused))
-        ):
-            raise BridgeProtocolError("sidecar replied with the wrong frame type")
-        if (
-            isinstance(reply, Sent)
-            and reply.receipt.correlation_id != pending.correlation_id
-        ):
-            raise BridgeProtocolError("sidecar returned a different correlation ID")
+        pending.validate_reply(reply)
         del self._pending[reply.id]
         # The waiter resumes in its own task context. The response carries the IDs.
         pending.outcome.set_result(reply)

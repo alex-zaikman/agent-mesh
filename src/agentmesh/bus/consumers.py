@@ -194,24 +194,16 @@ async def ensure_consumer(
         return
     info = await _call(js.consumer_info(stream, name))
     config = info.config
-    if (
-        config.durable_name != name
-        or config.filter_subject != subject
-        or config.filter_subjects
-        or config.deliver_subject
-        or config.ack_policy != AckPolicy.EXPLICIT
-        or config.backoff
-        or config.deliver_policy != DeliverPolicy.NEW
+    if not (
+        _matches_subscription(config, name, subject)
+        and _uses_mesh_delivery_policy(config)
     ):
         raise Rejected("incompatible durable filter or delivery policy")
-    if config.ack_wait == ack_wait and config.max_deliver == max_deliver:
+    if _retry_settings_match(config, ack_wait, max_deliver):
         return
-    if (info.num_pending or info.num_ack_pending) and (
-        not config.max_deliver
-        or config.max_deliver < 0
-        or max_deliver < config.max_deliver
-    ):
-        raise Rejected("cannot reduce max_deliver with pending work")
+    if info.num_pending or info.num_ack_pending:
+        _prevent_retry_reduction(config.max_deliver, max_deliver)
+
     await _configure_consumer(
         js,
         stream,
@@ -220,8 +212,36 @@ async def ensure_consumer(
         action="update",
     )
     live = (await _call(js.consumer_info(stream, name))).config
-    if live.ack_wait != ack_wait or live.max_deliver != max_deliver:
+    if not _retry_settings_match(live, ack_wait, max_deliver):
         raise Rejected("consumer retry settings unconfirmed")
+
+
+def _matches_subscription(config: ConsumerConfig, name: str, subject: str) -> bool:
+    return (
+        config.durable_name == name
+        and config.filter_subject == subject
+        and not config.filter_subjects
+    )
+
+
+def _uses_mesh_delivery_policy(config: ConsumerConfig) -> bool:
+    return (
+        not config.deliver_subject
+        and config.ack_policy == AckPolicy.EXPLICIT
+        and not config.backoff
+        and config.deliver_policy == DeliverPolicy.NEW
+    )
+
+
+def _retry_settings_match(
+    config: ConsumerConfig, ack_wait: float, max_deliver: int
+) -> bool:
+    return config.ack_wait == ack_wait and config.max_deliver == max_deliver
+
+
+def _prevent_retry_reduction(current: int | None, requested: int) -> None:
+    if current is None or current <= 0 or requested < current:
+        raise Rejected("cannot reduce max_deliver with pending work")
 
 
 async def _configure_consumer(

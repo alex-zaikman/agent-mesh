@@ -37,27 +37,36 @@ async def ensure_stream(
     if await _absent(js.stream_info(MESH_STREAM)):
         await _call(js.add_stream(config))
     existing = (await _call(js.stream_info(MESH_STREAM))).config
+    _require_compatible_stream(existing, config)
+    if existing.max_bytes == max_bytes:
+        return
+    if existing.max_bytes is None or not 0 <= existing.max_bytes <= max_bytes:
+        raise Rejected("cannot reduce stream_max_bytes")
+
+    await _call(js.update_stream(existing.evolve(max_bytes=max_bytes)))
+    live = (await _call(js.stream_info(MESH_STREAM))).config
+    if live.max_bytes != max_bytes:
+        raise Rejected("stream_max_bytes update unconfirmed")
+
+
+def _require_compatible_stream(existing: StreamConfig, config: StreamConfig) -> None:
     if set(existing.subjects or ()) != set(config.subjects or ()):
         raise Rejected("durable_roots conflict with the existing stream")
     if (
         existing.retention != config.retention
         or existing.storage != config.storage
         or existing.discard != config.discard
-        or existing.max_age
-        or existing.max_msgs != -1
-        or existing.max_msgs_per_subject != -1
+        or _has_eviction_limits(existing)
     ):
         raise Rejected("incompatible stream retention")
-    if existing.max_bytes != max_bytes:
-        if (
-            existing.max_bytes is None
-            or existing.max_bytes < 0
-            or existing.max_bytes > max_bytes
-        ):
-            raise Rejected("cannot reduce stream_max_bytes")
-        await _call(js.update_stream(existing.evolve(max_bytes=max_bytes)))
-        if (await _call(js.stream_info(MESH_STREAM))).config.max_bytes != max_bytes:
-            raise Rejected("stream_max_bytes update unconfirmed")
+
+
+def _has_eviction_limits(config: StreamConfig) -> bool:
+    return (
+        bool(config.max_age)
+        or config.max_msgs != -1
+        or config.max_msgs_per_subject != -1
+    )
 
 
 class Retention(StrEnum):

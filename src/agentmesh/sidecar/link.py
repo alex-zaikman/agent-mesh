@@ -208,35 +208,9 @@ class AgentLink:
 
         try:
             if self._stream and covered(subject, self._stream.durable_roots):
-                try:
-                    await publish(
-                        self._bus,
-                        subject,
-                        payload,
-                        timeout=self.io_timeout,
-                        message_id=str(envelope.id),
-                        in_reply_to=str(request.in_reply_to)
-                        if isinstance(request, Reply)
-                        else None,
-                    )
-                except Rejected as error:
-                    logger.warning(
-                        "Storage refused message %s on %s (limit %d): %s",
-                        envelope.id,
-                        MESH_STREAM,
-                        self._stream.stream_max_bytes,
-                        type(error).__name__,
-                    )
-                    if self._report and isinstance(error, StreamFull):
-                        self._report(
-                            Notice(
-                                NoticeKind.STORAGE_FULL,
-                                envelope.id,
-                                stream=MESH_STREAM,
-                                limit=self._stream.stream_max_bytes,
-                            )
-                        )
-                    return StorageRefused(id=request.id, message_id=envelope.id)
+                refusal = await self._store(request, envelope, payload, self._stream)
+                if refusal is not None:
+                    return refusal
             elif isinstance(request, Reply):
                 return Failure(
                     id=request.id,
@@ -265,3 +239,40 @@ class AgentLink:
                 message_id=envelope.id, correlation_id=envelope.correlation_id
             ),
         )
+
+    async def _store(
+        self,
+        request: Send | Reply,
+        envelope: Envelope,
+        payload: bytes,
+        stream: SidecarSettings,
+    ) -> StorageRefused | None:
+        reply_to = str(request.in_reply_to) if isinstance(request, Reply) else None
+        try:
+            await publish(
+                self._bus,
+                envelope.target,
+                payload,
+                timeout=self.io_timeout,
+                message_id=str(envelope.id),
+                in_reply_to=reply_to,
+            )
+        except Rejected as error:
+            logger.warning(
+                "Storage refused message %s on %s (limit %d): %s",
+                envelope.id,
+                MESH_STREAM,
+                stream.stream_max_bytes,
+                type(error).__name__,
+            )
+            if self._report and isinstance(error, StreamFull):
+                self._report(
+                    Notice(
+                        NoticeKind.STORAGE_FULL,
+                        envelope.id,
+                        stream=MESH_STREAM,
+                        limit=stream.stream_max_bytes,
+                    )
+                )
+            return StorageRefused(id=request.id, message_id=envelope.id)
+        return None
