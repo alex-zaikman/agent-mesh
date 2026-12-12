@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+import struct
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
@@ -256,3 +257,82 @@ async def greeting_peer(greeting: bytes) -> AsyncIterator[int]:
     peer = await asyncio.start_server(greet, HOST, ANY_FREE_PORT)
     async with peer:
         yield peer.sockets[0].getsockname()[1]
+
+
+@dataclass
+class SidecarBroker:
+    """Control a broker peer after its handshake and subscription flush."""
+
+    port: int
+    ready: asyncio.Event
+    published: asyncio.Future[bytes]
+    drop: asyncio.Event
+    closed: asyncio.Event
+
+
+@contextlib.asynccontextmanager
+async def sidecar_broker(
+    *, stop_at_publish: bool = False, hold_subscriptions: bool = False
+) -> AsyncIterator[SidecarBroker]:
+    """Let tests stall the subscription or publish round trip."""
+    broker = SidecarBroker(
+        port=0,
+        ready=asyncio.Event(),
+        published=asyncio.get_running_loop().create_future(),
+        drop=asyncio.Event(),
+        closed=asyncio.Event(),
+    )
+
+    async def answer(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            sock = writer.get_extra_info("socket")
+            if stop_at_publish:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            writer.write(SERVER_INFO)
+            assert (await reader.readline()).startswith(b"CONNECT ")
+            assert await reader.readline() == b"PING\r\n"
+            writer.write(_PONG)
+            command = await reader.readline()
+            while command.startswith(b"SUB "):
+                command = await reader.readline()
+            assert command == b"PING\r\n"
+            if hold_subscriptions:
+                broker.ready.set()
+                assert await reader.read() == b""
+                return
+            writer.write(_PONG)
+            await writer.drain()
+            broker.ready.set()
+
+            command = await reader.readline()
+            if command.startswith(b"PUB "):
+                size = int(command.split()[-1])
+                if stop_at_publish:
+                    writer.transport.pause_reading()
+                    broker.published.set_result(command)
+                else:
+                    broker.published.set_result(await reader.readexactly(size))
+                    assert await reader.readexactly(2) == b"\r\n"
+                    assert await reader.readline() == b"PING\r\n"
+                await broker.drop.wait()
+                if stop_at_publish:
+                    sock.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+        finally:
+            writer.transport.abort()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+            broker.closed.set()
+
+    peer = await asyncio.start_server(answer, HOST, ANY_FREE_PORT)
+    async with peer:
+        broker.port = peer.sockets[0].getsockname()[1]
+        try:
+            yield broker
+        finally:
+            broker.drop.set()
+            if broker.ready.is_set():
+                await broker.closed.wait()
