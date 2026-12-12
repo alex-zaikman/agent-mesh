@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from uuid import UUID
 
-from agentmesh.contract.trace import CORRELATION_ENV
+from agentmesh.contract.trace import CORRELATION_ENV, WAKE_CORRELATION_FIELD
 
 _message: ContextVar[UUID | None] = ContextVar("message_id", default=None)
 _identity: ContextVar[Mapping[str, str] | None] = ContextVar(
@@ -46,7 +46,7 @@ def child_correlation(environment: Mapping[str, str]) -> Generator[None]:
 @contextmanager
 def wake_correlation(record: Mapping[str, object]) -> Generator[None]:
     """Bind correlation from one decoded daemon wake."""
-    value = record["correlation_id"]
+    value = record[WAKE_CORRELATION_FIELD]
     if value is not None and not isinstance(value, str):
         raise ValueError("invalid wake correlation ID")
     with correlation(UUID(value) if value is not None else None):

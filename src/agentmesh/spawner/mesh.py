@@ -41,7 +41,7 @@ class Mesh:
         self._closed = False
         self._owner = asyncio.current_task()
         self._fatal: CleanupUnconfirmed | None = None
-        self._failures: list[Launch] = []
+        self._failures: set[Launch] = set()
 
     @property
     def mesh_id(self) -> UUID:
@@ -76,6 +76,7 @@ class Mesh:
             on_notice,
             self._retired,
             self._uncertain,
+            self._failures.discard,
         )
         self._launches[contract.name] = launch
         try:
@@ -105,10 +106,10 @@ class Mesh:
                     "spawn cancellation and cleanup failure", [cancelled, error]
                 ) from None
             finally:
-                launch.observed = True
+                launch.mark_observed()
             raise
         except Exception:
-            launch.observed = True
+            launch.mark_observed()
             raise
 
     def _require_admission(self, contract: SpawnContract) -> None:
@@ -123,7 +124,7 @@ class Mesh:
     def _retired(self, launch: Launch, failure: Exception | None) -> None:
         del self._launches[launch.contract.name]
         if failure is not None and launch.handed_off:
-            self._failures.append(launch)
+            self._failures.add(launch)
 
     def _uncertain(self, error: CleanupUnconfirmed) -> None:
         if self._closed:
@@ -152,7 +153,7 @@ class Mesh:
         for launch in (*launches, *self._failures):
             if launch.observed or launch.task.cancelled():
                 continue
-            launch.observed = True
+            launch.mark_observed()
             failure = launch.task.exception()
             if (
                 failure is not None
@@ -211,13 +212,17 @@ async def open_mesh(
                 try:
                     await join_shutdown(asyncio.create_task(mesh._close()))
                 except BaseException as error:  # noqa: BLE001 - preserve body and cleanup errors
-                    failure = (
-                        error
-                        if failure is None
-                        else BaseExceptionGroup(
-                            "mesh body and cleanup failed", [failure, error]
+                    repeated_cancellation = isinstance(
+                        failure, asyncio.CancelledError
+                    ) and isinstance(error, asyncio.CancelledError)
+                    if not repeated_cancellation:
+                        failure = (
+                            error
+                            if failure is None
+                            else BaseExceptionGroup(
+                                "mesh body and cleanup failed", [failure, error]
+                            )
                         )
-                    )
                 status = server.returncode if status is None else status
                 intentional = status is None
     finally:

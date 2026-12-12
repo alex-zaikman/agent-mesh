@@ -31,14 +31,16 @@ class Operation:
         """Attach safe trace identifiers to a propagated error."""
         error.add_note(f"operation_id={self.id} correlation_id={self.correlation_id}")
 
+    def fields(self) -> dict[str, str]:
+        return {
+            "operation_id": str(self.id),
+            "correlation_id": str(self.correlation_id),
+        }
+
     def log(self, event: str, **identity: str) -> None:
         """Log an operation with IDs that also appear in outcomes."""
         logger.info(
             "%s",
             event,
-            extra={
-                "operation_id": str(self.id),
-                "correlation_id": str(self.correlation_id),
-                **identity,
-            },
+            extra={**self.fields(), **identity},
         )

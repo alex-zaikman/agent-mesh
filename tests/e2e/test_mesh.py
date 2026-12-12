@@ -12,12 +12,14 @@ import pytest
 from pydantic import RootModel
 
 from agentmesh.bridge.client import BridgeClient, connect
+from agentmesh.broker.directory import logger as directory_log
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import NoticeKind
 from agentmesh.spawner import (
     AgentNameInUse,
     AgentNotice,
+    MeshClosed,
     ServerExited,
     ShutdownTimeout,
     SpawnContract,
@@ -31,6 +33,7 @@ from tests.toolkit.executables import StandIn
 from tests.toolkit.logs import first_record
 from tests.toolkit.processes import guard_process_test
 from tests.toolkit.servers import pinned
+from tests.toolkit.supervision import SettlingRuntime
 
 
 async def test_broker_loss_interrupts_empty_mesh(reporting_broker: StandIn) -> None:
@@ -44,7 +47,10 @@ async def test_broker_loss_interrupts_empty_mesh(reporting_broker: StandIn) -> N
         pass
 
 
-async def test_turn_deadline_cancels_the_turn_and_dispatches_followup() -> None:
+@pytest.mark.parametrize("handles_cancellation", [False, True])
+async def test_turn_deadline_interrupts_even_when_runtime_handles_cancellation(
+    handles_cancellation: bool,
+) -> None:
     entered = asyncio.Event()
     delivered = asyncio.Event()
     notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
@@ -58,12 +64,20 @@ async def test_turn_deadline_cancels_the_turn_and_dispatches_followup() -> None:
             await asyncio.Event().wait()
         delivered.set()
 
+    async def settle(payload: str) -> None:
+        try:
+            await handle(RootModel[str].model_validate_json(payload))
+        except asyncio.CancelledError:
+            pass
+
     @asynccontextmanager
     async def factory(path: Path) -> AsyncGenerator[StartedRuntime]:
-        async with (
-            connect(path) as bridge,
-            InProcessRuntime(RootModel[str], handle) as runtime,
-        ):
+        runtime = (
+            SettlingRuntime(settle)
+            if handles_cancellation
+            else InProcessRuntime(RootModel[str], handle)
+        )
+        async with connect(path) as bridge, runtime:
             bridge_ready.set_result(bridge)
             yield StartedRuntime(runtime)
 
@@ -188,3 +202,66 @@ async def test_daemon_loss_bounds_automatic_retirement(daemon: DaemonProgram) ->
                 await exit_finished.wait()
         with pytest.raises(ShutdownTimeout):
             await agent.stop()
+
+
+async def test_repeated_owner_cancellation_keeps_cancellation_after_cleanup() -> None:
+    ready = asyncio.Event()
+    exiting = asyncio.Event()
+    release = asyncio.Event()
+    paths: asyncio.Queue[Path] = asyncio.Queue()
+
+    async def handle(_: RootModel[str]) -> None:
+        pass
+
+    @asynccontextmanager
+    async def factory(path: Path) -> AsyncGenerator[StartedRuntime]:
+        paths.put_nowait(path)
+        async with InProcessRuntime(RootModel[str], handle) as runtime:
+            try:
+                yield StartedRuntime(runtime)
+            finally:
+                exiting.set()
+                await release.wait()
+
+    async def own_mesh() -> None:
+        async with open_mesh(pinned()) as mesh:
+            await mesh.spawn(SpawnContract("worker"), factory)
+            ready.set()
+            await asyncio.Event().wait()
+
+    owner = asyncio.create_task(own_mesh())
+    try:
+        await ready.wait()
+        path = await paths.get()
+        owner.cancel()
+        await exiting.wait()
+        owner.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert owner.cancelled()
+        assert not path.parent.exists()
+    finally:
+        release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+
+
+async def test_launch_stopped_before_entry_never_issues_a_credential(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=directory_log.name)
+
+    @asynccontextmanager
+    async def unused(_: Path) -> AsyncGenerator[StartedRuntime]:
+        pytest.fail("factory ran after shutdown started")
+        yield
+
+    async with open_mesh(pinned()) as mesh:
+        pending = asyncio.create_task(mesh.spawn(SpawnContract("worker"), unused))
+
+    with pytest.raises(MeshClosed):
+        await pending
+    assert not [
+        record for record in caplog.records if record.name == directory_log.name
+    ]

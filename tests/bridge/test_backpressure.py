@@ -9,7 +9,9 @@ import pytest
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Wait, encode_frame
+from agentmesh.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
+from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import a_delivery, a_send, a_sent, sized
 from tests.toolkit.processes import guard_process_test
 
@@ -56,6 +58,32 @@ class TestBackpressure:
             with pytest.raises(SendUnconfirmed) as error:
                 await send
             assert isinstance(error.value.reason, BridgeClosed)
+
+    @guard_process_test
+    async def test_silent_peer_retires_the_socket_after_dispatch(
+        self, peer: SidecarPeer
+    ) -> None:
+        request = a_send()
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            with loop_clock() as clock:
+                sending = peer.task(
+                    bridge.send(
+                        request.target,
+                        request.payload,
+                        correlation_id=request.correlation_id,
+                    )
+                )
+                dispatched = await link.request()
+                assert dispatched == request.model_copy(update={"id": dispatched.id})
+                clock.advance(WireSettings().io_timeout)
+
+                with pytest.raises(SendUnconfirmed) as error:
+                    await sending
+
+            assert error.value.correlation_id == request.correlation_id
+            assert isinstance(error.value.reason, BridgeClosed)
+            assert await link.reader.read() == b""
 
 
 async def _begin_wait(bridge: BridgeClient, entered: asyncio.Event) -> None:

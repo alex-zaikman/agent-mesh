@@ -23,6 +23,7 @@ from agentmesh.spawner import (
     SpawnContract,
     StartedRuntime,
 )
+from tests.toolkit.meshes import retirement_probe
 
 
 async def test_reply_inherits_request_scope_and_peers_survive_stop(
@@ -128,6 +129,7 @@ async def test_cancelled_spawn_releases_private_path_and_name(mesh: Mesh) -> Non
     contract = SpawnContract("worker")
     starting = asyncio.create_task(mesh.spawn(contract, blocked))
     path = await entered.get()
+    assert_retired = retirement_probe(mesh, contract.name)
     try:
         with pytest.raises(AgentNameInUse):
             await mesh.spawn(contract, ready)
@@ -136,6 +138,7 @@ async def test_cancelled_spawn_releases_private_path_and_name(mesh: Mesh) -> Non
         with pytest.raises(asyncio.CancelledError):
             await starting
     assert not path.parent.exists()
+    await assert_retired()
     agent = await mesh.spawn(contract, ready)
     await agent.stop()
 

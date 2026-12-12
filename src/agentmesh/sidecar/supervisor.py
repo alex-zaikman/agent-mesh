@@ -28,6 +28,7 @@ class Supervisor:
         self._factory = factory
         self._observer = observer
         self._stopped = stopped
+        self.disconnected = False
         self._on_replacement = on_replacement
         self._generation: Generation | None = Generation(stopped, self.report)
         self._retry = asyncio.Event()

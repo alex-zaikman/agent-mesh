@@ -241,11 +241,13 @@ class Generation:
         daemon = self._daemon
         receipt = asyncio.Event() if daemon is not None else None
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as deadline:
                 if daemon is None:
                     await runtime.wake(envelope.payload)
                 else:
                     await daemon.wake(envelope.payload, receipt=receipt)
+            if deadline.expired():
+                raise TimeoutError("runtime turn timed out")
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the turn
             if daemon is not None and isinstance(error, (DaemonError, LifecycleError)):
                 self._phase = Phase.RETIRING

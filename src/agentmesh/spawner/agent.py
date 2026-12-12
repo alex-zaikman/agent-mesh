@@ -21,11 +21,15 @@ from agentmesh.broker.server import RunningServer
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.context import correlation, current_correlation_id, log_identity
+from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.notices import Notice, NoticeKind
-from agentmesh.sidecar.service import ServiceShutdownTimeout, serve_supervised
+from agentmesh.sidecar.service import (
+    ServiceShutdownTimeout,
+    serve_supervised,
+)
 from agentmesh.sidecar.supervisor import Supervisor
 from agentmesh.spawner.errors import (
     CleanupUnconfirmed,
@@ -79,9 +83,13 @@ class Agent:
         self._launch.request_stop(Operation.start())
         try:
             await asyncio.shield(self._launch.task)
-        finally:
-            if self._launch.task.done():
-                self._launch.observed = True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._launch.mark_observed()
+            raise
+        else:
+            self._launch.mark_observed()
 
 
 class Launch:
@@ -99,6 +107,7 @@ class Launch:
         observer: Callable[[AgentNotice], None] | None,
         retired: Callable[[Launch, Exception | None], None],
         uncertain: Callable[[CleanupUnconfirmed], None],
+        forget: Callable[[Launch], None],
     ) -> None:
         self.mesh_id = mesh_id
         self.operation = operation
@@ -119,13 +128,14 @@ class Launch:
         self._factory = factory
         self._retired = retired
         self._uncertain = uncertain
+        self._forget = forget
         self._issue: asyncio.Task[Credential] | None = None
         self._credential: Credential | None = None
         self._service: asyncio.Task[None] | None = None
         self._transport_closed = asyncio.Event()
         self._retirement: asyncio.Task[None] | None = None
         self.task = asyncio.create_task(self._run())
-        self.task.add_done_callback(_collect)
+        self.task.add_done_callback(retrieve_failure)
 
     def retry_runtime(self) -> bool:
         """Reserve a retry with its own operation identity."""
@@ -139,6 +149,10 @@ class Launch:
             self._retry_operation = operation
         self._log("retry reserved" if accepted else "retry refused", operation)
         return accepted
+
+    def mark_observed(self) -> None:
+        self.observed = True
+        self._forget(self)
 
     def request_stop(self, operation: Operation) -> None:
         """Close admission and interrupt blocked service entry once."""
@@ -158,35 +172,42 @@ class Launch:
         self._log("launch started", self.operation)
         failure = await self._serve()
         operation = self._stop_operation or self.operation
-        cleanup: Exception | None = None
-        with correlation(operation.correlation_id):
+        cleanup: CleanupUnconfirmed | None = None
+        with (
+            correlation(operation.correlation_id),
+            log_identity(**self._identity(operation)),
+        ):
             try:
                 if self._retirement is None:
                     await self._retire()
                 else:
                     await self._retirement
-            except (
-                ServerStopped,
-                ReloadRejected,
-                Unconfirmed,
-                TimeoutError,
-                NotIssued,
-            ) as error:
-                if self._server.returncode is None:
+            except Exception as error:  # noqa: BLE001 - preserve launch and cleanup failures
+                expected_after_exit = isinstance(
+                    error,
+                    (
+                        ServerStopped,
+                        ReloadRejected,
+                        Unconfirmed,
+                        TimeoutError,
+                        NotIssued,
+                    ),
+                )
+                if self._server.returncode is None or not expected_after_exit:
                     cleanup = CleanupUnconfirmed(
                         f"retirement unconfirmed for {self.contract.name}"
                     )
                     cleanup.__cause__ = error
-            except Exception as error:  # noqa: BLE001 - still report the launch failure
-                cleanup = CleanupUnconfirmed(
-                    f"retirement unconfirmed for {self.contract.name}"
-                )
-                cleanup.__cause__ = error
         if cleanup is None and not isinstance(failure, ShutdownTimeout):
             self._retired(self, failure)
-        if isinstance(cleanup, CleanupUnconfirmed):
+        if cleanup is not None:
             self._uncertain(cleanup)
-        self._log("launch ended", operation)
+        if cleanup is not None or (
+            failure is not None and not isinstance(failure, MeshClosed)
+        ):
+            self._log("launch failed", operation, level=logging.WARNING)
+        else:
+            self._log("launch ended", operation)
         if failure is not None:
             failure.add_note(
                 f"launch_id={self.operation.id} correlation_id={self.operation.correlation_id}"
@@ -199,14 +220,20 @@ class Launch:
             raise failure
 
     async def _serve(self) -> Exception | None:
+        if self.stopped.is_set():
+            return MeshClosed("launch stopped before startup")
         loop = asyncio.get_running_loop()
         startup_deadline = loop.time() + self._settings.startup_timeout
         try:
             async with asyncio.timeout_at(startup_deadline):
                 try:
-                    self._issue = asyncio.create_task(
-                        self._directory.issue(self.contract)
-                    )
+                    with (
+                        correlation(self.operation.correlation_id),
+                        log_identity(**self._identity(self.operation)),
+                    ):
+                        self._issue = asyncio.create_task(
+                            self._directory.issue(self.contract)
+                        )
                     self._credential = await self._issue
                 except Unconfirmed as error:
                     self._credential = error.credential
@@ -234,21 +261,28 @@ class Launch:
                     await self._join_service()
                     return TimeoutError("agent startup timed out")
                 await self._join_service()
-                if not self.stopped.is_set():
+                if self._disconnect_observed() or not self.stopped.is_set():
                     return self._sidecar_exited()
                 if not self.handed_off:
                     return MeshClosed("launch stopped before handoff")
         except ServiceShutdownTimeout:
-            if self.handed_off and not self.stopped.is_set():
+            if self.handed_off and (
+                self._disconnect_observed() or not self.stopped.is_set()
+            ):
                 self._sidecar_exited()
             return ShutdownTimeout(
                 f"runtime shutdown timed out for {self.contract.name}"
             )
         except Exception as error:  # noqa: BLE001 - keep failure until after retirement
-            if self.handed_off and not self.stopped.is_set():
+            if self.handed_off and (
+                self._disconnect_observed() or not self.stopped.is_set()
+            ):
                 return self._sidecar_exited(error)
             return error
         return None
+
+    def _disconnect_observed(self) -> bool:
+        return self.ready.done() and self.ready.result().disconnected
 
     def _sidecar_exited(self, cause: Exception | None = None) -> SidecarExited:
         if self._server.returncode is None:
@@ -303,7 +337,7 @@ class Launch:
             remaining = self.deadline - asyncio.get_running_loop().time()
             await asyncio.wait((service,), timeout=max(0, remaining))
         if not service.done():
-            service.add_done_callback(_collect)
+            service.add_done_callback(retrieve_failure)
             raise ServiceShutdownTimeout("service cleanup deadline expired")
         if not service.cancelled():
             service.result()
@@ -322,7 +356,10 @@ class Launch:
             closed.cancel()
             await asyncio.gather(stopping, closed, return_exceptions=True)
         operation = self._stop_operation or self.operation
-        with correlation(operation.correlation_id):
+        with (
+            correlation(operation.correlation_id),
+            log_identity(**self._identity(operation)),
+        ):
             await self._retire()
 
     async def _retire(self) -> None:
@@ -382,20 +419,15 @@ class Launch:
                 )
             )
 
-    def _log(self, event: str, operation: Operation) -> None:
-        logger.info(
-            "%s",
-            event,
-            extra={
-                "mesh_id": str(self.mesh_id),
-                "agent_name": self.contract.name,
-                "launch_id": str(self.operation.id),
-                "operation_id": str(operation.id),
-                "correlation_id": str(operation.correlation_id),
-            },
-        )
+    def _identity(self, operation: Operation) -> dict[str, str]:
+        return {
+            "mesh_id": str(self.mesh_id),
+            "agent_name": self.contract.name,
+            "launch_id": str(self.operation.id),
+            **operation.fields(),
+        }
 
-
-def _collect(task: asyncio.Task[None]) -> None:
-    if not task.cancelled():
-        task.exception()
+    def _log(
+        self, event: str, operation: Operation, *, level: int = logging.INFO
+    ) -> None:
+        logger.log(level, "%s", event, extra=self._identity(operation))

@@ -13,6 +13,7 @@ from agentmesh.bus.errors import ConnectionClosed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.context import correlation
+from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
@@ -163,6 +164,8 @@ class Lifetime:
     async def disconnected(self, state: ConnectionState) -> None:
         """Stop on the first broker-loss notice."""
         if not self._stopped.is_set():
+            if self.supervisor is not None:
+                self.supervisor.disconnected = True
             logger.warning("Sidecar broker connection closed")
             self._stop()
 
@@ -315,10 +318,10 @@ class Lifetime:
             if self.supervisor is None or not self.supervisor.stalled:
                 await asyncio.wait((owner,), timeout=settings.shutdown_timeout)
             if not owner.done():
-                owner.add_done_callback(_collect)
+                owner.add_done_callback(retrieve_failure)
                 if self.supervisor is not None:
                     forced = asyncio.create_task(self.supervisor.stop_runtime())
-                    forced.add_done_callback(_collect)
+                    forced.add_done_callback(retrieve_failure)
                 raise ServiceShutdownTimeout("sidecar runtime did not stop")
             if not owner.cancelled():
                 owner.result()
@@ -328,8 +331,3 @@ class Lifetime:
             await link.receive(subscription)
         except ConnectionClosed:
             await self.disconnected(ConnectionState.CLOSED)
-
-
-def _collect(task: asyncio.Task[None]) -> None:
-    if not task.cancelled():
-        task.exception()

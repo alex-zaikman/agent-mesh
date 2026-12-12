@@ -10,6 +10,7 @@ from enum import StrEnum
 from socket import MSG_PEEK, socket
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.contract.trace import WAKE_CORRELATION_FIELD
 from agentmesh.logs.context import current_correlation_id
 
 CHANNEL_CLOSED = "control channel closed"
@@ -39,7 +40,7 @@ def encode_wake(turn: int, payload: str) -> bytes:
                         "type": Record.WAKE,
                         "id": turn,
                         "payload": payload,
-                        "correlation_id": str(correlation_id)
+                        WAKE_CORRELATION_FIELD: str(correlation_id)
                         if correlation_id is not None
                         else None,
                     },

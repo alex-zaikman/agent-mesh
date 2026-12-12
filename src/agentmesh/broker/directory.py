@@ -10,6 +10,7 @@ password works.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import signal
@@ -25,6 +26,9 @@ from agentmesh.broker.errors import (
 )
 from agentmesh.broker.server import RunningServer, quoted, write_config
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.proc.tasks import retrieve_failure
+
+logger = logging.getLogger(__name__)
 
 _OPERATOR = "_operator"
 _CONFIRMED = "Reloaded server configuration"
@@ -288,7 +292,7 @@ class Directory:
         self._write(previous, written)
         start = self._signal(previous)
         watched = asyncio.create_task(self._watch(start))
-        watched.add_done_callback(_retrieved)
+        watched.add_done_callback(retrieve_failure)
         self._flight = _Flight(
             previous,
             written,
@@ -323,9 +327,14 @@ class Directory:
             except TimeoutError:
                 continue
             if line is None:
+                logger.warning(
+                    "Broker credential reload could not settle before server exit"
+                )
                 raise ServerStopped("server closed its output")
             if _REJECTED in line:
+                logger.warning("Broker credential reload rejected")
                 raise ReloadRejected(line)
+            logger.info("Broker credential reload confirmed")
             return
 
     async def _join(self, wait: float | None) -> None:
@@ -355,12 +364,6 @@ class Directory:
         self._flight = None
         self._known = flight.written
         self._intended = flight.written
-
-
-def _retrieved(watched: asyncio.Task[None]) -> None:
-    """Mark the watch's exception seen so a caller who left does not warn."""
-    if not watched.cancelled():
-        watched.exception()
 
 
 def _inbox(name: str) -> str:

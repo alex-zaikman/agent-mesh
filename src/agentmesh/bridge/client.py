@@ -174,6 +174,7 @@ class BridgeClient:
         self, request: Send | Wait, reply_type: type[Reply]
     ) -> Reply:
         frame = encode_frame(request)
+        correlation_id = request.correlation_id if isinstance(request, Send) else None
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
             deadline = asyncio.get_running_loop().time() + self._settings.io_timeout
@@ -183,7 +184,7 @@ class BridgeClient:
                 self._pending[request.id] = PendingRequest(
                     reply_type,
                     outcome,
-                    request.correlation_id if isinstance(request, Send) else None,
+                    correlation_id,
                 )
                 try:
                     self._writer.write(frame)
@@ -205,13 +206,13 @@ class BridgeClient:
             raise
         if isinstance(reply, BridgeError):
             if isinstance(request, Send):
-                raise SendUnconfirmed(type(reply)(str(reply)), request.correlation_id)
+                raise SendUnconfirmed(type(reply)(str(reply)), correlation_id)
             raise type(reply)(str(reply))
         if isinstance(reply, Failure):
             raise RemoteFailure(
                 reply.code,
                 reply.detail,
-                request.correlation_id if isinstance(request, Send) else None,
+                correlation_id,
             )
         assert isinstance(reply, reply_type)
         return reply
