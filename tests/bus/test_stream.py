@@ -9,7 +9,8 @@ import pytest
 
 from agentmesh.bus.consumers import add_consumer
 from agentmesh.bus.errors import NotStored, Rejected, Timeout
-from agentmesh.bus.streams import Discard, Stored, add_stream, publish
+from agentmesh.bus.streams import Discard, Stored, add_stream, ensure_stream, publish
+from agentmesh.contract.subjects import MESH_STREAM, stream_subjects
 from tests.toolkit.clients import OpenConnection
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
@@ -137,3 +138,31 @@ class TestStream:
                     max_bytes=connection.max_payload,
                     timeout=HUNG_TEST_GUARD,
                 )
+
+    async def test_mesh_refuses_an_existing_stream_that_can_evict_pending_work(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        roots = ("agent",)
+        async with jetstream() as connection:
+            await add_stream(
+                connection,
+                MESH_STREAM,
+                stream_subjects(roots),
+                max_msgs=1,
+                timeout=HUNG_TEST_GUARD,
+            )
+            await publish(
+                connection, "agent.worker", b"queued", timeout=HUNG_TEST_GUARD
+            )
+            with pytest.raises(Rejected, match="retention"):
+                await ensure_stream(
+                    connection, roots, connection.max_payload, timeout=HUNG_TEST_GUARD
+                )
+            consumer = await add_consumer(
+                connection,
+                MESH_STREAM,
+                "reader",
+                "agent.worker",
+                timeout=HUNG_TEST_GUARD,
+            )
+            assert (await consumer.next(0)).payload == b"queued"

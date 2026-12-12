@@ -10,6 +10,7 @@ import pytest
 
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
+from agentmesh.spawner import Mesh
 
 
 class OpenJetStream(Protocol):
@@ -34,3 +35,16 @@ class ServerConnections:
 def jetstream(jetstream_server: RunningServer) -> OpenJetStream:
     """Return connections to this test's JetStream server."""
     return ServerConnections(jetstream_server.url)
+
+
+@asynccontextmanager
+async def issued_connection(mesh: Mesh, name: str) -> AsyncIterator[Connection]:
+    """Exercise the actual broker permissions issued for a running worker."""
+    credential = mesh._directory.credential(name)
+    async with connect(
+        mesh._server.url,
+        user=credential.user,
+        password=credential.password,
+        inbox_prefix=credential.inbox_prefix,
+    ) as connection:
+        yield connection

@@ -1,4 +1,4 @@
-"""Run the trusted Core NATS sidecar for one agent."""
+"""Run the trusted sidecar for one agent."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from agentmesh.bus.client import ConnectionState, Message, Subscription, connect
+from agentmesh.bus.client import (
+    Connection,
+    ConnectionState,
+    Message,
+    Subscription,
+    connect,
+)
 from agentmesh.bus.errors import ConnectionClosed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
@@ -17,6 +23,7 @@ from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
+from agentmesh.sidecar.durable import receive
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
@@ -63,6 +70,7 @@ async def serve_supervised(
     settings: SidecarSettings | None = None,
     on_notice: Callable[[Notice], None] | None = None,
     transport_closed: asyncio.Event | None = None,
+    consumers: tuple[str, ...] | None = None,
     on_replacement: Callable[[], None] | None = None,
     user: str | None = None,
     password: str | None = None,
@@ -70,7 +78,7 @@ async def serve_supervised(
     inbox_prefix: str | None = None,
 ) -> AsyncGenerator[Supervisor]:
     """Start one supervised runtime after opening the broker and bridge socket."""
-    lifetime = Lifetime(factory, on_notice, transport_closed, on_replacement)
+    lifetime = Lifetime(factory, on_notice, transport_closed, on_replacement, consumers)
     async with lifetime.open(
         contract,
         path,
@@ -98,6 +106,7 @@ class Lifetime:
         on_notice: Callable[[Notice], None] | None = None,
         transport_closed: asyncio.Event | None = None,
         on_replacement: Callable[[], None] | None = None,
+        consumers: tuple[str, ...] | None = None,
     ) -> None:
         self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._stopped = asyncio.Event()
@@ -107,6 +116,7 @@ class Lifetime:
             else None
         )
         self._transport_closed = transport_closed
+        self._consumers = consumers
         self._link: AgentLink | None = None
         self._runtime_owner: asyncio.Task[None] | None = None
 
@@ -124,7 +134,8 @@ class Lifetime:
         inbox_prefix: str | None,
     ) -> AsyncGenerator[None]:
         """Hand over the ready service and join its owner on exit."""
-        contract.require_core()
+        if not self._consumers:
+            contract.require_core()
         if settings is None:
             settings = SidecarSettings()
         owner = asyncio.create_task(
@@ -225,24 +236,32 @@ class Lifetime:
             on_disconnect=self.disconnected,
             reconnect=False,
             bounded_close=True,
-            on_core_message=self._receive_ordered if supervised else None,
+            on_core_message=self._receive_ordered
+            if supervised and not contract.durable
+            else None,
         ) as bus:
+            wire = WireSettings()
             link = AgentLink(
                 contract,
                 bus,
-                WireSettings().unknown_fields,
+                wire.unknown_fields,
                 capacity=settings.inbox_capacity if supervised else 1,
                 can_dispatch=self._can_dispatch,
+                io_timeout=wire.io_timeout,
+                stream=settings if self._consumers is not None else None,
+                report=self.supervisor.report if self.supervisor else None,
             )
             self._link = link
             subscriptions = [
                 await bus.subscribe(sub.subject, queue=sub.queue_group)
                 for sub in contract.subscriptions
+                if not sub.durable
             ]
             await bus.flush()
             try:
                 await self._listen(
                     path,
+                    bus,
                     link,
                     [] if supervised else subscriptions,
                     settings,
@@ -254,6 +273,7 @@ class Lifetime:
     async def _listen(
         self,
         path: Path,
+        bus: Connection,
         link: AgentLink,
         subscriptions: list[Subscription],
         settings: SidecarSettings,
@@ -288,6 +308,15 @@ class Lifetime:
             readers = [
                 group.create_task(self._receive(sub, link)) for sub in subscriptions
             ]
+            if self._consumers:
+                assert self.supervisor
+                readers.append(
+                    group.create_task(
+                        receive(
+                            bus, self._consumers, link, settings, self.supervisor.report
+                        )
+                    )
+                )
             try:
                 await server.start_serving()
                 if not self._stopped.is_set():

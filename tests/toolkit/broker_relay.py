@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 
@@ -14,10 +14,35 @@ RELAY_CHUNK_BYTES = 64 * 1024
 
 
 class BrokerRelay:
-    """Forward TCP traffic without interpreting the NATS protocol."""
+    """Observe progress and control delivery of real broker traffic."""
 
     def __init__(self) -> None:
+        self.progress: asyncio.Queue[None] = asyncio.Queue()
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self._lost: asyncio.Event | None = None
         self._connections: asyncio.Queue[asyncio.StreamWriter] = asyncio.Queue()
+
+    def lose_next_response(self) -> asyncio.Event:
+        """Arm while a single idle connection awaits a single broker response."""
+        self._lost = asyncio.Event()
+        return self._lost
+
+    async def _outbound(self, data: bytes) -> bool:
+        if b"+WPI" in data:
+            self.progress.put_nowait(None)
+        return False
+
+    async def _inbound(self, data: bytes) -> bool:
+        if not self.release.is_set() and b"$JS.ACK." in data:
+            self.held.set()
+            await self.release.wait()
+        if self._lost is None:
+            return False
+        self._lost.set()
+        self._lost = None
+        return True
 
     async def drop_next(self) -> None:
         """Disconnect the first connection the test has yet to claim."""
@@ -33,7 +58,7 @@ class BrokerRelay:
                 reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             ) -> None:
                 self._connections.put_nowait(writer)
-                sessions.create_task(_relay(reader, writer, broker.port))
+                sessions.create_task(_relay(reader, writer, broker.port, self))
 
             listener = await asyncio.start_server(accept, HOST, ANY_FREE_PORT)
             port = listener.sockets[0].getsockname()[1]
@@ -41,19 +66,23 @@ class BrokerRelay:
                 try:
                     yield replace(broker, url=f"nats://{HOST}:{port}")
                 finally:
+                    self.release.set()
                     listener.close()
                     listener.abort_clients()
 
 
 async def _relay(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    port: int,
+    relay: BrokerRelay,
 ) -> None:
     try:
         upstream, remote = await asyncio.open_connection(HOST, port)
         try:
             async with asyncio.TaskGroup() as pipes:
-                pipes.create_task(_forward(reader, remote))
-                pipes.create_task(_forward(upstream, writer))
+                pipes.create_task(_forward(reader, remote, relay._outbound))
+                pipes.create_task(_forward(upstream, writer, relay._inbound))
         finally:
             remote.close()
             with suppress(OSError):
@@ -64,9 +93,15 @@ async def _relay(
             await writer.wait_closed()
 
 
-async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def _forward(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    drop: Callable[[bytes], Awaitable[bool]],
+) -> None:
     try:
         while data := await reader.read(RELAY_CHUNK_BYTES):
+            if await drop(data):
+                continue
             writer.write(data)
             await writer.drain()
     except OSError:

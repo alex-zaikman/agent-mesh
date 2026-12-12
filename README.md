@@ -1,23 +1,30 @@
 # agent-mesh
 
-**Run AI agents with explicit messaging permissions.** Set `can_talk_to` for
-where each agent can send and `listen_to` for the subjects it receives. A
-trusted sidecar enforces those rules over NATS and keeps broker credentials
-outside the agent sandbox.
+agent-mesh is a Python library for running AI agents locally and controlling
+who they can message.
 
-## Local mesh
+Imagine a writer, a reviewer, and a publisher. The writer can send drafts to
+the reviewer. Only the reviewer can pass them to the publisher. If the writer
+tries to skip review and message the publisher directly, agent-mesh blocks
+the send.
 
-Open a mesh with `open_mesh` and a `ServerConfig` that points to a local
-`nats-server`. Use
-`mesh.spawn` with a `SpawnContract` and a runtime factory. Agents exchange
-messages through the bridge, which propagates correlation IDs automatically.
-Stop one agent with `await agent.stop()` or exit the mesh to stop them all.
+```python
+from agentmesh.spawner import SpawnContract
 
-Run Python handlers, subprocesses, or MCP harnesses. See the
-[runnable request/reply example](examples/request_reply.py) for a two-agent flow.
+writer = SpawnContract("writer", can_talk_to=("reviewer",))
+reviewer = SpawnContract("reviewer", can_talk_to=("writer", "publisher"))
+publisher = SpawnContract("publisher")
+```
 
-[Development setup](CONTRIBUTING.md#development-setup) ·
-[Sidecar settings](src/agentmesh/settings/sidecar.py) ·
-[Bridge settings](src/agentmesh/settings/wire.py) ·
-[Logging](src/agentmesh/logs/__init__.py) ·
-[Security](SECURITY.md) · [MIT license](LICENSE)
+Bring your own agents as Python handlers, subprocesses, or MCP clients.
+Agents can exchange direct messages, subscribe to topics, or share a queue
+of jobs. For work that needs to survive a restart, enable durable delivery.
+
+## Try it locally
+
+Follow the [setup guide](CONTRIBUTING.md#development-setup), then run the
+[two-agent example](examples/request_reply.py) with the path to the installed
+`nats-server` as its first argument. One agent sends `hello` and the other
+replies `HELLO`. You can try it without a model or API key.
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)

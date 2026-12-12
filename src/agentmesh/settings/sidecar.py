@@ -1,11 +1,12 @@
-"""Configure the trusted sidecar's queue budgets."""
+"""Configure the trusted sidecar's queue budgets and delivery deadlines."""
 
 from __future__ import annotations
 
-from pydantic import Field, PositiveInt
+from pydantic import Field, PositiveInt, field_validator
 from pydantic_settings import SettingsConfigDict
 
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
+from agentmesh.contract.subjects import AGENT_PREFIX, name_token
 from agentmesh.settings.env import EnvSettings, Seconds
 
 
@@ -19,3 +20,20 @@ class SidecarSettings(EnvSettings):
     startup_timeout: Seconds = 60
     turn_timeout: Seconds = 300
     shutdown_timeout: Seconds = 30
+    ack_wait: Seconds = 30
+    max_deliver: PositiveInt = 5
+    retry_delays: tuple[Seconds, ...] = Field(default=(1, 5, 30, 60), min_length=1)
+    # One frame leaves space for broker headers on a maximum envelope.
+    stream_max_bytes: int = Field(default=1 << 30, ge=MAX_FRAME_BYTES)
+    durable_roots: tuple[str, ...] = (AGENT_PREFIX,)
+
+    @field_validator("durable_roots")
+    @classmethod
+    def _roots(cls, roots: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(roots)) != len(roots) or AGENT_PREFIX not in roots:
+            raise ValueError(f"expected unique roots including {AGENT_PREFIX}")
+        return tuple(name_token(root) for root in roots)
+
+    @property
+    def heartbeat_interval(self) -> float:
+        return self.ack_wait / 3

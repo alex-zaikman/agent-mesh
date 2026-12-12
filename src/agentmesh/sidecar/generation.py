@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from agentmesh.contract.envelope import Envelope
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import message_context
 from agentmesh.runtimes.daemon import (
     DaemonClosure,
     DaemonError,
@@ -20,7 +20,7 @@ from agentmesh.runtimes.daemon import (
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.link import AgentLink
+from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
 
 
@@ -108,6 +108,7 @@ class Generation:
                     return await self._serve(started, link, ready, settings)
                 finally:
                     self._phase = Phase.RETIRING
+                    link.retire()
                     retirement = asyncio.get_running_loop().call_later(
                         settings.shutdown_timeout, self._stop_stalled, link
                     )
@@ -194,6 +195,7 @@ class Generation:
                     self._turn.result()
                 self._turn = None
             if self._turn is None and link.inbox is not None and not link.has_waiter():
+                link.turn_active = True
                 envelope = link.claim()
                 self._turn = asyncio.create_task(
                     self._wake(runtime, envelope, link, settings)
@@ -218,14 +220,19 @@ class Generation:
             settings.turn_timeout + settings.shutdown_timeout, self._stop_stalled, link
         )
         try:
-            with correlation(envelope.correlation_id, message_id=envelope.id):
-                await self._wake_scoped(runtime, envelope, settings.turn_timeout)
+            with message_context(envelope):
+                success = await self._wake_scoped(
+                    runtime, envelope, settings.turn_timeout
+                )
+                link.settle(Settlement.ACK if success else Settlement.RETRY)
         finally:
+            link.turn_active = False
+            link.notify()
             stall.cancel()
 
     async def _wake_scoped(
         self, runtime: Runtime, envelope: Envelope, timeout: float
-    ) -> None:
+    ) -> bool:
         if not self.can_dispatch():
             if not self._stopped.is_set():
                 self._report(
@@ -236,18 +243,20 @@ class Generation:
                         "daemon closed before wake",
                     )
                 )
-            return
+            return False
 
         daemon = self._daemon
         receipt = asyncio.Event() if daemon is not None else None
         try:
-            async with asyncio.timeout(timeout) as deadline:
+            end = asyncio.get_running_loop().time() + timeout
+            async with asyncio.timeout_at(end) as deadline:
                 if daemon is None:
                     await runtime.wake(envelope.payload)
                 else:
                     await daemon.wake(envelope.payload, receipt=receipt)
-            if deadline.expired():
+            if deadline.expired() or asyncio.get_running_loop().time() >= end:
                 raise TimeoutError("runtime turn timed out")
+            return True
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the turn
             if daemon is not None and isinstance(error, (DaemonError, LifecycleError)):
                 self._phase = Phase.RETIRING
@@ -264,3 +273,4 @@ class Generation:
                     accepted=receipt.is_set() if receipt is not None else None,
                 )
             )
+            return False

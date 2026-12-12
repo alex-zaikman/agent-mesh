@@ -36,6 +36,7 @@ from agentmesh.sidecar.service import (
     serve_supervised,
 )
 from agentmesh.sidecar.supervisor import Supervisor
+from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
     CleanupUnconfirmed,
     MeshClosed,
@@ -106,6 +107,7 @@ class Launch:
         operation: Operation,
         server: RunningServer,
         directory: Directory,
+        durables: Durables | None,
         contract: SpawnContract,
         factory: RuntimeFactory,
         settings: SidecarSettings,
@@ -128,13 +130,15 @@ class Launch:
         self._retry_operation: Operation | None = None
         self._server = server
         self._directory = directory
+        self._durables = durables
+        self._consumers: tuple[str, ...] | None = None
         self._settings = settings
         self._observer = observer
         self._factory = factory
         self._retired = retired
         self._uncertain = uncertain
         self._forget = forget
-        self._issue: asyncio.Task[Credential] | None = None
+        self._issue: asyncio.Task[None] | None = None
         self._credential: Credential | None = None
         self._service: asyncio.Task[None] | None = None
         self._transport_closed = asyncio.Event()
@@ -224,6 +228,13 @@ class Launch:
         if failure is not None:
             raise failure
 
+    async def _provision(self) -> None:
+        self._credential = await self._directory.issue(self.contract)
+        if self._durables is not None and not self.stopped.is_set():
+            self._consumers = await self._durables.provision(
+                self.contract, self._credential
+            )
+
     async def _serve(self) -> Exception | None:
         if self.stopped.is_set():
             return MeshClosed("launch stopped before startup")
@@ -236,10 +247,8 @@ class Launch:
                         correlation(self.operation.correlation_id),
                         log_identity(**self._identity(self.operation)),
                     ):
-                        self._issue = asyncio.create_task(
-                            self._directory.issue(self.contract)
-                        )
-                    self._credential = await self._issue
+                        self._issue = asyncio.create_task(self._provision())
+                    await self._issue
                 except Unconfirmed as error:
                     self._credential = error.credential
                     raise
@@ -319,6 +328,7 @@ class Launch:
                     self._server.url,
                     self._factory,
                     settings=self._settings,
+                    consumers=self._consumers,
                     on_notice=self._notice,
                     on_replacement=self._reserve_replacement,
                     transport_closed=self._transport_closed,

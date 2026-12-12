@@ -13,12 +13,14 @@ from agentmesh.broker.server import RunningServer, ServerConfig, local_server
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.subjects import covered
 from agentmesh.logs.context import without_request_context
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
+from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
     AgentNameInUse,
     CleanupUnconfirmed,
@@ -39,6 +41,11 @@ class Mesh:
         self._operation = operation
         self._directory = Directory(server)
         self._settings = settings
+        self._durables = (
+            Durables(self._directory, server.url, settings)
+            if server.store_dir is not None
+            else None
+        )
         self._launches: dict[str, Launch] = {}
         self._closed = False
         self._owner = asyncio.current_task()
@@ -74,6 +81,7 @@ class Mesh:
             operation,
             self._server,
             self._directory,
+            self._durables,
             contract,
             factory,
             self._settings,
@@ -121,7 +129,13 @@ class Mesh:
             raise LifecycleError("agent code cannot join mesh startup")
         if self._closed or self._server.returncode is not None:
             raise MeshClosed("mesh is closed")
-        contract.require_core()
+        if self._durables is None:
+            contract.require_core()
+        elif contract.durable and any(
+            not covered(subject, self._settings.durable_roots)
+            for subject in contract.subscribe_subjects
+        ):
+            raise ContractError("durable subscription outside durable_roots")
         if contract.name in self._launches:
             raise AgentNameInUse(contract.name)
 

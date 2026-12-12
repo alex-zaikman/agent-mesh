@@ -14,6 +14,7 @@ from nats.js.errors import NotFoundError
 
 from agentmesh.bus.client import Connection, _absent, _call, _jetstream
 from agentmesh.bus.errors import Rejected, Timeout, failure
+from agentmesh.bus.streams import REPLY_HEADER
 
 _NANOSECONDS = 1_000_000_000
 _NOTHING = (StatusCode.NO_MESSAGES, StatusCode.REQUEST_TIMEOUT)
@@ -35,6 +36,8 @@ class Delivery:
     sequence: int
     _connection: Connection
     _ack: str
+    attempt: int
+    in_reply_to: str | None
 
     async def ack(self, *, timeout: float) -> None:
         """Tell the server this delivery is done."""
@@ -72,9 +75,10 @@ class Consumer:
         self._stream = stream
         self._durable = durable
 
-    async def next(self, timeout: float) -> Delivery:
+    async def next(self, timeout: float, *, expires: float | None = None) -> Delivery:
         """Return the next delivery, waiting up to `timeout` seconds.
 
+        Set an earlier broker expiry to allow time for a response in transit.
         A timeout of zero asks for a delivery that is already waiting. It
         does not wait for one to arrive.
         """
@@ -84,7 +88,8 @@ class Consumer:
             request = {"batch": 1, "no_wait": True}
             round_trip = DEFAULT_FLUSH_TIMEOUT
         else:
-            request = {"batch": 1, "expires": int(timeout * _NANOSECONDS)}
+            wait = timeout if expires is None else min(timeout, expires)
+            request = {"batch": 1, "expires": int(wait * _NANOSECONDS)}
             round_trip = timeout
         # A core request cannot carry this reply. The server writes the
         # stored subject on the message, not the inbox, so the request
@@ -120,6 +125,8 @@ class Consumer:
             sequence=received.metadata.sequence.stream,
             _connection=self._connection,
             _ack=received.reply,
+            attempt=received.metadata.num_delivered,
+            in_reply_to=(received.headers or {}).get(REPLY_HEADER),
         )
 
 
@@ -131,6 +138,7 @@ async def add_consumer(
     *,
     deliver: Deliver | None = None,
     ack_wait: float | None = None,
+    max_deliver: int | None = None,
     timeout: float,
 ) -> Consumer:
     """Create a durable pull consumer, or refuse when `durable` already exists.
@@ -142,7 +150,7 @@ async def add_consumer(
         raise Rejected("consumer already exists")
     # Pull: no deliver subject. Explicit ack is required on a work queue, and
     # it is the server's zero value nowhere, so it is always sent.
-    await _create_consumer(
+    await _configure_consumer(
         jetstream,
         stream,
         ConsumerConfig(
@@ -152,19 +160,101 @@ async def add_consumer(
             filter_subject=filter,
             deliver_policy=None if deliver is None else DeliverPolicy(deliver),
             ack_wait=ack_wait,
+            max_deliver=max_deliver,
         ),
         timeout,
+        action="create",
     )
     return Consumer(connection, stream, durable)
 
 
-async def _create_consumer(
+async def ensure_consumer(
+    connection: Connection,
+    stream: str,
+    name: str,
+    subject: str,
+    *,
+    ack_wait: float,
+    max_deliver: int,
+    timeout: float,
+) -> None:
+    """Update retry settings without resetting consumer progress."""
+    js = _jetstream(connection, timeout)
+    if await _absent(js.consumer_info(stream, name)):
+        await add_consumer(
+            connection,
+            stream,
+            name,
+            subject,
+            deliver=Deliver.NEW,
+            ack_wait=ack_wait,
+            max_deliver=max_deliver,
+            timeout=timeout,
+        )
+        return
+    info = await _call(js.consumer_info(stream, name))
+    config = info.config
+    if not (
+        _matches_subscription(config, name, subject)
+        and _uses_mesh_delivery_policy(config)
+    ):
+        raise Rejected("incompatible durable filter or delivery policy")
+    if _retry_settings_match(config, ack_wait, max_deliver):
+        return
+    if info.num_pending or info.num_ack_pending:
+        _prevent_retry_reduction(config.max_deliver, max_deliver)
+
+    await _configure_consumer(
+        js,
+        stream,
+        config.evolve(ack_wait=ack_wait, max_deliver=max_deliver),
+        timeout,
+        action="update",
+    )
+    live = (await _call(js.consumer_info(stream, name))).config
+    if not _retry_settings_match(live, ack_wait, max_deliver):
+        raise Rejected("consumer retry settings unconfirmed")
+
+
+def _matches_subscription(config: ConsumerConfig, name: str, subject: str) -> bool:
+    return (
+        config.durable_name == name
+        and config.filter_subject == subject
+        and not config.filter_subjects
+    )
+
+
+def _uses_mesh_delivery_policy(config: ConsumerConfig) -> bool:
+    return (
+        not config.deliver_subject
+        and config.ack_policy == AckPolicy.EXPLICIT
+        and not config.backoff
+        and config.deliver_policy == DeliverPolicy.NEW
+    )
+
+
+def _retry_settings_match(
+    config: ConsumerConfig, ack_wait: float, max_deliver: int
+) -> bool:
+    # Compare the readback with the integer nanoseconds nats-py actually sent.
+    expected = int(ack_wait * _NANOSECONDS) / _NANOSECONDS
+    return config.ack_wait == expected and config.max_deliver == max_deliver
+
+
+def _prevent_retry_reduction(current: int | None, requested: int) -> None:
+    if current is None or current <= 0 or requested < current:
+        raise Rejected("cannot reduce max_deliver with pending work")
+
+
+async def _configure_consumer(
     jetstream: JetStreamContext,
     stream: str,
     config: ConsumerConfig,
     timeout: float,
+    *,
+    action: str,
 ) -> None:
-    """Create `config` and refuse when that durable is already there.
+    """Require the intended operation even if the consumer changed concurrently.
 
     The library leaves the action empty, and an empty action updates the
     consumer. Two creates that both saw the name missing would then replace
@@ -173,7 +263,7 @@ async def _create_consumer(
     subject = f"{jetstream._prefix}.CONSUMER.CREATE.{stream}.{config.name}"
     if config.filter_subject and config.filter_subject != ">":
         subject = f"{subject}.{config.filter_subject}"
-    request = {"stream_name": stream, "config": config.as_dict(), "action": "create"}
+    request = {"stream_name": stream, "config": config.as_dict(), "action": action}
     await _call(
         jetstream._api_request(subject, json.dumps(request).encode(), timeout=timeout)
     )

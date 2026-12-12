@@ -15,6 +15,16 @@ SEPARATOR = "."
 ONE_TOKEN = "*"
 REST = ">"
 AGENT_PREFIX = "agent"
+MESH_STREAM = "AGENTMESH"
+
+
+def stream_subjects(roots: Sequence[str]) -> list[str]:
+    return [SEPARATOR.join((root, REST)) for root in roots]
+
+
+def covered(subject: str, roots: Sequence[str]) -> bool:
+    return subject.partition(SEPARATOR)[0] in roots
+
 
 # The rules as grammars, always applied with `fullmatch`. An explicit ASCII
 # class: `\w`, `str.isalnum`, or a `$` anchor would let look-alike Unicode

@@ -2,7 +2,7 @@
 
 A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
-a trusted sidecar per agent. See [README.md](README.md) for the design summary.
+a trusted sidecar per agent. See [README.md](README.md) for a project overview.
 
 Local design notes, if present, are in `docs/` (see
 [Documentation](#documentation)).
@@ -117,6 +117,17 @@ subscribes only to the contract's subjects, and for untrusted agents the
 broker must refuse any other subscription.
 
 ## Documentation
+
+Keep `README.md` short and written for someone discovering agent-mesh.
+Cover what it does, why someone would use it, and how to try it. Use at
+most one short example and link to runnable examples for more.
+
+Leave the README unchanged by default when adding features or completing
+milestones. Update it only when the overview or first steps would otherwise
+mislead readers, or when the developer asks. Replace outdated text instead
+of appending sections. Keep feature inventories, change history, design
+rationale, and implementation details out of the README. Express intent
+through clear names and focused functions in the code.
 
 Tracked Markdown is limited to `README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
 `SECURITY.md`, and skill files. Do not add other tracked `.md` files unless

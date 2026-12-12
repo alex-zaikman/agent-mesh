@@ -13,13 +13,19 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.contract.trace import CORRELATION_ENV
+from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
 from agentmesh.contract.wire import UnknownFields
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import (
+    child_correlation,
+    correlation,
+    current_delivery,
+    message_context,
+)
 from agentmesh.runtimes.errors import ExitError, InputError, LaunchError, LifecycleError
 from agentmesh.runtimes.subprocess import SubprocessRuntime, logger
 from tests.toolkit.children import agent_program
 from tests.toolkit.environment import WIRE_UNKNOWN_FIELDS
+from tests.toolkit.messages import redelivery
 from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
 
 # Larger than a default pipe buffer, so a child that does not read blocks the write.
@@ -29,6 +35,23 @@ _PATH_SENTINEL = "secret-executable-path"
 
 
 class TestSubprocessRuntime:
+    async def test_child_recovers_the_original_delivery_context(
+        self, tmp_path: Path
+    ) -> None:
+        async with asyncio.timeout(HUNG_TEST_GUARD), agent_program(tmp_path) as program:
+            program.set_mode("echo")
+            async with SubprocessRuntime(
+                program.argv(), {DELIVERY_ENV: "stale"}, 5
+            ) as runtime:
+                with message_context(redelivery()):
+                    expected = current_delivery()
+                    await runtime.wake("one")
+                await runtime.wake("two")
+            first, second = program.invocations()
+            with child_correlation(first.env):
+                assert current_delivery() == expected
+            assert DELIVERY_ENV not in second.env
+
     @pytest.mark.parametrize(
         "env",
         [

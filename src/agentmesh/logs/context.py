@@ -7,7 +7,42 @@ from contextvars import Context, ContextVar, copy_context
 from copy import copy
 from uuid import UUID
 
-from agentmesh.contract.trace import CORRELATION_ENV, WAKE_CORRELATION_FIELD
+from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.protocol import Received
+from agentmesh.contract.trace import (
+    CORRELATION_ENV,
+    DELIVERY_ENV,
+    WAKE_CORRELATION_FIELD,
+    WAKE_DELIVERY_FIELD,
+    DeliveryContext,
+)
+
+_delivery: ContextVar[DeliveryContext | None] = ContextVar("delivery", default=None)
+
+
+def current_delivery() -> DeliveryContext | None:
+    """Identify the active durable input and the request it answers."""
+    return _delivery.get()
+
+
+@contextmanager
+def message_context(message: Envelope) -> Generator[None]:
+    delivery = (
+        DeliveryContext(
+            message_id=message.id,
+            sender=message.sender,
+            delivery_attempt=message.delivery_attempt,
+            in_reply_to=message.in_reply_to,
+        )
+        if isinstance(message, Received)
+        else None
+    )
+    with (
+        correlation(message.correlation_id, message_id=message.id),
+        _delivery.set(delivery),
+    ):
+        yield
+
 
 _message: ContextVar[UUID | None] = ContextVar("message_id", default=None)
 _identity: ContextVar[Mapping[str, str] | None] = ContextVar(
@@ -36,6 +71,7 @@ def without_request_context() -> Context:
     context = copy_context()
     context.run(_current.set, None)
     context.run(_message.set, None)
+    context.run(_delivery.set, None)
     return context
 
 
@@ -43,7 +79,9 @@ def without_request_context() -> Context:
 def child_correlation(environment: Mapping[str, str]) -> Generator[None]:
     """Bind the correlation supplied to a one-shot child."""
     value = environment.get(CORRELATION_ENV)
-    with correlation(UUID(value) if value is not None else None):
+    record = environment.get(DELIVERY_ENV)
+    delivery = DeliveryContext.model_validate_json(record) if record else None
+    with _runtime_correlation(value, delivery):
         yield
 
 
@@ -53,7 +91,23 @@ def wake_correlation(record: Mapping[str, object]) -> Generator[None]:
     value = record[WAKE_CORRELATION_FIELD]
     if value is not None and not isinstance(value, str):
         raise ValueError("invalid wake correlation ID")
-    with correlation(UUID(value) if value is not None else None):
+    data = record.get(WAKE_DELIVERY_FIELD)
+    delivery = DeliveryContext.model_validate(data) if data is not None else None
+    with _runtime_correlation(value, delivery):
+        yield
+
+
+@contextmanager
+def _runtime_correlation(
+    value: str | None, delivery: DeliveryContext | None
+) -> Generator[None]:
+    with (
+        _delivery.set(delivery),
+        correlation(
+            UUID(value) if value is not None else None,
+            message_id=delivery.message_id if delivery else None,
+        ),
+    ):
         yield
 
 

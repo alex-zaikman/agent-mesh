@@ -44,6 +44,13 @@ class FailureCode(StrEnum):
     # The frame, the target, or the payload breaks a rule.
     INVALID_REQUEST = "invalid_request"
     INTERNAL = "internal"
+    STORAGE_REFUSED = "storage_refused"
+
+
+WAIT_REQUIRES_IDLE = "Durable waits require an idle agent. Finish this turn and handle the reply in a later turn."
+STORAGE_REFUSED = (
+    "Storage refused the send. Core subscribers may already have received it."
+)
 
 
 class Frame(WireModel):
@@ -52,16 +59,25 @@ class Frame(WireModel):
     v: int = exactly(PROTOCOL_VERSION)
 
 
-class Send(Frame):
+class Outbound[Kind: str](Frame):
     """Ask the sidecar to send a message. The sidecar sets the sender."""
 
-    type: Literal["send"] = "send"
+    type: Kind
     id: Count
     # An agent name or a subject; the sidecar applies the contract's rules.
     correlation_id: UUID
     target: str
     payload: str
     done: bool = False
+
+
+class Send(Outbound[Literal["send"]]):
+    type: Literal["send"] = "send"
+
+
+class Reply(Outbound[Literal["reply"]]):
+    type: Literal["reply"] = "reply"
+    in_reply_to: UUID
 
 
 class Wait(Frame):
@@ -95,6 +111,25 @@ class Delivery(Frame):
     message: Envelope | None
 
 
+class Received(Envelope):
+    """Broker attempt metadata stays outside the stored envelope."""
+
+    delivery_attempt: Annotated[int, Field(ge=1)]
+    in_reply_to: UUID | None
+
+
+class DurableDelivery(Frame):
+    type: Literal["durable_delivery"] = "durable_delivery"
+    id: Count
+    message: Received
+
+
+class StorageRefused(Frame):
+    type: Literal["storage_refused"] = "storage_refused"
+    id: Count
+    message_id: UUID
+
+
 class Failure(Frame):
     """The sidecar could not complete a request."""
 
@@ -105,8 +140,11 @@ class Failure(Frame):
     detail: Annotated[str, Field(max_length=MAX_DETAIL_CHARS)]
 
 
-type Request = Annotated[Send | Wait, Field(discriminator="type")]
-type Response = Annotated[Sent | Delivery | Failure, Field(discriminator="type")]
+type Request = Annotated[Send | Reply | Wait, Field(discriminator="type")]
+type Response = Annotated[
+    Sent | Delivery | DurableDelivery | StorageRefused | Failure,
+    Field(discriminator="type"),
+]
 
 # A union has no model config of its own, so it is given the wire config.
 _REQUEST = TypeAdapter(Request, config=WIRE_CONFIG)

@@ -15,6 +15,7 @@ from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     MAX_FRAME_BYTES,
     Delivery,
+    DurableDelivery,
     Failure,
     FailureCode,
     Send,
@@ -22,9 +23,9 @@ from agentmesh.contract.protocol import (
     Sent,
     Wait,
 )
-from agentmesh.logs.context import correlation, current_correlation_id
+from agentmesh.logs.context import correlation, current_correlation_id, current_delivery
 from tests.toolkit.bridgepeer import SidecarPeer
-from tests.toolkit.messages import a_delivery, an_envelope
+from tests.toolkit.messages import a_delivery, an_envelope, redelivery
 from tests.toolkit.processes import guard_process_test
 
 
@@ -171,6 +172,29 @@ class TestExchange:
             assert request == Wait(id=request.id, timeout=0)
             await link.reply(Delivery(id=request.id, message=None))
             assert await wait is None
+
+    @guard_process_test
+    async def test_receive_scopes_retry_and_reply_metadata_to_the_turn(
+        self, peer: SidecarPeer
+    ) -> None:
+        message = redelivery()
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+
+            async def deliver() -> None:
+                request = await link.request()
+                await link.reply(DurableDelivery(id=request.id, message=message))
+
+            sent = peer.task(deliver())
+            async with bridge.receive() as received:
+                assert received == message
+                delivery = current_delivery()
+                assert delivery.message_id == message.id
+                assert delivery.delivery_attempt == message.delivery_attempt
+                assert delivery.in_reply_to == message.in_reply_to
+                assert current_correlation_id() == message.correlation_id
+            await sent
+            assert current_delivery() is None
 
 
 @guard_process_test

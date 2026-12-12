@@ -33,8 +33,15 @@ from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.protocol import FailureCode, SendReceipt, WaitTimeout
-from agentmesh.logs.context import correlation, current_correlation_id
+from agentmesh.contract.protocol import (
+    STORAGE_REFUSED,
+    WAIT_REQUIRES_IDLE,
+    FailureCode,
+    Received,
+    SendReceipt,
+    WaitTimeout,
+)
+from agentmesh.logs.context import correlation, current_correlation_id, message_context
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
@@ -55,6 +62,11 @@ class SendArguments(ToolArguments):
 
     target: str = Field(description="A permitted agent name or a concrete subject.")
     payload: str = Field(description="The message as text.")
+    in_reply_to: UUID | None = Field(
+        default=None,
+        strict=False,
+        description="Request message ID for a reply on a durable route.",
+    )
     done: bool = Field(
         default=False, description="Set true to signal that the exchange is complete."
     )
@@ -72,7 +84,7 @@ class WaitArguments(ToolArguments):
 class WaitResult(BaseModel):
     """Return a delivery, or null after a timeout."""
 
-    message: Envelope | None
+    message: Received | Envelope | None
 
 
 @dataclass(frozen=True)
@@ -146,6 +158,7 @@ class Shim:
             arguments.target,
             arguments.payload,
             done=arguments.done,
+            in_reply_to=arguments.in_reply_to,
         )
 
     async def _wait(self, arguments: WaitArguments) -> WaitResult:
@@ -184,6 +197,11 @@ class Shim:
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except RemoteFailure as error:
+            if (
+                error.code == FailureCode.INVALID_REQUEST
+                and error.detail == WAIT_REQUIRES_IDLE
+            ):
+                return _error(WAIT_REQUIRES_IDLE, error.correlation_id)
             return _remote_error(error.code, error.correlation_id)
         except SendUnconfirmed as error:
             return _error(
@@ -245,7 +263,7 @@ async def receive_message(
     if message is None:
         yield None
         return
-    with correlation(message.correlation_id, message_id=message.id):
+    with message_context(message):
         yield message
 
 
@@ -285,6 +303,8 @@ def _remote_error(code: FailureCode, correlation_id: UUID | None) -> CallToolRes
             hint = "Choose a permitted target."
         case FailureCode.INVALID_REQUEST:
             hint = "Check the tool arguments and message size before trying again."
+        case FailureCode.STORAGE_REFUSED:
+            hint = STORAGE_REFUSED
         case FailureCode.INTERNAL:
             hint = "Check that the sidecar is healthy before trying again."
     return _error(f"Sidecar request failed ({code}). {hint}", correlation_id)

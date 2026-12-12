@@ -17,6 +17,11 @@ class TestSidecarSettings:
             "startup_timeout": 60,
             "turn_timeout": 300,
             "shutdown_timeout": 30,
+            "ack_wait": 30,
+            "max_deliver": 5,
+            "retry_delays": (1, 5, 30, 60),
+            "stream_max_bytes": 1 << 30,
+            "durable_roots": ("agent",),
         }
 
     def test_explicit_values_override_the_host_environment(
@@ -26,26 +31,30 @@ class TestSidecarSettings:
         monkeypatch.setenv(
             SidecarSettings.env_var("socket_queue_bytes"), str(2 * MAX_FRAME_BYTES)
         )
-        assert SidecarSettings().model_dump() == {
-            "inbox_capacity": 3,
-            "socket_queue_bytes": 2 * MAX_FRAME_BYTES,
-            "startup_timeout": 60,
-            "turn_timeout": 300,
-            "shutdown_timeout": 30,
-        }
-        assert SidecarSettings(
-            inbox_capacity=1, socket_queue_bytes=MAX_FRAME_BYTES
-        ).model_dump() == {
-            "inbox_capacity": 1,
-            "socket_queue_bytes": MAX_FRAME_BYTES,
-            "startup_timeout": 60,
-            "turn_timeout": 300,
-            "shutdown_timeout": 30,
-        }
+        monkeypatch.setenv(SidecarSettings.env_var("retry_delays"), "[0.5, 1]")
+        configured = SidecarSettings()
+        assert configured.inbox_capacity == 3
+        assert configured.socket_queue_bytes == 2 * MAX_FRAME_BYTES
+        assert configured.retry_delays == (0.5, 1)
+        overrides = SidecarSettings(
+            inbox_capacity=1, socket_queue_bytes=MAX_FRAME_BYTES, retry_delays=(2,)
+        )
+        assert overrides.inbox_capacity == 1
+        assert overrides.socket_queue_bytes == MAX_FRAME_BYTES
+        assert overrides.retry_delays == (2,)
 
     @pytest.mark.parametrize(
         ("field", "value"),
-        [("inbox_capacity", "0"), ("socket_queue_bytes", str(MAX_FRAME_BYTES - 1))],
+        [
+            ("max_deliver", "0"),
+            ("ack_wait", "inf"),
+            ("retry_delays", "[]"),
+            ("durable_roots", '["agent","agent"]'),
+            ("durable_roots", '["agent","jobs.>"]'),
+            ("stream_max_bytes", "1"),
+            ("inbox_capacity", "0"),
+            ("socket_queue_bytes", str(MAX_FRAME_BYTES - 1)),
+        ],
     )
     def test_rejects_queue_limits_below_the_minimum(
         self, monkeypatch: pytest.MonkeyPatch, field: str, value: str
