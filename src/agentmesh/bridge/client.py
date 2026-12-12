@@ -6,7 +6,6 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
-from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid7
@@ -37,7 +36,11 @@ from agentmesh.contract.protocol import (
     encode_frame,
 )
 from agentmesh.contract.wire import MAX_COUNT
-from agentmesh.logs.context import correlation, current_correlation_id
+from agentmesh.logs.context import (
+    correlation,
+    current_correlation_id,
+    without_request_context,
+)
 from agentmesh.settings.wire import WireSettings
 
 logger = logging.getLogger(__name__)
@@ -70,7 +73,9 @@ class BridgeClient:
         self._waiting = False
         self._terminal: BridgeError | None = None
         self._cleanup: asyncio.Task[None] | None = None
-        self._receive = asyncio.create_task(self._receive_replies(), context=Context())
+        self._receive = asyncio.create_task(
+            self._receive_replies(), context=without_request_context()
+        )
 
     @classmethod
     async def open(cls, path: str | Path, *, settings: WireSettings) -> BridgeClient:
@@ -253,6 +258,7 @@ class BridgeClient:
         ):
             raise BridgeProtocolError("sidecar returned a different correlation ID")
         del self._pending[reply.id]
+        # The waiter resumes in its own task context. The response carries the IDs.
         pending.outcome.set_result(reply)
 
     def _retire(self, reason: BridgeError) -> asyncio.Task[None]:
@@ -264,7 +270,9 @@ class BridgeClient:
                 pending.outcome.set_result(reason)
             self._pending.clear()
             self._writer.transport.abort()
-            self._cleanup = asyncio.create_task(self._finish_close(), context=Context())
+            self._cleanup = asyncio.create_task(
+                self._finish_close(), context=without_request_context()
+            )
         return self._cleanup
 
     async def _finish_close(self) -> None:

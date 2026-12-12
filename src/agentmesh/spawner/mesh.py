@@ -13,6 +13,7 @@ from agentmesh.broker.server import RunningServer, ServerConfig, local_server
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.logs.context import without_request_context
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
@@ -229,7 +230,9 @@ async def open_mesh(
                 operation,
                 settings if settings is not None else SidecarSettings(),
             )
-            watcher = asyncio.create_task(watch(server))
+            watcher = asyncio.create_task(
+                watch(server), context=without_request_context()
+            )
             try:
                 yield mesh
             except BaseException as error:  # noqa: BLE001 - preserve body and cleanup errors

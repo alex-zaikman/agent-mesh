@@ -20,7 +20,12 @@ from agentmesh.broker.errors import (
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.logs.context import correlation, current_correlation_id, log_identity
+from agentmesh.logs.context import (
+    correlation,
+    current_correlation_id,
+    log_identity,
+    without_request_context,
+)
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.settings.sidecar import SidecarSettings
@@ -134,7 +139,7 @@ class Launch:
         self._service: asyncio.Task[None] | None = None
         self._transport_closed = asyncio.Event()
         self._retirement: asyncio.Task[None] | None = None
-        self.task = asyncio.create_task(self._run())
+        self.task = asyncio.create_task(self._run(), context=without_request_context())
         self.task.add_done_callback(retrieve_failure)
 
     def retry_runtime(self) -> bool:

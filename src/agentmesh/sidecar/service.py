@@ -12,7 +12,7 @@ from agentmesh.bus.client import ConnectionState, Message, Subscription, connect
 from agentmesh.bus.errors import ConnectionClosed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import correlation, without_request_context
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
@@ -130,7 +130,8 @@ class Lifetime:
         owner = asyncio.create_task(
             self._run(
                 contract, path, url, user, password, token, inbox_prefix, settings
-            )
+            ),
+            context=without_request_context(),
         )
         try:
             await asyncio.wait(

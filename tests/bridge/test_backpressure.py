@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
+from uuid import uuid7
 
 import pytest
 
 from agentmesh.bridge.client import BridgeClient, connect
+from agentmesh.bridge.client import logger as bridge_log
 from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Wait, encode_frame
+from agentmesh.logs.context import ContextFilter, correlation, log_identity
 from agentmesh.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.clock import loop_clock
@@ -93,9 +97,21 @@ async def _begin_wait(bridge: BridgeClient, entered: asyncio.Event) -> None:
 
 @guard_process_test
 async def test_wrong_correlation_releases_all_dispatched_requests(
-    peer: SidecarPeer,
+    peer: SidecarPeer, caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest
 ) -> None:
-    async with connect(peer.path) as bridge:
+    context_filter = ContextFilter()
+    caplog.handler.addFilter(context_filter)
+    request.addfinalizer(lambda: caplog.handler.removeFilter(context_filter))
+    async with AsyncExitStack() as stack:
+        with (
+            correlation(uuid7(), message_id=uuid7()),
+            log_identity(
+                agent_name="requester",
+                correlation_id=str(uuid7()),
+                message_id=str(uuid7()),
+            ),
+        ):
+            bridge = await stack.enter_async_context(connect(peer.path))
         link = await peer.connection()
         first = peer.task(bridge.send("worker", "first"))
         first_request = await link.request()
@@ -115,3 +131,7 @@ async def test_wrong_correlation_releases_all_dispatched_requests(
             await waiting
         assert first_failure.value.correlation_id == first_request.correlation_id
         assert second_failure.value.correlation_id == second_request.correlation_id
+        (record,) = [entry for entry in caplog.records if entry.name == bridge_log.name]
+        assert record.agent_name == "requester"
+        assert "correlation_id" not in vars(record)
+        assert "message_id" not in vars(record)

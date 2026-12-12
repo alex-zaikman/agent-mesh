@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from uuid import UUID
 
 from agentmesh.contract.trace import CORRELATION_ENV, WAKE_CORRELATION_FIELD
@@ -25,14 +25,17 @@ def current_correlation_id() -> UUID | None:
 def correlation(
     value: UUID | None, *, message_id: UUID | None = None
 ) -> Generator[None]:
-    """Bind correlation until the caller leaves the scope."""
-    token = _current.set(value)
-    message_token = _message.set(message_id)
-    try:
+    """Bind a request scope and restore it in the same task on exit."""
+    with _current.set(value), _message.set(message_id):
         yield
-    finally:
-        _message.reset(message_token)
-        _current.reset(token)
+
+
+def without_request_context() -> Context:
+    """Copy host and launch context for a task shared by multiple requests."""
+    context = copy_context()
+    context.run(_current.set, None)
+    context.run(_message.set, None)
+    return context
 
 
 @contextmanager
@@ -55,12 +58,11 @@ def wake_correlation(record: Mapping[str, object]) -> Generator[None]:
 
 @contextmanager
 def log_identity(**fields: str) -> Generator[None]:
-    """Associate trusted launch metadata with local log records."""
-    token = _identity.set(fields)
-    try:
+    """Associate launch metadata without shadowing the request scope."""
+    fields.pop(_current.name, None)
+    fields.pop(_message.name, None)
+    with _identity.set(fields):
         yield
-    finally:
-        _identity.reset(token)
 
 
 class ContextFilter(logging.Filter):
@@ -69,10 +71,7 @@ class ContextFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         for key, value in (_identity.get() or {}).items():
             record.__dict__.setdefault(key, value)
-        for key, identifier in (
-            ("correlation_id", _current.get()),
-            ("message_id", _message.get()),
-        ):
-            if identifier is not None:
-                record.__dict__.setdefault(key, str(identifier))
+        for variable in (_current, _message):
+            if (identifier := variable.get()) is not None:
+                record.__dict__.setdefault(variable.name, str(identifier))
         return True

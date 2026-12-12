@@ -29,6 +29,7 @@ from pydantic import (
 )
 
 from agentmesh.broker.errors import ServerStartError
+from agentmesh.logs.context import without_request_context
 from agentmesh.proc.child import spawn, stop
 
 logger = logging.getLogger(__name__)
@@ -242,7 +243,9 @@ class ServerOutput:
             asyncio.get_running_loop().create_future()
         )
         self.log = ServerLog()
-        self._drain = asyncio.create_task(self._read(process.stdout))
+        self._drain = asyncio.create_task(
+            self._read(process.stdout), context=without_request_context()
+        )
 
     async def close(self) -> None:
         """Stop draining; call once the process is reaped."""
