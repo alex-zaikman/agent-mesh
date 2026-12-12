@@ -24,7 +24,9 @@ from agentmesh.contract.subjects import agent_subject
 # Limit repeated destinations in action snapshots passed through the environment.
 MAX_ROUTE_LENGTH = 1024
 WAKE_CONTEXT_ALLOWANCE = 256
-ACTION_OVERHEAD = len('{"kind":"","target":""},')
+MAX_ACTION_OVERHEAD = (
+    len(Action(kind="x" * MAX_KIND_LENGTH, target="").model_dump_json()) + 1
+)  # Separator between actions.
 
 
 class Opening(BaseModel):
@@ -72,6 +74,11 @@ class Branch(BaseModel):
     parents: dict[Role, UUID] = Field(default_factory=dict)
     pending: UUID | None = None
 
+    def proposal(self) -> Branch:
+        return self.model_copy(
+            update={"parents": self.parents.copy(), "counts": self.counts.copy()}
+        )
+
     def role(self, name: str) -> Role | None:
         if name == self.responder:
             return "responder"
@@ -85,7 +92,8 @@ class Branch(BaseModel):
         return self.subject if self.group else agent_subject(self.responder)
 
     def advance(self, step: Publication) -> None:
-        actor = self.role(step.sender)
+        # A pooled responder may be replaced while its publication is in flight.
+        actor: Role = "requester" if step.sender == self.requester else "responder"
         self.current = step.kind
         self.hops = step.hops
         self.latest = step.message_id
@@ -146,6 +154,23 @@ class Task(BaseModel):
     def deadline(self) -> float:
         return self.created + self.budget.timeout
 
+    @property
+    def turns_exhausted(self) -> bool:
+        return len(self.deliveries) >= self.budget.turns
+
+    def proposal(self) -> Task:
+        """Isolate reservation and admission changes from the rollback snapshot."""
+        return self.model_copy(
+            update={
+                "sends": self.sends.copy(),
+                "deliveries": self.deliveries.copy(),
+                "refusals": self.refusals.copy(),
+                "branches": {
+                    key: branch.proposal() for key, branch in self.branches.items()
+                },
+            }
+        )
+
     def snapshot(
         self, branch: Branch, contract: SpawnContract
     ) -> tuple[Status, tuple[Action, ...]]:
@@ -155,7 +180,7 @@ class Task(BaseModel):
         decision = branch.rules.evaluate(branch.current, branch.counts, role)
         if not decision.kinds:
             return decision.status, ()
-        if branch.hops >= self.budget.hops or len(self.deliveries) >= self.budget.turns:
+        if branch.hops >= self.budget.hops or self.turns_exhausted:
             return Status.EXHAUSTED, ()
         if role not in branch.parents or branch.pending is not None:
             return Status.WAITING, ()
@@ -246,7 +271,7 @@ class Task(BaseModel):
             return Reason.SELF
         if hops > self.budget.hops:
             return Reason.HOPS
-        if len(self.deliveries) >= self.budget.turns:
+        if self.turns_exhausted:
             return Reason.TURNS
         message = Envelope(
             task_id=self.id,
@@ -275,7 +300,7 @@ class Task(BaseModel):
         choices = max(rules.rules.get(kind, {}).values(), key=len, default=())
         # Reserve the extra context fields and worst case action JSON for a daemon wake.
         overhead = WAKE_CONTEXT_ALLOWANCE + len(choices) * (
-            len(destination) + MAX_KIND_LENGTH + ACTION_OVERHEAD
+            len(destination) + MAX_ACTION_OVERHEAD
         )
         if len(encoded) + overhead > MAX_ENVELOPE_BYTES:
             raise ProtocolError("message exceeds delivery limits")
@@ -329,14 +354,18 @@ class Task(BaseModel):
             else self.rules
         )
 
-    def admit(
-        self, item: Incoming, contract: SpawnContract
-    ) -> Received | Reason | None:
+    def observe(self, item: Incoming) -> Publication | None:
         message = item.envelope
         step = self.sends.get(operation_key(message.sender, message.operation_id))
         if not step or item.digest != step.digest:
-            return Reason.UNKNOWN
+            return None
         self.confirm(step)
+        return step
+
+    def admit(
+        self, item: Incoming, step: Publication, contract: SpawnContract
+    ) -> Received | Reason | None:
+        message = item.envelope
         worker = contract.name
         key = delivery_key(message.id, worker, item.group, message.target)
         previous = self.deliveries.get(key)
@@ -380,7 +409,7 @@ class Task(BaseModel):
             return Reason.SELF
         if previous:
             self.retries += 1
-        elif len(self.deliveries) >= self.budget.turns:
+        elif self.turns_exhausted:
             return Reason.TURNS
         self.branches[branch_id] = branch
         if item.group and (

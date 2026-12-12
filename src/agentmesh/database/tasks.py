@@ -29,12 +29,18 @@ class Journal:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
 
-    def read(self) -> dict[UUID, str | None]:
+    def read(self) -> list[str]:
         metadata.create_all(self._engine)
         with self._engine.connect() as connection:
-            return {
-                UUID(key): value for key, value in connection.execute(select(tasks))
-            }
+            active = select(tasks.c.snapshot).where(tasks.c.snapshot.is_not(None))
+            return list(connection.scalars(active))
+
+    def expired(self, key: UUID) -> bool:
+        query = select(tasks.c.id).where(
+            tasks.c.id == str(key), tasks.c.snapshot.is_(None)
+        )
+        with self._engine.connect() as connection:
+            return connection.scalar(query) is not None
 
     def write(self, key: UUID, snapshot: str | None) -> None:
         # Retain only the ID after expiry so a retry cannot recreate authority.

@@ -204,7 +204,7 @@ class TestRecovery:
             handle = await worker.spawn(mesh, "worker")
             await handle.stop()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
-            await observer.spawn(
+            watching = await observer.spawn(
                 mesh, "observer", durable=False, listen_to=["agent.worker"]
             )
             for index in ("a", "b"):
@@ -218,9 +218,22 @@ class TestRecovery:
             assert notice.kind == NoticeKind.STORAGE_FULL
             assert notice.envelope_id == error.value.message_id
             assert notice.limit == settings.stream_max_bytes
+            await watching.stop()
+            with pytest.raises(RemoteFailure) as unobserved:
+                await source.send("worker", "d" + large)
+            assert unobserved.value.code == FailureCode.STORAGE_REFUSED
         larger = SidecarSettings(stream_max_bytes=2 * MAX_FRAME_BYTES)
         async with open_mesh(config, settings=larger) as mesh:
             await source.spawn(mesh, "source", can_talk_to=["worker"])
+            for prefix, refusal in (("c", error.value), ("d", unobserved.value)):
+                with pytest.raises(RemoteFailure) as replay:
+                    await source.send(
+                        "worker", prefix + large, operation_id=refusal.operation_id
+                    )
+                assert (replay.value.code, replay.value.message_id) == (
+                    FailureCode.STORAGE_REFUSED,
+                    refusal.message_id,
+                )
             await source.send("worker", "new")
             await worker.spawn(mesh, "worker")
             assert [await worker.next() for _ in range(3)] == [

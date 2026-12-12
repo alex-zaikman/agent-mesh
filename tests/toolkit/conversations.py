@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid7
@@ -17,6 +19,14 @@ from agentmesh.spawner import presets
 
 SOURCE = SpawnContract("source", can_talk_to=["worker"])
 WORKER = SpawnContract("worker", can_talk_to=["source"])
+
+
+def retiring_sender() -> Callable[[], bool]:
+    """Stop the sender at the first suspension during reservation."""
+    active = asyncio.Event()
+    active.set()
+    asyncio.get_running_loop().call_soon(active.clear)
+    return active.is_set
 
 
 def paths(rules: Conversation) -> set[tuple[str, ...]]:

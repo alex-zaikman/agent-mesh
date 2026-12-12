@@ -211,9 +211,22 @@ class AgentLink:
             self._room.set()
             if isinstance(decision, Received):
                 return decision
-            self.settle(Settlement.ACK if decision is None else Settlement.TERM)
+            if decision is None:
+                self.settle(Settlement.ACK)
+            elif decision == Reason.SELF and item.group:
+                # A different member of the shared consumer may accept this job.
+                self.settle(Settlement.RETRY)
+            else:
+                self.settle(Settlement.TERM)
             if decision in (Reason.TURNS, Reason.EXPIRED):
-                self._notice(NoticeKind.BUDGET_EXHAUSTED, item.envelope, decision)
+                used, limit = self._tasks.admission_usage(item.envelope, decision)
+                self._notice(
+                    NoticeKind.BUDGET_EXHAUSTED,
+                    item.envelope,
+                    decision,
+                    used=used,
+                    limit=limit,
+                )
             return None
         except JournalUnavailable:
             logger.warning("Delivery deferred while task store unavailable")
@@ -236,13 +249,23 @@ class AgentLink:
             self.settle(Settlement.LEAVE_PENDING)
         self._inbox.clear()
 
-    def _notice(self, kind: NoticeKind, message: Envelope, reason: str) -> None:
+    def _notice(
+        self,
+        kind: NoticeKind,
+        message: Envelope,
+        reason: str,
+        *,
+        used: float | None = None,
+        limit: float | None = None,
+    ) -> None:
         if self._report:
             self._report(
                 Notice(
                     kind,
                     message.id,
                     reason=reason,
+                    used=used,
+                    limit=limit,
                     task_id=message.task_id,
                     operation_id=message.operation_id,
                 )

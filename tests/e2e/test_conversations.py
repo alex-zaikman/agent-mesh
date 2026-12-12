@@ -25,10 +25,42 @@ from agentmesh.spawner import (
     presets,
 )
 from tests.toolkit.meshes import Participant
+from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 
 
 class TestConversations:
+    async def test_requester_in_a_durable_pool_exhausts_attempts_without_self_review(
+        self,
+    ) -> None:
+        requester = Participant()
+        route = "jobs.run"
+        settings = SidecarSettings(
+            durable_roots=("agent", "jobs"), max_deliver=2, retry_delays=(0.01,)
+        )
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(pinned(jetstream=True), settings=settings) as mesh,
+        ):
+            await requester.spawn(
+                mesh,
+                "author",
+                can_talk_to=[route],
+                listen_to=[route],
+                queue_group="pool",
+            )
+            request = await requester.send(
+                route, "draft", conversation=presets.review()
+            )
+            notice = (await requester.notices.get()).notice
+            assert (notice.kind, notice.envelope_id, notice.attempt) == (
+                NoticeKind.EXHAUSTED,
+                request.message_id,
+                settings.max_deliver,
+            )
+            await requester.send(route, "marker", conversation=presets.notification())
+            assert await requester.next() == "marker"
+
     @pytest.mark.parametrize("durable", [False, True])
     async def test_default_clarifies_and_closes_without_a_courtesy_wake(
         self, durable: bool
@@ -227,10 +259,17 @@ class TestConversations:
         left.notices = right.notices
         for listener, name in ((left, "one"), (right, "two")):
             await listener.spawn(mesh, name, durable=False, listen_to=["news.*"])
-        await sender.send("news.all", "one", budget=Budget(turns=1))
+        first = await sender.send("news.all", "one", budget=Budget(turns=1))
         await sender.send("news.all", "both")
         assert [await outputs.get() for _ in range(3)] == ["one", "both", "both"]
-        assert (await left.notices.get()).notice.kind == NoticeKind.BUDGET_EXHAUSTED
+        notice = (await left.notices.get()).notice
+        assert (
+            notice.kind,
+            notice.task_id,
+            notice.reason,
+            notice.used,
+            notice.limit,
+        ) == (NoticeKind.BUDGET_EXHAUSTED, first.task_id, Reason.TURNS, 1, 1)
 
     async def test_only_live_host_handles_can_open_work(self, mesh: Mesh) -> None:
         attempts = asyncio.Queue()

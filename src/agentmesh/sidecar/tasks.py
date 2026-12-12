@@ -71,7 +71,6 @@ class Tasks:
         self._publishers: dict[str, Publisher] = {}
         self._tasks: dict[UUID, Task] = {}
         self._branches: dict[UUID, UUID] = {}
-        self._expired: set[UUID] = set()
         self._dirty: set[UUID] = set()
         self._lock = asyncio.Lock()
         self._next_expiry = float("inf")
@@ -130,10 +129,7 @@ class Tasks:
         return result.receipt
 
     async def restore(self) -> None:
-        for key, value in (await finish(self._journal.read)).items():
-            if value is None:
-                self._expired.add(key)
-                continue
+        for value in await finish(self._journal.read):
             task = Task.model_validate_json(value)
             self._remember(task)
         await self.prune()
@@ -170,7 +166,6 @@ class Tasks:
                 self.summary(task)
                 del self._tasks[key]
                 self._dirty.discard(key)
-                self._expired.add(key)
                 for branch in task.branches:
                     del self._branches[branch]
         self._next_expiry = min(
@@ -295,8 +290,12 @@ class Tasks:
                 if replay:
                     self._record(prior, branch, contract, request, "replay", started)
                     return replay
-                task = Task.model_validate_json(prior.model_dump_json())
-            elif isinstance(request, Opening) and operation not in self._expired:
+                task = prior.proposal()
+            elif isinstance(request, Opening):
+                if await finish(partial(self._journal.expired, operation)):
+                    return await self._refuse(
+                        request, contract, Reason.EXPIRED, None, started
+                    )
                 task = Task(
                     id=operation,
                     created=self._clock(),
@@ -305,8 +304,9 @@ class Tasks:
                     delegates=request.delegates,
                 )
             else:
-                code = Reason.EXPIRED if key in self._expired else Reason.UNKNOWN
-                return await self._refuse(request, contract, code, None, started)
+                return await self._refuse(
+                    request, contract, Reason.UNKNOWN, None, started
+                )
 
             result = task.reserve(request, contract, subject, intent, max_payload)
             if isinstance(result, Reason):
@@ -420,25 +420,11 @@ class Tasks:
             if not prior:
                 return Reason.UNKNOWN
             if prior.deadline <= self._clock():
-                return Reason.EXPIRED
-            task = Task.model_validate_json(prior.model_dump_json())
-            decision = task.admit(item, contract)
-            if decision == Reason.UNKNOWN:
-                return decision
-            if decision == Reason.TURNS:
-                task.refusals[decision] = task.refusals.get(decision, 0) + 1
-            try:
-                await self._save(task)
-            except asyncio.CancelledError:
-                await self._undo(task.id, prior)
-                raise
-            if isinstance(decision, Received) and (
-                not eligible() or self._clock() >= task.deadline
-            ):
-                await self._undo(task.id, prior)
-                if self._clock() >= task.deadline:
-                    return Reason.EXPIRED
-                raise InterruptedError("handoff withdrawn")
+                decision = Reason.EXPIRED
+            else:
+                decision = await self._admit(prior, item, contract, eligible)
+            task = self._tasks[prior.id]
+            used, limit = self.admission_usage(item.envelope, decision)
             logger.info(
                 "delivery decision",
                 extra={
@@ -453,11 +439,49 @@ class Tasks:
                     if isinstance(decision, Received)
                     else decision or "duplicate",
                     "turns": len(task.deliveries),
-                    "limit": task.budget.turns,
+                    "used": used,
+                    "limit": limit,
                     "duration": perf_counter() - started,
                 },
             )
             return decision
+
+    def admission_usage(
+        self, message: Envelope, decision: Received | Reason | None
+    ) -> tuple[float, float]:
+        task = self._tasks[message.task_id]
+        if decision == Reason.EXPIRED:
+            return self._clock() - task.created, task.budget.timeout
+        return len(task.deliveries), task.budget.turns
+
+    async def _admit(
+        self,
+        prior: Task,
+        item: Incoming,
+        contract: SpawnContract,
+        eligible: Callable[[], bool],
+    ) -> Received | Reason | None:
+        # Matching ingress confirms the send even if we later withdraw the handoff.
+        step = prior.observe(item)
+        if step is None:
+            return Reason.UNKNOWN
+        task = prior.proposal()
+        decision = task.admit(item, step, contract)
+        if decision == Reason.TURNS:
+            task.refusals[decision] = task.refusals.get(decision, 0) + 1
+        try:
+            await self._save(task)
+        except asyncio.CancelledError:
+            await self._undo(task.id, prior)
+            raise
+        if isinstance(decision, Received) and (
+            not eligible() or self._clock() >= task.deadline
+        ):
+            await self._undo(task.id, prior)
+            if self._clock() >= task.deadline:
+                return Reason.EXPIRED
+            raise InterruptedError("handoff withdrawn")
+        return decision
 
     def observe_wake(self, message: Received) -> None:
         task = self._tasks[message.task_id]
