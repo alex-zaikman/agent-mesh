@@ -26,7 +26,7 @@ class ObservedDaemon(DaemonRuntime):
 
     receipts: asyncio.Queue[asyncio.Event]
     before_wake: asyncio.Event | None
-    completion: CompletionGate | None
+    completion: CompletionGate | None = None
 
     async def wake(self, payload: str, *, receipt: asyncio.Event | None = None) -> None:
         assert receipt is not None
@@ -64,13 +64,11 @@ class DaemonProgram:
         *,
         stop_timeout: float = 0,
         before_wake: asyncio.Event | None = None,
-        completion: CompletionGate | None = None,
     ) -> ObservedDaemon:
         """Observe receipt without replacing the daemon's control protocol."""
         runtime = self._runtime(ObservedDaemon, stop_timeout, sys.executable)
         runtime.receipts = asyncio.Queue()
         runtime.before_wake = before_wake
-        runtime.completion = completion
         return runtime
 
     def _runtime[R: DaemonRuntime](

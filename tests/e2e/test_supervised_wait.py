@@ -13,7 +13,7 @@ from agentmesh.contract.envelope import decode_envelope
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.supervisor import StartedRuntime
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.messages import a_delivery, a_send, a_wait, an_envelope
+from tests.toolkit.messages import a_delivery, a_send, a_sent, a_wait, an_envelope
 from tests.toolkit.processes import guard_process_test
 from tests.toolkit.sidecars import Sidecars, large_delivery, socket_path, wire_peer
 from tests.toolkit.supervision import HeldTurns, launch, publish, work
@@ -63,6 +63,12 @@ class TestSupervisedWait:
                         assert await fresh.reply() == a_delivery(message=next_message)
                     else:
                         assert await runner.finish(1) == ["next"]
+
+                assert await stalled.reply() == a_delivery(message=large)
+                assert await stalled.reply() == a_sent(id=2, message_id=sent.id)
+                later = work(AGENT.subject, "after drain")
+                await publish(broker, later)
+                assert await stalled.reply() == a_delivery(message=later)
 
     @pytest.mark.parametrize("discard", ["expire", "disconnect"])
     @guard_process_test

@@ -246,11 +246,13 @@ class TestSupervisedRecovery:
                 observer as broker,
             ):
                 original, failed = initial.runtime(), candidate.runtime()
+                candidate_ready = asyncio.Event()
 
                 @asynccontextmanager
                 async def replacement(_: Path) -> AsyncGenerator[StartedRuntime]:
                     async with failed:
                         if already_closed:
+                            candidate_ready.set()
                             await failed.wait_closed()
                         yield StartedRuntime(failed)
 
@@ -280,6 +282,7 @@ class TestSupervisedRecovery:
                         await publish(broker, work(AGENT.subject, "retained"))
                         if already_closed:
                             await candidate.command("ready")
+                            await candidate_ready.wait()
                         await candidate.command("exit")
                         notice = await notices.get()
                         assert notice == Notice(
@@ -392,8 +395,10 @@ class TestSupervisedRecovery:
     async def test_parsed_completion_wins_when_daemon_exits_before_wake_returns(
         self, sidecars: Sidecars
     ) -> None:
-        first = work(AGENT.subject, "completed")
+        first = work(AGENT.subject, "first completion")
+        second = work(AGENT.subject, "second completion")
         tail = work(AGENT.subject, "unclaimed")
+        refused = work(AGENT.subject, "overflow")
         runner = HeldTurns()
         gate = CompletionGate()
         notices: asyncio.Queue[Notice] = asyncio.Queue()
@@ -404,7 +409,7 @@ class TestSupervisedRecovery:
                 observer as broker,
                 AsyncExitStack() as stack,
             ):
-                runtime = daemon.observed_runtime(completion=gate)
+                runtime = daemon.observed_runtime()
                 factories = iter(
                     (launch(runtime), launch(runner.runtime, context_lost=True))
                 )
@@ -433,7 +438,26 @@ class TestSupervisedRecovery:
                 try:
                     await daemon.command("accepted")
                     await receipt.wait()
-                    await publish(broker, tail)
+                    await publish(
+                        broker, second, *([tail] * (INBOX_CAPACITY - 1)), refused
+                    )
+                    assert await notices.get() == Notice(
+                        NoticeKind.OVERFLOW, refused.id
+                    )
+                    assert runtime.receipts.empty()
+
+                    runtime.completion = gate
+                    await daemon.command("done")
+                    receipt = await runtime.receipts.get()
+                    await daemon.command("read")
+                    assert await daemon.observe("turn") == {
+                        "id": 2,
+                        "count": 2,
+                        "pid": started["pid"],
+                        "payload": second.payload,
+                    }
+                    await daemon.command("accepted")
+                    await receipt.wait()
                     await daemon.command("done")
                     await gate.completed.wait()
                     await daemon.command("exit")
