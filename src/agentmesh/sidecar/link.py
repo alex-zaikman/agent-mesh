@@ -36,7 +36,7 @@ from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.state import Incoming, Opening
-from agentmesh.sidecar.tasks import Outcome, Tasks
+from agentmesh.sidecar.tasks import Outcome, Tasks, request_id
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +250,7 @@ class AgentLink:
 
     async def send(self, request: Send | Opening) -> Outcome:
         """Reserve a step before publication. Never repeat an uncertain publish."""
-        index = request.id if isinstance(request, Send) else 0
+        index = request_id(request)
         try:
             result = await self._tasks.reserve(
                 request, self._contract, self._can_dispatch, self._bus.max_payload

@@ -49,6 +49,11 @@ type Outcome = Sent | StorageRefused | Failure
 type Publisher = Callable[[Opening], Awaitable[Outcome]]
 
 
+def request_id(request: Opening | Send) -> int:
+    """Use zero for a trusted start with no socket request."""
+    return request.id if isinstance(request, Send) else 0
+
+
 class Tasks:
     def __init__(
         self,
@@ -193,7 +198,7 @@ class Tasks:
             return Reason.CONFLICT if isinstance(request, Opening) else None
         if existing.intent != intent:
             return Reason.CONFLICT
-        index = request.id if isinstance(request, Send) else 0
+        index = request_id(request)
         if existing.storage_refused:
             return StorageRefused(
                 id=index,
@@ -238,7 +243,7 @@ class Tasks:
             task, branch, contract, request, code, started, used=used, limit=limit
         )
         return Sent(
-            id=request.id if isinstance(request, Send) else 0,
+            id=request_id(request),
             receipt=Refused(
                 code=code,
                 operation_id=request.operation_id,
@@ -371,7 +376,7 @@ class Tasks:
         refused: bool,
     ) -> Outcome:
         started = perf_counter()
-        index = request.id if isinstance(request, Send) else 0
+        index = request_id(request)
         async with self._lock:
             if message.task_id not in self._tasks:
                 raise SendUnconfirmed(
