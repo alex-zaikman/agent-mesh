@@ -81,7 +81,12 @@ class TestLifetime:
                 await pause.wait()
                 await second.send(a_wait(timeout=0))
                 assert await second.reply() == a_delivery(message=None)
-                await second.send(a_wait())
+                await second.send(a_wait(), a_wait(id=2))
+                assert await second.reply() == a_failure(
+                    id=2,
+                    code=FailureCode.INVALID_REQUEST,
+                    detail="a wait is already pending",
+                )
 
             assert not path.exists()
             assert await second.reader.read() == b""
