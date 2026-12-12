@@ -1,0 +1,199 @@
+"""Sidecar startup and teardown release the Unix and broker resources."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+from contextlib import AsyncExitStack, suppress
+
+import pytest
+
+from agentmesh.bridge.client import connect
+from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
+from agentmesh.broker.server import HOST, RunningServer
+from agentmesh.bus.errors import ConnectionFailed
+from agentmesh.contract.envelope import (
+    MAX_ENVELOPE_BYTES,
+    decode_envelope,
+    encode_envelope,
+)
+from agentmesh.contract.errors import ContractError
+from agentmesh.contract.protocol import MAX_FRAME_BYTES, FailureCode, encode_frame
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.service import serve
+from tests.toolkit.messages import (
+    a_delivery,
+    a_failure,
+    a_send,
+    a_wait,
+    an_envelope,
+    sized,
+)
+from tests.toolkit.peers import sidecar_broker
+from tests.toolkit.sidecars import Sidecars, socket_path, wire_peer
+
+AGENT = SpawnContract("worker", can_talk_to=("other",))
+DROP_LOG = "Sidecar broker connection closed"
+
+
+class TestLifetime:
+    async def test_durable_contract_is_refused_before_opening_resources(self) -> None:
+        with socket_path() as path:
+            with pytest.raises(ContractError, match="non-durable"):
+                async with serve(SpawnContract("worker", durable=True), path, ""):
+                    pytest.fail("the Core listener started for a durable contract")
+            assert not path.exists()
+
+    async def test_unavailable_broker_leaves_no_socket(self, free_port: int) -> None:
+        with socket_path() as path:
+            with pytest.raises(ConnectionFailed):
+                async with serve(AGENT, path, f"nats://{HOST}:{free_port}"):
+                    pytest.fail("the sidecar started without a broker")
+            assert not path.exists()
+
+    async def test_socket_bind_failure_releases_the_broker(self) -> None:
+        with socket_path() as path:
+            occupied = path / "missing.sock"
+            async with sidecar_broker() as broker:
+                with pytest.raises(FileNotFoundError):
+                    async with serve(AGENT, occupied, f"nats://{HOST}:{broker.port}"):
+                        pytest.fail("the sidecar started with an invalid socket path")
+                await broker.closed.wait()
+                assert not occupied.exists()
+
+    async def test_stop_closes_every_socket_and_removes_its_path(
+        self, sidecars: Sidecars, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        observer = await sidecars.observer(publish=(AGENT.subject,))
+        large = sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope).model_copy(
+            update={"target": AGENT.subject}
+        )
+        async with AsyncExitStack() as sockets, observer as broker:
+            async with sidecars.serve(AGENT) as path:
+                first = await sockets.enter_async_context(wire_peer(path))
+                second = await sockets.enter_async_context(wire_peer(path))
+                pause = sockets.enter_context(first.pause_reads())
+                await first.send(a_wait())
+                await broker.publish(AGENT.subject, encode_envelope(large))
+                await broker.flush()
+                await pause.wait()
+                await second.send(a_wait(timeout=0))
+                assert await second.reply() == a_delivery(message=None)
+                await second.send(a_wait())
+
+            assert not path.exists()
+            assert await second.reader.read() == b""
+
+        assert (logging.WARNING, DROP_LOG) not in [
+            (record.levelno, record.getMessage()) for record in caplog.records
+        ]
+
+    async def test_real_broker_loss_releases_a_pending_wait_and_removes_the_socket(
+        self,
+        sidecars: Sidecars,
+        nats_server: RunningServer,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async with (
+            sidecars.serve(AGENT) as path,
+            wire_peer(path) as pending,
+        ):
+            await pending.send(a_wait(), a_wait(id=2))
+            assert await pending.reply() == a_failure(
+                id=2,
+                code=FailureCode.INVALID_REQUEST,
+                detail="a wait is already pending",
+            )
+            os.kill(nats_server.pid, signal.SIGKILL)
+            assert await pending.reader.read() == b""
+            assert not path.exists()
+
+        assert [
+            (record.levelno, record.getMessage())
+            for record in caplog.records
+            if record.name == "agentmesh.sidecar.service"
+        ] == [(logging.WARNING, DROP_LOG)]
+
+    async def test_a_publish_followed_by_a_lost_flush_is_unconfirmed(self) -> None:
+        with socket_path() as path:
+            async with (
+                sidecar_broker() as broker,
+                serve(AGENT, path, f"nats://{HOST}:{broker.port}"),
+                connect(path) as bridge,
+                asyncio.TaskGroup() as tasks,
+            ):
+
+                async def send() -> SendUnconfirmed:
+                    with pytest.raises(SendUnconfirmed) as error:
+                        await bridge.send("other", "lost confirmation")
+                    return error.value
+
+                sending = tasks.create_task(send())
+                published = decode_envelope(await broker.published)
+                assert published == an_envelope(
+                    id=published.id,
+                    sender="worker",
+                    target="agent.other",
+                    payload="lost confirmation",
+                )
+                broker.drop.set()
+                assert isinstance((await sending).reason, BridgeClosed)
+                assert not path.exists()
+
+    async def test_backpressured_broker_reset_releases_other_sockets(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        payload = "x" * (MAX_ENVELOPE_BYTES - 1024)
+        with socket_path() as path:
+            async with (
+                sidecar_broker(stop_at_publish=True) as broker,
+                serve(AGENT, path, f"nats://{HOST}:{broker.port}"),
+                wire_peer(path) as pending,
+                AsyncExitStack() as senders,
+            ):
+                await pending.send(a_wait(), a_wait(id=2))
+                assert await pending.reply() == a_failure(
+                    id=2,
+                    code=FailureCode.INVALID_REQUEST,
+                    detail="a wait is already pending",
+                )
+
+                # Exceed the loopback TCP send window while the peer holds reads.
+                for _ in range(16):
+                    unix = await senders.enter_async_context(wire_peer(path))
+                    await unix.send(
+                        a_send(target="other", payload=payload), a_wait(id=2, timeout=0)
+                    )
+                    assert await unix.reply() == a_delivery(id=2, message=None)
+                assert (await broker.published).startswith(b"PUB agent.other ")
+
+                broker.drop.set()
+                assert await pending.reader.read() == b""
+                assert not path.exists()
+
+        assert sum(record.getMessage() == DROP_LOG for record in caplog.records) == 1
+
+    async def test_pending_send_queue_saturation_retires_only_that_socket(self) -> None:
+        with socket_path() as path:
+            async with (
+                sidecar_broker() as broker,
+                serve(AGENT, path, f"nats://{HOST}:{broker.port}"),
+                wire_peer(path) as blocked,
+                wire_peer(path) as healthy,
+            ):
+                await blocked.send(a_send(target="other"))
+                await broker.published
+                at_limit = sized(MAX_FRAME_BYTES, a_send, encode_frame).model_copy(
+                    update={"id": 2}
+                )
+                await blocked.send(at_limit, a_wait(id=3, timeout=0))
+                assert await blocked.reply() == a_delivery(id=3, message=None)
+
+                await blocked.send(a_send(id=4, target="other"))
+                with suppress(ConnectionResetError):
+                    assert await blocked.reader.read() == b""
+
+                await healthy.send(a_wait(timeout=0))
+                assert await healthy.reply() == a_delivery(message=None)

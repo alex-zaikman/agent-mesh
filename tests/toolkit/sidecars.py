@@ -1,0 +1,117 @@
+"""Run sidecars with broker grants and drive their Unix wire boundary."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from agentmesh.broker.directory import Credential, Directory
+from agentmesh.broker.server import RunningServer
+from agentmesh.bus.client import Connection, connect
+from agentmesh.contract.protocol import (
+    FRAME_END,
+    MAX_FRAME_BYTES,
+    Request,
+    Response,
+    decode_response,
+    encode_frame,
+)
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.service import serve
+from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
+
+
+class Sidecars:
+    """Issue contract-derived credentials on the test's real server."""
+
+    def __init__(self, server: RunningServer) -> None:
+        self._server = server
+        self._directory = Directory(server)
+
+    async def _issue(self, contract: SpawnContract) -> Credential:
+        return await self._directory.issue(contract, wait=HUNG_TEST_GUARD)
+
+    @asynccontextmanager
+    async def serve(self, contract: SpawnContract) -> AsyncGenerator[Path]:
+        """Run one sidecar and yield its socket path when ready."""
+        credential = await self._issue(contract)
+        with socket_path() as path:
+            async with serve(
+                contract,
+                path,
+                self._server.url,
+                user=credential.user,
+                password=credential.password,
+                inbox_prefix=credential.inbox_prefix,
+            ):
+                yield path
+
+    async def observer(
+        self, *, publish: tuple[str, ...], subscribe: tuple[str, ...] = ()
+    ) -> AbstractAsyncContextManager[Connection]:
+        """Prepare a broker participant with only the test's needed grants."""
+        credential = await self._issue(
+            SpawnContract("observer", can_talk_to=publish, listen_to=subscribe)
+        )
+        return connect(
+            self._server.url,
+            user=credential.user,
+            password=credential.password,
+            inbox_prefix=credential.inbox_prefix,
+        )
+
+
+class WirePeer:
+    """Read and write the real sidecar's Unix wire protocol."""
+
+    def __init__(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.reader = reader
+        self.writer = writer
+
+    async def send(self, *requests: Request) -> None:
+        """Submit frames in request order."""
+        await self.raw(b"".join(map(encode_frame, requests)))
+
+    async def raw(self, data: bytes) -> None:
+        """Submit bytes without validation."""
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def reply(self) -> Response:
+        """Read and validate one complete response."""
+        return decode_response(await self.reader.readuntil(FRAME_END))
+
+    def pause_reads(self) -> AbstractContextManager[asyncio.Event]:
+        """Pause incoming reads and observe the first unread bytes."""
+        socket = self.writer.get_extra_info("socket")
+        return pause_stream_reads(self.writer.transport, socket.fileno())
+
+
+@asynccontextmanager
+async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
+    """Connect a raw Unix peer and release its link on exit."""
+    reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME_BYTES)
+    try:
+        yield WirePeer(reader, writer)
+    finally:
+        writer.transport.abort()
+        with suppress(OSError):
+            await writer.wait_closed()
+
+
+@contextmanager
+def socket_path() -> Iterator[Path]:
+    """Allocate a private path within the platform's Unix socket length limit."""
+    with TemporaryDirectory(prefix="mesh-") as directory:
+        yield Path(directory) / "sidecar.sock"

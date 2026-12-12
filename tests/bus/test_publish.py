@@ -7,9 +7,10 @@ import asyncio
 import pytest
 
 from agentmesh.broker.server import HOST
-from agentmesh.bus.client import Message, connect
+from agentmesh.bus.client import DEFAULT_FLUSH_TIMEOUT, Message, connect
 from agentmesh.bus.errors import InvalidSubject, PayloadTooLarge
 from tests.toolkit.clients import OpenConnection, queued
+from tests.toolkit.clock import loop_clock
 from tests.toolkit.peers import (
     command_before_ping_peer,
     held_pong_peer,
@@ -127,6 +128,28 @@ class TestPublish:
                         pass
 
         assert marker in peer.received
+
+    async def test_bounded_close_releases_transport_while_peer_is_stalled(self) -> None:
+        subject = "events.build"
+        token = b"BLOCK"
+        filler = token + bytes(1024 * 1024 - len(token))
+        async with stalled_read_peer(token) as peer, asyncio.timeout(HUNG_TEST_GUARD):
+            try:
+                with loop_clock() as clock:
+                    async with connect(
+                        f"nats://{HOST}:{peer.port}",
+                        reconnect=False,
+                        bounded_close=True,
+                    ) as client:
+                        await client.publish(subject, filler)
+                        await peer.paused.wait()
+                        await client.publish(subject, b"queued at close")
+                        asyncio.get_running_loop().call_soon(
+                            clock.advance, DEFAULT_FLUSH_TIMEOUT + 1
+                        )
+            finally:
+                peer.release.set()
+                await peer.finished.wait()
 
     async def test_empty_subject_is_rejected_on_publish(
         self, connections: OpenConnection

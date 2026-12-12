@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -16,6 +16,7 @@ from nats.aio.client import (
 )
 from nats.aio.msg import Msg
 from nats.aio.subscription import Subscription as NatsSubscription
+from nats.aio.transport import TcpTransport
 from nats.js import JetStreamContext
 from nats.js.errors import NotFoundError
 
@@ -50,10 +51,10 @@ class Subscription:
     def __init__(self, subscription: NatsSubscription) -> None:
         self._subscription = subscription
 
-    async def next(self, timeout: float) -> Message:
+    async def next(self, timeout: float | None) -> Message:
         """Return the next message, waiting up to `timeout` seconds.
 
-        A timeout of zero returns a message that is already queued.
+        Zero polls the queue. None waits until a message arrives or the link ends.
         """
         if timeout == 0:
             return _take_queued(self._subscription)
@@ -153,6 +154,12 @@ class ConnectionCallbacks:
             state = ConnectionState.CLOSED
         await notice(state)
 
+    async def terminal(self, client: nats.NATS) -> None:
+        """Report terminal loss before nats-py tries to drain the dead link."""
+        if not client.is_closed:
+            await client._connection_lost()
+        await self.disconnected()
+
 
 @asynccontextmanager
 async def connect(
@@ -164,13 +171,16 @@ async def connect(
     inbox_prefix: str | None = None,
     on_disconnect: Callable[[ConnectionState], Awaitable[None]] | None = None,
     reconnect: bool = True,
+    bounded_close: bool = False,
 ) -> AsyncGenerator[Connection]:
-    """Connect to `url` for the length of the block, then close."""
+    """Connect for the block. Bounded close caps drain at the flush deadline."""
     callbacks = ConnectionCallbacks(on_disconnect)
+    early_terminal = on_disconnect is not None and not reconnect and bounded_close
     # Own the client here. nats.connect hides it, so a handshake error would
     # leave its socket open until the exception is discarded.
     client = nats.NATS()
     opened = False
+    watcher: asyncio.Task[None] | None = None
     try:
         await client.connect(
             url,
@@ -179,7 +189,7 @@ async def connect(
             token=token,
             error_cb=callbacks.error,
             disconnected_cb=callbacks.disconnected
-            if on_disconnect is not None
+            if on_disconnect is not None and not early_terminal
             else None,
             allow_reconnect=reconnect,
             # The library's own forced flush waits forever when this is unset.
@@ -188,15 +198,25 @@ async def connect(
         )
         opened = True
         callbacks.accept(client)
+        if early_terminal:
+            watcher = asyncio.create_task(callbacks.terminal(client))
         yield Connection(client)
     finally:
         # Set before close: the library reports that close as a disconnect.
         callbacks.mark_closing()
-        _drop_unsent(client)
-        if opened:
-            await _close_connected(client)
-        else:
-            await _close_rejected(client)
+        try:
+            _drop_unsent(client)
+            if bounded_close:
+                await _close_bounded(client)
+            elif opened:
+                await _close_connected(client)
+            else:
+                await _close_rejected(client)
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
 
 
 def _text(value: str | None) -> str:
@@ -277,6 +297,47 @@ async def _close_rejected(client: nats.NATS) -> None:
         await client.close()
     except ConnectionFailed:
         return
+
+
+async def _close_bounded(client: nats.NATS) -> None:
+    """Finish closing even if the library marked the client closed before drain."""
+    try:
+        if not client.is_closed:
+            async with asyncio.timeout(DEFAULT_FLUSH_TIMEOUT):
+                await client.close()
+    except TimeoutError, OSError, ConnectionFailed:
+        pass
+    finally:
+        await _finish_close(client)
+
+
+async def _finish_close(client: nats.NATS) -> None:
+    # A failed drain skips the library's receive and transport cleanup.
+    for subscription in client._subs.values():
+        subscription._stop_processing()
+        for receive in (subscription._pending_next_msgs_calls or {}).values():
+            receive.cancel()
+    client._subs.clear()
+
+    transport = client._transport
+    if isinstance(transport, TcpTransport) and transport._io_writer is not None:
+        writer = transport._io_writer
+        writer.transport.abort()
+        with suppress(OSError):
+            await writer.wait_closed()
+    elif transport is not None:
+        transport.close()
+
+    # A reset can raise from the library task that tried to close the link.
+    for task in (
+        client._reading_task,
+        client._flusher_task,
+        client._ping_interval_task,
+    ):
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError, OSError):
+                await task
 
 
 def _drop_unsent(client: nats.NATS) -> None:
