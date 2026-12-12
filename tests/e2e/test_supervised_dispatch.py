@@ -13,7 +13,7 @@ import pytest
 from pydantic import RootModel
 
 from agentmesh.bridge.client import connect
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import Delivery
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.handler import InProcessRuntime
@@ -33,6 +33,24 @@ TEAMMATE = SpawnContract("teammate", can_talk_to=("worker",))
 
 
 class TestSupervisedDispatch:
+    @guard_process_test
+    async def test_ordered_ingress_rejects_invalid_and_mismatched_envelopes(
+        self, sidecars: Sidecars
+    ) -> None:
+        runner = HeldTurns()
+        observer = await sidecars.observer(publish=(AGENT.subject,))
+        with socket_path() as path:
+            async with (
+                sidecars.supervise(AGENT, path, launch(runner.runtime)),
+                observer as broker,
+            ):
+                await broker.publish(AGENT.subject, b"invalid")
+                mismatch = work(TEAMMATE.subject, "wrong target")
+                await broker.publish(AGENT.subject, encode_envelope(mismatch))
+                await publish(broker, work(AGENT.subject, "valid"))
+
+                assert await runner.finish(1) == ["valid"]
+
     @pytest.mark.parametrize("capacity", [1, 3])
     @guard_process_test
     async def test_overflow_keeps_connection_order_across_subjects_and_recovers_capacity(

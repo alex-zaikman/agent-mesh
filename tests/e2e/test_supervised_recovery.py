@@ -116,7 +116,7 @@ class TestSupervisedRecovery:
         self, sidecars: Sidecars
     ) -> None:
         notices: asyncio.Queue[Notice] = asyncio.Queue()
-        path_seen: asyncio.Queue[Path] = asyncio.Queue()
+        replacement_entry: asyncio.Queue[tuple[Path, bool]] = asyncio.Queue()
         observer = await sidecars.observer(publish=(AGENT.subject,))
         message = work(AGENT.subject, "for replacement")
         with socket_path() as path:
@@ -126,34 +126,34 @@ class TestSupervisedRecovery:
                 observer as broker,
             ):
                 first, last = initial.runtime(), replacement.runtime()
-                runtimes = iter((first, last))
 
                 @asynccontextmanager
-                async def factory(socket: Path) -> AsyncGenerator[StartedRuntime]:
-                    runtime = next(runtimes)
-                    path_seen.put_nowait(socket)
-                    async with runtime:
-                        yield StartedRuntime(runtime, context_lost=runtime is last)
+                async def replace(socket: Path) -> AsyncGenerator[StartedRuntime]:
+                    replacement_entry.put_nowait((socket, old.has_eof()))
+                    async with last:
+                        yield StartedRuntime(last, context_lost=True)
 
+                factories = iter((launch(first), replace))
                 async with AsyncExitStack() as stack:
                     starting = initial.task(
                         stack.enter_async_context(
                             sidecars.supervise(
-                                AGENT, path, factory, on_notice=notices.put_nowait
+                                AGENT,
+                                path,
+                                lambda path: next(factories)(path),
+                                on_notice=notices.put_nowait,
                             )
                         )
                     )
                     started = await initial.observe("started")
-                    assert await path_seen.get() == path
                     await initial.command("ready")
                     await starting
                     async with wire_peer(path) as old:
                         await old.start_wait()
                         await initial.command("exit")
-                        assert await old.reader.read() == b""
+                        assert await replacement_entry.get() == (path, True)
 
                         restarted = await replacement.observe("started")
-                        assert await path_seen.get() == path
                         assert not is_running(int(started["pid"]))
                         await publish(broker, message)
                         await replacement.command("ready")
@@ -168,7 +168,7 @@ class TestSupervisedRecovery:
                         await replacement.command("accepted")
                         await replacement.command("done")
                 assert not is_running(int(restarted["pid"]))
-                assert path_seen.empty()
+                assert replacement_entry.empty()
 
     @pytest.mark.parametrize(
         "accepted", [False, True], ids=["before-receipt", "after-receipt"]
@@ -315,7 +315,7 @@ class TestSupervisedRecovery:
                 observer as broker,
                 AsyncExitStack() as sockets,
             ):
-                runtime = daemon.runtime()
+                runtime = daemon.observed_runtime()
 
                 @asynccontextmanager
                 async def factory(socket: Path) -> AsyncGenerator[StartedRuntime]:
@@ -335,6 +335,7 @@ class TestSupervisedRecovery:
                     assert await attempts.get() == path
                     peer = await sockets.enter_async_context(wire_peer(path))
                     await publish(broker, message)
+                    receipt = await runtime.receipts.get()
                     await daemon.command("read")
                     assert await daemon.observe("turn") == {
                         "id": 1,
@@ -342,9 +343,8 @@ class TestSupervisedRecovery:
                         "pid": started["pid"],
                         "payload": message.payload,
                     }
-                    await daemon.queue_reply_before_poll(
-                        b'{"type":"accepted","id":1}\n'
-                    )
+                    await daemon.command("accepted")
+                    await receipt.wait()
                     await peer.start_wait()
                     if broker_lost:
                         kill(nats_server.pid)

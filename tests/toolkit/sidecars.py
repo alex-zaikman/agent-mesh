@@ -12,6 +12,7 @@ from contextlib import (
     suppress,
 )
 from pathlib import Path
+from socket import MSG_PEEK
 from tempfile import TemporaryDirectory
 
 from agentmesh.broker.directory import Credential, Directory
@@ -141,6 +142,16 @@ class WirePeer:
     async def reply(self) -> Response:
         """Read and validate one complete response."""
         return decode_response(await self.reader.readuntil(FRAME_END))
+
+    def has_eof(self) -> bool:
+        """Observe closure without waiting for the asyncio reader callback."""
+        socket = self.writer.get_extra_info("socket")
+        with socket.dup() as peer:
+            peer.setblocking(False)
+            try:
+                return peer.recv(1, MSG_PEEK) == b""
+            except BlockingIOError:
+                return False
 
     def pause_reads(self) -> AbstractContextManager[asyncio.Event]:
         """Pause incoming reads and observe the first unread bytes."""
