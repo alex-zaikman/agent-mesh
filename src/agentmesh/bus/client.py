@@ -323,8 +323,13 @@ async def _finish_close(client: nats.NATS) -> None:
     if isinstance(transport, TcpTransport) and transport._io_writer is not None:
         writer = transport._io_writer
         writer.transport.abort()
-        with suppress(OSError):
-            await writer.wait_closed()
+        # The drain deadline can cancel the shared close waiter. Keep caller
+        # cancellation distinct from that already-cancelled child.
+        (result,) = await asyncio.gather(writer.wait_closed(), return_exceptions=True)
+        if isinstance(result, BaseException) and not isinstance(
+            result, (asyncio.CancelledError, OSError)
+        ):
+            raise result
     elif transport is not None:
         transport.close()
 
