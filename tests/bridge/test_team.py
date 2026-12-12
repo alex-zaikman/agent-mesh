@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from uuid import uuid7
+
 from mcp import Client
 
+from agentmesh.bridge.mcp import call_tool, receive_message
 from agentmesh.contract.protocol import Send, Wait
+from agentmesh.contract.trace import CORRELATION_ENV
+from agentmesh.logs.context import correlation, current_correlation_id
 from tests.toolkit.bridgepeer import sidecar_peer
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.messages import a_delivery, a_failure, a_sent, an_envelope
@@ -114,17 +119,14 @@ class TestTeamHandoff:
                 waiting = await author_reconnect.request()
                 assert waiting == Wait(id=waiting.id, timeout=5)
                 answer = "Review complete. The example is correct."
-                final_send = reviewer_peer.task(
-                    reviewer.call_tool(
-                        SEND,
-                        {
-                            "target": "author",
-                            "payload": answer,
-                            "done": True,
-                            "correlation_id": str(incoming.correlation_id),
-                        },
+                with correlation(incoming.correlation_id):
+                    final_send = reviewer_peer.task(
+                        call_tool(
+                            reviewer,
+                            SEND,
+                            {"target": "author", "payload": answer, "done": True},
+                        )
                     )
-                )
                 request = await reviewer_link.request()
                 assert isinstance(request, Send)
                 assert request == Send(
@@ -154,3 +156,61 @@ class TestTeamHandoff:
 
             assert await author_reconnect.reader.read() == b""
             assert await reviewer_link.reader.read() == b""
+
+
+@guard_process_test
+async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
+    async with sidecar_peer() as peer, Client(shim_parameters(peer.path)) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        assert "correlation_id" not in tools[SEND].input_schema["properties"]
+        incoming = an_envelope()
+
+        async def reply() -> None:
+            async with receive_message(client) as message:
+                assert message == incoming
+                result = await call_tool(
+                    client, SEND, {"target": incoming.sender, "payload": "received"}
+                )
+                assert not result.is_error
+            assert current_correlation_id() is None
+
+        processing = peer.task(reply())
+        link = await peer.connection()
+        wait = await link.request()
+        await link.reply(a_delivery(id=wait.id, message=incoming))
+        sent = await link.request()
+        assert isinstance(sent, Send)
+        assert sent.correlation_id == incoming.correlation_id
+        await link.reply(a_sent(id=sent.id, correlation_id=sent.correlation_id))
+        await processing
+
+        independent = peer.task(
+            call_tool(
+                client, SEND, {"target": incoming.sender, "payload": "new request"}
+            )
+        )
+        new_send = await link.request()
+        assert isinstance(new_send, Send)
+        assert new_send.correlation_id != incoming.correlation_id
+        await link.reply(a_sent(id=new_send.id, correlation_id=new_send.correlation_id))
+        assert not (await independent).is_error
+
+
+@guard_process_test
+async def test_stdio_shim_inherits_managed_child_scope() -> None:
+    identifier = uuid7()
+    async with (
+        sidecar_peer() as peer,
+        Client(
+            shim_parameters(peer.path, env={CORRELATION_ENV: str(identifier)})
+        ) as client,
+    ):
+        sending = peer.task(
+            client.call_tool(SEND, {"target": "worker", "payload": "reply"})
+        )
+        link = await peer.connection()
+        sent = await link.request()
+        assert isinstance(sent, Send)
+        assert sent.correlation_id == identifier
+        await link.reply(a_sent(id=sent.id, correlation_id=identifier))
+        assert not (await sending).is_error

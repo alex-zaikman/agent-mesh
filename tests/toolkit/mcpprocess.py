@@ -16,11 +16,13 @@ from mcp.client.stdio import StdioServerParameters
 from tests.toolkit.processes import pause_stream_reads
 
 
-def shim_parameters(path: Path) -> StdioServerParameters:
+def shim_parameters(
+    path: Path, *, env: dict[str, str] | None = None
+) -> StdioServerParameters:
     """Find the console command installed in the test interpreter's environment."""
     scripts = Path(sysconfig.get_path("scripts"))
     return StdioServerParameters(
-        command=str(scripts / "agent-mesh-mcp"), args=["--socket", str(path)]
+        command=str(scripts / "agent-mesh-mcp"), args=["--socket", str(path)], env=env
     )
 
 

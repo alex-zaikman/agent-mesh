@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
 from aiolimiter import AsyncLimiter
 from anyio import CancelScope, current_time
+from mcp.client import Client
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
@@ -20,6 +22,7 @@ from mcp.types import (
     CallToolResult,
     ListToolsResult,
     PaginatedRequestParams,
+    RequestParamsMeta,
     TextContent,
     Tool,
 )
@@ -31,10 +34,14 @@ from agentmesh.bridge.stdio import mcp_output
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import FailureCode, SendReceipt, WaitTimeout
+from agentmesh.logs.context import correlation, current_correlation_id
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
 STDOUT_DRAIN_GRACE = 0.25
+CORRELATION_META = "agentmesh/correlation_id"
+SEND_TOOL = "send_message"
+WAIT_TOOL = "wait_for_message"
 
 
 class ToolArguments(BaseModel):
@@ -48,7 +55,6 @@ class SendArguments(ToolArguments):
 
     target: str = Field(description="A permitted agent name or a concrete subject.")
     payload: str = Field(description="The message as text.")
-    correlation_id: UUID | None = Field(default=None, strict=False)
     done: bool = Field(
         default=False, description="Set true to signal that the exchange is complete."
     )
@@ -109,14 +115,14 @@ class Shim:
         self._budget = AsyncLimiter(CALLS_PER_SECOND, 1)
         definitions = (
             _define(
-                "send_message",
+                SEND_TOOL,
                 "Send text to an agent or a named subject and return its message and correlation IDs.",
                 SendArguments,
                 SendReceipt,
                 self._send,
             ),
             _define(
-                "wait_for_message",
+                WAIT_TOOL,
                 "Receive the next message. Set a timeout in seconds, or use zero to poll.",
                 WaitArguments,
                 WaitResult,
@@ -140,7 +146,6 @@ class Shim:
             arguments.target,
             arguments.payload,
             done=arguments.done,
-            correlation_id=arguments.correlation_id,
         )
 
     async def _wait(self, arguments: WaitArguments) -> WaitResult:
@@ -170,7 +175,12 @@ class Shim:
             )
         await self._budget.acquire()
         try:
-            result = await definition.invoke(params.arguments or {})
+            try:
+                identifier = _call_correlation(params.meta)
+            except TypeError, ValueError:
+                return _error("Invalid mesh correlation metadata.")
+            with correlation(identifier):
+                result = await definition.invoke(params.arguments or {})
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except RemoteFailure as error:
@@ -199,6 +209,44 @@ class Shim:
         """Release the owned socket once the MCP server has stopped."""
         if self._client is not None:
             await self._client.close()
+
+
+def _call_correlation(meta: RequestParamsMeta | None) -> UUID | None:
+    if meta is None or CORRELATION_META not in meta:
+        return current_correlation_id()
+    value = meta[CORRELATION_META]
+    if not isinstance(value, str):
+        raise TypeError("correlation metadata must be a UUID string")
+    return UUID(value)
+
+
+async def call_tool(
+    client: Client, name: str, arguments: dict[str, object] | None = None
+) -> CallToolResult:
+    """Send the current turn context as MCP host metadata."""
+    identifier = current_correlation_id()
+    meta: RequestParamsMeta = {}
+    if identifier is not None:
+        meta[CORRELATION_META] = str(identifier)
+    return await client.call_tool(name, arguments, meta=meta or None)
+
+
+@asynccontextmanager
+async def receive_message(
+    client: Client, timeout: float | None = None
+) -> AsyncGenerator[Envelope | None]:
+    """Receive through MCP and scope subsequent host calls to the delivery."""
+    result = await call_tool(client, WAIT_TOOL, {"timeout": timeout})
+    if result.is_error:
+        raise BridgeError("MCP inbox wait failed")
+    message = WaitResult.model_validate_json(
+        json.dumps(result.structured_content)
+    ).message
+    if message is None:
+        yield None
+        return
+    with correlation(message.correlation_id, message_id=message.id):
+        yield message
 
 
 def _error(message: str, correlation_id: UUID | None = None) -> CallToolResult:

@@ -90,19 +90,25 @@ On context exit the mesh stops the remaining launches and reaps the broker.
 An unexpected broker exit raises `ServerExited`. Open a fresh mesh to restart.
 Apply process isolation when a runtime needs hard termination.
 
-Bridge wire v2 carries one correlation ID per request and a separate message ID
-per hop. `send` and `send_model` return both in a `SendReceipt`. An explicit
-`correlation_id` starts or continues a trace. Otherwise a send inherits the
-active ID or generates one. The sidecar binds it for each handler turn, so the
-worker’s reply in the example shares the original request’s ID. The receipt
-records a broker round trip. Await the reply for evidence of processing.
+The mesh carries one correlation ID per request and assigns each message its
+own ID. A new request gets a correlation ID automatically. The sidecar binds it
+for the handler turn, so replies and downstream sends inherit it. Configured
+logs include the active IDs. Send receipts expose both IDs for diagnosis and
+record a broker round trip. Await a reply for evidence of processing.
 
-Use `async with client.receive()` to bind a received message while processing
-it yourself. Set a finite wait in seconds or use zero to poll. MCP exposes
-the same IDs. For a later tool call, pass the ID from the envelope explicitly.
-Use `child_correlation` or `wake_correlation` from `agentmesh.logs.context`
-in process peers to bind the propagated metadata. Configured text and JSON logs
-include active correlation and message IDs.
+In Python, use `async with client.receive()` when you own an inbox loop. It
+binds context while you process that delivery. Set a finite wait in seconds or
+use zero to poll. Applications with an upstream trace can supply its ID at
+ingress.
+
+MCP tools take ordinary message arguments. The managed one-shot shim inherits
+the turn from its environment. Persistent MCP hosts use
+`agentmesh.bridge.mcp.receive_message` for inbox processing and
+`agentmesh.bridge.mcp.call_tool` for dispatch. The host adapter attaches the
+current turn through MCP request metadata, so tool callers supply only the
+message arguments. A standalone host that sends an unscoped call starts a
+new trace. Custom process adapters bind the context at their entry point with
+`child_correlation` or `wake_correlation` from `agentmesh.logs.context`.
 
 ### Sidecar configuration
 
