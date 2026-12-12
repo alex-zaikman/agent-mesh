@@ -10,12 +10,20 @@ from pathlib import Path
 import pytest
 
 from agentmesh.contract.envelope import decode_envelope
+from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.supervisor import StartedRuntime
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import a_delivery, a_send, a_sent, a_wait, an_envelope
 from tests.toolkit.processes import guard_process_test
-from tests.toolkit.sidecars import Sidecars, large_delivery, socket_path, wire_peer
+from tests.toolkit.sidecars import (
+    Sidecars,
+    large_delivery,
+    pending_failure,
+    socket_path,
+    wire_peer,
+)
 from tests.toolkit.supervision import HeldTurns, launch, publish, work
 
 MARKER = "events.marker"
@@ -23,6 +31,45 @@ AGENT = SpawnContract("worker", can_talk_to=(MARKER,))
 
 
 class TestSupervisedWait:
+    @guard_process_test
+    async def test_custom_socket_budget_keeps_a_larger_reply_backlog_connected(
+        self, sidecars: Sidecars, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(
+            SidecarSettings.env_var("socket_queue_bytes"), str(2 * MAX_FRAME_BYTES)
+        )
+        runner = HeldTurns()
+        observer = await sidecars.observer(
+            publish=(AGENT.subject,), subscribe=(MARKER,)
+        )
+        large = large_delivery(AGENT.subject)
+        # Each extra wait generates at least this many bytes of queued reply.
+        count = MAX_FRAME_BYTES // len(encode_frame(pending_failure(2))) + 1
+        with socket_path() as path:
+            async with (
+                sidecars.supervise(AGENT, path, launch(runner.runtime)),
+                wire_peer(path) as stalled,
+                observer as broker,
+            ):
+                marker = await broker.subscribe(MARKER)
+                await broker.flush()
+                await stalled.start_wait()
+                with stalled.pause_reads() as readable:
+                    await publish(broker, large)
+                    await readable.wait()
+                    await stalled.send(
+                        a_wait(),
+                        *(a_wait(id=request_id) for request_id in range(2, count + 2)),
+                        a_send(id=count + 2, target=MARKER),
+                    )
+                    sent = decode_envelope((await marker.next(None)).payload)
+                    assert sent == an_envelope(
+                        id=sent.id,
+                        sender=AGENT.name,
+                        target=MARKER,
+                        hops=large.hops + 1,
+                    )
+
     @pytest.mark.parametrize("next_consumer", ["bridge", "runtime"])
     @guard_process_test
     async def test_wait_behind_blocked_drain_yields_priority(
