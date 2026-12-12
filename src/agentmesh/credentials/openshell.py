@@ -82,6 +82,7 @@ class OpenShellCredentials:
     async def prepare_detach(self, grant: Grant, binding: TaskBinding) -> UUID:
         """Record a detach intent, including after the grant deadline."""
         grant.require_binding(binding)
+        await to_thread(self._journal.begin_revocation, grant)
         version, _ = await self._snapshot(binding.sandbox)
         return await self._record(Action.DETACH, grant, version, self._clock(UTC))
 
@@ -151,7 +152,7 @@ class OpenShellCredentials:
         return response.receipt
 
     async def observe(self, request_id: UUID) -> Readiness:
-        """Check the exact receipt before admitting work or releasing the sandbox."""
+        """Observe the receipt so the supervisor can sequence admission and release."""
         mutation, receipt_id = await to_thread(self._journal.load, request_id)
         if receipt_id is None:
             return Readiness.PENDING

@@ -40,9 +40,9 @@ src/agentmesh/
 ├── spawner/      # public entry point; wires the other packages together
 ├── sidecar/      # trusted per-agent daemon: enforcement, delivery, wake-up
 ├── steering/     # bridges for people to observe and steer (e.g. Slack)
+├── database/     # SQLAlchemy persistence and connection lifecycle
 ├── bus/          # NATS and JetStream client access; the only user of `nats`
 ├── broker/       # NATS server administration and per-agent permissions
-├── database/     # SQLAlchemy persistence and connection lifecycle
 ├── credentials/  # short-lived task credentials; master secrets stay here
 ├── runtimes/     # ways to run an agent: in-process, subprocess, MicroVM
 ├── bridge/       # agent side of the sidecar link; runs inside the sandbox

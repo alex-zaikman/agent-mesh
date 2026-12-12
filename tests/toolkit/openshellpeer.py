@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -35,10 +35,18 @@ class OpenShellPeer(OpenShellServicer):
     """Consume an ordered script of wire requests and their outcomes."""
 
     def __init__(self) -> None:
-        self.script: deque[tuple[Message, Message | Failure]] = deque()
+        self.script: deque[
+            tuple[Message, Message | Failure, Callable[[], None] | None]
+        ] = deque()
 
-    def expect(self, request: Message, outcome: Message | Failure) -> None:
-        self.script.append((request, outcome))
+    def expect(
+        self,
+        request: Message,
+        outcome: Message | Failure,
+        *,
+        before_response: Callable[[], None] | None = None,
+    ) -> None:
+        self.script.append((request, outcome, before_response))
 
     async def GetSandbox(self, request, context) -> pb.SandboxResponse:
         return await self._respond(request, context)
@@ -59,8 +67,11 @@ class OpenShellPeer(OpenShellServicer):
         return await self._respond(request, context)
 
     async def _respond(self, request: Message, context: grpc.aio.ServicerContext):
-        expected, outcome = self.script.popleft()
+        expected, outcome, before_response = self.script[0]
         assert request == expected
+        self.script.popleft()
+        if before_response is not None:
+            before_response()
         if isinstance(outcome, Failure):
             trailers = ()
             if outcome.reason:

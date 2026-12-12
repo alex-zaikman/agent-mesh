@@ -42,8 +42,11 @@ class Journal(Protocol):
     def acknowledge(self, request_id: UUID, receipt_id: str) -> None:
         """Save the receipt if it agrees with any previously recorded receipt."""
 
+    def begin_revocation(self, grant: Grant) -> None:
+        """Persist local revocation before contacting the gateway."""
+
     def require_attachable(self, grant: Grant) -> None:
-        """Reject admission and attach replay after revocation starts."""
+        """Check whether the owning grant is still eligible to attach."""
 
     def requests(self) -> frozenset[UUID]:
         """Discover recorded intents after a supervisor restart."""

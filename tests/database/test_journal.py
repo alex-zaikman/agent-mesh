@@ -158,3 +158,19 @@ class TestMutationJournal:
 
         with open_journal() as configured:
             assert configured.load(attach.request_id) == (attach, None)
+
+    @pytest.mark.parametrize(
+        "database",
+        [
+            "sqlite://",
+            "sqlite:///:memory:",
+            "sqlite:///file:?uri=true",
+            "sqlite:///file:journal?mode=memory&cache=shared&uri=true",
+        ],
+    )
+    def test_requires_persistent_storage(self, database: str) -> None:
+        with (
+            pytest.raises(ValueError, match="requires persistent storage"),
+            open_journal(database),
+        ):
+            pytest.fail("opened an ephemeral credential journal")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from uuid import UUID
@@ -51,6 +52,8 @@ class CredentialHarness:
         *,
         providers: tuple[str, ...] = (),
         replace_id: str | None = None,
+        before_response: Callable[[], None] | None = None,
+        failure: Failure | None = None,
     ) -> None:
         sandbox = self.grant.binding.sandbox
         self.peer.expect(
@@ -58,7 +61,8 @@ class CredentialHarness:
                 workspace_scope=dm.WorkspaceSelector(workspace=sandbox.workspace),
                 name=sandbox.name,
             ),
-            pb.SandboxResponse(
+            failure
+            or pb.SandboxResponse(
                 sandbox=pb.Sandbox(
                     metadata=dm.ObjectMeta(
                         workspace=sandbox.workspace,
@@ -69,7 +73,14 @@ class CredentialHarness:
                     spec=pb.SandboxSpec(providers=providers),
                 )
             ),
+            before_response=before_response,
         )
+
+    def snapshot_at_deadline(self) -> None:
+        self.snapshot(before_response=self._expire_grant)
+
+    def _expire_grant(self) -> None:
+        self.clock.now = self.grant.deadline
 
     def mutation(
         self,

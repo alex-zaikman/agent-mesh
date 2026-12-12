@@ -12,7 +12,7 @@ dependencies = [
     "pydantic>=2.12.5",
     "pydantic-settings>=2.16.4",
     "python-json-logger>=4.2.0",
-    "sqlalchemy>=2.0.59,<3",
+    "sqlalchemy>=2.1.10,<3",
 ]
 
 [project.optional-dependencies]

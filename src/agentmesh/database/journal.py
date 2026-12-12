@@ -12,7 +12,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sess
 
 from agentmesh.credentials.grants import Grant, GrantDenied
 from agentmesh.credentials.journal import Action, Journal, Mutation
-from agentmesh.database.connection import DatabaseTarget, open_engine
+from agentmesh.database.connection import (
+    DatabaseTarget,
+    open_engine,
+    require_persistent,
+)
 
 
 class JournalTable(DeclarativeBase):
@@ -95,6 +99,7 @@ class MutationJournal:
     """Store intents and receipts for one gateway in a trusted database."""
 
     def __init__(self, engine: Engine) -> None:
+        require_persistent(engine.url)
         JournalTable.metadata.create_all(engine)
         self._session_factory: sessionmaker[Session] | None = sessionmaker(engine)
 
@@ -146,8 +151,13 @@ class MutationJournal:
             if db.connection().execute(statement).rowcount != 1:
                 raise ValueError("gateway receipt does not match the journal")
 
+    def begin_revocation(self, grant: Grant) -> None:
+        """Persist local revocation before contacting the gateway."""
+        with self._sessions.begin() as db:
+            SandboxOwner.begin_revocation(db, grant)
+
     def require_attachable(self, grant: Grant) -> None:
-        """Reject admission and attach replay after revocation starts."""
+        """Check whether the owning grant is still eligible to attach."""
         sandbox = grant.binding.sandbox
         with self._sessions() as db:
             owner = db.get(SandboxOwner, (sandbox.workspace, sandbox.id))

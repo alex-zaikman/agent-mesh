@@ -9,6 +9,7 @@ from uuid import UUID
 import grpc
 import pytest
 from grpc.aio import AioRpcError
+from openshell import from_grpc_error
 from openshell._proto import openshell_pb2 as pb
 
 from agentmesh.credentials.grants import CredentialError, GrantDenied, TaskBinding
@@ -106,14 +107,6 @@ class TestOpenShellCredentials:
                     grpc.StatusCode.UNAVAILABLE, "CONFIG_OPERATION_STORAGE_UNCERTAIN"
                 ),
                 ReconciliationRequired,
-            ),
-            (
-                Failure(
-                    grpc.StatusCode.ABORTED,
-                    "RESOURCE_VERSION_CONFLICT",
-                    domain="different",
-                ),
-                AioRpcError,
             ),
         ],
     )
@@ -224,48 +217,103 @@ class TestOpenShellCredentials:
         with pytest.raises(GrantDenied):
             await harness.client().apply(attach_id)
 
-    async def test_refuses_retry_after_the_guaranteed_gateway_replay_window(
-        self, harness: CredentialHarness
+    @pytest.mark.parametrize(
+        "age",
+        [
+            -timedelta(seconds=1),
+            MINIMUM_REPLAY_WINDOW,
+            MINIMUM_REPLAY_WINDOW + timedelta(seconds=1),
+        ],
+    )
+    async def test_refuses_retry_outside_the_guaranteed_gateway_replay_window(
+        self, harness: CredentialHarness, age: timedelta
     ) -> None:
         await harness.prepare_attachment()
         request_id = await harness.prepare_revocation()
-        harness.clock.now += MINIMUM_REPLAY_WINDOW + timedelta(seconds=1)
+        harness.clock.now += age
         harness.snapshot()
         with pytest.raises(ReconciliationRequired):
             await harness.client().apply(request_id)
 
     @pytest.mark.parametrize(
-        "state",
+        ("action", "prepare", "state"),
         [
-            pb.PROVIDER_READINESS_STATE_FAILED,
-            pb.PROVIDER_READINESS_STATE_SUPERSEDED,
-            pb.PROVIDER_READINESS_STATE_WITHHELD,
-            pb.PROVIDER_READINESS_STATE_REVOKED,
+            (
+                Action.ATTACH,
+                CredentialHarness.prepare_attachment,
+                pb.PROVIDER_READINESS_STATE_FAILED,
+            ),
+            (
+                Action.ATTACH,
+                CredentialHarness.prepare_attachment,
+                pb.PROVIDER_READINESS_STATE_SUPERSEDED,
+            ),
+            (
+                Action.ATTACH,
+                CredentialHarness.prepare_attachment,
+                pb.PROVIDER_READINESS_STATE_WITHHELD,
+            ),
+            (
+                Action.ATTACH,
+                CredentialHarness.prepare_attachment,
+                pb.PROVIDER_READINESS_STATE_REVOKED,
+            ),
+            (
+                Action.DETACH,
+                CredentialHarness.prepare_attached_revocation,
+                pb.PROVIDER_READINESS_STATE_READY,
+            ),
+            (
+                Action.DETACH,
+                CredentialHarness.prepare_attached_revocation,
+                pb.PROVIDER_READINESS_STATE_SUPERSEDED,
+            ),
         ],
     )
-    async def test_never_admits_work_from_an_unsuccessful_attach_receipt(
-        self, harness: CredentialHarness, state: pb.ProviderReadinessState
+    async def test_refuses_to_complete_unsuccessful_receipts(
+        self,
+        harness: CredentialHarness,
+        action: Action,
+        prepare: PrepareIntent,
+        state: pb.ProviderReadinessState,
     ) -> None:
-        request_id = await harness.prepare_attachment()
+        request_id = await prepare(harness)
         harness.snapshot()
-        harness.mutation(Action.ATTACH, request_id)
+        harness.mutation(action, request_id)
         client = harness.client()
         await client.apply(request_id)
-        harness.status(Action.ATTACH, state)
+        harness.status(action, state)
         assert await client.observe(request_id) is Readiness.FAILED
 
-    async def test_refuses_ready_from_a_different_receipt(
-        self, harness: CredentialHarness
+    @pytest.mark.parametrize(
+        ("action", "prepare", "state"),
+        [
+            (
+                Action.ATTACH,
+                CredentialHarness.prepare_attachment,
+                pb.PROVIDER_READINESS_STATE_READY,
+            ),
+            (
+                Action.DETACH,
+                CredentialHarness.prepare_attached_revocation,
+                pb.PROVIDER_READINESS_STATE_REVOKED,
+            ),
+        ],
+    )
+    async def test_refuses_completion_from_a_different_receipt(
+        self,
+        harness: CredentialHarness,
+        action: Action,
+        prepare: PrepareIntent,
+        state: pb.ProviderReadinessState,
     ) -> None:
-        request_id = await harness.prepare_attachment()
+        request_id = await prepare(harness)
         harness.snapshot()
-        harness.mutation(Action.ATTACH, request_id)
+        harness.mutation(action, request_id)
         client = harness.client()
         await client.apply(request_id)
         harness.status(
-            Action.ATTACH,
-            pb.PROVIDER_READINESS_STATE_READY,
-            receipt=harness.receipt(Action.ATTACH, receipt_id="different"),
+            action, state, receipt=harness.receipt(action, receipt_id="different")
         )
         with pytest.raises(CredentialError, match="different receipt"):
             await client.observe(request_id)
@@ -338,3 +386,57 @@ class TestOpenShellCredentials:
 
         with pytest.raises(GrantDenied, match="expired"):
             await client.observe(request_id)
+
+    async def test_preserves_error_details_from_a_foreign_domain(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        failure = Failure(
+            grpc.StatusCode.ABORTED, "RESOURCE_VERSION_CONFLICT", domain="different"
+        )
+        harness.snapshot()
+        harness.mutation(Action.ATTACH, request_id, outcome=failure)
+
+        with pytest.raises(AioRpcError) as raised:
+            await harness.client().apply(request_id)
+
+        assert raised.value.code() is failure.code
+        info = from_grpc_error(raised.value).error_info
+        assert info is not None
+        assert (info.reason, info.domain) == (failure.reason, failure.domain)
+
+    async def test_does_not_record_attach_if_snapshot_reaches_deadline(
+        self, harness: CredentialHarness
+    ) -> None:
+        harness.snapshot_at_deadline()
+
+        with pytest.raises(GrantDenied, match="expired"):
+            await harness.client().prepare_attach(harness.grant, harness.grant.binding)
+
+        assert harness.journal().requests() == set()
+
+    async def test_gateway_outage_does_not_undo_local_revocation(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        harness.snapshot()
+        harness.mutation(Action.ATTACH, request_id)
+        client = harness.client()
+        await client.apply(request_id)
+        harness.snapshot(failure=Failure(grpc.StatusCode.UNAVAILABLE))
+
+        with pytest.raises(AioRpcError) as raised:
+            await client.prepare_detach(harness.grant, harness.grant.binding)
+        assert raised.value.code() is grpc.StatusCode.UNAVAILABLE
+
+        harness.status(Action.ATTACH, pb.PROVIDER_READINESS_STATE_READY)
+        with pytest.raises(GrantDenied):
+            await harness.client().observe(request_id)
+
+        version = INITIAL_VERSION + 1
+        detach_id = await harness.prepare_revocation(version=version)
+        harness.snapshot(version)
+        harness.mutation(Action.DETACH, detach_id, version=version)
+        await client.apply(detach_id)
+        harness.status(Action.DETACH, pb.PROVIDER_READINESS_STATE_REVOKED)
+        assert await client.observe(detach_id) is Readiness.REVOKED
