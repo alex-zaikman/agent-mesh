@@ -14,6 +14,7 @@ from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     MAX_DETAIL_CHARS,
     MAX_FRAME_BYTES,
+    Delegation,
     FailureCode,
     Frame,
     decode_request,
@@ -67,10 +68,13 @@ class TestWireProtocol:
         ("frame", "line"),
         [
             pytest.param(
-                a_send(id=1, target="worker-1", payload="hello"),
+                a_send(id=1, payload="hello"),
                 b'{"type":"send","id":1,'
-                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","target":"worker-1",'
-                b'"payload":"hello","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":"01a258c6-89b3-7527-854f-558b3f537cf6","kind":"result","child":false}\n',
+                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+                b'"operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+                b'"conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+                b'"in_reply_to":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+                b'"action":"result","payload":"hello"}\n',
                 id="send",
             ),
             pytest.param(
@@ -121,7 +125,9 @@ class TestWireProtocol:
         "request_frame",
         [
             pytest.param(a_send(), id="send"),
-            pytest.param(a_send(kind=None, child=True), id="send-child"),
+            pytest.param(
+                a_send(action=Delegation(delegate_to="worker")), id="send-child"
+            ),
             pytest.param(a_wait(timeout=30.0), id="wait-30"),
             pytest.param(a_wait(timeout=0.0), id="wait-zero"),
         ],
@@ -324,9 +330,9 @@ class TestWireProtocol:
         ("data", "decode", "message"),
         [
             pytest.param(
-                wire_line(a_send(), kind=REMOVED),
+                wire_line(a_send(), action=REMOVED),
                 decode_request,
-                "send: missing fields: kind",
+                "send: missing fields: action",
                 id="missing-field",
             ),
             pytest.param(
@@ -420,7 +426,7 @@ class TestWireProtocol:
                 wire_line(a_send(), id="1"), decode_request, id="request-wrong-type"
             ),
             pytest.param(
-                wire_line(a_send(), kind=REMOVED),
+                wire_line(a_send(), action=REMOVED),
                 decode_request,
                 id="request-missing-field",
             ),
@@ -450,14 +456,16 @@ class TestWireProtocol:
     @pytest.mark.parametrize(
         "changes",
         [
-            {"kind": None},
-            {"child": True},
+            {"action": None},
+            {"action": {}},
+            {"action": True},
+            {"action": "not a kind"},
             {"conversation_id": None},
             {"in_reply_to": None},
             {"operation_id": None},
         ],
     )
-    def test_missing_authority_or_ambiguous_action_is_rejected_even_in_ignore_mode(
+    def test_missing_authority_or_invalid_action_is_rejected_even_in_ignore_mode(
         self, changes: dict
     ) -> None:
         with pytest.raises(ProtocolError):

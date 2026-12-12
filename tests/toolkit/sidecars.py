@@ -26,6 +26,7 @@ from agentmesh.contract.protocol import (
     MAX_FRAME_BYTES,
     Failure,
     FailureCode,
+    Received,
     Request,
     Response,
     decode_response,
@@ -33,6 +34,7 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.wire import UnknownFields
+from agentmesh.logs.context import correlation
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice
@@ -141,13 +143,13 @@ class Sidecars:
 
     async def publish(self, *messages: Work) -> None:
         for item in messages:
-            item.receipt = await self.tasks.start_task(
-                "observer",
-                item.target,
-                item.payload,
-                conversation=presets.notification(),
-                correlation_id=item.correlation_id,
-            )
+            with correlation(item.correlation_id):
+                item.receipt = await self.tasks.start_task(
+                    "observer",
+                    item.target,
+                    item.payload,
+                    conversation=presets.notification(),
+                )
 
 
 class WirePeer:
@@ -207,7 +209,7 @@ async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
             await writer.wait_closed()
 
 
-async def reply_grant(owner: Tasks, worker: SpawnContract) -> dict:
+async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
     """Admit a request before exercising the single-connection broker peer."""
     sender = SpawnContract("other", can_talk_to=(worker.name,))
     request = Opening(
@@ -225,9 +227,5 @@ async def reply_grant(owner: Tasks, worker: SpawnContract) -> dict:
         envelope=message, digest=sha256(encode_envelope(message)).hexdigest()
     )
     parent = await owner.admit(item, worker, lambda: True, wake=False)
-    return {
-        "conversation_id": parent.conversation_id,
-        "in_reply_to": parent.id,
-        "kind": "result",
-        "operation_id": uuid7(),
-    }
+    assert isinstance(parent, Received)
+    return parent

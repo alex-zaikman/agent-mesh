@@ -12,14 +12,19 @@ DELIVERY_ENV = "AGENTMESH_DELIVERY"
 WAKE_DELIVERY_FIELD = "delivery"
 
 
-class DeliveryContext(BaseModel):
+class MessageRef(BaseModel):
+    """Identify a delivery within its conversation, including a fan-out branch."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    message_id: UUID
+    conversation_id: UUID
+
+
+class DeliveryContext(MessageRef):
     """A redelivery may follow a successful external effect."""
 
-    model_config = ConfigDict(frozen=True)
-    message_id: UUID
     task_id: UUID
     operation_id: UUID
-    conversation_id: UUID
     kind: str
     hops: int
     status: Status

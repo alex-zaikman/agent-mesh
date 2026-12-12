@@ -51,9 +51,7 @@ class TestTeamHandoff:
                 assert waiting == Wait(id=waiting.id, timeout=30)
                 draft = "Draft ready\nReview the Unicode example: 雪"
                 handoff = author_peer.task(
-                    author.call_tool(
-                        SEND, {**MCP_REPLY, "target": "reviewer", "payload": draft}
-                    )
+                    author.call_tool(SEND, {**MCP_REPLY, "payload": draft})
                 )
                 author_link = await author_peer.connection()
                 request = await author_link.request()
@@ -62,7 +60,6 @@ class TestTeamHandoff:
                     **REPLY,
                     id=request.id,
                     correlation_id=request.correlation_id,
-                    target="reviewer",
                     payload=draft,
                 )
                 receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
@@ -83,9 +80,7 @@ class TestTeamHandoff:
                 }
 
                 refused = reviewer_peer.task(
-                    reviewer.call_tool(
-                        SEND, {**MCP_REPLY, "target": "outsider", "payload": "draft"}
-                    )
+                    reviewer.call_tool(SEND, {**MCP_REPLY, "payload": "draft"})
                 )
                 request = await reviewer_link.request()
                 assert isinstance(request, Send)
@@ -93,7 +88,6 @@ class TestTeamHandoff:
                     **REPLY,
                     id=request.id,
                     correlation_id=request.correlation_id,
-                    target="outsider",
                     payload="draft",
                 )
                 await reviewer_link.reply(a_failure(id=request.id))
@@ -106,7 +100,7 @@ class TestTeamHandoff:
                 follow_up = author_peer.task(
                     author.call_tool(
                         SEND,
-                        {**MCP_REPLY, "target": "reviewer", "payload": "checking in"},
+                        {**MCP_REPLY, "payload": "checking in"},
                     )
                 )
                 request = await author_link.request()
@@ -115,7 +109,6 @@ class TestTeamHandoff:
                     **REPLY,
                     id=request.id,
                     correlation_id=request.correlation_id,
-                    target="reviewer",
                     payload="checking in",
                 )
                 await author_link.close()
@@ -139,7 +132,7 @@ class TestTeamHandoff:
                         call_tool(
                             reviewer,
                             SEND,
-                            {**MCP_REPLY, "target": "author", "payload": answer},
+                            {**MCP_REPLY, "payload": answer},
                         )
                     )
                 request = await reviewer_link.request()
@@ -148,7 +141,6 @@ class TestTeamHandoff:
                     **REPLY,
                     id=request.id,
                     correlation_id=incoming.correlation_id,
-                    target="author",
                     payload=answer,
                 )
                 receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
@@ -178,15 +170,25 @@ async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
     async with sidecar_peer() as peer, Client(shim_parameters(peer.path)) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert "correlation_id" not in tools[SEND].input_schema["properties"]
-        incoming = received()
+        incoming = received(id=uuid7(), conversation_id=uuid7())
 
         async def reply() -> None:
             async with receive_message(client) as message:
                 assert message == incoming
+                incomplete = await call_tool(
+                    client,
+                    SEND,
+                    {
+                        "action": "result",
+                        "payload": "partial",
+                        "in_reply_to": str(incoming.id),
+                    },
+                )
+                assert incomplete.is_error
                 result = await call_tool(
                     client,
                     SEND,
-                    {**MCP_REPLY, "target": incoming.sender, "payload": "received"},
+                    {"action": "result", "payload": "received"},
                 )
                 assert not result.is_error
             assert current_correlation_id() is None
@@ -197,15 +199,29 @@ async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
         await link.reply(a_delivery(id=wait.id, message=incoming))
         sent = await link.request()
         assert isinstance(sent, Send)
-        assert sent.correlation_id == incoming.correlation_id
-        await link.reply(a_sent(id=sent.id, correlation_id=sent.correlation_id))
+        assert (sent.correlation_id, sent.conversation_id, sent.in_reply_to) == (
+            incoming.correlation_id,
+            incoming.conversation_id,
+            incoming.id,
+        )
+        await link.reply(
+            a_sent(
+                id=sent.id,
+                correlation_id=sent.correlation_id,
+                operation_id=sent.operation_id,
+            )
+        )
         await processing
 
+        unscoped = await call_tool(
+            client, SEND, {"action": "result", "payload": "unscoped"}
+        )
+        assert unscoped.is_error
         independent = peer.task(
             call_tool(
                 client,
                 SEND,
-                {**MCP_REPLY, "target": incoming.sender, "payload": "new request"},
+                {**MCP_REPLY, "payload": "new request"},
             )
         )
         new_send = await link.request()
@@ -224,11 +240,7 @@ async def test_stdio_shim_inherits_managed_child_scope() -> None:
             shim_parameters(peer.path, env={CORRELATION_ENV: str(identifier)})
         ) as client,
     ):
-        sending = peer.task(
-            client.call_tool(
-                SEND, {**MCP_REPLY, "target": "worker", "payload": "reply"}
-            )
-        )
+        sending = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "reply"}))
         link = await peer.connection()
         sent = await link.request()
         assert isinstance(sent, Send)

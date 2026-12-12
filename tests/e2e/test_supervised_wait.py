@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from agentmesh.contract.envelope import decode_envelope
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
+from agentmesh.contract.protocol import MAX_FRAME_BYTES, Delegation, encode_frame
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import StartedRuntime
@@ -71,9 +71,7 @@ class TestSupervisedWait:
                         *(a_wait(id=request_id) for request_id in range(2, count + 2)),
                         a_send(
                             id=count + 2,
-                            target=MARKER,
-                            child=True,
-                            kind=None,
+                            action=Delegation(delegate_to=MARKER),
                             conversation_id=parent.conversation_id,
                             in_reply_to=parent.id,
                         ),
@@ -126,9 +124,7 @@ class TestSupervisedWait:
                         a_wait(),
                         a_send(
                             id=2,
-                            target=MARKER,
-                            child=True,
-                            kind=None,
+                            action=Delegation(delegate_to=MARKER),
                             conversation_id=parent.conversation_id,
                             in_reply_to=parent.id,
                         ),

@@ -11,6 +11,7 @@ from uuid import uuid7
 import pytest
 from mcp import Client
 
+from agentmesh.bridge import MessageRef, correlation
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
@@ -44,31 +45,23 @@ class TestDurable:
         async with open_mesh(config) as mesh:
             agent = await requester.spawn(mesh, "requester", can_talk_to=["peer"])
             await peer.spawn(mesh, "peer", can_talk_to=["requester"])
-            first = await requester.send("peer", "first", correlation_id=trace)
-            second = await requester.send("peer", "second", correlation_id=trace)
-            assert [await peer.next(), await peer.next()] == ["first", "second"]
-            await agent.stop()
-            one, two = await peer.messages.get(), await peer.messages.get()
-            for request in (two, one):
-                assert (
-                    await peer.respond(
-                        request,
-                        "requester",
+            with correlation(trace):
+                first = await requester.send("peer", "first")
+                second = await requester.send("peer", "second")
+                assert [await peer.next(), await peer.next()] == ["first", "second"]
+                await agent.stop()
+                one, two = await peer.messages.get(), await peer.messages.get()
+                for request in (two, one):
+                    assert (await peer.reply(request, "result", "reply")).message_id
+                for parent in (first.message_id, uuid7()):
+                    denied = await peer.client.reply(
+                        "result",
                         "reply",
-                        kind="result",
-                        correlation_id=trace,
+                        parent=MessageRef(
+                            message_id=parent, conversation_id=one.conversation_id
+                        ),
                     )
-                ).message_id
-            for parent in (first.message_id, uuid7()):
-                denied = await peer.client.send(
-                    "requester",
-                    "reply",
-                    kind="result",
-                    in_reply_to=parent,
-                    conversation_id=one.conversation_id,
-                    correlation_id=trace,
-                )
-                assert isinstance(denied, Refused)
+                    assert isinstance(denied, Refused)
         continuations = {first.message_id: "first", second.message_id: "second"}
         resolved = asyncio.Queue()
 
@@ -110,7 +103,7 @@ class TestDurable:
                     await worker.client.wait(60)
                 except RemoteFailure as error:
                     outcome.put_nowait(error.code)
-                await worker.respond(current_delivery(), "worker", "second", child=True)
+                await worker.delegate(current_delivery(), "worker", "second")
 
         worker = Participant(handle)
         async with (
@@ -138,14 +131,10 @@ class TestDurable:
                 assert incoming is not None
                 if text == "start":
                     await barrier.wait()
-                    requests[name] = await worker.respond(
-                        incoming, peer, "request", child=True
-                    )
+                    requests[name] = await worker.delegate(incoming, peer, "request")
                     await barrier.wait()
                 elif text == "request":
-                    await worker.respond(
-                        incoming, incoming.sender, "reply", kind="result"
-                    )
+                    await worker.reply(incoming, "result", "reply")
                 else:
                     replies.put_nowait((name, incoming))
 
@@ -268,11 +257,10 @@ class TestDurable:
                 sent = await shim.call_tool(
                     SEND_TOOL,
                     {
-                        "target": "worker",
+                        "action": {"delegate_to": "worker"},
                         "payload": '"later"',
                         "in_reply_to": str(receipt.message_id),
                         "conversation_id": str(parent.conversation_id),
-                        "child": True,
                     },
                 )
                 assert not sent.is_error
@@ -291,12 +279,10 @@ class TestDurable:
             )
             await source.spawn(mesh, "source", can_talk_to=["news.local"])
             assert isinstance(
-                await source.client.send(
+                await source.client.delegate(
                     "news.local",
                     "reply",
-                    kind="result",
-                    conversation_id=uuid7(),
-                    in_reply_to=uuid7(),
+                    parent=MessageRef(message_id=uuid7(), conversation_id=uuid7()),
                 ),
                 Refused,
             )

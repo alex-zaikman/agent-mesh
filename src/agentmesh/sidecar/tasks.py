@@ -21,10 +21,11 @@ from agentmesh.contract.conversation import (
     Budget,
     Conversation,
 )
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, payload_text
 from agentmesh.contract.errors import SendRefused
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
+    Delegation,
     Failure,
     FailureCode,
     Reason,
@@ -52,6 +53,30 @@ type Publisher = Callable[[Opening], Awaitable[Outcome]]
 def request_id(request: Opening | Send) -> int:
     """Use zero for a trusted start with no socket request."""
     return request.id if isinstance(request, Send) else 0
+
+
+def _subject(
+    request: Opening | Send, contract: SpawnContract, task: Task | None
+) -> str | Reason:
+    """Recheck the caller and destination even when replaying a receipt."""
+    if isinstance(request, Opening):
+        target = request.target
+    else:
+        if task is None:
+            return Reason.UNKNOWN
+        branch = task.branches[request.conversation_id]
+        role = branch.role(contract.name)
+        if role is None:
+            return Reason.UNKNOWN
+        target = (
+            request.action.delegate_to
+            if isinstance(request.action, Delegation)
+            else branch.target(role)
+        )
+    try:
+        return contract.send_subject(target)
+    except SendRefused:
+        return Reason.PERMISSION
 
 
 class Tasks:
@@ -95,20 +120,17 @@ class Tasks:
         budget: Budget | None = None,
         delegates: Mapping[str, Conversation] | None = None,
         operation_id: UUID | None = None,
-        correlation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         """Start through the live requester's sidecar from the trusted host."""
         request = Opening(
             requester=requester,
             target=target,
-            payload=payload.model_dump_json()
-            if isinstance(payload, BaseModel)
-            else payload,
+            payload=payload_text(payload),
             conversation=conversation or self._default,
             budget=self._budget.resolve(budget, self._ceiling),
             delegates={name_token(k): v for k, v in (delegates or {}).items()},
             operation_id=operation_id or uuid7(),
-            correlation_id=correlation_id or current_correlation_id() or uuid7(),
+            correlation_id=current_correlation_id() or uuid7(),
         )
         result = await self._publishers[requester](request)
         if isinstance(result, Failure):
@@ -269,20 +291,13 @@ class Tasks:
             prior = self._tasks.get(key) if key else None
             if not active():
                 raise BridgeClosed("requester stopped")
-            try:
-                subject = contract.send_subject(request.target)
-            except SendRefused:
-                return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started
-                )
+            subject = _subject(request, contract, prior)
+            if isinstance(subject, Reason):
+                return await self._refuse(request, contract, subject, prior, started)
             if prior:
                 if prior.deadline <= self._clock():
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, prior, started
-                    )
-                if branch and prior.branches[branch].role(contract.name) is None:
-                    return await self._refuse(
-                        request, contract, Reason.UNKNOWN, prior, started
                     )
                 replay = self._replay(prior, request, contract, intent)
                 if isinstance(replay, Reason):
@@ -291,7 +306,9 @@ class Tasks:
                     self._record(prior, branch, contract, request, "replay", started)
                     return replay
                 task = prior.proposal()
-            elif isinstance(request, Opening):
+            else:
+                # Only a trusted opener can resolve a destination without a task.
+                assert isinstance(request, Opening)
                 if await finish(partial(self._journal.expired, operation)):
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, None, started
@@ -302,10 +319,6 @@ class Tasks:
                     budget=request.budget,
                     rules=request.conversation,
                     delegates=request.delegates,
-                )
-            else:
-                return await self._refuse(
-                    request, contract, Reason.UNKNOWN, None, started
                 )
 
             result = task.reserve(request, contract, subject, intent, max_payload)
@@ -347,8 +360,15 @@ class Tasks:
         rules = task.rules if task else None
         if current:
             rules = current.rules
-        if task and isinstance(request, Send) and request.child:
+        if (
+            task
+            and isinstance(request, Send)
+            and isinstance(request.action, Delegation)
+        ):
             rules = task.delegates.get(contract.name)
+        kind = rules.start if rules else None
+        if isinstance(request, Send) and isinstance(request.action, str):
+            kind = request.action
         logger.info(
             "conversation decision",
             extra={
@@ -360,9 +380,7 @@ class Tasks:
                 "envelope_id": str(step.message_id) if step else None,
                 "rule": rules.name if rules else None,
                 "previous": current.current if current else None,
-                "kind": rules.start
-                if rules and (isinstance(request, Opening) or request.child)
-                else getattr(request, "kind", None),
+                "kind": kind,
                 "outcome": outcome,
                 "duration": perf_counter() - started,
             },

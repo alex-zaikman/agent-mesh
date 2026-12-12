@@ -8,6 +8,7 @@ import os
 import signal
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
+from uuid import uuid7
 
 import pytest
 
@@ -35,8 +36,8 @@ from tests.toolkit.messages import (
 from tests.toolkit.peers import sidecar_broker
 from tests.toolkit.sidecars import (
     Sidecars,
+    admitted_request,
     large_delivery,
-    reply_grant,
     socket_path,
     wire_peer,
 )
@@ -159,11 +160,17 @@ class TestLifetime:
                 connect(path) as bridge,
                 asyncio.TaskGroup() as tasks,
             ):
-                grant = await reply_grant(owner, AGENT)
+                parent = await admitted_request(owner, AGENT)
+                operation = uuid7()
 
                 async def send() -> SendUnconfirmed:
                     with pytest.raises(SendUnconfirmed) as error:
-                        await bridge.send("other", "lost confirmation", **grant)
+                        await bridge.reply(
+                            "result",
+                            "lost confirmation",
+                            parent=parent,
+                            operation_id=operation,
+                        )
                     return error.value
 
                 sending = tasks.create_task(send())
@@ -174,7 +181,10 @@ class TestLifetime:
                     sender="worker",
                     target="agent.other",
                     payload="lost confirmation",
-                    **grant,
+                    kind="result",
+                    operation_id=operation,
+                    conversation_id=parent.conversation_id,
+                    in_reply_to=parent.id,
                     task_id=published.task_id,
                     hops=1,
                     done=True,
@@ -202,9 +212,8 @@ class TestLifetime:
                     unix = await senders.enter_async_context(wire_peer(path))
                     await unix.send(
                         a_send(
-                            target="other",
                             payload=payload,
-                            **await reply_grant(owner, AGENT),
+                            parent=await admitted_request(owner, AGENT),
                         ),
                         a_wait(id=2, timeout=0),
                     )
@@ -235,9 +244,7 @@ class TestLifetime:
                 wire_peer(path) as blocked,
                 wire_peer(path) as healthy,
             ):
-                await blocked.send(
-                    a_send(target="other", **await reply_grant(owner, AGENT))
-                )
+                await blocked.send(a_send(parent=await admitted_request(owner, AGENT)))
                 await broker.published
                 frame = sized(MAX_FRAME_BYTES, a_send, encode_frame)
                 queued = [
@@ -247,7 +254,7 @@ class TestLifetime:
                 await blocked.send(*queued, a_wait(id=5, timeout=0))
                 assert await blocked.reply() == a_delivery(id=5, message=None)
 
-                await blocked.send(a_send(id=6, target="other"))
+                await blocked.send(a_send(id=6))
                 with suppress(ConnectionResetError):
                     assert await blocked.reader.read() == b""
 

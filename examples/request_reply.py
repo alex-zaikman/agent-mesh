@@ -10,7 +10,6 @@ from pathlib import Path
 
 from pydantic import RootModel
 
-from agentmesh.bridge import current_delivery
 from agentmesh.bridge.client import connect
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
@@ -42,16 +41,7 @@ async def exchange(executable: Path, text: str) -> str:
         async with connect(path) as bridge:
 
             async def reply(message: RootModel[str]) -> None:
-                request = current_delivery()
-                assert request is not None
-                (action,) = request.actions
-                await bridge.send_model(
-                    action.target,
-                    RootModel(message.root.upper()),
-                    kind=action.kind,
-                    conversation_id=request.conversation_id,
-                    in_reply_to=request.message_id,
-                )
+                await bridge.reply("result", RootModel(message.root.upper()))
 
             async with InProcessRuntime(RootModel[str], reply) as runtime:
                 yield StartedRuntime(runtime)

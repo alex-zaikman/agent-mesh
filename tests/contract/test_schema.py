@@ -8,6 +8,7 @@ import pytest
 
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import (
+    Delegation,
     Delivery,
     Failure,
     Request,
@@ -66,6 +67,11 @@ class TestWireSchema:
         [
             pytest.param(encode_envelope(an_envelope()), ENVELOPE, id="envelope"),
             pytest.param(encode_frame(a_send()), REQUEST, id="send"),
+            pytest.param(
+                encode_frame(a_send(action=Delegation(delegate_to="worker"))),
+                REQUEST,
+                id="delegate",
+            ),
             pytest.param(encode_frame(a_wait(timeout=30.0)), REQUEST, id="wait"),
             pytest.param(encode_frame(a_wait()), REQUEST, id="wait-no-limit"),
             pytest.param(encode_frame(a_sent()), RESPONSE, id="sent"),

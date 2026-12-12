@@ -41,32 +41,24 @@ class TestMCP:
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
-            first = peer.task(
-                client.call_tool(
-                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "one"}
-                )
-            )
-            second = peer.task(
-                client.call_tool(
-                    SEND, {**MCP_REPLY, "target": "author", "payload": "two"}
-                )
-            )
+            first = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "one"}))
+            second = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "two"}))
             link = await peer.connection()
             requests = [await link.request(), await link.request()]
             replies = {
-                request.target: a_sent(
+                request.payload: a_sent(
                     id=request.id, correlation_id=request.correlation_id
                 )
                 for request in requests
             }
             assert len(peer.links) == 1
-            await link.reply(replies["author"])
-            await link.reply(replies["reviewer"])
+            await link.reply(replies["two"])
+            await link.reply(replies["one"])
             assert (await first).structured_content == replies[
-                "reviewer"
+                "one"
             ].receipt.model_dump(mode="json")
             assert (await second).structured_content == replies[
-                "author"
+                "two"
             ].receipt.model_dump(mode="json")
 
     @guard_process_test
@@ -78,11 +70,7 @@ class TestMCP:
             assert [tool.name for tool in tools] == [SEND, WAIT]
             assert not peer.links
 
-            send = peer.task(
-                client.call_tool(
-                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "draft"}
-                )
-            )
+            send = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
             link = await peer.connection()
             request = await link.request()
             assert isinstance(request, Send)
@@ -90,7 +78,6 @@ class TestMCP:
                 **REPLY,
                 id=request.id,
                 correlation_id=request.correlation_id,
-                target="reviewer",
                 payload="draft",
             )
             sent = a_sent(id=request.id, correlation_id=request.correlation_id)
@@ -120,6 +107,10 @@ class TestMCP:
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
+            misdirected = await client.call_tool(
+                SEND, {**MCP_REPLY, "payload": "draft", "target": "other"}
+            )
+            assert misdirected.is_error
             invalid = await client.call_tool(WAIT, {"timeout": "null", "id": "secret"})
             assert invalid.is_error
             assert invalid.content[0].text == (
@@ -151,9 +142,7 @@ class TestMCP:
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             call = peer.task(
-                client.call_tool(
-                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "private"}
-                )
+                client.call_tool(SEND, {**MCP_REPLY, "payload": "private"})
             )
             link = await peer.connection()
             request = await link.request()
@@ -167,11 +156,7 @@ class TestMCP:
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
-            call = peer.task(
-                client.call_tool(
-                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "draft"}
-                )
-            )
+            call = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
             link = await peer.connection()
             request = await link.request()
             await link.reply(
@@ -188,11 +173,7 @@ class TestMCP:
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
-            call = peer.task(
-                client.call_tool(
-                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "draft"}
-                )
-            )
+            call = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
             link = await peer.connection()
             await link.request()
             await link.close()

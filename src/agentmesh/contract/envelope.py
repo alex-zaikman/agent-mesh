@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID, uuid7
 
-from pydantic import Field, TypeAdapter, field_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
 from agentmesh.contract.conversation import Kind
 from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
@@ -18,6 +18,11 @@ from agentmesh.contract.wire import (
 
 # A NATS server accepts 1 MiB by default, headers included.
 MAX_ENVELOPE_BYTES = 512 * 1024
+
+
+def payload_text(payload: str | BaseModel) -> str:
+    """Preserve plain text and encode models as JSON."""
+    return payload.model_dump_json() if isinstance(payload, BaseModel) else payload
 
 
 class Message[Branch](WireModel):

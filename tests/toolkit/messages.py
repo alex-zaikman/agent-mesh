@@ -24,6 +24,7 @@ from agentmesh.contract.protocol import (
     Wait,
 )
 from agentmesh.contract.subjects import agent_subject
+from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import WireModel
 
 SENDER = "coordinator"
@@ -70,7 +71,13 @@ REPLY = {
     "operation_id": KNOWN_ID,
     "conversation_id": KNOWN_ID,
     "in_reply_to": KNOWN_ID,
-    "kind": "result",
+    "action": "result",
+}
+REPLY_OPTIONS = {
+    "parent": MessageRef(
+        message_id=REPLY["in_reply_to"], conversation_id=REPLY["conversation_id"]
+    ),
+    "operation_id": REPLY["operation_id"],
 }
 MCP_REPLY = {key: str(value) for key, value in REPLY.items()}
 RECEIPT = {
@@ -94,12 +101,17 @@ def received(**fields: Any) -> Received:
     )
 
 
-def a_send(**fields: Any) -> Send:
-    """Return a valid send request to `RECEIVER`."""
+def a_send(*, parent: Received | None = None, **fields: Any) -> Send:
+    """Build a reply to a delivered request."""
+    if parent is not None:
+        fields.update(
+            conversation_id=parent.conversation_id,
+            in_reply_to=parent.id,
+            operation_id=uuid7(),
+        )
     return Send(
         **{
             "id": 1,
-            "target": RECEIVER,
             **REPLY,
             "payload": PAYLOAD,
             "correlation_id": KNOWN_ID,
@@ -114,7 +126,11 @@ def a_wait(**fields: Any) -> Wait:
 
 
 def a_sent(
-    *, message_id: UUID | None = None, correlation_id: UUID = KNOWN_ID, **fields: Any
+    *,
+    message_id: UUID | None = None,
+    correlation_id: UUID = KNOWN_ID,
+    operation_id: UUID = KNOWN_ID,
+    **fields: Any,
 ) -> Sent:
     """Return a valid sent reply."""
     return Sent(
@@ -123,7 +139,7 @@ def a_sent(
             "receipt": SendReceipt(
                 message_id=message_id or uuid7(),
                 correlation_id=correlation_id,
-                **RECEIPT,
+                **{**RECEIPT, "operation_id": operation_id},
             ),
             **fields,
         }

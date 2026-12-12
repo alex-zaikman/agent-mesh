@@ -20,12 +20,13 @@ from agentmesh.bridge.errors import (
     SendUnconfirmed,
     WaitPending,
 )
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     STORAGE_REFUSED,
+    Delegation,
     Delivery,
     DurableDelivery,
     Failure,
@@ -34,6 +35,7 @@ from agentmesh.contract.protocol import (
     Refused,
     Response,
     Send,
+    SendAction,
     SendReceipt,
     Sent,
     StorageRefused,
@@ -41,10 +43,12 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
+from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
 from agentmesh.logs.context import (
     correlation,
     current_correlation_id,
+    current_delivery,
     message_context,
     without_request_context,
 )
@@ -85,7 +89,7 @@ class PendingRequest:
 
 
 class BridgeClient:
-    """Send text and wait for deliveries on one sidecar connection."""
+    """Receive messages, reply and delegate over one sidecar connection."""
 
     def __init__(
         self,
@@ -123,56 +127,59 @@ class BridgeClient:
         """Report whether the connection has stopped accepting requests."""
         return self._terminal is not None
 
-    async def send(
+    async def reply(
+        self,
+        kind: str,
+        payload: str | BaseModel,
+        *,
+        parent: Received | MessageRef | None = None,
+        operation_id: UUID | None = None,
+    ) -> SendReceipt | Refused:
+        """Reply to the active delivery or an explicit parent from wait().
+
+        The sidecar supplies the destination. Retain operation_id for retries.
+        """
+        if not isinstance(kind, str):
+            raise TypeError("reply kind must be a string")
+        return await self._send(kind, payload, parent, operation_id)
+
+    async def delegate(
         self,
         target: str,
-        payload: str,
+        payload: str | BaseModel,
         *,
-        conversation_id: UUID,
-        in_reply_to: UUID,
-        kind: str | None = None,
-        child: bool = False,
+        parent: Received | MessageRef | None = None,
         operation_id: UUID | None = None,
-        correlation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
-        """Submit one action. Retain operation_id to recover a lost receipt."""
+        """Open granted child work under the parent's task budget."""
+        return await self._send(
+            Delegation(delegate_to=target), payload, parent, operation_id
+        )
+
+    async def _send(
+        self,
+        action: SendAction,
+        payload: str | BaseModel,
+        parent: Received | MessageRef | None,
+        operation_id: UUID | None,
+    ) -> SendReceipt | Refused:
+        if parent is None:
+            parent = current_delivery()
+        if parent is None:
+            raise ValueError("pass parent outside an active delivery")
         request = Send(
             id=self._allocate_id(),
-            target=target,
-            payload=payload,
-            correlation_id=correlation_id or current_correlation_id() or uuid7(),
+            action=action,
+            payload=payload_text(payload),
+            correlation_id=current_correlation_id() or uuid7(),
             operation_id=operation_id or uuid7(),
-            conversation_id=conversation_id,
-            in_reply_to=in_reply_to,
-            kind=kind,
-            child=child,
+            conversation_id=parent.conversation_id,
+            in_reply_to=parent.id
+            if isinstance(parent, Received)
+            else parent.message_id,
         )
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
-
-    async def send_model(
-        self,
-        target: str,
-        model: BaseModel,
-        *,
-        conversation_id: UUID,
-        in_reply_to: UUID,
-        kind: str | None = None,
-        child: bool = False,
-        operation_id: UUID | None = None,
-        correlation_id: UUID | None = None,
-    ) -> SendReceipt | Refused:
-        """Send a validated model as JSON text."""
-        return await self.send(
-            target,
-            model.model_dump_json(),
-            conversation_id=conversation_id,
-            in_reply_to=in_reply_to,
-            kind=kind,
-            child=child,
-            operation_id=operation_id,
-            correlation_id=correlation_id,
-        )
 
     async def wait(self, timeout: float | None = None) -> Received | None:
         """Receive next while idle. Durable turns must return before receiving again.

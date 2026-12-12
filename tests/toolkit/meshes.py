@@ -105,22 +105,16 @@ class Participant:
             self.agent, target, RootModel(text), **options
         )
 
-    async def respond(
-        self,
-        message: DeliveryContext,
-        target: str,
-        text: str,
-        *,
-        kind: str | None = None,
-        **options: Any,
+    async def reply(
+        self, parent: DeliveryContext, kind: str, text: str, **options: Any
     ) -> SendReceipt | Refused:
-        return await self.client.send_model(
-            target,
-            RootModel(text),
-            kind=kind,
-            conversation_id=message.conversation_id,
-            in_reply_to=message.message_id,
-            **options,
+        return await self.client.reply(kind, RootModel(text), parent=parent, **options)
+
+    async def delegate(
+        self, parent: DeliveryContext, target: str, text: str, **options: Any
+    ) -> SendReceipt | Refused:
+        return await self.client.delegate(
+            target, RootModel(text), parent=parent, **options
         )
 
     async def next(self) -> str:

@@ -7,6 +7,7 @@ no credentials and never reaches the bus directly.
 
 from agentmesh.contract.protocol import Refused as Refused
 from agentmesh.contract.protocol import SendReceipt as SendReceipt
+from agentmesh.contract.trace import MessageRef as MessageRef
 from agentmesh.logs.context import correlation as correlation
 from agentmesh.logs.context import current_correlation_id as current_correlation_id
 from agentmesh.logs.context import current_delivery as current_delivery

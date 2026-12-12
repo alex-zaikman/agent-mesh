@@ -31,18 +31,25 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
-from agentmesh.contract.conversation import Kind
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     WAIT_REQUIRES_IDLE,
+    Delegation,
     FailureCode,
     Received,
     Refused,
+    SendAction,
     SendReceipt,
     WaitTimeout,
 )
-from agentmesh.logs.context import correlation, current_correlation_id, message_context
+from agentmesh.contract.trace import MessageRef
+from agentmesh.logs.context import (
+    correlation,
+    current_correlation_id,
+    current_delivery,
+    message_context,
+)
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
@@ -59,9 +66,11 @@ class ToolArguments(BaseModel):
 
 
 class SendArguments(ToolArguments):
-    """Address one agent or one configured subject."""
+    """Reply to a delivery or delegate a child task."""
 
-    target: str = Field(description="A permitted agent name or a concrete subject.")
+    action: SendAction = Field(
+        description='A reply kind such as "result", or {"delegate_to": "worker"} for granted child work.'
+    )
     payload: str = Field(description="The message as text.")
     in_reply_to: UUID = Field(strict=False, description="The received message ID.")
     conversation_id: UUID = Field(
@@ -69,13 +78,6 @@ class SendArguments(ToolArguments):
     )
     operation_id: UUID | None = Field(
         default=None, strict=False, description="Reuse only for an identical retry."
-    )
-    kind: Kind | None = Field(
-        default=None,
-        description="Choose the outgoing kind from actions. Omit it for child work.",
-    )
-    child: bool = Field(
-        default=False, description="Open a granted child instead of replying."
     )
 
 
@@ -139,7 +141,7 @@ class Shim:
         definitions = (
             _define(
                 SEND_TOOL,
-                "Use a delivery action and its target. A closed conversation permits no reply. Use child only when delegated.",
+                "Choose a kind from the delivery actions. Closed conversations allow no replies. Delegate only with a grant.",
                 SendArguments,
                 SendResult,
                 self._send,
@@ -165,17 +167,24 @@ class Shim:
 
     async def _send(self, arguments: SendArguments) -> SendResult:
         client = await self._connection()
-        return SendResult(
-            root=await client.send(
-                arguments.target,
-                arguments.payload,
-                kind=arguments.kind,
-                child=arguments.child,
-                operation_id=arguments.operation_id,
-                conversation_id=arguments.conversation_id,
-                in_reply_to=arguments.in_reply_to,
-            )
+        parent = MessageRef(
+            message_id=arguments.in_reply_to, conversation_id=arguments.conversation_id
         )
+        if isinstance(arguments.action, Delegation):
+            result = await client.delegate(
+                arguments.action.delegate_to,
+                arguments.payload,
+                parent=parent,
+                operation_id=arguments.operation_id,
+            )
+        else:
+            result = await client.reply(
+                arguments.action,
+                arguments.payload,
+                parent=parent,
+                operation_id=arguments.operation_id,
+            )
+        return SendResult(root=result)
 
     async def _wait(self, arguments: WaitArguments) -> WaitResult:
         client = await self._connection()
@@ -262,6 +271,19 @@ async def call_tool(
     meta: RequestParamsMeta = {}
     if identifier is not None:
         meta[CORRELATION_META] = str(identifier)
+    parent = current_delivery()
+    # Never mix caller-supplied IDs with the active delivery.
+    if (
+        name == SEND_TOOL
+        and parent is not None
+        and arguments
+        and not {"conversation_id", "in_reply_to"}.intersection(arguments)
+    ):
+        arguments = {
+            **arguments,
+            "conversation_id": str(parent.conversation_id),
+            "in_reply_to": str(parent.message_id),
+        }
     return await client.call_tool(name, arguments, meta=meta or None)
 
 

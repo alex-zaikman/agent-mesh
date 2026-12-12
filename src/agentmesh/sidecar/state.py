@@ -17,7 +17,7 @@ from agentmesh.contract.conversation import (
 )
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, encode_envelope
 from agentmesh.contract.errors import ProtocolError, SendRefused
-from agentmesh.contract.protocol import Reason, Received, Send, SendReceipt
+from agentmesh.contract.protocol import Delegation, Reason, Received, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject
 
@@ -204,15 +204,11 @@ class Task(BaseModel):
             None,
         )
 
-    def authorize(
-        self, request: Send, contract: SpawnContract, subject: str
-    ) -> Reason | None:
+    def authorize(self, request: Send, contract: SpawnContract) -> Reason | None:
         branch = self.branches[request.conversation_id]
         role = branch.role(contract.name)
         if role is None:
             return Reason.UNKNOWN
-        if branch.target(role) != subject:
-            return Reason.PERMISSION
         if branch.pending:
             return Reason.CONFLICT
         decision = branch.rules.evaluate(branch.current, branch.counts, role)
@@ -224,7 +220,7 @@ class Task(BaseModel):
             return Reason.WAITING
         if branch.parents.get(role) != request.in_reply_to:
             return Reason.UNKNOWN
-        if request.kind not in decision.kinds:
+        if request.action not in decision.kinds:
             return Reason.KIND
         return None
 
@@ -244,7 +240,7 @@ class Task(BaseModel):
             source = request.conversation_id
             parent = request.in_reply_to
             branch = self.branches[source]
-            if request.child:
+            if isinstance(request.action, Delegation):
                 delivery = self.parent(request, contract.name)
                 if not delivery or contract.name not in self.delegates:
                     return Reason.PERMISSION
@@ -260,10 +256,9 @@ class Task(BaseModel):
                 kind = rules.start
                 hops = delivery.hops + 1
             else:
-                if reason := self.authorize(request, contract, subject):
+                if reason := self.authorize(request, contract):
                     return reason
-                assert request.kind is not None
-                kind = request.kind
+                kind = request.action
                 rules = branch.rules
                 branch_id = source
                 hops = branch.hops + 1

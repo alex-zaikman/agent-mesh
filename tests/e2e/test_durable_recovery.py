@@ -99,11 +99,10 @@ class TestRecovery:
         large = "x" * 400_000
 
         async def send_from_turn(text: str) -> None:
-            await worker.respond(
+            await worker.delegate(
                 current_delivery(),
                 "worker",
                 large,
-                child=True,
                 operation_id=current_delivery().message_id,
             )
 

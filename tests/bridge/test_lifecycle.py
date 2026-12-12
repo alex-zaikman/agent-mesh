@@ -16,7 +16,7 @@ from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUncon
 from agentmesh.contract.protocol import FRAME_END, MAX_FRAME_BYTES, encode_frame
 from tests.toolkit.bridgepeer import SidecarLink, SidecarPeer, sidecar_peer
 from tests.toolkit.messages import (
-    REPLY,
+    REPLY_OPTIONS,
     a_delivery,
     a_sent,
     padded,
@@ -139,7 +139,7 @@ class TestLifecycle:
             link = await peer.connection()
             wait = peer.task(bridge.wait())
             await link.request()
-            sent = peer.task(bridge.send("reviewer", "draft", **REPLY))
+            sent = peer.task(bridge.reply("result", "draft", **REPLY_OPTIONS))
             await link.request()
             wait.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -155,7 +155,7 @@ class TestLifecycle:
     ) -> None:
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.send("reviewer", "draft", **REPLY))
+            sent = peer.task(bridge.reply("result", "draft", **REPLY_OPTIONS))
             request = await link.request()
             receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
             await link.reply(receipt)
@@ -215,11 +215,11 @@ async def _exercise(
     elif not open_session:
         with pytest.raises(BridgeClosed):
             if action is Action.SEND:
-                await bridge.send("reviewer", "draft", **REPLY)
+                await bridge.reply("result", "draft", **REPLY_OPTIONS)
             else:
                 await bridge.wait()
     elif action is Action.SEND:
-        sent = peer.task(bridge.send("reviewer", "draft", **REPLY))
+        sent = peer.task(bridge.reply("result", "draft", **REPLY_OPTIONS))
         request = await link.request()
         reply = a_sent(id=request.id, correlation_id=request.correlation_id)
         await link.reply(reply)

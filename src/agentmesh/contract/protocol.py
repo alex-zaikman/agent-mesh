@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field, TypeAdapter
 
 from agentmesh.contract.conversation import Action, Kind, Status
 from agentmesh.contract.envelope import Envelope, Message
@@ -51,25 +51,26 @@ STORAGE_REFUSED = (
 )
 
 
+class Delegation(WireModel):
+    """Open a child conversation at the specified destination."""
+
+    delegate_to: str
+
+
+type SendAction = Kind | Delegation
+
+
 class Send(WireModel):
-    """Reply to an admitted message or open a granted child."""
+    """Take one action on a delivered message."""
 
     type: Literal["send"] = "send"
     id: Count
     correlation_id: UUID
-    target: str
-    payload: str
     operation_id: UUID
     conversation_id: UUID
     in_reply_to: UUID
-    kind: Kind | None
-    child: bool = False
-
-    @model_validator(mode="after")
-    def require_action(self) -> Send:
-        if self.child == (self.kind is not None):
-            raise ValueError("provide either kind or child")
-        return self
+    action: SendAction
+    payload: str
 
 
 class Wait(WireModel):

@@ -79,9 +79,13 @@ class Mesh:
         budget: Budget | None = None,
         delegates: Mapping[str, Conversation] | None = None,
         operation_id: UUID | None = None,
-        correlation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
-        """Start a conversation using a live requester owned by this mesh."""
+        """Start work from a live requester using the mesh defaults.
+
+        Override the conversation or budget for this task. Each entry in
+        delegates grants that agent permission to open child work under
+        the same budget. Retain operation_id to recover a lost receipt.
+        """
         if agent_owned.get():
             raise LifecycleError("agent code cannot start tasks")
         launch = self._launches.get(requester.name)
@@ -100,7 +104,6 @@ class Mesh:
             budget=budget,
             delegates=delegates,
             operation_id=operation_id,
-            correlation_id=correlation_id,
         )
 
     async def spawn(

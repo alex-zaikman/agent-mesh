@@ -78,12 +78,11 @@ def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
     return Send(
         id=1,
         correlation_id=uuid7(),
-        target=SOURCE.name,
         payload="reply",
         operation_id=operation or uuid7(),
         conversation_id=parent.conversation_id,
         in_reply_to=parent.id,
-        kind=kind,
+        action=kind,
     )
 
 

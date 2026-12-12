@@ -7,6 +7,7 @@ from uuid import uuid7
 
 import pytest
 
+from agentmesh.bridge import correlation
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bus.errors import Timeout
@@ -20,7 +21,7 @@ from agentmesh.contract.protocol import FailureCode, Reason, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject
 from agentmesh.spawner import presets
-from tests.toolkit.messages import REPLY, a_send, an_envelope
+from tests.toolkit.messages import a_send, an_envelope
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.sidecars import Sidecars, wire_peer
 from tests.toolkit.supervision import Work
@@ -55,16 +56,7 @@ class TestExchange:
             assert one.conversation_id != two.conversation_id
             waiting = tasks.create_task(bob.wait())
             replies = await asyncio.gather(
-                *(
-                    bob.send(
-                        ALICE.subject,
-                        "reply",
-                        kind="result",
-                        conversation_id=m.conversation_id,
-                        in_reply_to=m.id,
-                    )
-                    for m in (one, two)
-                )
+                *(bob.reply("result", "reply", parent=m) for m in (one, two))
             )
             for request, receipt in zip((one, two), replies, strict=True):
                 answer = await alice.wait()
@@ -100,8 +92,16 @@ class TestExchange:
         async with observer as broker:
             rejected = await broker.subscribe(stranger)
             await broker.flush()
-            async with sidecars.serve(ALICE) as path, connect(path) as alice:
-                failure = await alice.send(target, "forbidden", **REPLY)
+            async with (
+                sidecars.serve(ALICE) as path,
+                sidecars.serve(BOB),
+                connect(path) as alice,
+            ):
+                await sidecars.tasks.start_task(
+                    "bob", "alice", "work", delegates={"alice": presets.notification()}
+                )
+                parent = await alice.wait()
+                failure = await alice.delegate(target, "forbidden", parent=parent)
                 assert failure.code == Reason.PERMISSION
                 assert isinstance(
                     await sidecars.tasks.start_task("alice", "bob", "allowed"),
@@ -202,7 +202,6 @@ class TestExchange:
             )
             message = await bob.wait()
             request = a_send(
-                target=ALICE.subject,
                 in_reply_to=message.id,
                 conversation_id=message.conversation_id,
                 operation_id=uuid7(),
@@ -214,28 +213,20 @@ class TestExchange:
                 (await subscription.next(HUNG_TEST_GUARD)).payload
             )
             trace = uuid7()
-            replay = await bob.send(
-                request.target,
-                request.payload,
-                kind=request.kind,
-                operation_id=request.operation_id,
-                conversation_id=message.conversation_id,
-                in_reply_to=message.id,
-                correlation_id=trace,
-            )
+            with correlation(trace):
+                replay = await bob.reply(
+                    "result",
+                    request.payload,
+                    operation_id=request.operation_id,
+                    parent=message,
+                )
             assert (replay.message_id, replay.correlation_id, replay.status) == (
                 original.id,
                 trace,
                 Status.CLOSED,
             )
             assert (
-                await bob.send(
-                    request.target,
-                    "thanks",
-                    kind="thanks",
-                    conversation_id=message.conversation_id,
-                    in_reply_to=message.id,
-                )
+                await bob.reply("thanks", "thanks", parent=message)
             ).code == Reason.CLOSED
             await bus.publish(ALICE.subject, b"marker")
             assert (await subscription.next(HUNG_TEST_GUARD)).payload == b"marker"
