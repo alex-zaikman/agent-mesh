@@ -7,13 +7,14 @@ outside the agent sandbox.
 
 ## Local mesh
 
-Open a mesh with `open_mesh` and the path to a local `nats-server`. Use
+Open a mesh with `open_mesh` and a `ServerConfig` that points to a local
+`nats-server`. Use
 `mesh.spawn` with a `SpawnContract` and a runtime factory. Agents exchange
 messages through the bridge, which propagates correlation IDs automatically.
 Stop one agent with `await agent.stop()` or exit the mesh to stop them all.
 
 Run Python handlers, subprocesses, or MCP harnesses. See the
-[public exchange test](tests/e2e/test_spawn.py) for a working two-agent flow.
+[runnable request/reply example](examples/request_reply.py) for a two-agent flow.
 
 [Development setup](CONTRIBUTING.md#development-setup) ·
 [Sidecar settings](src/agentmesh/settings/sidecar.py) ·
