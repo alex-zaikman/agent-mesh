@@ -10,8 +10,8 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 
-from agentmesh.contract.trace import CORRELATION_ENV
-from agentmesh.logs.context import current_correlation_id
+from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
+from agentmesh.logs.context import current_correlation_id, current_delivery
 from agentmesh.proc.child import spawn, stop
 from agentmesh.runtimes.errors import LaunchError
 
@@ -38,6 +38,9 @@ class Child:
         """Launch a child using caller-owned stdio."""
         env = self._env.copy()
         env.pop(CORRELATION_ENV, None)
+        env.pop(DELIVERY_ENV, None)
+        if one_shot and (delivery := current_delivery()) is not None:
+            env[DELIVERY_ENV] = delivery.model_dump_json()
         correlation_id = current_correlation_id() if one_shot else None
         if correlation_id is not None:
             env[CORRELATION_ENV] = str(correlation_id)

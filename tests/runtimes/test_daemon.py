@@ -9,15 +9,42 @@ from uuid import uuid7
 import pytest
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import correlation, current_delivery, message_context
 from agentmesh.runtimes.daemon import DaemonRuntime
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
 from tests.toolkit.daemons import DaemonProgram
+from tests.toolkit.messages import redelivery
 from tests.toolkit.processes import guard_process_test
 
 
 class TestDaemon:
+    @guard_process_test
+    async def test_durable_metadata_is_scoped_to_one_daemon_wake(
+        self, daemon: DaemonProgram
+    ) -> None:
+        runtime = daemon.runtime()
+        starting = daemon.task(runtime.start())
+        await daemon.observe("started")
+        await daemon.command("ready")
+        await starting
+        with message_context(redelivery()):
+            expected = current_delivery()
+            wake = daemon.task(runtime.wake("first"))
+        await daemon.command("read")
+        assert (await daemon.observe("turn"))["delivery"] == expected.model_dump(
+            mode="json"
+        )
+        await daemon.command("accepted")
+        await daemon.command("done")
+        await wake
+        wake = daemon.task(runtime.wake("second"))
+        await daemon.command("read")
+        assert "delivery" not in await daemon.observe("turn")
+        await daemon.command("accepted")
+        await daemon.command("done")
+        await wake
+
     @guard_process_test
     async def test_two_wakes_complete_on_same_pid_after_separate_receipts(
         self, daemon: DaemonProgram, monkeypatch: pytest.MonkeyPatch

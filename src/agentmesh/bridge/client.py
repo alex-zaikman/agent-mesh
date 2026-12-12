@@ -25,12 +25,17 @@ from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
+    STORAGE_REFUSED,
     Delivery,
+    DurableDelivery,
     Failure,
+    FailureCode,
+    Reply,
     Response,
     Send,
     SendReceipt,
     Sent,
+    StorageRefused,
     Wait,
     decode_response,
     encode_frame,
@@ -39,6 +44,7 @@ from agentmesh.contract.wire import MAX_COUNT
 from agentmesh.logs.context import (
     correlation,
     current_correlation_id,
+    message_context,
     without_request_context,
 )
 from agentmesh.settings.wire import WireSettings
@@ -101,16 +107,28 @@ class BridgeClient:
         *,
         done: bool = False,
         correlation_id: UUID | None = None,
+        in_reply_to: UUID | None = None,
     ) -> SendReceipt:
         """Send text through the sidecar and return its receipt."""
-        request = Send(
-            id=self._allocate_id(),
-            target=target,
-            payload=payload,
-            done=done,
-            correlation_id=correlation_id
-            if correlation_id is not None
-            else current_correlation_id() or uuid7(),
+        identifier = self._allocate_id()
+        trace = correlation_id or current_correlation_id() or uuid7()
+        request = (
+            Send(
+                id=identifier,
+                target=target,
+                payload=payload,
+                done=done,
+                correlation_id=trace,
+            )
+            if in_reply_to is None
+            else Reply(
+                id=identifier,
+                target=target,
+                payload=payload,
+                done=done,
+                correlation_id=trace,
+                in_reply_to=in_reply_to,
+            )
         )
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
@@ -122,14 +140,22 @@ class BridgeClient:
         *,
         done: bool = False,
         correlation_id: UUID | None = None,
+        in_reply_to: UUID | None = None,
     ) -> SendReceipt:
         """Serialize a model as text and send it through the sidecar."""
         return await self.send(
-            target, model.model_dump_json(), done=done, correlation_id=correlation_id
+            target,
+            model.model_dump_json(),
+            done=done,
+            correlation_id=correlation_id,
+            in_reply_to=in_reply_to,
         )
 
     async def wait(self, timeout: float | None = None) -> Envelope | None:
-        """Wait for the next delivery, or return None on a sidecar timeout."""
+        """Receive next while idle. Durable turns must return before receiving again.
+
+        A drained handoff can be acknowledged before the client processes it.
+        """
         self._require_open()
         if self._waiting:
             raise WaitPending(
@@ -154,7 +180,7 @@ class BridgeClient:
         if message is None:
             yield None
             return
-        with correlation(message.correlation_id, message_id=message.id):
+        with message_context(message):
             yield message
 
     async def close(self) -> None:
@@ -175,11 +201,13 @@ class BridgeClient:
         self._next_id += 1
         return request_id
 
-    async def _exchange[Reply: (Sent, Delivery)](
-        self, request: Send | Wait, reply_type: type[Reply]
-    ) -> Reply:
+    async def _exchange[Result: (Sent, Delivery)](
+        self, request: Send | Reply | Wait, reply_type: type[Result]
+    ) -> Result:
         frame = encode_frame(request)
-        correlation_id = request.correlation_id if isinstance(request, Send) else None
+        correlation_id = (
+            request.correlation_id if not isinstance(request, Wait) else None
+        )
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
             deadline = asyncio.get_running_loop().time() + self._settings.io_timeout
@@ -210,9 +238,19 @@ class BridgeClient:
                 self._retire(BridgeClosed("sidecar request cancelled after dispatch"))
             raise
         if isinstance(reply, BridgeError):
-            if isinstance(request, Send):
+            if not isinstance(request, Wait):
                 raise SendUnconfirmed(type(reply)(str(reply)), correlation_id)
             raise type(reply)(str(reply))
+        if isinstance(reply, StorageRefused):
+            raise RemoteFailure(
+                FailureCode.STORAGE_REFUSED,
+                STORAGE_REFUSED,
+                correlation_id,
+                message_id=reply.message_id,
+            )
+        if isinstance(reply, DurableDelivery):
+            assert reply_type is Delivery
+            reply = Delivery(id=reply.id, message=reply.message)
         if isinstance(reply, Failure):
             raise RemoteFailure(
                 reply.code,
@@ -250,7 +288,11 @@ class BridgeClient:
         pending = self._pending.get(reply.id)
         if pending is None:
             raise BridgeProtocolError("sidecar replied to an unknown request")
-        if not isinstance(reply, (Failure, pending.reply_type)):
+        if not (
+            isinstance(reply, (Failure, pending.reply_type))
+            or (pending.reply_type is Delivery and isinstance(reply, DurableDelivery))
+            or (pending.reply_type is Sent and isinstance(reply, StorageRefused))
+        ):
             raise BridgeProtocolError("sidecar replied with the wrong frame type")
         if (
             isinstance(reply, Sent)

@@ -11,17 +11,22 @@ from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
+    WAIT_REQUIRES_IDLE,
     Delivery,
+    DurableDelivery,
     Failure,
     FailureCode,
+    Received,
+    Reply,
     Send,
     Sent,
+    StorageRefused,
     Wait,
     decode_request,
     encode_frame,
 )
 from agentmesh.logs.context import correlation
-from agentmesh.sidecar.link import AgentLink
+from agentmesh.sidecar.link import AgentLink, Settlement
 
 INVALID_FRAME = Failure(
     id=None, code=FailureCode.INVALID_REQUEST, detail="invalid request frame"
@@ -42,12 +47,13 @@ class Session:
         self._reader = reader
         self._writer = writer
         self._link = link
-        self._send_queue: FrameQueue[Send] = FrameQueue(queue_bytes)
+        self._send_queue: FrameQueue[Send | Reply] = FrameQueue(queue_bytes)
         self._replies: FrameQueue[tuple[int, bytes]] = FrameQueue(queue_bytes)
         self._active: set[int] = set()
         self._wake = asyncio.Event()
         self._wait: PendingWait | None = None
         self._draining = False
+        self._handoff = False
 
     def close(self) -> None:
         """Abort the transport and release any wait's dispatch priority."""
@@ -84,7 +90,7 @@ class Session:
                     raise ProtocolError("active request ID reused")
                 self._active.add(request.id)
                 match request:
-                    case Send():
+                    case Send() | Reply():
                         self._send_queue.put(request, len(data))
                     case Wait():
                         self._register_wait(request)
@@ -106,6 +112,15 @@ class Session:
                 self._writer.write(encode_frame(INVALID_FRAME))
 
     def _register_wait(self, request: Wait) -> None:
+        if not self._link.wait_allowed:
+            self._reply(
+                Failure(
+                    id=request.id,
+                    code=FailureCode.INVALID_REQUEST,
+                    detail=WAIT_REQUIRES_IDLE,
+                )
+            )
+            return
         if self._wait is not None:
             self._reply(
                 Failure(
@@ -137,13 +152,14 @@ class Session:
                 if not self._connected():
                     return
                 with correlation(request.correlation_id):
-                    response = await self._link.send(request)
+                    async with asyncio.timeout(self._link.io_timeout):
+                        response = await self._link.send(request)
                 self._reply(response)
         except BusError, OSError, asyncio.QueueFull:
             # Losing the flush after publication leaves the send unconfirmed.
             self.close()
 
-    def _reply(self, response: Sent | Failure) -> None:
+    def _reply(self, response: Sent | Failure | StorageRefused) -> None:
         assert response.id is not None
         frame = encode_frame(response)
         self._replies.put((response.id, frame), len(frame))
@@ -169,8 +185,14 @@ class Session:
                     self._draining = True
                     self._link.changed.set()
                     try:
-                        await self._writer.drain()
+                        async with asyncio.timeout(self._link.io_timeout):
+                            await self._writer.drain()
+                        if self._handoff and self._connected():
+                            self._link.settle(Settlement.ACK)
                     finally:
+                        if self._handoff:
+                            self._link.settle(Settlement.LEAVE_PENDING)
+                            self._handoff = False
                         self._draining = False
                         self._link.changed.set()
         except OSError:
@@ -189,6 +211,16 @@ class Session:
         pending = self._wait
         if pending is None:
             return False
+        if not self._link.wait_allowed:
+            self._clear_wait()
+            self._reply(
+                Failure(
+                    id=pending.request.id,
+                    code=FailureCode.INVALID_REQUEST,
+                    detail=WAIT_REQUIRES_IDLE,
+                )
+            )
+            return False
         delivery = pending.delivery(self._link.inbox if self._eligible() else None)
         if delivery is None:
             return False
@@ -198,6 +230,7 @@ class Session:
             return False
         if delivery.message is not None:
             self._link.claim()
+            self._handoff = isinstance(delivery, DurableDelivery)
         self._active.remove(delivery.id)
         self._clear_wait()
         return True
@@ -259,10 +292,12 @@ class PendingWait:
         )
         return not expired and not self._empty_poll
 
-    def delivery(self, inbox: Envelope | None) -> Delivery | None:
+    def delivery(self, inbox: Envelope | None) -> Delivery | DurableDelivery | None:
         """Return the reply to submit, or None while the wait is pending."""
         if not self.accepts_message():
             return Delivery(id=self.request.id, message=None)
         if inbox is None and self.request.timeout != 0:
             return None
+        if isinstance(inbox, Received):
+            return DurableDelivery(id=self.request.id, message=inbox)
         return Delivery(id=self.request.id, message=inbox)

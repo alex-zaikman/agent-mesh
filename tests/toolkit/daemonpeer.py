@@ -10,7 +10,11 @@ import socket
 import sys
 from typing import BinaryIO
 
-from agentmesh.logs.context import current_correlation_id, wake_correlation
+from agentmesh.logs.context import (
+    current_correlation_id,
+    current_delivery,
+    wake_correlation,
+)
 from agentmesh.runtimes.channel import Record
 
 
@@ -36,12 +40,14 @@ class Peer:
         self.turn = request["id"]
         self.turns += 1
         with wake_correlation(request):
+            delivery = current_delivery()
             self.report(
                 "turn",
                 id=self.turn,
                 count=self.turns,
                 pid=os.getpid(),
                 payload=request["payload"],
+                **({"delivery": delivery.model_dump(mode="json")} if delivery else {}),
                 correlation_id=str(identifier)
                 if (identifier := current_correlation_id()) is not None
                 else None,

@@ -16,6 +16,7 @@ from agentmesh.contract.protocol import (
     Delivery,
     Failure,
     FailureCode,
+    Received,
     Send,
     SendReceipt,
     Sent,
@@ -51,6 +52,12 @@ def an_envelope(**fields: Any) -> Envelope:
             "payload": PAYLOAD,
             **fields,
         }
+    )
+
+
+def redelivery() -> Received:
+    return Received(
+        **an_envelope().model_dump(), delivery_attempt=2, in_reply_to=uuid7()
     )
 
 

@@ -50,6 +50,14 @@ class Rejected(BusError):
     """A JetStream request the server refused."""
 
 
+class StreamFull(Rejected):
+    """The stream rejected new storage at its configured limit."""
+
+
+# JetStream JSStreamStoreFailedErr. The same code covers other storage errors.
+_STORE_FAILED = 10077
+
+
 def failure(error: BaseException) -> BusError | None:
     """Return the bus error for a library failure, or None when it is not one."""
     match error:
@@ -65,6 +73,12 @@ def failure(error: BaseException) -> BusError | None:
             return NoResponders(str(error))
         case NoStreamResponseError():
             return NotStored(str(error))
+        case APIError(err_code=_code) if (
+            _code == _STORE_FAILED
+            and error.description
+            in ("maximum bytes exceeded", "maximum messages exceeded")
+        ):
+            return StreamFull(str(error))
         case APIError():
             return Rejected(str(error))
         case ValueError():

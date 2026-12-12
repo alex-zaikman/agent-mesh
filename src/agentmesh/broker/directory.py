@@ -26,6 +26,7 @@ from agentmesh.broker.errors import (
 )
 from agentmesh.broker.server import RunningServer, quoted, write_config
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.subjects import MESH_STREAM
 from agentmesh.proc.tasks import retrieve_failure
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ _PULL = "$JS.API.CONSUMER.MSG.NEXT."
 _ACK = "$JS.ACK."
 _OPERATOR_PUBLISH = (
     "$JS.API.STREAM.CREATE.*",
+    f"$JS.API.STREAM.INFO.{MESH_STREAM}",
+    f"$JS.API.STREAM.UPDATE.{MESH_STREAM}",
     "$JS.API.CONSUMER.CREATE.*.>",
     "$JS.API.CONSUMER.INFO.*.*",
     "$JS.API.CONSUMER.DELETE.*.*",

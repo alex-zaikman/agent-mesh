@@ -36,9 +36,15 @@ class RemoteFailure(BridgeError):
     """The sidecar refused or failed a specific request."""
 
     def __init__(
-        self, code: FailureCode, detail: str, correlation_id: UUID | None = None
+        self,
+        code: FailureCode,
+        detail: str,
+        correlation_id: UUID | None = None,
+        *,
+        message_id: UUID | None = None,
     ) -> None:
         self.correlation_id = correlation_id
+        self.message_id = message_id
         self.code = code
         self.detail = detail
         super().__init__(f"{code}: {detail}")

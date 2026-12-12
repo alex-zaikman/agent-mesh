@@ -62,10 +62,14 @@ class CoreIngressClient(nats.NATS):
         reply: bytes,
         data: bytes,
         headers: dict[str, str] | None,
-    ) -> None:
+    ) -> Msg | None:
         # nats-py 2.17 looks up the subscription first and skips its pending
         # buffer when this hook returns None.
-        message = _message(super()._build_message(sid, subject, reply, data, headers))
+        raw = super()._build_message(sid, subject, reply, data, headers)
+        # JetStream publish responses belong to the request multiplexer.
+        if subject.startswith(self._inbox_prefix + b"."):
+            return raw
+        message = _message(raw)
         try:
             self._receive(message)
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - caller callback

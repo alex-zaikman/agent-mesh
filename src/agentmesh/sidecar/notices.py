@@ -12,6 +12,8 @@ from agentmesh.runtimes.daemon import DaemonError
 class NoticeKind(StrEnum):
     """Outcomes reported to the trusted service caller."""
 
+    STORAGE_FULL = "storage_full"
+    EXHAUSTED = "exhausted"
     OVERFLOW = "overflow"
     TURN_FAILED = "turn_failed"
     TURN_INTERRUPTED = "turn_interrupted"
@@ -31,6 +33,11 @@ class Notice:
     accepted: bool | None = None
     reason: str | None = None
     status: int | None = None
+    consumer: str | None = None
+    sequence: int | None = None
+    attempt: int | None = None
+    stream: str | None = None
+    limit: int | None = None
 
     @classmethod
     def from_failure(
