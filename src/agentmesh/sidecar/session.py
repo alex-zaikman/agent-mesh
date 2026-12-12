@@ -113,27 +113,20 @@ class Session:
 
     def _register_wait(self, request: Wait) -> None:
         if not self._link.wait_allowed:
-            self._reply(
-                Failure(
-                    id=request.id,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail=WAIT_REQUIRES_IDLE,
-                )
-            )
+            self._reject_wait(request, WAIT_REQUIRES_IDLE)
             return
         if self._wait is not None:
-            self._reply(
-                Failure(
-                    id=request.id,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail="a wait is already pending",
-                )
-            )
+            self._reject_wait(request, "a wait is already pending")
             return
         self._wait = PendingWait(
             request, self._wait_changed, empty=self._link.inbox is None
         )
         self._wait_changed()
+
+    def _reject_wait(self, request: Wait, detail: str) -> None:
+        self._reply(
+            Failure(id=request.id, code=FailureCode.INVALID_REQUEST, detail=detail)
+        )
 
     def _wait_changed(self) -> None:
         self._wake.set()
@@ -213,13 +206,7 @@ class Session:
             return False
         if not self._link.wait_allowed:
             self._clear_wait()
-            self._reply(
-                Failure(
-                    id=pending.request.id,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail=WAIT_REQUIRES_IDLE,
-                )
-            )
+            self._reject_wait(pending.request, WAIT_REQUIRES_IDLE)
             return False
         delivery = pending.delivery(self._link.inbox if self._eligible() else None)
         if delivery is None:

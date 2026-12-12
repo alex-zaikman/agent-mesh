@@ -16,6 +16,7 @@ from agentmesh.contract.protocol import FailureCode
 from agentmesh.logs.context import current_correlation_id, current_delivery
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import NoticeKind, open_mesh
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD
@@ -177,7 +178,9 @@ class TestDurable:
             await worker.send("worker", "next")
             assert [await worker.next() for _ in range(3)] == ["retry", "retry", "next"]
 
-    async def test_a_slow_pool_worker_keeps_its_job_and_private_inbox(self) -> None:
+    async def test_a_slow_pool_worker_keeps_its_job_and_private_inbox(
+        self, broker_relay: BrokerRelay
+    ) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def handle(text: str) -> None:
@@ -202,9 +205,8 @@ class TestDurable:
                     mesh, "three", queue_group="workers", listen_to=["jobs.other"]
                 )
             await source.send("one", "private")
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(settings.ack_wait * 3):
-                    await other.next()
+            for _ in range(9):
+                await broker_relay.progress.get()
             await source.send("jobs.run", "next")
             assert await other.next() == "next"
             release.set()

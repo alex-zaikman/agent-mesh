@@ -23,9 +23,19 @@ from agentmesh.spawner import (
     StartedRuntime,
     open_mesh,
 )
+from agentmesh.spawner import mesh as mesh_module
 from agentmesh.spawner.revocation import confirm_revoked
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
+
+
+@pytest.fixture
+def broker_relay(monkeypatch: pytest.MonkeyPatch) -> BrokerRelay:
+    """Route the real broker through a relay to control otherwise nondeterministic network events."""
+    relay = BrokerRelay()
+    monkeypatch.setattr(mesh_module, "local_server", relay.open)
+    return relay
 
 
 @pytest.fixture

@@ -75,9 +75,10 @@ class Consumer:
         self._stream = stream
         self._durable = durable
 
-    async def next(self, timeout: float) -> Delivery:
+    async def next(self, timeout: float, *, expires: float | None = None) -> Delivery:
         """Return the next delivery, waiting up to `timeout` seconds.
 
+        Set an earlier broker expiry to allow time for a response in transit.
         A timeout of zero asks for a delivery that is already waiting. It
         does not wait for one to arrive.
         """
@@ -87,7 +88,8 @@ class Consumer:
             request = {"batch": 1, "no_wait": True}
             round_trip = DEFAULT_FLUSH_TIMEOUT
         else:
-            request = {"batch": 1, "expires": int(timeout * _NANOSECONDS)}
+            wait = timeout if expires is None else min(timeout, expires)
+            request = {"batch": 1, "expires": int(wait * _NANOSECONDS)}
             round_trip = timeout
         # A core request cannot carry this reply. The server writes the
         # stored subject on the message, not the inbox, so the request

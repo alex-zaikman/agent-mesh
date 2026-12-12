@@ -17,8 +17,8 @@ from agentmesh.logs.context import current_delivery
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
 from agentmesh.spawner import NoticeKind, open_mesh
-from agentmesh.spawner import mesh as mesh_module
 from tests.toolkit.broker_relay import BrokerRelay
+from tests.toolkit.clock import loop_clock
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
@@ -27,11 +27,106 @@ from tests.toolkit.streams import issued_connection
 
 
 class TestRecovery:
-    async def test_lost_ack_response_never_republishes_a_completed_turn(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    async def test_delivery_in_transit_survives_the_broker_pull_deadline(
+        self, broker_relay: BrokerRelay
     ) -> None:
-        relay = BrokerRelay()
-        monkeypatch.setattr(mesh_module, "local_server", relay.open)
+        source, worker = Participant(), Participant()
+        settings = SidecarSettings(max_deliver=1)
+        async with open_mesh(pinned(jetstream=True), settings=settings) as mesh:
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker")
+            with loop_clock() as clock:
+                broker_relay.release.clear()
+                await source.send("worker", "in transit")
+                await broker_relay.held.wait()
+                clock.advance(1)
+                await source.send("worker", "next")
+                broker_relay.release.set()
+                assert await worker.next() == "in transit"
+                assert await worker.next() == "next"
+
+    async def test_failed_final_turn_reports_exhaustion_despite_lost_progress_reply(
+        self, broker_relay: BrokerRelay
+    ) -> None:
+        fail = asyncio.Event()
+
+        async def handle(text: str) -> None:
+            if text == "last":
+                await fail.wait()
+                raise ValueError("failed on final attempt")
+
+        worker = Participant(handle)
+        settings = SidecarSettings(max_deliver=1, ack_wait=0.6)
+        async with open_mesh(pinned(jetstream=True), settings=settings) as mesh:
+            await worker.spawn(mesh, "worker", can_talk_to=["worker"])
+            receipt = await worker.send("worker", "last")
+            assert await worker.next() == "last"
+            await broker_relay.lose_next_response().wait()
+            fail.set()
+            await worker.send("worker", "next")
+            assert await worker.next() == "next"
+            assert (await worker.notices.get()).notice.kind == NoticeKind.TURN_FAILED
+            exhausted = worker.notices.get_nowait().notice
+            assert exhausted.kind == NoticeKind.EXHAUSTED
+            assert exhausted.envelope_id == receipt.message_id
+
+    async def test_return_after_deadline_before_timer_callback_is_retried(self) -> None:
+        settings = SidecarSettings(turn_timeout=1, retry_delays=(0.01,))
+        with loop_clock() as clock:
+
+            async def finish_late(text: str) -> None:
+                if current_delivery().delivery_attempt == 1:
+                    clock.advance(settings.turn_timeout)
+
+            worker = Participant(finish_late)
+            async with open_mesh(pinned(jetstream=True), settings=settings) as mesh:
+                await worker.spawn(mesh, "worker", can_talk_to=["worker"])
+                await worker.send("worker", "late")
+                assert (
+                    await worker.notices.get()
+                ).notice.kind == NoticeKind.TURN_INTERRUPTED
+                assert [await worker.next(), await worker.next()] == ["late", "late"]
+
+    async def test_failed_sends_inside_turns_exhaust_without_evicting_inputs(
+        self, tmp_path: Path
+    ) -> None:
+        config = pinned(jetstream=True, store_dir=tmp_path)
+        settings = SidecarSettings(
+            stream_max_bytes=MAX_FRAME_BYTES, max_deliver=2, retry_delays=(0.01,)
+        )
+        large = "x" * 400_000
+
+        async def send_from_turn(text: str) -> None:
+            await worker.send("worker", large)
+
+        worker, source = Participant(send_from_turn), Participant()
+        async with open_mesh(config, settings=settings) as mesh:
+            agent = await worker.spawn(mesh, "worker")
+            await agent.stop()
+            await source.spawn(mesh, "sender", can_talk_to=["worker"])
+            inputs = [await source.send("worker", large) for _ in range(2)]
+            await worker.spawn(mesh, "worker", can_talk_to=["worker"])
+            notices = [(await worker.notices.get()).notice for _ in range(10)]
+            assert [event.kind for event in notices].count(NoticeKind.STORAGE_FULL) == 4
+            assert {
+                event.envelope_id
+                for event in notices
+                if event.kind == NoticeKind.EXHAUSTED
+            } == {job.message_id for job in inputs}
+
+        larger = settings.model_copy(update={"stream_max_bytes": MAX_FRAME_BYTES * 2})
+        async with open_mesh(config, settings=larger) as mesh:
+            recovered = Participant()
+            await recovered.spawn(mesh, "worker", can_talk_to=["worker"])
+            await recovered.send("worker", "new")
+            assert await recovered.next() == "new"
+
+    async def test_lost_ack_response_never_republishes_a_completed_turn(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        broker_relay: BrokerRelay,
+    ) -> None:
         monkeypatch.setenv(WireSettings.env_var("io_timeout"), "0.5")
         armed = asyncio.Queue()
         published = asyncio.Event()
@@ -39,7 +134,7 @@ class TestRecovery:
         async def handle(text: str) -> None:
             if text == "one":
                 await published.wait()
-                armed.put_nowait(relay.lose_next_response())
+                armed.put_nowait(broker_relay.lose_next_response())
 
         worker = Participant(handle)
         async with (

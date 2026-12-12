@@ -31,10 +31,12 @@ async def receive(
     report: Callable[[Notice], None],
 ) -> None:
     consumers = [(name, Consumer(bus, MESH_STREAM, name)) for name in names]
+    # Leave part of the I/O budget for a delivery sent just before pull expiry.
+    expires = min(PULL_SLICE_SECONDS, link.io_timeout / 2)
     for name, consumer in cycle(consumers):
         await link.ready.wait()
         try:
-            delivery = await consumer.next(min(PULL_SLICE_SECONDS, link.io_timeout))
+            delivery = await consumer.next(link.io_timeout, expires=expires)
         except Timeout:
             continue
         try:
@@ -76,29 +78,31 @@ async def _deliver(
         in_reply_to=reference,
     )
     with link.track(message) as outcome:
-        result = await _keep_alive(outcome, delivery, settings, link.io_timeout)
-    if result is Settlement.ACK:
+        confirmed = await _keep_alive(outcome, delivery, settings, link.io_timeout)
+        result = await outcome
+    if result is Settlement.RETRY and delivery.attempt >= settings.max_deliver:
+        logger.warning(
+            "Exhausted %s on %s sequence %d attempt %d",
+            message.id,
+            name,
+            delivery.sequence,
+            delivery.attempt,
+        )
+        report(
+            Notice(
+                NoticeKind.EXHAUSTED,
+                message.id,
+                consumer=name,
+                sequence=delivery.sequence,
+                attempt=delivery.attempt,
+                stream=MESH_STREAM,
+            )
+        )
+    elif not confirmed:
+        return
+    elif result is Settlement.ACK:
         await delivery.ack(timeout=link.io_timeout)
     elif result is Settlement.RETRY:
-        if delivery.attempt >= settings.max_deliver:
-            logger.warning(
-                "Exhausted %s on %s sequence %d attempt %d",
-                message.id,
-                name,
-                delivery.sequence,
-                delivery.attempt,
-            )
-            report(
-                Notice(
-                    NoticeKind.EXHAUSTED,
-                    message.id,
-                    consumer=name,
-                    sequence=delivery.sequence,
-                    attempt=delivery.attempt,
-                    stream=MESH_STREAM,
-                )
-            )
-            return
         index = min(delivery.attempt, len(settings.retry_delays)) - 1
         await delivery.nak(delay=settings.retry_delays[index], timeout=link.io_timeout)
 
@@ -108,8 +112,8 @@ async def _keep_alive(
     delivery: Delivery,
     settings: SidecarSettings,
     io_timeout: float,
-) -> Settlement:
-    """Bound progress independently of a handler that delays cancellation."""
+) -> bool:
+    """Return whether progress remained confirmed through the heartbeat window."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.turn_timeout
     while not outcome.done():
@@ -132,6 +136,5 @@ async def _keep_alive(
                     delivery.sequence,
                     type(error).__name__,
                 )
-                await outcome
-                return Settlement.LEAVE_PENDING
-    return await outcome
+                return False
+    return True
