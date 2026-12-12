@@ -24,6 +24,7 @@ from agentmesh.credentials.grants import (
     TaskBinding,
 )
 from agentmesh.credentials.journal import Action, Mutation, MutationJournal
+from agentmesh.settings.credentials import OpenShellSettings
 
 if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
@@ -59,12 +60,12 @@ class OpenShellCredentials:
         channel: Channel,
         journal: MutationJournal,
         *,
-        rpc_timeout: float = 30.0,
+        settings: OpenShellSettings | None = None,
         clock: Callable[[tzinfo], datetime] = datetime.now,
     ) -> None:
         self._stub: OpenShellAsyncStub = OpenShellStub(channel)
         self._journal = journal
-        self._timeout = rpc_timeout
+        self._timeout = (settings or OpenShellSettings()).rpc_timeout
         self._clock = clock
 
     async def prepare_attach(self, grant: Grant, binding: TaskBinding) -> UUID:

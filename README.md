@@ -72,14 +72,17 @@ extra. The sidecar socket schema is available as
 
 ### Task credential journal
 
-Pass a SQLAlchemy URL to `agentmesh.credentials.journal.MutationJournal`.
-Use `sqlite:///agentmesh.db` for local development. For PostgreSQL, install
-`agent-mesh[postgres]` and pass a `postgresql+psycopg` URL for the gateway’s
-journal database or schema. To control pool size, connection options, or
-TLS in application code, pass a configured SQLAlchemy `Engine`.
+Set `AGENTMESH_CREDENTIALS_DATABASE_URL` or pass a SQLAlchemy URL to
+`agentmesh.credentials.journal.MutationJournal`. Use `sqlite:///agentmesh.db`
+for local development. For PostgreSQL, install `agent-mesh[postgres]` and use
+a `postgresql+psycopg` URL for the gateway’s journal database or schema. To
+control pool size, connection options, or TLS in application code, pass a
+configured SQLAlchemy `Engine` with transactions enabled.
 
-Initialize the journal before supervisor workers start. Close the journal at
-shutdown. The caller manages the lifetime of any engine it supplies.
+Initialize the journal before supervisor workers start. Close it at shutdown.
+The caller manages the lifetime of any engine it supplies. Set
+`AGENTMESH_OPENSHELL_RPC_TIMEOUT` to configure the adapter’s per-call timeout
+in seconds. It defaults to 30.
 
 ### Topologies
 

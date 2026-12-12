@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from agentmesh.credentials.grants import Grant, GrantDenied
+from agentmesh.settings.credentials import CredentialDatabaseSettings
 
 
 class Action(StrEnum):
@@ -111,7 +112,10 @@ class MutationRecord(JournalTable):
 class MutationJournal:
     """Store intents and receipts for one gateway in a trusted database."""
 
-    def __init__(self, database: str | URL | Engine) -> None:
+    def __init__(self, database: str | URL | Engine | None = None) -> None:
+        if database is None:
+            database = CredentialDatabaseSettings().database_url.get_secret_value()
+
         self._owned_engine: Engine | None = None
         if isinstance(database, Engine):
             engine = database

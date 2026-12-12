@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from agentmesh.credentials.grants import GrantDenied
 from agentmesh.credentials.journal import Action, MutationJournal
+from agentmesh.settings.credentials import CredentialDatabaseSettings
 from tests.credentials.journalcases import competing_grants, intent, race_claims
 from tests.toolkit.databases import local_database, single_connection_engine
 
@@ -141,3 +142,18 @@ class TestMutationJournal:
 
         with pytest.raises(RuntimeError, match="journal is closed"):
             journal.requests()
+
+    def test_uses_the_configured_database_when_no_engine_or_url_is_supplied(
+        self, journal_url: URL, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        grant, _ = competing_grants()
+        attach = intent(Action.ATTACH, grant)
+        with closing(MutationJournal(journal_url)) as journal:
+            journal.record(attach)
+        monkeypatch.setenv(
+            CredentialDatabaseSettings.env_var("database_url"),
+            journal_url.render_as_string(hide_password=False),
+        )
+
+        with closing(MutationJournal()) as configured:
+            assert configured.load(attach.request_id) == (attach, None)
