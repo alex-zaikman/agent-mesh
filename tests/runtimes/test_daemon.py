@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+from uuid import uuid7
 
 import pytest
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.logs.context import correlation
 from agentmesh.runtimes.daemon import DaemonRuntime
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
@@ -32,13 +34,16 @@ class TestDaemon:
 
         first = "こんにちは\nsecond line\x00"
         accepted = asyncio.Event()
-        wake = daemon.task(runtime.wake(first, receipt=accepted))
+        identifier = uuid7()
+        with correlation(identifier):
+            wake = daemon.task(runtime.wake(first, receipt=accepted))
         await daemon.command("read")
         assert await daemon.observe("turn") == {
             "id": 1,
             "count": 1,
             "pid": started["pid"],
             "payload": first,
+            "correlation_id": str(identifier),
         }
         assert not accepted.is_set()
         await daemon.command("accepted")
@@ -55,6 +60,7 @@ class TestDaemon:
             "count": 2,
             "pid": started["pid"],
             "payload": "second",
+            "correlation_id": None,
         }
         await daemon.command("accepted")
         await daemon.command("done")
@@ -110,7 +116,7 @@ class TestDaemon:
         self, daemon: DaemonProgram, ready_daemon: tuple[DaemonRuntime, int]
     ) -> None:
         runtime, _ = ready_daemon
-        overhead = len(b'{"type":"wake","id":1,"payload":""}\n')
+        overhead = len(b'{"type":"wake","id":1,"payload":"","correlation_id":null}\n')
         exact = "é" + "x" * (MAX_ENVELOPE_BYTES - overhead - len("é".encode()))
         with pytest.raises(ValueError, match="byte limit"):
             await runtime.wake(exact + "x")

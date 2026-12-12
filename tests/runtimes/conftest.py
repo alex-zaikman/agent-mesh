@@ -4,19 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 
 import pytest
 
 from agentmesh.runtimes.daemon import DaemonRuntime
-from tests.toolkit.daemons import DaemonProgram, daemon_program
+from tests.toolkit.daemons import DaemonProgram
 from tests.toolkit.processes import guard_process_test
-
-
-@pytest.fixture
-async def daemon() -> AsyncIterator[DaemonProgram]:
-    async with daemon_program() as program:
-        yield program
 
 
 @pytest.fixture

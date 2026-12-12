@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from uuid import uuid4
+import asyncio
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from agentmesh.bridge.client import connect, parse_payload
+from agentmesh.bridge.client import BridgeClient, connect, parse_payload
 from agentmesh.bridge.errors import RemoteFailure, WaitPending
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
@@ -17,10 +18,13 @@ from agentmesh.contract.protocol import (
     Failure,
     FailureCode,
     Send,
+    SendReceipt,
     Sent,
     Wait,
 )
+from agentmesh.logs.context import correlation, current_correlation_id
 from tests.toolkit.bridgepeer import SidecarPeer
+from tests.toolkit.messages import a_delivery, an_envelope
 from tests.toolkit.processes import guard_process_test
 
 
@@ -38,20 +42,30 @@ class TestExchange:
             link = await peer.connection()
             sent = peer.task(bridge.send_model("reviewer", model, done=True))
             request = await link.request()
+            assert isinstance(request, Send)
             assert request == Send(
                 id=request.id,
+                correlation_id=request.correlation_id,
                 target="reviewer",
                 payload=model.model_dump_json(),
                 done=True,
             )
             message_id = uuid4()
-            await link.reply(Sent(id=request.id, message_id=message_id))
-            assert await sent == message_id
+            await link.reply(
+                Sent(
+                    id=request.id,
+                    receipt=SendReceipt(
+                        message_id=message_id, correlation_id=request.correlation_id
+                    ),
+                )
+            )
+            assert (await sent).message_id == message_id
 
             wait = peer.task(bridge.wait())
             request = await link.request()
-            assert request == Wait(id=request.id)
+            assert request == Wait(id=request.id, timeout=30)
             delivered = Envelope(
+                correlation_id=uuid4(),
                 sender="reviewer",
                 target="agent.author",
                 payload=model.model_dump_json(),
@@ -81,13 +95,28 @@ class TestExchange:
                 )
             )
             second_id, first_id = uuid4(), uuid4()
-            await link.reply(Sent(id=second_request.id, message_id=second_id))
-            assert await second == second_id
+            await link.reply(
+                Sent(
+                    id=second_request.id,
+                    receipt=SendReceipt(
+                        message_id=second_id,
+                        correlation_id=second_request.correlation_id,
+                    ),
+                )
+            )
+            assert (await second).message_id == second_id
             assert not first.done()
             assert not waiting.done()
-            await link.reply(Sent(id=first_request.id, message_id=first_id))
+            await link.reply(
+                Sent(
+                    id=first_request.id,
+                    receipt=SendReceipt(
+                        message_id=first_id, correlation_id=first_request.correlation_id
+                    ),
+                )
+            )
             await link.reply(Delivery(id=wait_request.id, message=None))
-            assert await first == first_id
+            assert (await first).message_id == first_id
             assert await waiting is None
 
     @guard_process_test
@@ -129,7 +158,10 @@ class TestExchange:
             with pytest.raises(ValidationError):
                 parse_payload(
                     Envelope(
-                        sender="author", target="agent.reviewer", payload='{"text": 1}'
+                        correlation_id=uuid4(),
+                        sender="author",
+                        target="agent.reviewer",
+                        payload='{"text": 1}',
                     ),
                     Memo,
                 )
@@ -139,3 +171,34 @@ class TestExchange:
             assert request == Wait(id=request.id, timeout=0)
             await link.reply(Delivery(id=request.id, message=None))
             assert await wait is None
+
+
+@guard_process_test
+async def test_receive_restores_the_outer_scope_after_cancellation(
+    peer: SidecarPeer,
+) -> None:
+    outer = uuid4()
+    message = an_envelope(correlation_id=uuid4())
+    entered = asyncio.Event()
+
+    async def receive(bridge: BridgeClient) -> UUID | None:
+        with correlation(outer):
+            try:
+                async with bridge.receive() as envelope:
+                    assert envelope == message
+                    assert current_correlation_id() == message.correlation_id
+                    entered.set()
+                    await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return current_correlation_id()
+        raise AssertionError("scoped receive was not cancelled")
+
+    async with connect(peer.path) as bridge:
+        link = await peer.connection()
+        delivering = peer.task(receive(bridge))
+        request = await link.request()
+        await link.reply(a_delivery(id=request.id, message=message))
+        await entered.wait()
+        delivering.cancel()
+        assert await delivering == outer
+        assert current_correlation_id() is None

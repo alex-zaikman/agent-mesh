@@ -6,9 +6,10 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid7
 
 from pydantic import BaseModel
 
@@ -29,12 +30,14 @@ from agentmesh.contract.protocol import (
     Failure,
     Response,
     Send,
+    SendReceipt,
     Sent,
     Wait,
     decode_response,
     encode_frame,
 )
-from agentmesh.contract.wire import MAX_COUNT, UnknownFields
+from agentmesh.contract.wire import MAX_COUNT
+from agentmesh.logs.context import correlation, current_correlation_id
 from agentmesh.settings.wire import WireSettings
 
 logger = logging.getLogger(__name__)
@@ -46,6 +49,7 @@ class PendingRequest:
 
     reply_type: type[Sent | Delivery]
     outcome: asyncio.Future[Response | BridgeError]
+    correlation_id: UUID | None
 
 
 class BridgeClient:
@@ -55,47 +59,69 @@ class BridgeClient:
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        unknown_fields: UnknownFields,
+        settings: WireSettings,
     ) -> None:
         self._reader = reader
         self._writer = writer
-        self._unknown_fields = unknown_fields
+        self._settings = settings
         self._writes = asyncio.Lock()
         self._pending: dict[int, PendingRequest] = {}
         self._next_id = 0
         self._waiting = False
         self._terminal: BridgeError | None = None
         self._cleanup: asyncio.Task[None] | None = None
-        self._receive = asyncio.create_task(self._receive_replies())
+        self._receive = asyncio.create_task(self._receive_replies(), context=Context())
 
     @classmethod
     async def open(cls, path: str | Path, *, settings: WireSettings) -> BridgeClient:
         """Open a Unix socket using a snapshot of the process wire settings."""
         try:
-            reader, writer = await asyncio.open_unix_connection(
-                path, limit=MAX_FRAME_BYTES
-            )
+            async with asyncio.timeout(settings.io_timeout):
+                reader, writer = await asyncio.open_unix_connection(
+                    path, limit=MAX_FRAME_BYTES
+                )
         except OSError:
             raise BridgeClosed("could not connect to the sidecar") from None
-        return cls(reader, writer, settings.unknown_fields)
+        return cls(reader, writer, settings)
 
     @property
     def closed(self) -> bool:
         """Report whether the connection has stopped accepting requests."""
         return self._terminal is not None
 
-    async def send(self, target: str, payload: str, *, done: bool = False) -> UUID:
-        """Send text through the sidecar and return its published message ID."""
+    async def send(
+        self,
+        target: str,
+        payload: str,
+        *,
+        done: bool = False,
+        correlation_id: UUID | None = None,
+    ) -> SendReceipt:
+        """Send text through the sidecar and return its receipt."""
         request = Send(
-            id=self._allocate_id(), target=target, payload=payload, done=done
+            id=self._allocate_id(),
+            target=target,
+            payload=payload,
+            done=done,
+            correlation_id=correlation_id
+            if correlation_id is not None
+            else current_correlation_id() or uuid7(),
         )
-        return (await self._exchange(request, Sent)).message_id
+        with correlation(request.correlation_id):
+            return (await self._exchange(request, Sent)).receipt
 
     async def send_model(
-        self, target: str, model: BaseModel, *, done: bool = False
-    ) -> UUID:
+        self,
+        target: str,
+        model: BaseModel,
+        *,
+        done: bool = False,
+        correlation_id: UUID | None = None,
+    ) -> SendReceipt:
         """Serialize a model as text and send it through the sidecar."""
-        return await self.send(target, model.model_dump_json(), done=done)
+        return await self.send(
+            target, model.model_dump_json(), done=done, correlation_id=correlation_id
+        )
 
     async def wait(self, timeout: float | None = None) -> Envelope | None:
         """Wait for the next delivery, or return None on a sidecar timeout."""
@@ -104,12 +130,27 @@ class BridgeClient:
             raise WaitPending(
                 "Finish or cancel the existing wait before starting another."
             )
-        request = Wait(id=self._allocate_id(), timeout=timeout)
+        request = Wait(
+            id=self._allocate_id(),
+            timeout=self._settings.wait_timeout if timeout is None else timeout,
+        )
         self._waiting = True
         try:
             return (await self._exchange(request, Delivery)).message
         finally:
             self._waiting = False
+
+    @asynccontextmanager
+    async def receive(
+        self, timeout: float | None = None
+    ) -> AsyncGenerator[Envelope | None]:
+        """Bind a received message for the duration of its processing."""
+        message = await self.wait(timeout)
+        if message is None:
+            yield None
+            return
+        with correlation(message.correlation_id, message_id=message.id):
+            yield message
 
     async def close(self) -> None:
         """Close the socket and join its cleanup."""
@@ -135,26 +176,43 @@ class BridgeClient:
         frame = encode_frame(request)
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
-            async with self._writes:
+            deadline = asyncio.get_running_loop().time() + self._settings.io_timeout
+            async with asyncio.timeout_at(deadline), self._writes:
                 self._require_open()
                 outcome = asyncio.get_running_loop().create_future()
-                self._pending[request.id] = PendingRequest(reply_type, outcome)
+                self._pending[request.id] = PendingRequest(
+                    reply_type,
+                    outcome,
+                    request.correlation_id if isinstance(request, Send) else None,
+                )
                 try:
                     self._writer.write(frame)
                     await self._writer.drain()
                 except OSError:
                     self._retire(BridgeClosed("sidecar connection lost while writing"))
-            reply = await asyncio.shield(outcome)
+            delay = request.timeout if isinstance(request, Wait) else 0
+            async with asyncio.timeout_at(deadline + delay):
+                reply = await asyncio.shield(outcome)
+        except TimeoutError:
+            if outcome is None:
+                raise BridgeClosed("sidecar write admission timed out") from None
+            if not outcome.done():
+                self._retire(BridgeClosed("sidecar request timed out after dispatch"))
+            reply = outcome.result()
         except asyncio.CancelledError:
             if outcome is not None and not outcome.done():
                 self._retire(BridgeClosed("sidecar request cancelled after dispatch"))
             raise
         if isinstance(reply, BridgeError):
             if isinstance(request, Send):
-                raise SendUnconfirmed(type(reply)(str(reply)))
+                raise SendUnconfirmed(type(reply)(str(reply)), request.correlation_id)
             raise type(reply)(str(reply))
         if isinstance(reply, Failure):
-            raise RemoteFailure(reply.code, reply.detail)
+            raise RemoteFailure(
+                reply.code,
+                reply.detail,
+                request.correlation_id if isinstance(request, Send) else None,
+            )
         assert isinstance(reply, reply_type)
         return reply
 
@@ -162,7 +220,7 @@ class BridgeClient:
         try:
             while True:
                 line = await self._reader.readuntil(FRAME_END)
-                reply = decode_response(line, self._unknown_fields)
+                reply = decode_response(line, self._settings.unknown_fields)
                 self._deliver(reply)
         except asyncio.IncompleteReadError as error:
             reason = (
@@ -188,6 +246,11 @@ class BridgeClient:
             raise BridgeProtocolError("sidecar replied to an unknown request")
         if not isinstance(reply, (Failure, pending.reply_type)):
             raise BridgeProtocolError("sidecar replied with the wrong frame type")
+        if (
+            isinstance(reply, Sent)
+            and reply.receipt.correlation_id != pending.correlation_id
+        ):
+            raise BridgeProtocolError("sidecar returned a different correlation ID")
         del self._pending[reply.id]
         pending.outcome.set_result(reply)
 
@@ -200,15 +263,16 @@ class BridgeClient:
                 pending.outcome.set_result(reason)
             self._pending.clear()
             self._writer.transport.abort()
-            self._cleanup = asyncio.create_task(self._finish_close())
+            self._cleanup = asyncio.create_task(self._finish_close(), context=Context())
         return self._cleanup
 
     async def _finish_close(self) -> None:
         self._receive.cancel()
         with suppress(asyncio.CancelledError):
             await self._receive
-        with suppress(OSError):
-            await self._writer.wait_closed()
+        with suppress(OSError, TimeoutError):
+            async with asyncio.timeout(self._settings.io_timeout):
+                await self._writer.wait_closed()
 
 
 @asynccontextmanager

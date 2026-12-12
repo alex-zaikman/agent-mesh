@@ -5,7 +5,7 @@ from __future__ import annotations
 from pydantic_settings import SettingsConfigDict
 
 from agentmesh.contract.wire import UnknownFields
-from agentmesh.settings.env import EnvSettings
+from agentmesh.settings.env import EnvSettings, Seconds
 
 
 class WireSettings(EnvSettings):
@@ -14,3 +14,5 @@ class WireSettings(EnvSettings):
     model_config = SettingsConfigDict(env_prefix="agentmesh_wire_")
 
     unknown_fields: UnknownFields = UnknownFields.REJECT
+    io_timeout: Seconds = 30
+    wait_timeout: Seconds = 30

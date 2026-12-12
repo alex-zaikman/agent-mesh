@@ -14,6 +14,9 @@ class TestSidecarSettings:
         assert SidecarSettings().model_dump() == {
             "inbox_capacity": 32,
             "socket_queue_bytes": MAX_FRAME_BYTES,
+            "startup_timeout": 60,
+            "turn_timeout": 300,
+            "shutdown_timeout": 30,
         }
 
     def test_explicit_values_override_the_host_environment(
@@ -26,12 +29,18 @@ class TestSidecarSettings:
         assert SidecarSettings().model_dump() == {
             "inbox_capacity": 3,
             "socket_queue_bytes": 2 * MAX_FRAME_BYTES,
+            "startup_timeout": 60,
+            "turn_timeout": 300,
+            "shutdown_timeout": 30,
         }
         assert SidecarSettings(
             inbox_capacity=1, socket_queue_bytes=MAX_FRAME_BYTES
         ).model_dump() == {
             "inbox_capacity": 1,
             "socket_queue_bytes": MAX_FRAME_BYTES,
+            "startup_timeout": 60,
+            "turn_timeout": 300,
+            "shutdown_timeout": 30,
         }
 
     @pytest.mark.parametrize(

@@ -1,0 +1,246 @@
+"""Own a local broker and every launch that uses it."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+from uuid import UUID
+
+from agentmesh.broker.directory import Directory
+from agentmesh.broker.errors import ReloadRejected, ServerStopped, Unconfirmed
+from agentmesh.broker.server import RunningServer, ServerConfig, local_server
+from agentmesh.contract.errors import ContractError
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.runtimes.errors import LifecycleError
+from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.spawner.agent import Agent, AgentNotice, Launch
+from agentmesh.spawner.errors import (
+    AgentNameInUse,
+    CleanupUnconfirmed,
+    MeshClosed,
+    ServerExited,
+    ShutdownTimeout,
+)
+from agentmesh.spawner.operations import Operation, agent_owned
+
+
+class Mesh:
+    """Spawn independently supervised agents over one local broker."""
+
+    def __init__(
+        self, server: RunningServer, operation: Operation, settings: SidecarSettings
+    ) -> None:
+        self._server = server
+        self._operation = operation
+        self._directory = Directory(server)
+        self._settings = settings
+        self._launches: dict[str, Launch] = {}
+        self._closed = False
+        self._owner = asyncio.current_task()
+        self._fatal: CleanupUnconfirmed | None = None
+        self._failures: list[Launch] = []
+
+    @property
+    def mesh_id(self) -> UUID:
+        """Return the identity of this mesh lifetime."""
+        return self._operation.id
+
+    async def spawn(
+        self,
+        contract: SpawnContract,
+        factory: RuntimeFactory,
+        *,
+        on_notice: Callable[[AgentNotice], None] | None = None,
+    ) -> Agent:
+        """Reserve the name and return once the initial runtime is ready."""
+        operation = Operation.start()
+        try:
+            self._require_admission(contract)
+        except (LifecycleError, MeshClosed, AgentNameInUse, ContractError) as error:
+            operation.annotate(error)
+            operation.log(
+                "launch refused", mesh_id=str(self.mesh_id), agent_name=contract.name
+            )
+            raise
+        launch = Launch(
+            self.mesh_id,
+            operation,
+            self._server,
+            self._directory,
+            contract,
+            factory,
+            self._settings,
+            on_notice,
+            self._retired,
+            self._uncertain,
+        )
+        self._launches[contract.name] = launch
+        try:
+            await asyncio.wait(
+                (launch.task, launch.ready), return_when=asyncio.FIRST_COMPLETED
+            )
+            if (
+                launch.task.done()
+                or not launch.ready.done()
+                or launch.ready.result().stopping
+                or self._closed
+                or self._server.returncode is not None
+                or launch.stopped.is_set()
+            ):
+                await asyncio.shield(launch.task)
+                raise MeshClosed("launch ended before handoff")
+            launch.handed_off = True
+            return Agent(launch)
+        except asyncio.CancelledError as cancelled:
+            launch.request_stop(operation)
+            try:
+                await join_shutdown(launch.task)
+            except MeshClosed:
+                pass
+            except Exception as error:  # noqa: BLE001 - preserve both causes
+                raise BaseExceptionGroup(
+                    "spawn cancellation and cleanup failure", [cancelled, error]
+                ) from None
+            finally:
+                launch.observed = True
+            raise
+        except Exception:
+            launch.observed = True
+            raise
+
+    def _require_admission(self, contract: SpawnContract) -> None:
+        if agent_owned.get():
+            raise LifecycleError("agent code cannot join mesh startup")
+        if self._closed or self._server.returncode is not None:
+            raise MeshClosed("mesh is closed")
+        contract.require_core()
+        if contract.name in self._launches:
+            raise AgentNameInUse(contract.name)
+
+    def _retired(self, launch: Launch, failure: Exception | None) -> None:
+        del self._launches[launch.contract.name]
+        if failure is not None and launch.handed_off:
+            self._failures.append(launch)
+
+    def _uncertain(self, error: CleanupUnconfirmed) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._fatal = error
+        if self._owner is not None:
+            self._owner.cancel()
+
+    async def _close(self) -> None:
+        self._closed = True
+        operation = Operation.start()
+        launches = list(self._launches.values())
+        for launch in launches:
+            launch.request_stop(operation)
+        if launches:
+            _, pending = await asyncio.wait(
+                [launch.task for launch in launches],
+                timeout=self._settings.shutdown_timeout,
+            )
+            if pending:
+                raise ShutdownTimeout("mesh cleanup deadline expired")
+        if self._server.returncode is not None:
+            return
+        failures = []
+        for launch in (*launches, *self._failures):
+            if launch.observed or launch.task.cancelled():
+                continue
+            launch.observed = True
+            failure = launch.task.exception()
+            if (
+                failure is not None
+                and not isinstance(failure, MeshClosed)
+                and failure is not self._fatal
+            ):
+                failures.append(failure)
+        if failures:
+            raise BaseExceptionGroup("mesh cleanup failed", failures)
+
+    async def _collect_reload(self) -> None:
+        try:
+            await self._directory.settle()
+        except ReloadRejected, ServerStopped, Unconfirmed:
+            pass
+
+
+@asynccontextmanager
+async def open_mesh(
+    config: ServerConfig, *, settings: SidecarSettings | None = None
+) -> AsyncGenerator[Mesh]:
+    """Run a local mesh and report an unexpected broker exit to its owner."""
+    operation = Operation.start()
+    operation.log("mesh opening", mesh_id=str(operation.id))
+    owner = asyncio.current_task()
+    assert owner is not None
+    intentional = False
+    status: int | None = None
+    failure: BaseException | None = None
+
+    async def watch(server: RunningServer) -> None:
+        nonlocal status
+        code = await server.wait_exited()
+        if not intentional:
+            status = code
+            assert mesh is not None
+            mesh._closed = True
+            owner.cancel()
+
+    watcher: asyncio.Task[None] | None = None
+    mesh: Mesh | None = None
+    try:
+        async with local_server(config) as server:
+            operation.log("mesh opened", mesh_id=str(operation.id))
+            mesh = Mesh(
+                server,
+                operation,
+                settings if settings is not None else SidecarSettings(),
+            )
+            watcher = asyncio.create_task(watch(server))
+            try:
+                yield mesh
+            except BaseException as error:  # noqa: BLE001 - preserve body and cleanup errors
+                failure = error
+            finally:
+                try:
+                    await join_shutdown(asyncio.create_task(mesh._close()))
+                except BaseException as error:  # noqa: BLE001 - preserve body and cleanup errors
+                    failure = (
+                        error
+                        if failure is None
+                        else BaseExceptionGroup(
+                            "mesh body and cleanup failed", [failure, error]
+                        )
+                    )
+                status = server.returncode if status is None else status
+                intentional = status is None
+    finally:
+        if watcher is not None:
+            await watcher
+        if mesh is not None:
+            await mesh._collect_reload()
+        operation.log("mesh ended", mesh_id=str(operation.id))
+    if status is not None:
+        if owner.cancelling():
+            owner.uncancel()
+        if failure is not None and not isinstance(failure, asyncio.CancelledError):
+            raise BaseExceptionGroup(
+                "broker exit and mesh failure", [ServerExited(status), failure]
+            )
+        raise ServerExited(status)
+    if mesh is not None and mesh._fatal is not None:
+        if owner.cancelling():
+            owner.uncancel()
+        if failure is not None and not isinstance(failure, asyncio.CancelledError):
+            raise BaseExceptionGroup(
+                "unconfirmed retirement and mesh failure", [mesh._fatal, failure]
+            )
+        raise mesh._fatal
+    if failure is not None:
+        raise failure

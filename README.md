@@ -1,23 +1,22 @@
 # agent-mesh
 
 **Run AI agents with explicit messaging permissions.** Set `can_talk_to` for
-who each agent can message and `listen_to` for where it can receive messages.
-A trusted sidecar enforces those rules over NATS and keeps broker credentials
+where each agent can send and `listen_to` for the subjects it receives. A
+trusted sidecar enforces those rules over NATS and keeps broker credentials
 outside the agent sandbox.
 
-Use Python handlers, subprocesses, or MCP harnesses. The project is designed
-to run locally and connect to remote deployments over outbound connections.
+## Local mesh
 
-**Early development.** End-to-end agent spawning is in progress.
+Open a mesh with `open_mesh` and a `ServerConfig` that points to a local
+`nats-server`. Use
+`mesh.spawn` with a `SpawnContract` and a runtime factory. Agents exchange
+messages through the bridge, which propagates correlation IDs automatically.
+Stop one agent with `await agent.stop()` or exit the mesh to stop them all.
 
-### Sidecar configuration
+Run Python handlers, subprocesses, or MCP harnesses. See the
+[runnable request/reply example](examples/request_reply.py) for a two-agent flow.
 
-| Environment variable | Default | What it controls |
-| --- | --- | --- |
-| `AGENTMESH_SIDECAR_INBOX_CAPACITY` | 32 | Queued deliveries per supervised agent. The capacity must be positive. |
-| `AGENTMESH_SIDECAR_SOCKET_QUEUE_BYTES` | Maximum wire frame size | Byte budget for each pending send or reply queue on a Unix socket. The budget must fit one maximum-size frame. |
-
-The trusted launcher can pass `SidecarSettings` to set these budgets for an
-individual sidecar.
-
-[Development setup](CONTRIBUTING.md#development-setup) · [Security](SECURITY.md) · [MIT license](LICENSE)
+[Development setup](CONTRIBUTING.md#development-setup) ·
+[Sidecar settings](src/agentmesh/settings/sidecar.py) ·
+[Bridge settings](src/agentmesh/settings/wire.py) ·
+[Security](SECURITY.md) · [MIT license](LICENSE)

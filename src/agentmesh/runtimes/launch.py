@@ -10,6 +10,8 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 
+from agentmesh.contract.trace import CORRELATION_ENV
+from agentmesh.logs.context import current_correlation_id
 from agentmesh.proc.child import spawn, stop
 from agentmesh.runtimes.errors import LaunchError
 
@@ -30,15 +32,22 @@ class Child:
         self._env = dict(env)
         self._stop_timeout = stop_timeout
 
-    async def spawn(self, stdin: int, stdout: int) -> asyncio.subprocess.Process:
+    async def spawn(
+        self, stdin: int, stdout: int, *, one_shot: bool = False
+    ) -> asyncio.subprocess.Process:
         """Launch a child using caller-owned stdio."""
+        env = self._env.copy()
+        env.pop(CORRELATION_ENV, None)
+        correlation_id = current_correlation_id() if one_shot else None
+        if correlation_id is not None:
+            env[CORRELATION_ENV] = str(correlation_id)
         try:
             return await spawn(
                 self._argv,
                 stdin=stdin,
                 stdout=stdout,
                 stderr=asyncio.subprocess.DEVNULL,
-                env=self._env,
+                env=env,
             )
         except OSError as error:
             number = error_number(error)

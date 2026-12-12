@@ -10,6 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from agentmesh.contract.envelope import Envelope
+from agentmesh.logs.context import correlation
 from agentmesh.runtimes.daemon import (
     DaemonClosure,
     DaemonError,
@@ -18,6 +19,7 @@ from agentmesh.runtimes.daemon import (
 )
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
 
@@ -50,6 +52,9 @@ class Generation:
     ) -> None:
         self._stopped = stopped
         self._report = report
+        self.promoted = False
+        self.stalled = False
+        self.runtime: Runtime | None = None
         self._phase = Phase.STARTING
         self.entering = False
         self._daemon: DaemonRuntime | None = None
@@ -77,30 +82,59 @@ class Generation:
         link: AgentLink,
         ready: asyncio.Future[None],
         close_sessions: Callable[[], Awaitable[None]],
+        settings: SidecarSettings,
     ) -> BaseException | None:
         """Run one attempt, returning only failures that occur before promotion."""
+        retirement: asyncio.TimerHandle | None = None
         try:
             async with AsyncExitStack() as lifetime:
                 try:
-                    started = await self._enter(factory, path, lifetime)
+                    loop = asyncio.get_running_loop()
+                    stall = loop.call_later(
+                        settings.startup_timeout + settings.shutdown_timeout,
+                        self._stop_stalled,
+                        link,
+                    )
+                    try:
+                        started = await self._enter(
+                            factory, path, lifetime, settings.startup_timeout
+                        )
+                    finally:
+                        stall.cancel()
                     if isinstance(started, BaseException):
                         return started
                     if self._stopped.is_set():
                         return None
-                    return await self._serve(started, link, ready)
+                    return await self._serve(started, link, ready, settings)
                 finally:
                     self._phase = Phase.RETIRING
+                    retirement = asyncio.get_running_loop().call_later(
+                        settings.shutdown_timeout, self._stop_stalled, link
+                    )
                     await close_sessions()
         finally:
             # Factory exit stops the runtime so an active wake can settle.
-            await self._join()
+            try:
+                await self._join()
+            finally:
+                if retirement is not None:
+                    retirement.cancel()
 
     async def _enter(
-        self, factory: RuntimeFactory, path: Path, lifetime: AsyncExitStack
+        self,
+        factory: RuntimeFactory,
+        path: Path,
+        lifetime: AsyncExitStack,
+        timeout: float,
     ) -> StartedRuntime | BaseException:
         self.entering = True
         try:
-            return await lifetime.enter_async_context(factory(path))
+            async with asyncio.timeout(timeout) as deadline:
+                started = await lifetime.enter_async_context(factory(path))
+                self.runtime = started.runtime
+            if deadline.expired():
+                return TimeoutError("runtime startup timed out")
+            return started
         except (Exception, asyncio.CancelledError) as error:
             if self._stopped.is_set() and isinstance(error, asyncio.CancelledError):
                 raise
@@ -109,7 +143,11 @@ class Generation:
             self.entering = False
 
     async def _serve(
-        self, started: StartedRuntime, link: AgentLink, ready: asyncio.Future[None]
+        self,
+        started: StartedRuntime,
+        link: AgentLink,
+        ready: asyncio.Future[None],
+        settings: SidecarSettings,
     ) -> DaemonError | None:
         runtime = started.runtime
         if isinstance(runtime, DaemonRuntime):
@@ -121,14 +159,17 @@ class Generation:
                 self._phase = Phase.RETIRING
                 return DaemonError(await self._closed)
 
+        self.promoted = True
         self._phase = Phase.READY
         if started.context_lost:
             self._report(Notice(NoticeKind.CONTEXT_LOST))
         if not ready.done():
             ready.set_result(None)
+        else:
+            self._report(Notice(NoticeKind.REPLACEMENT_READY))
         link.notify()
 
-        await self._dispatch(link, runtime)
+        await self._dispatch(link, runtime, settings)
         return None
 
     async def _join(self) -> None:
@@ -142,7 +183,9 @@ class Generation:
             if closed is not None:
                 await closed
 
-    async def _dispatch(self, link: AgentLink, runtime: Runtime) -> None:
+    async def _dispatch(
+        self, link: AgentLink, runtime: Runtime, settings: SidecarSettings
+    ) -> None:
         while self.can_dispatch():
             link.changed.clear()
             if self._turn is not None and self._turn.done():
@@ -152,11 +195,37 @@ class Generation:
                 self._turn = None
             if self._turn is None and link.inbox is not None and not link.has_waiter():
                 envelope = link.claim()
-                self._turn = asyncio.create_task(self._wake(runtime, envelope))
+                self._turn = asyncio.create_task(
+                    self._wake(runtime, envelope, link, settings)
+                )
                 self._turn.add_done_callback(lambda _: link.changed.set())
             await link.changed.wait()
 
-    async def _wake(self, runtime: Runtime, envelope: Envelope) -> None:
+    def _stop_stalled(self, link: AgentLink) -> None:
+        self.stalled = True
+        self._stopped.set()
+        link.changed.set()
+
+    async def _wake(
+        self,
+        runtime: Runtime,
+        envelope: Envelope,
+        link: AgentLink,
+        settings: SidecarSettings,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        stall = loop.call_later(
+            settings.turn_timeout + settings.shutdown_timeout, self._stop_stalled, link
+        )
+        try:
+            with correlation(envelope.correlation_id, message_id=envelope.id):
+                await self._wake_scoped(runtime, envelope, settings.turn_timeout)
+        finally:
+            stall.cancel()
+
+    async def _wake_scoped(
+        self, runtime: Runtime, envelope: Envelope, timeout: float
+    ) -> None:
         if not self.can_dispatch():
             if not self._stopped.is_set():
                 self._report(
@@ -172,16 +241,17 @@ class Generation:
         daemon = self._daemon
         receipt = asyncio.Event() if daemon is not None else None
         try:
-            if daemon is None:
-                await runtime.wake(envelope.payload)
-            else:
-                await daemon.wake(envelope.payload, receipt=receipt)
+            async with asyncio.timeout(timeout):
+                if daemon is None:
+                    await runtime.wake(envelope.payload)
+                else:
+                    await daemon.wake(envelope.payload, receipt=receipt)
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the turn
             if daemon is not None and isinstance(error, (DaemonError, LifecycleError)):
                 self._phase = Phase.RETIRING
             kind = (
                 NoticeKind.TURN_INTERRUPTED
-                if isinstance(error, DaemonInterrupted)
+                if isinstance(error, (DaemonInterrupted, TimeoutError))
                 else NoticeKind.TURN_FAILED
             )
             self._report(

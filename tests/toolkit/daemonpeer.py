@@ -10,6 +10,7 @@ import socket
 import sys
 from typing import BinaryIO
 
+from agentmesh.logs.context import current_correlation_id, wake_correlation
 from agentmesh.runtimes.channel import Record
 
 
@@ -34,13 +35,17 @@ class Peer:
             raise ValueError("invalid wake")
         self.turn = request["id"]
         self.turns += 1
-        self.report(
-            "turn",
-            id=self.turn,
-            count=self.turns,
-            pid=os.getpid(),
-            payload=request["payload"],
-        )
+        with wake_correlation(request):
+            self.report(
+                "turn",
+                id=self.turn,
+                count=self.turns,
+                pid=os.getpid(),
+                payload=request["payload"],
+                correlation_id=str(identifier)
+                if (identifier := current_correlation_id()) is not None
+                else None,
+            )
 
     def park_on_stop(self, _signal: int, _frame: object) -> None:
         self.report("stopping")

@@ -39,7 +39,8 @@ class TestEnvelope:
         )
 
         assert encode_envelope(envelope) == (
-            b'{"v":1,"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+            b'{"v":2,"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+            b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
             b'"sender":"coordinator","target":"agent.worker-1",'
             b'"payload":"hello","hops":0,"done":false}'
         )
@@ -112,7 +113,7 @@ class TestEnvelope:
             pytest.param(wire_line(an_envelope(), extra=1), id="unknown-field"),
             pytest.param(wire_line(an_envelope(), hops="1"), id="hops-text"),
             pytest.param(wire_line(an_envelope(), hops=True), id="hops-true"),
-            pytest.param(wire_line(an_envelope(), v=2), id="v-2"),
+            pytest.param(wire_line(an_envelope(), v=1), id="v-2"),
             pytest.param(wire_line(an_envelope(), v=True), id="v-true"),
             pytest.param(wire_line(an_envelope(), v=1.0), id="v-float"),
             pytest.param(
@@ -242,7 +243,7 @@ class TestEnvelope:
         [
             pytest.param(wire_line(an_envelope(), hops="1"), id="wrong-type"),
             pytest.param(wire_line(an_envelope(), done=REMOVED), id="missing-field"),
-            pytest.param(wire_line(an_envelope(), v=2), id="unknown-version"),
+            pytest.param(wire_line(an_envelope(), v=1), id="unknown-version"),
         ],
     )
     def test_ignoring_unknown_fields_still_rejects_a_broken_envelope(

@@ -39,15 +39,24 @@ class TestExchange:
             )
 
             assert await bob.wait() == an_envelope(
-                id=first, sender="alice", target=BOB.subject, payload="first"
+                id=first.message_id,
+                correlation_id=first.correlation_id,
+                sender="alice",
+                target=BOB.subject,
+                payload="first",
             )
             assert await bob.wait() == an_envelope(
-                id=second, sender="alice", target=BOB.subject, payload="second"
+                id=second.message_id,
+                correlation_id=second.correlation_id,
+                sender="alice",
+                target=BOB.subject,
+                payload="second",
             )
             reply_id = await bob.send(ALICE.subject, "reply", done=True)
 
             assert await awaiting_reply == an_envelope(
-                id=reply_id,
+                id=reply_id.message_id,
+                correlation_id=reply_id.correlation_id,
                 sender="bob",
                 target=ALICE.subject,
                 payload="reply",

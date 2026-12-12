@@ -170,6 +170,17 @@ class RunningServer:
     config_path: Path
     ready_timeout: float
     log: ServerLog
+    _process: asyncio.subprocess.Process | None = None
+
+    @property
+    def returncode(self) -> int | None:
+        """Return the child exit status, if observed."""
+        return self._process.returncode if self._process is not None else None
+
+    async def wait_exited(self) -> int:
+        """Wait for the owned process to exit."""
+        assert self._process is not None
+        return await self._process.wait()
 
 
 async def server_info(port: int) -> ServerInfo:
@@ -205,6 +216,7 @@ async def local_server(config: ServerConfig) -> AsyncGenerator[RunningServer]:
                 config_path=work / CONFIG_NAME,
                 ready_timeout=config.ready_timeout,
                 log=output.log,
+                _process=process,
             )
         finally:
             try:

@@ -7,6 +7,7 @@ from typing import Any
 
 from pythonjsonlogger.json import JsonFormatter
 
+from agentmesh.logs.context import ContextFilter
 from agentmesh.settings.logs import LogFormat, LogSettings
 
 # Stop at seconds so a line stays short enough to scan.
@@ -28,10 +29,12 @@ def configure(settings: LogSettings | None = None) -> None:
             # Leave loggers that imports already created able to emit.
             "disable_existing_loggers": False,
             "formatters": {"chosen": _formatter(chosen.format)},
+            "filters": {"context": {"()": ContextFilter}},
             "handlers": {
                 "stderr": {
                     "class": "logging.StreamHandler",
                     "formatter": "chosen",
+                    "filters": ["context"],
                     "stream": "ext://sys.stderr",
                 }
             },
@@ -54,4 +57,25 @@ def _formatter(style: LogFormat) -> dict[str, Any]:
                 "json_ensure_ascii": False,
             }
         case LogFormat.TEXT:
-            return {"format": LINE_FORMAT, "datefmt": TIME_FORMAT}
+            return {"()": ContextFormatter, "fmt": LINE_FORMAT, "datefmt": TIME_FORMAT}
+
+
+class ContextFormatter(logging.Formatter):
+    """Append present identifiers to text logs."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        line = super().format(record)
+        fields = (
+            "correlation_id",
+            "message_id",
+            "operation_id",
+            "mesh_id",
+            "launch_id",
+            "agent_name",
+        )
+        suffix = "".join(
+            f" {field}={record.__dict__[field]}"
+            for field in fields
+            if field in record.__dict__
+        )
+        return line + suffix
