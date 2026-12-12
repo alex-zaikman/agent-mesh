@@ -286,6 +286,9 @@ class Session:
 
         request_id = pending.request.id
         self._writer.write(encode_frame(Delivery(id=request_id, message=envelope)))
+        # asyncio can close the transport on a synchronous write error without raising.
+        if self._writer.is_closing():
+            return False
         if envelope is not None:
             self._link.delivered(envelope)
         self._active.remove(request_id)
