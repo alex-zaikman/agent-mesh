@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import closing
 from datetime import datetime
+from io import StringIO
+from logging.handlers import QueueHandler, QueueListener
+from queue import Queue
 from unittest import mock
 from uuid import UUID
 
 import pytest
 
 from agentmesh.logs.configure import TIME_FORMAT, configure
-from agentmesh.logs.context import correlation, log_identity
+from agentmesh.logs.context import ContextFilter, correlation, log_identity
 from agentmesh.settings.logs import LogFormat, LogSettings
 
 PROBE = "agentmesh.logs.probe"
@@ -152,3 +156,49 @@ class TestConfigure:
         log.error("kept")
 
         assert _messages(capsys.readouterr().err) == ["kept"]
+
+    def test_custom_queued_formatter_captures_context_without_affecting_siblings(
+        self,
+    ) -> None:
+        records: Queue[logging.LogRecord] = Queue()
+        custom_output = StringIO()
+        sibling_output = StringIO()
+        format_ = logging.Formatter(
+            "%(correlation_id)s %(message)s", defaults={"correlation_id": "-"}
+        )
+        with (
+            closing(QueueHandler(records)) as producer,
+            closing(logging.StreamHandler(custom_output)) as consumer,
+            closing(logging.StreamHandler(sibling_output)) as sibling,
+        ):
+            log = logging.getLogger(f"{PROBE}.queue")
+            producer.addFilter(ContextFilter())
+            consumer.setFormatter(format_)
+            sibling.setFormatter(format_)
+            log.addHandler(producer)
+            log.addHandler(sibling)
+            try:
+                with correlation(CORRELATION_ID):
+                    log.warning("scoped")
+                    log.warning("explicit", extra={"correlation_id": "caller-value"})
+                log.warning("lifecycle", extra={"correlation_id": "operation-value"})
+                log.warning("unscoped")
+                # Format on the listener thread after the producer's scope has exited.
+                with QueueListener(records, consumer):
+                    pass
+            finally:
+                log.removeHandler(producer)
+                log.removeHandler(sibling)
+
+        assert custom_output.getvalue().splitlines() == [
+            f"{CORRELATION_ID} scoped",
+            f"{CORRELATION_ID} explicit",
+            "operation-value lifecycle",
+            "- unscoped",
+        ]
+        assert sibling_output.getvalue().splitlines() == [
+            "- scoped",
+            "caller-value explicit",
+            "operation-value lifecycle",
+            "- unscoped",
+        ]

@@ -4,6 +4,7 @@ import logging
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
+from copy import copy
 from uuid import UUID
 
 from agentmesh.contract.trace import CORRELATION_ENV, WAKE_CORRELATION_FIELD
@@ -66,12 +67,19 @@ def log_identity(**fields: str) -> Generator[None]:
 
 
 class ContextFilter(logging.Filter):
-    """Enrich a handler's records with the active mesh context."""
+    """Capture log context on the emitting task before formatting or queuing."""
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        for key, value in (_identity.get() or {}).items():
-            record.__dict__.setdefault(key, value)
-        for variable in (_current, _message):
-            if (identifier := variable.get()) is not None:
-                record.__dict__.setdefault(variable.name, str(identifier))
-        return True
+    def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+        identity = _identity.get()
+        identifiers = {
+            variable.name: str(identifier)
+            for variable in (_current, _message)
+            if (identifier := variable.get()) is not None
+        }
+        if not identity and not identifiers:
+            return True
+        enriched = copy(record)
+        for key, value in (identity or {}).items():
+            enriched.__dict__.setdefault(key, value)
+        enriched.__dict__.update(identifiers)
+        return enriched

@@ -19,4 +19,5 @@ Run Python handlers, subprocesses, or MCP harnesses. See the
 [Development setup](CONTRIBUTING.md#development-setup) ·
 [Sidecar settings](src/agentmesh/settings/sidecar.py) ·
 [Bridge settings](src/agentmesh/settings/wire.py) ·
+[Logging](src/agentmesh/logs/__init__.py) ·
 [Security](SECURITY.md) · [MIT license](LICENSE)
