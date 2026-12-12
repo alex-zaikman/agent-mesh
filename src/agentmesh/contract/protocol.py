@@ -11,9 +11,10 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, model_validator
 
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.conversation import Action, Kind, Status
+from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
     WIRE_VERSION,
@@ -59,25 +60,25 @@ class Frame(WireModel):
     v: int = exactly(PROTOCOL_VERSION)
 
 
-class Outbound[Kind: str](Frame):
-    """Ask the sidecar to send a message. The sidecar sets the sender."""
+class Send(Frame):
+    """Reply to an admitted message or open a granted child."""
 
-    type: Kind
+    type: Literal["send"] = "send"
     id: Count
-    # An agent name or a subject; the sidecar applies the contract's rules.
     correlation_id: UUID
     target: str
     payload: str
-    done: bool = False
-
-
-class Send(Outbound[Literal["send"]]):
-    type: Literal["send"] = "send"
-
-
-class Reply(Outbound[Literal["reply"]]):
-    type: Literal["reply"] = "reply"
+    operation_id: UUID
+    conversation_id: UUID
     in_reply_to: UUID
+    kind: Kind | None
+    child: bool = False
+
+    @model_validator(mode="after")
+    def require_action(self) -> Send:
+        if self.child == (self.kind is not None):
+            raise ValueError("provide either kind or child")
+        return self
 
 
 class Wait(Frame):
@@ -88,11 +89,41 @@ class Wait(Frame):
     timeout: WaitTimeout
 
 
+class Reason(StrEnum):
+    PERMISSION = "permission"
+    UNKNOWN = "unknown"
+    CONFLICT = "conflict"
+    CLOSED = "closed"
+    EXHAUSTED = "exhausted"
+    WAITING = "waiting"
+    KIND = "kind"
+    HOPS = "hops"
+    TURNS = "turns"
+    EXPIRED = "expired"
+    SELF = "self"
+
+
+class Refused(WireModel):
+    code: Reason
+    used: float | None = None
+    limit: float | None = None
+    operation_id: UUID
+    correlation_id: UUID
+    conversation_id: UUID | None
+    task_id: UUID | None
+    actions: Annotated[tuple[Action, ...], Field(strict=False)] = ()
+
+
 class SendReceipt(WireModel):
-    """Identify the message and the request it belongs to."""
+    """Identify an accepted message and any immediate next actions."""
 
     message_id: UUID
     correlation_id: UUID
+    operation_id: UUID
+    task_id: UUID
+    conversation_id: UUID | None
+    status: Status
+    actions: Annotated[tuple[Action, ...], Field(strict=False)] = ()
 
 
 class Sent(Frame):
@@ -100,22 +131,23 @@ class Sent(Frame):
 
     type: Literal["sent"] = "sent"
     id: Count
-    receipt: SendReceipt
+    receipt: SendReceipt | Refused
+
+
+class Received(Message[UUID]):
+    """Project the branch and current rights for this recipient."""
+
+    delivery_attempt: Annotated[int, Field(ge=1)]
+    actions: Annotated[tuple[Action, ...], Field(strict=False)]
+    status: Status
 
 
 class Delivery(Frame):
-    """The answer to a wait: a message, or `None` when the timeout passed."""
+    """Return the next message or a timeout."""
 
     type: Literal["delivery"] = "delivery"
     id: Count
-    message: Envelope | None
-
-
-class Received(Envelope):
-    """Broker attempt metadata stays outside the stored envelope."""
-
-    delivery_attempt: Annotated[int, Field(ge=1)]
-    in_reply_to: UUID | None
+    message: Received | None
 
 
 class DurableDelivery(Frame):
@@ -126,6 +158,7 @@ class DurableDelivery(Frame):
 
 class StorageRefused(Frame):
     type: Literal["storage_refused"] = "storage_refused"
+    operation_id: UUID
     id: Count
     message_id: UUID
 
@@ -140,7 +173,7 @@ class Failure(Frame):
     detail: Annotated[str, Field(max_length=MAX_DETAIL_CHARS)]
 
 
-type Request = Annotated[Send | Reply | Wait, Field(discriminator="type")]
+type Request = Annotated[Send | Wait, Field(discriminator="type")]
 type Response = Annotated[
     Sent | Delivery | DurableDelivery | StorageRefused | Failure,
     Field(discriminator="type"),

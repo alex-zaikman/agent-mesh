@@ -33,8 +33,8 @@ from tests.toolkit.messages import (
     a_send,
     a_sent,
     a_wait,
-    an_envelope,
     padded,
+    received,
     sized,
     wire_line,
 )
@@ -68,27 +68,27 @@ class TestWireProtocol:
         [
             pytest.param(
                 a_send(id=1, target="worker-1", payload="hello"),
-                b'{"v":2,"type":"send","id":1,'
+                b'{"v":3,"type":"send","id":1,'
                 b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","target":"worker-1",'
-                b'"payload":"hello","done":false}\n',
+                b'"payload":"hello","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":"01a258c6-89b3-7527-854f-558b3f537cf6","kind":"result","child":false}\n',
                 id="send",
             ),
             pytest.param(
                 a_sent(id=1, message_id=KNOWN_ID),
-                b'{"v":2,"type":"sent","id":1,"receipt":{'
+                b'{"v":3,"type":"sent","id":1,"receipt":{'
                 b'"message_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
-                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6"}}\n',
+                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","status":"closed","actions":[]}}\n',
                 id="sent",
             ),
             pytest.param(
                 a_wait(id=2, timeout=30.0),
-                b'{"v":2,"type":"wait","id":2,"timeout":30.0}\n',
+                b'{"v":3,"type":"wait","id":2,"timeout":30.0}\n',
                 id="wait",
             ),
             pytest.param(
                 a_delivery(
                     id=2,
-                    message=an_envelope(
+                    message=received(
                         id=KNOWN_ID,
                         sender="worker-1",
                         target="agent.coordinator",
@@ -96,10 +96,10 @@ class TestWireProtocol:
                         hops=1,
                     ),
                 ),
-                b'{"v":2,"type":"delivery","id":2,"message":{"v":2,'
+                b'{"v":3,"type":"delivery","id":2,"message":{"v":3,'
                 b'"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","sender":"worker-1",'
-                b'"target":"agent.coordinator","payload":"hi","hops":1,"done":false}}\n',
+                b'"target":"agent.coordinator","payload":"hi","hops":1,"task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":null,"kind":"request","done":false,"delivery_attempt":1,"actions":[],"status":"waiting"}}\n',
                 id="delivery",
             ),
             pytest.param(
@@ -108,7 +108,7 @@ class TestWireProtocol:
                     code=FailureCode.SEND_REFUSED,
                     detail="'coordinator' may not send to 'agent.worker-2'",
                 ),
-                b'{"v":2,"type":"failure","id":1,"code":"send_refused",'
+                b'{"v":3,"type":"failure","id":1,"code":"send_refused",'
                 b"\"detail\":\"'coordinator' may not send to 'agent.worker-2'\"}\n",
                 id="failure",
             ),
@@ -121,7 +121,7 @@ class TestWireProtocol:
         "request_frame",
         [
             pytest.param(a_send(), id="send"),
-            pytest.param(a_send(done=True), id="send-done"),
+            pytest.param(a_send(kind=None, child=True), id="send-child"),
             pytest.param(a_wait(timeout=30.0), id="wait-30"),
             pytest.param(a_wait(timeout=0.0), id="wait-zero"),
         ],
@@ -191,7 +191,7 @@ class TestWireProtocol:
             encode_frame(frame)
 
     def test_delivery_of_an_envelope_at_its_limit_fits_in_a_frame(self) -> None:
-        message = sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope)
+        message = sized(MAX_ENVELOPE_BYTES, received, encode_envelope)
         delivery = a_delivery(id=MAX_COUNT, message=message)
 
         assert decode_response(encode_frame(delivery)) == delivery
@@ -283,14 +283,14 @@ class TestWireProtocol:
             pytest.param(
                 wire_line(
                     a_delivery(),
-                    message=Raw(wire_line(an_envelope(), **{UNTRUSTED: 1})),
+                    message=Raw(wire_line(received(), **{UNTRUSTED: 1})),
                 ),
                 decode_response,
                 id="embedded-unknown-field-name",
             ),
             pytest.param(
                 wire_line(
-                    a_delivery(), message=Raw(wire_line(an_envelope(), hops=UNTRUSTED))
+                    a_delivery(), message=Raw(wire_line(received(), hops=UNTRUSTED))
                 ),
                 decode_response,
                 id="embedded-envelope-field",
@@ -328,9 +328,9 @@ class TestWireProtocol:
         ("data", "decode", "message"),
         [
             pytest.param(
-                wire_line(a_send(), done=REMOVED),
+                wire_line(a_send(), kind=REMOVED),
                 decode_request,
-                "send: missing fields: done",
+                "send: missing fields: kind",
                 id="missing-field",
             ),
             pytest.param(
@@ -340,9 +340,7 @@ class TestWireProtocol:
                 id="unknown-type",
             ),
             pytest.param(
-                wire_line(
-                    a_delivery(), message=Raw(wire_line(an_envelope(), hops=True))
-                ),
+                wire_line(a_delivery(), message=Raw(wire_line(received(), hops=True))),
                 decode_response,
                 "delivery.message.hops: int_type",
                 id="embedded-field",
@@ -380,11 +378,11 @@ class TestWireProtocol:
     @pytest.mark.parametrize(
         "message",
         [
-            *missing_each_field(an_envelope()),
-            pytest.param(wire_line(an_envelope(), hops=True), id="hops-true"),
-            pytest.param(wire_line(an_envelope(), sender="a.b"), id="sender-invalid"),
+            *missing_each_field(received()),
+            pytest.param(wire_line(received(), hops=True), id="hops-true"),
+            pytest.param(wire_line(received(), sender="a.b"), id="sender-invalid"),
             pytest.param(
-                wire_line(an_envelope(), target="worker-1"), id="target-bare-name"
+                wire_line(received(), target="worker-1"), id="target-bare-name"
             ),
         ],
     )
@@ -426,12 +424,12 @@ class TestWireProtocol:
                 wire_line(a_send(), id="1"), decode_request, id="request-wrong-type"
             ),
             pytest.param(
-                wire_line(a_send(), done=REMOVED),
+                wire_line(a_send(), kind=REMOVED),
                 decode_request,
                 id="request-missing-field",
             ),
             pytest.param(
-                wire_line(a_send(), v=1), decode_request, id="request-unknown-version"
+                wire_line(a_send(), v=2), decode_request, id="request-unknown-version"
             ),
             pytest.param(
                 wire_line(a_sent(), id="1"), decode_response, id="response-wrong-type"
@@ -442,11 +440,11 @@ class TestWireProtocol:
                 id="response-missing-field",
             ),
             pytest.param(
-                wire_line(a_sent(), v=1), decode_response, id="response-unknown-version"
+                wire_line(a_sent(), v=2), decode_response, id="response-unknown-version"
             ),
             pytest.param(
                 wire_line(
-                    a_delivery(), message=Raw(wire_line(an_envelope(), hops=REMOVED))
+                    a_delivery(), message=Raw(wire_line(received(), hops=REMOVED))
                 ),
                 decode_response,
                 id="embedded-missing-field",
@@ -458,3 +456,20 @@ class TestWireProtocol:
     ) -> None:
         with pytest.raises(ProtocolError):
             decode(data, unknown_fields=UnknownFields.IGNORE)
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"kind": None},
+            {"child": True},
+            {"conversation_id": None},
+            {"in_reply_to": None},
+            {"operation_id": None},
+            {"v": 2},
+        ],
+    )
+    def test_missing_authority_or_ambiguous_action_is_rejected_even_in_ignore_mode(
+        self, changes: dict
+    ) -> None:
+        with pytest.raises(ProtocolError):
+            decode_request(wire_line(a_send(), **changes), UnknownFields.IGNORE)

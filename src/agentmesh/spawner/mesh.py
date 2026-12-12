@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from uuid import UUID
+
+from pydantic import BaseModel
 
 from agentmesh.broker.directory import Directory
 from agentmesh.broker.errors import ReloadRejected, ServerStopped, Unconfirmed
 from agentmesh.broker.server import RunningServer, ServerConfig, local_server
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
+from agentmesh.contract.conversation import DEFAULT_CEILING, Budget, Conversation
 from agentmesh.contract.errors import ContractError
+from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import covered
 from agentmesh.logs.context import without_request_context
@@ -19,6 +23,7 @@ from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.tasks import Tasks, open_tasks
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
 from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
@@ -35,12 +40,17 @@ class Mesh:
     """Spawn independently supervised agents over one local broker."""
 
     def __init__(
-        self, server: RunningServer, operation: Operation, settings: SidecarSettings
+        self,
+        server: RunningServer,
+        operation: Operation,
+        tasks: Tasks,
+        settings: SidecarSettings,
     ) -> None:
         self._server = server
         self._operation = operation
         self._directory = Directory(server)
         self._settings = settings
+        self._tasks = tasks
         self._durables = (
             Durables(self._directory, server.url, settings)
             if server.store_dir is not None
@@ -58,6 +68,40 @@ class Mesh:
     def mesh_id(self) -> UUID:
         """Return the identity of this mesh lifetime."""
         return self._operation.id
+
+    async def start_task(
+        self,
+        requester: Agent,
+        target: str,
+        payload: str | BaseModel,
+        *,
+        conversation: Conversation | None = None,
+        budget: Budget | None = None,
+        delegates: Mapping[str, Conversation] | None = None,
+        operation_id: UUID | None = None,
+        correlation_id: UUID | None = None,
+    ) -> SendReceipt | Refused:
+        """Start a conversation using a live requester owned by this mesh."""
+        if agent_owned.get():
+            raise LifecycleError("agent code cannot start tasks")
+        launch = self._launches.get(requester.name)
+        if (
+            self._closed
+            or launch is not requester._launch
+            or launch.stopped.is_set()
+            or self._server.returncode is not None
+        ):
+            raise MeshClosed("requester is no longer live on this mesh")
+        return await self._tasks.start_task(
+            requester.name,
+            target,
+            payload,
+            conversation=conversation,
+            budget=budget,
+            delegates=delegates,
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
 
     async def spawn(
         self,
@@ -85,6 +129,7 @@ class Mesh:
             contract,
             factory,
             self._settings,
+            self._tasks,
             on_notice,
             self._retired,
             self._uncertain,
@@ -217,9 +262,14 @@ class Mesh:
 
 @asynccontextmanager
 async def open_mesh(
-    config: ServerConfig, *, settings: SidecarSettings | None = None
+    config: ServerConfig,
+    *,
+    settings: SidecarSettings | None = None,
+    default_conversation: Conversation | None = None,
+    budget: Budget | None = None,
+    ceiling: Budget = DEFAULT_CEILING,
 ) -> AsyncGenerator[Mesh]:
-    """Run a local mesh and report an unexpected broker exit to its owner."""
+    """Run a local mesh. By default workers may clarify and update before a final result."""
     operation = Operation.start()
     operation.log("mesh opening", mesh_id=str(operation.id))
     closing_server = False
@@ -237,11 +287,20 @@ async def open_mesh(
     watcher: asyncio.Task[None] | None = None
     mesh: Mesh | None = None
     try:
-        async with local_server(config) as server:
+        async with (
+            local_server(config) as server,
+            open_tasks(
+                server.store_dir,
+                default_conversation=default_conversation,
+                budget=budget,
+                ceiling=ceiling,
+            ) as tasks,
+        ):
             operation.log("mesh opened", mesh_id=str(operation.id))
             mesh = Mesh(
                 server,
                 operation,
+                tasks,
                 settings if settings is not None else SidecarSettings(),
             )
             watcher = asyncio.create_task(

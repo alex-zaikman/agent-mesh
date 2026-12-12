@@ -76,15 +76,15 @@ class TestContextPropagation:
                 connected.put_nowait(bridge)
                 yield StartedRuntime(runtime)
 
-        await mesh.spawn(
+        source = await mesh.spawn(
             SpawnContract("source", can_talk_to=("first", "second")), factory
         )
-        bridge = await connected.get()
+        await connected.get()
         await mesh.spawn(SpawnContract("first"), factory)
         await mesh.spawn(SpawnContract("second"), factory)
-        first = await bridge.send_model("first", RootModel("one"))
+        first = await mesh.start_task(source, "first", RootModel("one"))
         first_finished = await pending.get()
-        second = await bridge.send_model("second", RootModel("two"))
+        second = await mesh.start_task(source, "second", RootModel("two"))
         second_finished = await pending.get()
 
         assert current_correlation_id() is None

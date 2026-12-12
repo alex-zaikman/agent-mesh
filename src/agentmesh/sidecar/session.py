@@ -6,8 +6,8 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 
+from agentmesh.bridge.errors import BridgeError
 from agentmesh.bus.errors import BusError
-from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
@@ -16,8 +16,6 @@ from agentmesh.contract.protocol import (
     DurableDelivery,
     Failure,
     FailureCode,
-    Received,
-    Reply,
     Send,
     Sent,
     StorageRefused,
@@ -47,7 +45,7 @@ class Session:
         self._reader = reader
         self._writer = writer
         self._link = link
-        self._send_queue: FrameQueue[Send | Reply] = FrameQueue(queue_bytes)
+        self._send_queue: FrameQueue[Send] = FrameQueue(queue_bytes)
         self._replies: FrameQueue[tuple[int, bytes]] = FrameQueue(queue_bytes)
         self._active: set[int] = set()
         self._wake = asyncio.Event()
@@ -90,7 +88,7 @@ class Session:
                     raise ProtocolError("active request ID reused")
                 self._active.add(request.id)
                 match request:
-                    case Send() | Reply():
+                    case Send():
                         self._send_queue.put(request, len(data))
                     case Wait():
                         self._register_wait(request)
@@ -148,7 +146,7 @@ class Session:
                     async with asyncio.timeout(self._link.io_timeout):
                         response = await self._link.send(request)
                 self._reply(response)
-        except BusError, OSError, asyncio.QueueFull:
+        except BridgeError, BusError, OSError, asyncio.QueueFull:
             # Losing the flush after publication leaves the send unconfirmed.
             self.close()
 
@@ -174,7 +172,7 @@ class Session:
             while True:
                 await self._wake.wait()
                 self._wake.clear()
-                while self._connected() and self._submit_next_reply():
+                while self._connected() and await self._submit_next_reply():
                     self._draining = True
                     self._link.changed.set()
                     try:
@@ -191,16 +189,16 @@ class Session:
         except OSError:
             self.close()
 
-    def _submit_next_reply(self) -> bool:
+    async def _submit_next_reply(self) -> bool:
         reply = self._replies.take_nowait()
         if reply is not None:
             request_id, frame = reply
             self._writer.write(frame)
             self._active.remove(request_id)
             return True
-        return self._submit_delivery()
+        return await self._submit_delivery()
 
-    def _submit_delivery(self) -> bool:
+    async def _submit_delivery(self) -> bool:
         pending = self._wait
         if pending is None:
             return False
@@ -208,16 +206,29 @@ class Session:
             self._clear_wait()
             self._reject_wait(pending.request, WAIT_REQUIRES_IDLE)
             return False
-        delivery = pending.delivery(self._link.inbox if self._eligible() else None)
-        if delivery is None:
+        message = None
+        if self._eligible() and self._link.inbox is not None:
+            message = await self._link.claim(self._eligible, wake=False)
+            if message is None:
+                return False
+        if (
+            message is None
+            and pending.accepts_message()
+            and pending.request.timeout != 0
+        ):
             return False
-        self._writer.write(encode_frame(delivery))
-        # asyncio can close the transport on a synchronous write error without raising.
-        if self._writer.is_closing():
-            return False
-        if delivery.message is not None:
-            self._link.claim()
-            self._handoff = isinstance(delivery, DurableDelivery)
+        self._handoff = message is not None and self._link.durable
+        if self._handoff and message is not None:
+            delivery = DurableDelivery(id=pending.request.id, message=message)
+        else:
+            delivery = Delivery(id=pending.request.id, message=message)
+        try:
+            self._writer.write(encode_frame(delivery))
+            if self._writer.is_closing():
+                return False
+        finally:
+            if self._handoff and self._writer.is_closing():
+                self._link.settle(Settlement.LEAVE_PENDING)
         self._active.remove(delivery.id)
         self._clear_wait()
         return True
@@ -278,13 +289,3 @@ class PendingWait:
             and asyncio.get_running_loop().time() >= self._deadline
         )
         return not expired and not self._empty_poll
-
-    def delivery(self, inbox: Envelope | None) -> Delivery | DurableDelivery | None:
-        """Return the reply to submit, or None while the wait is pending."""
-        if not self.accepts_message():
-            return Delivery(id=self.request.id, message=None)
-        if inbox is None and self.request.timeout != 0:
-            return None
-        if isinstance(inbox, Received):
-            return DurableDelivery(id=self.request.id, message=inbox)
-        return Delivery(id=self.request.id, message=inbox)

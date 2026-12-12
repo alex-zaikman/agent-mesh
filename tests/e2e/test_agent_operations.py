@@ -50,8 +50,10 @@ class TestAgentOperations:
                 yield StartedRuntime(runtime)
 
         worker = SpawnContract("worker")
-        await mesh.spawn(SpawnContract("sender", can_talk_to=(worker.name,)), sender)
-        bridge = await bridge_ready
+        source = await mesh.spawn(
+            SpawnContract("sender", can_talk_to=(worker.name,)), sender
+        )
+        await bridge_ready
 
         async with daemon_program() as initial, daemon_program() as failing:
             runtimes = iter(
@@ -85,7 +87,7 @@ class TestAgentOperations:
             assert failed.notice.kind == NoticeKind.REPLACEMENT_FAILED
             assert failed.launch_id == agent.launch_id
 
-            await bridge.send_model(worker.name, RootModel("queued while paused"))
+            await mesh.start_task(source, worker.name, RootModel("queued while paused"))
             assert agent.retry_runtime()
             assert not agent.retry_runtime()
             assert await sockets.get() == path
@@ -101,7 +103,7 @@ class TestAgentOperations:
             successor = await mesh.spawn(worker, recovered)
             assert successor.launch_id != agent.launch_id
             await agent.stop()
-            await bridge.send_model(
-                worker.name, RootModel("delivered after name reuse")
+            await mesh.start_task(
+                source, worker.name, RootModel("delivered after name reuse")
             )
             assert await messages.get() == "delivered after name reuse"

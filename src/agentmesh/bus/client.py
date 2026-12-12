@@ -46,6 +46,7 @@ class Message:
     subject: str
     payload: bytes
     reply: str | None
+    group: str | None = None
 
 
 class CoreIngressClient(nats.NATS):
@@ -69,7 +70,7 @@ class CoreIngressClient(nats.NATS):
         # JetStream publish responses belong to the request multiplexer.
         if subject.startswith(self._inbox_prefix + b"."):
             return raw
-        message = _message(raw)
+        message = _message(raw, self._subs[sid]._queue or None)
         try:
             self._receive(message)
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - caller callback
@@ -90,7 +91,7 @@ class Subscription:
         if timeout == 0:
             return _take_queued(self._subscription)
         received = await _call(self._subscription.next_msg(timeout=timeout))
-        return _message(received)
+        return _message(received, self._subscription._queue or None)
 
 
 class Connection:
@@ -308,7 +309,7 @@ def _take_queued(subscription: NatsSubscription) -> Message:
         raise Timeout
     subscription._pending_size -= len(received.data)
     subscription._pending_queue.task_done()
-    return _message(received)
+    return _message(received, subscription._queue or None)
 
 
 async def _close_connected(client: nats.NATS) -> None:
@@ -395,9 +396,9 @@ def _drop_unsent(client: nats.NATS) -> None:
     client._pending_data_size = 0
 
 
-def _message(msg: Msg) -> Message:
+def _message(msg: Msg, group: str | None = None) -> Message:
     reply = msg.reply if msg.reply else None
-    return Message(subject=msg.subject, payload=msg.data, reply=reply)
+    return Message(subject=msg.subject, payload=msg.data, reply=reply, group=group)
 
 
 def _jetstream(connection: Connection, timeout: float) -> JetStreamContext:

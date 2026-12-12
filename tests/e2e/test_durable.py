@@ -19,7 +19,14 @@ from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import FailureCode
 from agentmesh.logs.context import current_correlation_id, current_delivery
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import NoticeKind, SpawnContract, StartedRuntime, open_mesh
+from agentmesh.spawner import (
+    NoticeKind,
+    Refused,
+    SpawnContract,
+    StartedRuntime,
+    open_mesh,
+    presets,
+)
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.meshes import Participant
@@ -41,15 +48,27 @@ class TestDurable:
             second = await requester.send("peer", "second", correlation_id=trace)
             assert [await peer.next(), await peer.next()] == ["first", "second"]
             await agent.stop()
-            for request in (
-                second.message_id,
-                first.message_id,
-                first.message_id,
-                uuid7(),
-            ):
-                await peer.send(
-                    "requester", "reply", in_reply_to=request, correlation_id=trace
+            one, two = await peer.messages.get(), await peer.messages.get()
+            for request in (two, one):
+                assert (
+                    await peer.respond(
+                        request,
+                        "requester",
+                        "reply",
+                        kind="result",
+                        correlation_id=trace,
+                    )
+                ).message_id
+            for parent in (first.message_id, uuid7()):
+                denied = await peer.client.send(
+                    "requester",
+                    "reply",
+                    kind="result",
+                    in_reply_to=parent,
+                    conversation_id=one.conversation_id,
+                    correlation_id=trace,
                 )
+                assert isinstance(denied, Refused)
         continuations = {first.message_id: "first", second.message_id: "second"}
         resolved = asyncio.Queue()
 
@@ -61,11 +80,9 @@ class TestDurable:
 
         async with asyncio.timeout(HUNG_TEST_GUARD), open_mesh(config) as mesh:
             await Participant(resume).spawn(mesh, "requester")
-            assert [await resolved.get() for _ in range(4)] == [
+            assert [await resolved.get() for _ in range(2)] == [
                 ("peer", "second"),
                 ("peer", "first"),
-                ("peer", None),
-                ("peer", None),
             ]
 
     @pytest.mark.parametrize("ack_wait", [3.0, 4.1], ids=["whole", "fractional"])
@@ -93,7 +110,7 @@ class TestDurable:
                     await worker.client.wait(60)
                 except RemoteFailure as error:
                     outcome.put_nowait(error.code)
-                await worker.send("worker", "second")
+                await worker.respond(current_delivery(), "worker", "second", child=True)
 
         worker = Participant(handle)
         async with (
@@ -101,7 +118,9 @@ class TestDurable:
             open_mesh(pinned(jetstream=True)) as mesh,
         ):
             await worker.spawn(mesh, "worker", can_talk_to=["worker"])
-            await worker.send("worker", "first")
+            await worker.send(
+                "worker", "first", delegates={"worker": presets.notification()}
+            )
             assert await outcome.get() == FailureCode.INVALID_REQUEST
             assert await worker.next() == "first"
             assert await worker.next() == "second"
@@ -119,11 +138,13 @@ class TestDurable:
                 assert incoming is not None
                 if text == "start":
                     await barrier.wait()
-                    requests[name] = await worker.send(peer, "request")
+                    requests[name] = await worker.respond(
+                        incoming, peer, "request", child=True
+                    )
                     await barrier.wait()
                 elif text == "request":
-                    await worker.send(
-                        incoming.sender, "reply", in_reply_to=incoming.message_id
+                    await worker.respond(
+                        incoming, incoming.sender, "reply", kind="result"
                     )
                 else:
                     replies.put_nowait((name, incoming))
@@ -141,7 +162,9 @@ class TestDurable:
                 await worker.spawn(mesh, name, can_talk_to=names)
             await asyncio.gather(
                 *(
-                    worker.send(name, "start")
+                    worker.send(
+                        name, "start", delegates={name: presets.request_reply()}
+                    )
                     for name, worker in zip(names, workers, strict=True)
                 )
             )
@@ -234,7 +257,10 @@ class TestDurable:
             open_mesh(pinned(jetstream=True)) as mesh,
         ):
             await worker.spawn(mesh, "worker", can_talk_to=["worker"])
-            receipt = await worker.send("worker", "busy")
+            receipt = await worker.send(
+                "worker", "busy", delegates={"worker": presets.notification()}
+            )
+            parent = await worker.messages.get()
             assert await worker.next() == "busy"
             async with Client(shim_parameters(worker.path)) as shim:
                 result = await shim.call_tool(WAIT_TOOL, {"timeout": 60})
@@ -245,6 +271,8 @@ class TestDurable:
                         "target": "worker",
                         "payload": '"later"',
                         "in_reply_to": str(receipt.message_id),
+                        "conversation_id": str(parent.conversation_id),
+                        "child": True,
                     },
                 )
                 assert not sent.is_error
@@ -262,9 +290,16 @@ class TestDurable:
                 mesh, "reader", durable=False, listen_to=["news.local"]
             )
             await source.spawn(mesh, "source", can_talk_to=["news.local"])
-            with pytest.raises(RemoteFailure) as error:
-                await source.send("news.local", "reply", in_reply_to=uuid7())
-            assert error.value.code == FailureCode.INVALID_REQUEST
+            assert isinstance(
+                await source.client.send(
+                    "news.local",
+                    "reply",
+                    kind="result",
+                    conversation_id=uuid7(),
+                    in_reply_to=uuid7(),
+                ),
+                Refused,
+            )
             await source.send("news.local", "announcement")
             assert await listener.next() == "announcement"
 
@@ -287,6 +322,8 @@ class TestDurable:
             asyncio.timeout(HUNG_TEST_GUARD),
             open_mesh(pinned(jetstream=True)) as mesh,
         ):
-            await mesh.spawn(contract, start)
-            await worker.send("worker", "ready")
+            handle = await mesh.spawn(contract, start)
+            await mesh.start_task(
+                handle, "worker", '"ready"', conversation=presets.notification()
+            )
             assert await worker.next() == "ready"

@@ -11,7 +11,6 @@ from uuid import UUID
 from agentmesh.bus.client import Connection, Message
 from agentmesh.bus.consumers import Consumer, Delivery
 from agentmesh.bus.errors import BusError, Timeout
-from agentmesh.contract.protocol import Received
 from agentmesh.contract.subjects import MESH_STREAM
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.link import AgentLink, Settlement
@@ -58,7 +57,7 @@ async def _deliver(
     settings: SidecarSettings,
     report: Callable[[Notice], None],
 ) -> None:
-    envelope = link.decode(Message(delivery.subject, delivery.payload, None))
+    item = link.decode(Message(delivery.subject, delivery.payload, None))
     try:
         reference = (
             UUID(delivery.in_reply_to) if delivery.in_reply_to is not None else None
@@ -67,17 +66,17 @@ async def _deliver(
         logger.warning("Invalid durable reply reference")
         await delivery.term(timeout=link.io_timeout)
         return
-    if envelope is None:
+    if item is None or reference != item.envelope.in_reply_to:
         await delivery.term(timeout=link.io_timeout)
         return
     if not link.ready.is_set():
         return
-    message = Received(
-        **envelope.model_dump(),
-        delivery_attempt=delivery.attempt,
-        in_reply_to=reference,
-    )
-    with link.track(message) as outcome:
+    message = item.envelope
+    item.consumer = name
+    item.sequence = delivery.sequence
+    item.attempt = delivery.attempt
+    item.group = link.group if name == link.group else None
+    with link.track(item) as outcome:
         confirmed = await _keep_alive(outcome, delivery, settings, link.io_timeout)
         result = await outcome
     if result is Settlement.RETRY and delivery.attempt >= settings.max_deliver:
@@ -100,6 +99,8 @@ async def _deliver(
         )
     elif not confirmed:
         return
+    elif result is Settlement.TERM:
+        await delivery.term(timeout=link.io_timeout)
     elif result is Settlement.ACK:
         await delivery.ack(timeout=link.io_timeout)
     elif result is Settlement.RETRY:

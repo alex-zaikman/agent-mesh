@@ -1,0 +1,105 @@
+"""Validate the rule language and exhaust every preset."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from agentmesh.contract.conversation import Status
+from agentmesh.spawner import Budget, Conversation, presets
+from tests.toolkit.conversations import paths
+
+
+class TestConversations:
+    @pytest.mark.parametrize(
+        ("definition", "length"),
+        [
+            (presets.notification(), 1),
+            (presets.request_reply(), 2),
+            (presets.review(), 7),
+            (presets.collaboration(), 9),
+        ],
+    )
+    def test_every_path_closes(self, definition: Conversation, length: int) -> None:
+        assert max(map(len, paths(definition))) == length
+
+    def test_revision_reserves_room_for_another_result(self) -> None:
+        assert paths(presets.review()) == {
+            ("request", "result", *(("revision", "result") * n), "accept")
+            for n in range(3)
+        }
+
+    def test_custom_limit_can_exhaust_both_roles(self) -> None:
+        review = presets.review()
+        limited = Conversation(**{**review.model_dump(), "limits": {"result": 1}})
+        for role in ("requester", "responder"):
+            assert (
+                limited.evaluate("revision", {"result": 1}, role).status
+                == Status.EXHAUSTED
+            )
+
+    def test_approval_retains_order_and_freezes_customer_input(self) -> None:
+        choices = ["approve", "reject"]
+        rules = Conversation(
+            name="approval",
+            start="submit",
+            rules={"submit": {"responder": choices}},
+            end=choices,
+        )
+        choices.clear()
+        assert rules.evaluate("submit", {}, "responder").kinds == ("approve", "reject")
+        assert rules.evaluate("submit", {}, "requester").status == Status.WAITING
+        with pytest.raises(TypeError):
+            rules.rules["submit"]["responder"] = ()
+        assert Conversation.model_validate_json(rules.model_dump_json()) == rules
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"name": "bad.name"},
+            {"start": "missing"},
+            {"end": []},
+            {"limits": {"invalid": 1}},
+            {"limits": {"request": True}},
+            {"rules": {"request": {"requester": ["result"]}}},
+            {"rules": {"request": {"responder": []}}},
+            {"rules": {"request": {"responder": ["result", "result"]}}},
+            {"rules": {"request": {"responder": ["result", "unknown"]}}},
+            {
+                "rules": {
+                    "request": {"responder": ["result"]},
+                    "result": {"requester": ["result"]},
+                }
+            },
+            {
+                "rules": {
+                    "request": {"responder": ["result"]},
+                    "unused": {"requester": ["result"]},
+                }
+            },
+            {
+                "rules": {
+                    "request": {"responder": ["result", "trap"]},
+                    "trap": {"responder": ["trap"]},
+                }
+            },
+        ],
+    )
+    def test_invalid_graph_fails_before_launch(self, changes: dict) -> None:
+        with pytest.raises(ValueError):
+            Conversation(**{**presets.request_reply().model_dump(), **changes})
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"hops": -1},
+            {"turns": False},
+            {"turns": 0},
+            {"timeout": math.inf},
+            {"timeout": math.nan},
+        ],
+    )
+    def test_invalid_budgets_are_rejected(self, changes: dict) -> None:
+        with pytest.raises(ValueError):
+            Budget(**changes)

@@ -13,7 +13,9 @@ import pytest
 from pydantic import RootModel
 
 from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.contract.protocol import SendReceipt
+from agentmesh.contract.protocol import Refused, SendReceipt
+from agentmesh.contract.trace import DeliveryContext
+from agentmesh.logs.context import current_delivery
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
     Agent,
@@ -22,6 +24,7 @@ from agentmesh.spawner import (
     SpawnContract,
     StartedRuntime,
     open_mesh,
+    presets,
 )
 from agentmesh.spawner import mesh as mesh_module
 from agentmesh.spawner.revocation import confirm_revoked
@@ -64,21 +67,25 @@ class Participant:
         self.notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
         self.handle = handle
         self.client: BridgeClient
+        self.messages: asyncio.Queue[DeliveryContext] = asyncio.Queue()
 
     async def spawn(
         self, mesh: Mesh, name: str, *, durable: bool = True, **options: Any
     ) -> Agent:
-        return await mesh.spawn(
+        self.mesh = mesh
+        self.agent = await mesh.spawn(
             SpawnContract(name, durable=durable, **options),
             self.start,
             on_notice=self.notices.put_nowait,
         )
+        return self.agent
 
     @asynccontextmanager
     async def start(self, path: Path) -> AsyncGenerator[StartedRuntime]:
         self.path = path
 
         async def invoke(message: RootModel[str]) -> None:
+            self.messages.put_nowait(current_delivery())
             self.turns.put_nowait(message.root)
             if self.handle is not None:
                 await self.handle(message.root)
@@ -89,8 +96,32 @@ class Participant:
         ):
             yield StartedRuntime(runtime)
 
-    async def send(self, target: str, text: str, **options: Any) -> SendReceipt:
-        return await self.client.send_model(target, RootModel(text), **options)
+    async def send(
+        self, target: str, text: str, **options: Any
+    ) -> SendReceipt | Refused:
+        if target == self.agent.name:
+            options.setdefault("conversation", presets.notification())
+        return await self.mesh.start_task(
+            self.agent, target, RootModel(text), **options
+        )
+
+    async def respond(
+        self,
+        message: DeliveryContext,
+        target: str,
+        text: str,
+        *,
+        kind: str | None = None,
+        **options: Any,
+    ) -> SendReceipt | Refused:
+        return await self.client.send_model(
+            target,
+            RootModel(text),
+            kind=kind,
+            conversation_id=message.conversation_id,
+            in_reply_to=message.message_id,
+            **options,
+        )
 
     async def next(self) -> str:
         return await asyncio.wait_for(self.turns.get(), HUNG_TEST_GUARD)

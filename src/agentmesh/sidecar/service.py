@@ -29,6 +29,7 @@ from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
 from agentmesh.sidecar.supervisor import Supervisor
+from agentmesh.sidecar.tasks import Tasks
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ async def serve(
     path: Path,
     url: str,
     *,
+    tasks: Tasks,
     settings: SidecarSettings | None = None,
     user: str | None = None,
     password: str | None = None,
@@ -46,7 +48,7 @@ async def serve(
     inbox_prefix: str | None = None,
 ) -> AsyncGenerator[None]:
     """Serve a private, fresh socket using trusted, contract-derived credentials."""
-    lifetime = Lifetime()
+    lifetime = Lifetime(tasks)
     async with lifetime.open(
         contract,
         path,
@@ -67,6 +69,7 @@ async def serve_supervised(
     url: str,
     factory: RuntimeFactory,
     *,
+    tasks: Tasks,
     settings: SidecarSettings | None = None,
     on_notice: Callable[[Notice], None] | None = None,
     transport_closed: asyncio.Event | None = None,
@@ -78,7 +81,9 @@ async def serve_supervised(
     inbox_prefix: str | None = None,
 ) -> AsyncGenerator[Supervisor]:
     """Start one supervised runtime after opening the broker and bridge socket."""
-    lifetime = Lifetime(factory, on_notice, transport_closed, on_replacement, consumers)
+    lifetime = Lifetime(
+        tasks, factory, on_notice, transport_closed, on_replacement, consumers
+    )
     async with lifetime.open(
         contract,
         path,
@@ -102,12 +107,14 @@ class Lifetime:
 
     def __init__(
         self,
+        tasks: Tasks,
         factory: RuntimeFactory | None = None,
         on_notice: Callable[[Notice], None] | None = None,
         transport_closed: asyncio.Event | None = None,
         on_replacement: Callable[[], None] | None = None,
         consumers: tuple[str, ...] | None = None,
     ) -> None:
+        self._tasks = tasks
         self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._stopped = asyncio.Event()
         self.supervisor = (
@@ -190,8 +197,9 @@ class Lifetime:
         if self._stopped.is_set():
             return
         assert self._link is not None and self.supervisor is not None
-        envelope = self._link.decode(message)
-        if envelope is not None and not self._link.offer(envelope):
+        item = self._link.decode(message)
+        if item is not None and not self._link.offer(item):
+            envelope = item.envelope
             with correlation(envelope.correlation_id, message_id=envelope.id):
                 self.supervisor.report(Notice(NoticeKind.OVERFLOW, envelope.id))
 
@@ -245,6 +253,7 @@ class Lifetime:
                 contract,
                 bus,
                 wire.unknown_fields,
+                tasks=self._tasks,
                 capacity=settings.inbox_capacity if supervised else 1,
                 can_dispatch=self._can_dispatch,
                 io_timeout=wire.io_timeout,
@@ -259,13 +268,14 @@ class Lifetime:
             ]
             await bus.flush()
             try:
-                await self._listen(
-                    path,
-                    bus,
-                    link,
-                    [] if supervised else subscriptions,
-                    settings,
-                )
+                with self._tasks.register(contract.name, link.send):
+                    await self._listen(
+                        path,
+                        bus,
+                        link,
+                        [] if supervised else subscriptions,
+                        settings,
+                    )
             finally:
                 self._stop()
                 link.discard()

@@ -95,7 +95,7 @@ class TestSubscribe:
 
             delivered = (*await queued(first_jobs), *await queued(second_jobs))
             assert Counter(delivered) == Counter(
-                Message(subject="jobs", payload=payload, reply=None)
+                Message(subject="jobs", payload=payload, reply=None, group="workers")
                 for payload in payloads
             )
 

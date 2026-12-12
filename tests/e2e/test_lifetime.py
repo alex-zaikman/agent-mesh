@@ -18,13 +18,13 @@ from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.envelope import (
     MAX_ENVELOPE_BYTES,
     decode_envelope,
-    encode_envelope,
 )
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.service import serve
+from agentmesh.sidecar.tasks import Tasks
 from tests.toolkit.messages import (
     a_delivery,
     a_send,
@@ -33,40 +33,58 @@ from tests.toolkit.messages import (
     sized,
 )
 from tests.toolkit.peers import sidecar_broker
-from tests.toolkit.sidecars import Sidecars, large_delivery, socket_path, wire_peer
+from tests.toolkit.sidecars import (
+    Sidecars,
+    large_delivery,
+    reply_grant,
+    socket_path,
+    wire_peer,
+)
 
 AGENT = SpawnContract("worker", can_talk_to=("other",))
 DROP_LOG = "Sidecar broker connection closed"
 
 
 class TestLifetime:
-    async def test_durable_contract_is_refused_before_opening_resources(self) -> None:
+    async def test_durable_contract_is_refused_before_opening_resources(
+        self, owner: Tasks
+    ) -> None:
         with socket_path() as path:
             with pytest.raises(ContractError, match="non-durable"):
-                async with serve(SpawnContract("worker", durable=True), path, ""):
+                async with serve(
+                    SpawnContract("worker", durable=True), path, "", tasks=owner
+                ):
                     pytest.fail("the Core listener started for a durable contract")
             assert not path.exists()
 
-    async def test_unavailable_broker_leaves_no_socket(self, free_port: int) -> None:
+    async def test_unavailable_broker_leaves_no_socket(
+        self, owner: Tasks, free_port: int
+    ) -> None:
         with socket_path() as path:
             with pytest.raises(ConnectionFailed):
-                async with serve(AGENT, path, f"nats://{HOST}:{free_port}"):
+                async with serve(
+                    AGENT, path, f"nats://{HOST}:{free_port}", tasks=owner
+                ):
                     pytest.fail("the sidecar started without a broker")
             assert not path.exists()
 
-    async def test_socket_bind_failure_releases_the_broker(self) -> None:
+    async def test_socket_bind_failure_releases_the_broker(self, owner: Tasks) -> None:
         with socket_path() as path:
             occupied = path / "missing.sock"
             async with sidecar_broker() as broker:
                 with pytest.raises(FileNotFoundError):
-                    async with serve(AGENT, occupied, f"nats://{HOST}:{broker.port}"):
+                    async with serve(
+                        AGENT, occupied, f"nats://{HOST}:{broker.port}", tasks=owner
+                    ):
                         pytest.fail("the sidecar started with an invalid socket path")
                 await broker.closed.wait()
                 assert not occupied.exists()
 
-    async def test_cancel_startup_before_the_subscription_round_trip(self) -> None:
+    async def test_cancel_startup_before_the_subscription_round_trip(
+        self, owner: Tasks
+    ) -> None:
         async def start(path: Path, url: str) -> None:
-            async with serve(AGENT, path, url):
+            async with serve(AGENT, path, url, tasks=owner):
                 pytest.fail("the socket opened before subscriptions were confirmed")
 
         with socket_path() as path:
@@ -96,7 +114,7 @@ class TestLifetime:
                 second = await sockets.enter_async_context(wire_peer(path))
                 pause = sockets.enter_context(first.pause_reads())
                 await first.send(a_wait())
-                await broker.publish(AGENT.subject, encode_envelope(large))
+                await sidecars.publish(large)
                 await broker.flush()
                 await pause.wait()
                 await second.send(a_wait(timeout=0))
@@ -131,18 +149,21 @@ class TestLifetime:
             if record.name == "agentmesh.sidecar.service"
         ] == [(logging.WARNING, DROP_LOG)]
 
-    async def test_a_publish_followed_by_a_lost_flush_is_unconfirmed(self) -> None:
+    async def test_a_publish_followed_by_a_lost_flush_is_unconfirmed(
+        self, owner: Tasks
+    ) -> None:
         with socket_path() as path:
             async with (
                 sidecar_broker() as broker,
-                serve(AGENT, path, f"nats://{HOST}:{broker.port}"),
+                serve(AGENT, path, f"nats://{HOST}:{broker.port}", tasks=owner),
                 connect(path) as bridge,
                 asyncio.TaskGroup() as tasks,
             ):
+                grant = await reply_grant(owner, AGENT)
 
                 async def send() -> SendUnconfirmed:
                     with pytest.raises(SendUnconfirmed) as error:
-                        await bridge.send("other", "lost confirmation")
+                        await bridge.send("other", "lost confirmation", **grant)
                     return error.value
 
                 sending = tasks.create_task(send())
@@ -153,6 +174,10 @@ class TestLifetime:
                     sender="worker",
                     target="agent.other",
                     payload="lost confirmation",
+                    **grant,
+                    task_id=published.task_id,
+                    hops=1,
+                    done=True,
                 )
                 broker.drop.set()
                 assert isinstance((await sending).reason, BridgeClosed)
@@ -160,13 +185,13 @@ class TestLifetime:
                 assert not path.exists()
 
     async def test_backpressured_broker_reset_releases_other_sockets(
-        self, caplog: pytest.LogCaptureFixture
+        self, owner: Tasks, caplog: pytest.LogCaptureFixture
     ) -> None:
         payload = "x" * (MAX_ENVELOPE_BYTES - 1024)
         with socket_path() as path:
             async with (
                 sidecar_broker(stop_at_publish=True) as broker,
-                serve(AGENT, path, f"nats://{HOST}:{broker.port}"),
+                serve(AGENT, path, f"nats://{HOST}:{broker.port}", tasks=owner),
                 wire_peer(path) as pending,
                 AsyncExitStack() as senders,
             ):
@@ -176,7 +201,12 @@ class TestLifetime:
                 for _ in range(16):
                     unix = await senders.enter_async_context(wire_peer(path))
                     await unix.send(
-                        a_send(target="other", payload=payload), a_wait(id=2, timeout=0)
+                        a_send(
+                            target="other",
+                            payload=payload,
+                            **await reply_grant(owner, AGENT),
+                        ),
+                        a_wait(id=2, timeout=0),
                     )
                     assert await unix.reply() == a_delivery(id=2, message=None)
                 assert (await broker.published).startswith(b"PUB agent.other ")
@@ -189,17 +219,25 @@ class TestLifetime:
 
     @pytest.mark.parametrize("queue_frames", [1, 2])
     async def test_pending_send_queue_saturation_retires_only_that_socket(
-        self, queue_frames: int
+        self, owner: Tasks, queue_frames: int
     ) -> None:
         settings = SidecarSettings(socket_queue_bytes=queue_frames * MAX_FRAME_BYTES)
         with socket_path() as path:
             async with (
                 sidecar_broker() as broker,
-                serve(AGENT, path, f"nats://{HOST}:{broker.port}", settings=settings),
+                serve(
+                    AGENT,
+                    path,
+                    f"nats://{HOST}:{broker.port}",
+                    settings=settings,
+                    tasks=owner,
+                ),
                 wire_peer(path) as blocked,
                 wire_peer(path) as healthy,
             ):
-                await blocked.send(a_send(target="other"))
+                await blocked.send(
+                    a_send(target="other", **await reply_grant(owner, AGENT))
+                )
                 await broker.published
                 frame = sized(MAX_FRAME_BYTES, a_send, encode_frame)
                 queued = [

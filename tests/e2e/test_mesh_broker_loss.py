@@ -20,6 +20,7 @@ from agentmesh.spawner import (
     SpawnContract,
     StartedRuntime,
     open_mesh,
+    presets,
 )
 from tests.toolkit.executables import StandIn
 from tests.toolkit.processes import guard_process_test, is_running, kill
@@ -69,11 +70,16 @@ class TestMeshBrokerLoss:
             with pytest.raises(ServerExited) as error:
                 async with open_mesh(config) as mesh:
                     pid = await reporting_broker.started()
-                    await mesh.spawn(
+                    source = await mesh.spawn(
                         SpawnContract("active", can_talk_to=("active",)), active
                     )
                     active_path, active_bridge = await active_ready.get()
-                    await active_bridge.send_model("active", RootModel("work"))
+                    await mesh.start_task(
+                        source,
+                        "active",
+                        RootModel("work"),
+                        conversation=presets.notification(),
+                    )
                     await turn_entered.wait()
 
                     async def spawn_while_broker_exits() -> None:

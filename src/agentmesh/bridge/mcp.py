@@ -26,18 +26,19 @@ from mcp.types import (
     TextContent,
     Tool,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.conversation import Kind
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     WAIT_REQUIRES_IDLE,
     FailureCode,
     Received,
+    Refused,
     SendReceipt,
     WaitTimeout,
 )
@@ -62,14 +63,24 @@ class SendArguments(ToolArguments):
 
     target: str = Field(description="A permitted agent name or a concrete subject.")
     payload: str = Field(description="The message as text.")
-    in_reply_to: UUID | None = Field(
+    in_reply_to: UUID = Field(strict=False, description="The received message ID.")
+    conversation_id: UUID = Field(
+        strict=False, description="The received conversation ID."
+    )
+    operation_id: UUID | None = Field(
+        default=None, strict=False, description="Reuse only for an identical retry."
+    )
+    kind: Kind | None = Field(
         default=None,
-        strict=False,
-        description="Request message ID for a reply on a durable route.",
+        description="Choose the outgoing kind from actions. Omit it for child work.",
     )
-    done: bool = Field(
-        default=False, description="Set true to signal that the exchange is complete."
+    child: bool = Field(
+        default=False, description="Open a granted child instead of replying."
     )
+
+
+class SendResult(RootModel[SendReceipt | Refused]):
+    pass
 
 
 class WaitArguments(ToolArguments):
@@ -84,7 +95,7 @@ class WaitArguments(ToolArguments):
 class WaitResult(BaseModel):
     """Return a delivery, or null after a timeout."""
 
-    message: Received | Envelope | None
+    message: Received | None
 
 
 @dataclass(frozen=True)
@@ -128,9 +139,9 @@ class Shim:
         definitions = (
             _define(
                 SEND_TOOL,
-                "Send text to an agent or a named subject and return its message and correlation IDs.",
+                "Use a delivery action and its target. A closed conversation permits no reply. Use child only when delegated.",
                 SendArguments,
-                SendReceipt,
+                SendResult,
                 self._send,
             ),
             _define(
@@ -152,13 +163,18 @@ class Shim:
             self._client = await BridgeClient.open(self._path, settings=self._settings)
             return self._client
 
-    async def _send(self, arguments: SendArguments) -> SendReceipt:
+    async def _send(self, arguments: SendArguments) -> SendResult:
         client = await self._connection()
-        return await client.send(
-            arguments.target,
-            arguments.payload,
-            done=arguments.done,
-            in_reply_to=arguments.in_reply_to,
+        return SendResult(
+            root=await client.send(
+                arguments.target,
+                arguments.payload,
+                kind=arguments.kind,
+                child=arguments.child,
+                operation_id=arguments.operation_id,
+                conversation_id=arguments.conversation_id,
+                in_reply_to=arguments.in_reply_to,
+            )
         )
 
     async def _wait(self, arguments: WaitArguments) -> WaitResult:
@@ -205,7 +221,7 @@ class Shim:
             return _remote_error(error.code, error.correlation_id)
         except SendUnconfirmed as error:
             return _error(
-                f"{error} Confirm whether the recipient received it before retrying.",
+                f"{error} Recover with the same operation ID {error.operation_id}.",
                 error.correlation_id,
             )
         except ProtocolError:
@@ -252,7 +268,7 @@ async def call_tool(
 @asynccontextmanager
 async def receive_message(
     client: Client, timeout: float | None = None
-) -> AsyncGenerator[Envelope | None]:
+) -> AsyncGenerator[Received | None]:
     """Receive through MCP and scope subsequent host calls to the delivery."""
     result = await call_tool(client, WAIT_TOOL, {"timeout": timeout})
     if result.is_error:

@@ -8,44 +8,48 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum, auto
+from hashlib import sha256
 
+from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.bus.client import Connection, Message, Subscription
 from agentmesh.bus.errors import (
-    ConnectionClosed,
-    InvalidSubject,
-    PayloadTooLarge,
+    BusError,
     Rejected,
     StreamFull,
 )
 from agentmesh.bus.streams import publish
 from agentmesh.contract.envelope import Envelope, decode_envelope, encode_envelope
-from agentmesh.contract.errors import ContractError, ProtocolError, SendRefused
+from agentmesh.contract.errors import ContractError, ProtocolError
 from agentmesh.contract.protocol import (
     Failure,
     FailureCode,
-    Reply,
+    Reason,
+    Received,
+    Refused,
     Send,
-    SendReceipt,
     Sent,
-    StorageRefused,
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import MESH_STREAM, covered
-from agentmesh.contract.wire import MAX_COUNT, UnknownFields
+from agentmesh.contract.wire import UnknownFields
+from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.state import Incoming, Opening
+from agentmesh.sidecar.tasks import Outcome, Tasks
 
 logger = logging.getLogger(__name__)
 
 
 class Settlement(Enum):
     ACK = auto()
+    TERM = auto()
     RETRY = auto()
     LEAVE_PENDING = auto()
 
 
 class AgentLink:
-    """Validate ingress and keep the shared inbox and outbound hop baseline."""
+    """Validate ingress and keep the shared inbox and authorize every handoff."""
 
     def __init__(
         self,
@@ -53,6 +57,7 @@ class AgentLink:
         bus: Connection,
         unknown_fields: UnknownFields,
         *,
+        tasks: Tasks,
         capacity: int,
         can_dispatch: Callable[[], bool],
         io_timeout: float,
@@ -60,6 +65,7 @@ class AgentLink:
         report: Callable[[Notice], None] | None = None,
     ) -> None:
         self._contract = contract
+        self.group = contract.queue_group
         self.io_timeout = io_timeout
         self._stream = stream
         self._report = report
@@ -69,13 +75,14 @@ class AgentLink:
         self._bus = bus
         self.unknown_fields = unknown_fields
         self.changed = asyncio.Event()
-        self._inbox: deque[Envelope] = deque()
+        self._inbox: deque[Incoming] = deque()
         self._capacity = capacity
         self._can_dispatch = can_dispatch
         self._room = asyncio.Event()
         self._room.set()
         self._listeners: dict[asyncio.Event, Callable[[], bool]] = {}
-        self._hops = 0
+        self._tasks = tasks
+        self._claiming = False
 
     @contextmanager
     def listen(
@@ -90,9 +97,17 @@ class AgentLink:
             self.changed.set()
 
     @property
-    def inbox(self) -> Envelope | None:
+    def inbox(self) -> Incoming | None:
         """Return the head if the service admits dispatch."""
-        return self._inbox[0] if self._inbox and self._can_dispatch() else None
+        return (
+            self._inbox[0]
+            if self._inbox and not self._claiming and self._can_dispatch()
+            else None
+        )
+
+    @property
+    def durable(self) -> bool:
+        return self._contract.durable
 
     @property
     def wait_allowed(self) -> bool:
@@ -101,7 +116,7 @@ class AgentLink:
         )
 
     @contextmanager
-    def track(self, message: Envelope) -> Generator[asyncio.Future[Settlement]]:
+    def track(self, message: Incoming) -> Generator[asyncio.Future[Settlement]]:
         """One durable pull owns this slot until processed or handed off."""
         outcome: asyncio.Future[Settlement] = asyncio.get_running_loop().create_future()
         self._outcome = outcome
@@ -133,7 +148,7 @@ class AgentLink:
         for listener in self._listeners:
             listener.set()
 
-    def decode(self, message: Message) -> Envelope | None:
+    def decode(self, message: Message) -> Incoming | None:
         """Accept valid envelopes addressed to the actual broker subject."""
         try:
             envelope = decode_envelope(message.payload, self.unknown_fields)
@@ -145,7 +160,11 @@ class AgentLink:
                 "Sidecar discarded a broker envelope with a mismatched target"
             )
             return None
-        return envelope
+        return Incoming(
+            envelope=envelope,
+            group=message.group,
+            digest=sha256(message.payload).hexdigest(),
+        )
 
     async def receive(self, subscription: Subscription) -> None:
         """Stage valid messages in subscription order until the bus closes."""
@@ -155,7 +174,7 @@ class AgentLink:
                 while not self.offer(envelope):
                     await self._room.wait()
 
-    def offer(self, envelope: Envelope) -> bool:
+    def offer(self, envelope: Incoming) -> bool:
         """Append one validated delivery if the inbox has room."""
         if len(self._inbox) == self._capacity:
             return False
@@ -166,88 +185,128 @@ class AgentLink:
             self.notify()
         return True
 
-    def claim(self) -> Envelope:
-        """Remove the head and advance the agent's hop baseline."""
-        envelope = self._inbox.popleft()
-        self._hops = min(envelope.hops + 1, MAX_COUNT)
-        self._room.set()
-        self.notify()
-        return envelope
+    async def claim(
+        self, eligible: Callable[[], bool], *, wake: bool
+    ) -> Received | None:
+        item = self.inbox
+        if item is None:
+            return None
+        self._claiming = True
+
+        def available() -> bool:
+            return bool(
+                self._inbox
+                and self._inbox[0] is item
+                and self._can_dispatch()
+                and eligible()
+            )
+
+        try:
+            decision = await self._tasks.admit(
+                item, self._contract, available, wake=wake
+            )
+            if not self._inbox or self._inbox[0] is not item:
+                return None
+            self._inbox.popleft()
+            self._room.set()
+            if isinstance(decision, Received):
+                return decision
+            self.settle(Settlement.ACK if decision is None else Settlement.TERM)
+            if decision in (Reason.TURNS, Reason.EXPIRED):
+                self._notice(NoticeKind.BUDGET_EXHAUSTED, item.envelope, decision)
+            return None
+        except JournalUnavailable:
+            logger.warning("Delivery deferred while task store unavailable")
+            if self._inbox and self._inbox[0] is item:
+                self._inbox.popleft()
+                self._room.set()
+                self.settle(Settlement.LEAVE_PENDING)
+            return None
+        except InterruptedError:
+            return None
+        finally:
+            self._claiming = False
+            self.notify()
+
+    def observe_wake(self, message: Received) -> None:
+        self._tasks.observe_wake(message)
 
     def discard(self) -> None:
-        """Release queued deliveries when the service ends."""
         if self._inbox:
             self.settle(Settlement.LEAVE_PENDING)
         self._inbox.clear()
 
-    async def send(self, request: Send | Reply) -> Sent | Failure | StorageRefused:
-        """Publish one authorized envelope and confirm it with a broker round trip."""
-        try:
-            subject = self._contract.send_subject(request.target)
-            envelope = Envelope(
-                correlation_id=request.correlation_id,
-                sender=self._contract.name,
-                target=subject,
-                payload=request.payload,
-                done=request.done,
-                hops=self._hops,
+    def _notice(self, kind: NoticeKind, message: Envelope, reason: str) -> None:
+        if self._report:
+            self._report(
+                Notice(
+                    kind,
+                    message.id,
+                    reason=reason,
+                    task_id=message.task_id,
+                    operation_id=message.operation_id,
+                )
             )
-            payload = encode_envelope(envelope)
-        except SendRefused:
+
+    async def send(self, request: Send | Opening) -> Outcome:
+        """Reserve a step before publication. Never repeat an uncertain publish."""
+        index = request.id if isinstance(request, Send) else 0
+        try:
+            result = await self._tasks.reserve(
+                request, self._contract, self._can_dispatch, self._bus.max_payload
+            )
+        except JournalUnavailable:
             return Failure(
-                id=request.id,
-                code=FailureCode.SEND_REFUSED,
-                detail="send target refused",
+                id=index, code=FailureCode.INTERNAL, detail="task store unavailable"
             )
         except ContractError, ProtocolError:
             return Failure(
-                id=request.id,
+                id=index,
                 code=FailureCode.INVALID_REQUEST,
                 detail="invalid target or payload",
             )
-
-        try:
-            if self._stream and covered(subject, self._stream.durable_roots):
-                refusal = await self._store(request, envelope, payload, self._stream)
-                if refusal is not None:
-                    return refusal
-            elif isinstance(request, Reply):
-                return Failure(
-                    id=request.id,
-                    code=FailureCode.INVALID_REQUEST,
-                    detail="reply requires a durable route",
+        if not isinstance(result, Envelope):
+            if (
+                isinstance(result, Sent)
+                and isinstance(result.receipt, Refused)
+                and self._report
+                and result.receipt.code
+                in (Reason.TURNS, Reason.HOPS, Reason.EXPIRED, Reason.EXHAUSTED)
+            ):
+                self._report(
+                    Notice(
+                        NoticeKind.BUDGET_EXHAUSTED,
+                        reason=result.receipt.code,
+                        used=result.receipt.used,
+                        limit=result.receipt.limit,
+                        task_id=result.receipt.task_id,
+                        operation_id=request.operation_id,
+                    )
                 )
-            else:
-                await self._bus.publish(subject, payload)
-                await self._bus.flush()
-        except PayloadTooLarge:
-            return Failure(
-                id=request.id,
-                code=FailureCode.INVALID_REQUEST,
-                detail="payload exceeds broker limit",
-            )
-        except InvalidSubject, ConnectionClosed:
-            return Failure(
-                id=request.id,
-                code=FailureCode.INTERNAL,
-                detail="broker unavailable for send",
-            )
+            return result
+        try:
+            async with asyncio.timeout(self.io_timeout):
+                refused = await self._publish(result)
+            return await self._tasks.confirm(result, request, self._contract, refused)
+        except asyncio.CancelledError:
+            self._notice(NoticeKind.UNCONFIRMED, result, "interrupted")
+            raise
+        except (BusError, TimeoutError, JournalUnavailable) as error:
+            self._notice(NoticeKind.UNCONFIRMED, result, type(error).__name__)
+            raise SendUnconfirmed(
+                BridgeClosed("broker confirmation lost"),
+                request.correlation_id,
+                request.operation_id,
+            ) from error
 
-        return Sent(
-            id=request.id,
-            receipt=SendReceipt(
-                message_id=envelope.id, correlation_id=envelope.correlation_id
-            ),
-        )
-
-    async def _store(
-        self,
-        request: Send | Reply,
-        envelope: Envelope,
-        payload: bytes,
-        stream: SidecarSettings,
-    ) -> StorageRefused | None:
-        reply_to = str(request.in_reply_to) if isinstance(request, Reply) else None
+    async def _publish(self, envelope: Envelope) -> bool:
+        payload = encode_envelope(envelope)
+        stream = self._stream
+        if not stream or not covered(envelope.target, stream.durable_roots):
+            await self._bus.publish(envelope.target, payload)
+            await self._bus.flush()
+            return False
+        reply_to = str(envelope.in_reply_to) if envelope.in_reply_to else None
         try:
             await publish(
                 self._bus,
@@ -274,5 +333,5 @@ class AgentLink:
                         limit=stream.stream_max_bytes,
                     )
                 )
-            return StorageRefused(id=request.id, message_id=envelope.id)
-        return None
+            return True
+        return False

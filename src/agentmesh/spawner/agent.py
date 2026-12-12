@@ -36,6 +36,7 @@ from agentmesh.sidecar.service import (
     serve_supervised,
 )
 from agentmesh.sidecar.supervisor import Supervisor
+from agentmesh.sidecar.tasks import Tasks
 from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
     CleanupUnconfirmed,
@@ -111,6 +112,7 @@ class Launch:
         contract: SpawnContract,
         factory: RuntimeFactory,
         settings: SidecarSettings,
+        tasks: Tasks,
         observer: Callable[[AgentNotice], None] | None,
         retired: Callable[[Launch, Exception | None], None],
         uncertain: Callable[[CleanupUnconfirmed], None],
@@ -133,6 +135,7 @@ class Launch:
         self._durables = durables
         self._consumers: tuple[str, ...] | None = None
         self._settings = settings
+        self._tasks = tasks
         self._observer = observer
         self._factory = factory
         self._retired = retired
@@ -327,6 +330,7 @@ class Launch:
                     path,
                     self._server.url,
                     self._factory,
+                    tasks=self._tasks,
                     settings=self._settings,
                     consumers=self._consumers,
                     on_notice=self._notice,
@@ -405,12 +409,13 @@ class Launch:
             await self._directory.settle()
         with suppress(NotIssued):
             await self._directory.revoke(credential)
-        try:
-            survivor = self._directory.operator_credential()
-        except NotIssued:
-            # A rejected first issuance leaves no credentials to prove.
-            return
-        await confirm_revoked(self._server, credential, survivor)
+        async with self._directory.stable():
+            try:
+                survivor = self._directory.operator_credential()
+            except NotIssued:
+                # A rejected first issuance leaves no credentials to prove.
+                return
+            await confirm_revoked(self._server, credential, survivor)
 
     def _reserve_replacement(self) -> None:
         operation = Operation.start()

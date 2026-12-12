@@ -1,0 +1,122 @@
+"""Explore every bounded path through a conversation."""
+
+from __future__ import annotations
+
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID, uuid7
+
+from agentmesh.contract.conversation import Budget, Conversation, Status
+from agentmesh.contract.envelope import Envelope, encode_envelope
+from agentmesh.contract.protocol import Reason, Received, Send
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.state import Incoming, Opening
+from agentmesh.sidecar.tasks import Tasks, open_tasks
+from agentmesh.spawner import presets
+
+SOURCE = SpawnContract("source", can_talk_to=["worker"])
+WORKER = SpawnContract("worker", can_talk_to=["source"])
+
+
+def paths(rules: Conversation) -> set[tuple[str, ...]]:
+    completed = set()
+    pending = [(rules.start,)]
+    while pending:
+        path = pending.pop()
+        for role in ("requester", "responder"):
+            decision = rules.evaluate(path[-1], Counter(path), role)
+            assert decision.status != Status.EXHAUSTED, path
+            if decision.status == Status.CLOSED:
+                completed.add(path)
+            assert len(path) <= 9, path
+            pending.extend((*path, kind) for kind in decision.kinds)
+    return completed
+
+
+def opening(budget: Budget | None = None) -> Opening:
+    return Opening(
+        requester=SOURCE.name,
+        target=WORKER.name,
+        payload="confidential",
+        conversation=presets.collaboration(),
+        budget=budget or Budget(),
+        delegates={},
+        operation_id=uuid7(),
+        correlation_id=uuid7(),
+    )
+
+
+def incoming(message: Envelope, attempt: int = 1) -> Incoming:
+    return Incoming(
+        envelope=message,
+        digest=sha256(encode_envelope(message)).hexdigest(),
+        consumer="private",
+        sequence=1,
+        attempt=attempt,
+    )
+
+
+async def reserve(owner: Tasks, request: Opening | Send) -> Envelope:
+    sender = SOURCE if isinstance(request, Opening) else WORKER
+    result = await owner.reserve(request, sender, lambda: True)
+    assert isinstance(result, Envelope)
+    return result
+
+
+def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
+    return Send(
+        id=1,
+        correlation_id=uuid7(),
+        target=SOURCE.name,
+        payload="reply",
+        operation_id=operation or uuid7(),
+        conversation_id=parent.conversation_id,
+        in_reply_to=parent.id,
+        kind=kind,
+    )
+
+
+async def play(store: Path, commands: list[str]) -> None:
+    """Compare an update/result conversation with an independent bounded counter."""
+    request = opening()
+    async with open_tasks(store) as owner:
+        item = incoming(await reserve(owner, request))
+        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+    updates = 0
+    done = False
+    last = None
+    for action in commands:
+        async with open_tasks(store) as owner:
+            if action == "redeliver":
+                item.attempt += 1
+                retry = await owner.admit(item, WORKER, lambda: True, wake=True)
+                assert (retry.id, retry.conversation_id, retry.delivery_attempt) == (
+                    parent.id,
+                    parent.conversation_id,
+                    item.attempt,
+                )
+                assert [a.kind for a in retry.actions] == (
+                    []
+                    if done
+                    else ["question", *(["update"] if updates < 3 else []), "result"]
+                )
+                continue
+            if action == "replay" and last:
+                previous, receipt = last
+                assert await owner.reserve(previous, WORKER, lambda: True) == receipt
+                continue
+            command = reply(parent, action)
+            outcome = await owner.reserve(command, WORKER, lambda: True)
+            if (
+                done
+                or action not in ("result", "update")
+                or (updates == 3 and action == "update")
+            ):
+                assert outcome.receipt.code == (Reason.CLOSED if done else Reason.KIND)
+                continue
+            done = action == "result"
+            updates += int(not done)
+            assert outcome.hops == updates + int(done)
+            receipt = await owner.confirm(outcome, command, WORKER, False)
+            last = (command, receipt)

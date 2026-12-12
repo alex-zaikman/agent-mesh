@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.protocol import Received
 from agentmesh.logs.context import message_context
 from agentmesh.runtimes.daemon import (
     DaemonClosure,
@@ -195,11 +195,7 @@ class Generation:
                     self._turn.result()
                 self._turn = None
             if self._turn is None and link.inbox is not None and not link.has_waiter():
-                link.turn_active = True
-                envelope = link.claim()
-                self._turn = asyncio.create_task(
-                    self._wake(runtime, envelope, link, settings)
-                )
+                self._turn = asyncio.create_task(self._wake(runtime, link, settings))
                 self._turn.add_done_callback(lambda _: link.changed.set())
             await link.changed.wait()
 
@@ -211,16 +207,22 @@ class Generation:
     async def _wake(
         self,
         runtime: Runtime,
-        envelope: Envelope,
         link: AgentLink,
         settings: SidecarSettings,
     ) -> None:
+        envelope = await link.claim(
+            lambda: self.can_dispatch() and not link.has_waiter(), wake=True
+        )
+        if envelope is None:
+            return
+        link.turn_active = True
         loop = asyncio.get_running_loop()
         stall = loop.call_later(
             settings.turn_timeout + settings.shutdown_timeout, self._stop_stalled, link
         )
         try:
             with message_context(envelope):
+                link.observe_wake(envelope)
                 success = await self._wake_scoped(
                     runtime, envelope, settings.turn_timeout
                 )
@@ -231,7 +233,7 @@ class Generation:
             stall.cancel()
 
     async def _wake_scoped(
-        self, runtime: Runtime, envelope: Envelope, timeout: float
+        self, runtime: Runtime, envelope: Received, timeout: float
     ) -> bool:
         if not self.can_dispatch():
             if not self._stopped.is_set():

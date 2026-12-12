@@ -6,7 +6,6 @@ from contextlib import suppress
 
 import pytest
 
-from agentmesh.contract.envelope import encode_envelope
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
@@ -16,8 +15,9 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.messages import a_delivery, a_failure, a_wait, an_envelope
+from tests.toolkit.messages import a_delivery, a_failure, a_wait
 from tests.toolkit.sidecars import Sidecars, large_delivery, pending_failure, wire_peer
+from tests.toolkit.supervision import Work
 
 AGENT = SpawnContract("worker")
 INVALID_FRAME = a_failure(
@@ -30,24 +30,24 @@ class TestWait:
         self, sidecars: Sidecars
     ) -> None:
         observer = await sidecars.observer(publish=(AGENT.subject,))
-        message = an_envelope(target=AGENT.subject)
+        message = Work(AGENT.subject, "hello")
         async with (
             sidecars.serve(AGENT) as path,
             wire_peer(path) as unix,
-            observer as broker,
+            observer,
         ):
             with loop_clock() as clock:
                 await unix.start_wait(timeout=1)
                 clock.advance(2)
                 assert await unix.reply() == a_delivery(id=1, message=None)
 
-            await broker.publish(AGENT.subject, encode_envelope(message))
+            await sidecars.publish(message)
             await unix.send(a_wait(id=1, timeout=0))
             reply = await unix.reply()
             while reply == a_delivery(id=1, message=None):
                 await unix.send(a_wait(id=1, timeout=0))
                 reply = await unix.reply()
-            assert reply == a_delivery(id=1, message=message)
+            assert reply == a_delivery(id=1, message=message.expected())
 
     @pytest.mark.parametrize(
         "frame, half_close",
@@ -85,27 +85,36 @@ class TestWait:
     ) -> None:
         observer = await sidecars.observer(publish=(AGENT.subject,))
         large = large_delivery(AGENT.subject)
-        next_message = an_envelope(target=AGENT.subject)
+        next_message = Work(AGENT.subject, "hello")
         async with sidecars.serve(AGENT) as path, observer as broker:
             async with wire_peer(path) as stalled:
                 with stalled.pause_reads() as readable:
                     await stalled.send(a_wait())
-                    await broker.publish(AGENT.subject, encode_envelope(large))
+                    await sidecars.publish(large)
                     await broker.flush()
                     await readable.wait()
                     await stalled.send(a_wait())
-                    await broker.publish(AGENT.subject, encode_envelope(next_message))
+                    await sidecars.publish(next_message)
                     await broker.flush()
                     stalled.writer.write_eof()
                 # The first large delivery was submitted, but the stalled
                 # transport couldn't drain it or take the next envelope.
                 assert len(await stalled.reader.read()) < len(
-                    encode_frame(Delivery(id=1, message=large))
+                    encode_frame(
+                        Delivery(
+                            id=1,
+                            message=large.expected().model_copy(
+                                update={"conversation_id": large.id}
+                            ),
+                        )
+                    )
                 )
 
             async with wire_peer(path) as fresh:
                 await fresh.send(a_wait())
-                assert await fresh.reply() == a_delivery(message=next_message)
+                assert await fresh.reply() == a_delivery(
+                    message=next_message.expected()
+                )
                 await fresh.send(a_wait(timeout=0))
                 assert await fresh.reply() == a_delivery(message=None)
 
@@ -118,7 +127,7 @@ class TestWait:
             async with wire_peer(path) as stalled:
                 with stalled.pause_reads() as readable:
                     await stalled.send(a_wait())
-                    await broker.publish(AGENT.subject, encode_envelope(large))
+                    await sidecars.publish(large)
                     await broker.flush()
                     await readable.wait()
                     refusal = pending_failure(MAX_FRAME_BYTES)
@@ -129,7 +138,14 @@ class TestWait:
                         )
                 with suppress(BrokenPipeError, ConnectionResetError):
                     assert len(await stalled.reader.read()) < len(
-                        encode_frame(Delivery(id=1, message=large))
+                        encode_frame(
+                            Delivery(
+                                id=1,
+                                message=large.expected().model_copy(
+                                    update={"conversation_id": large.id}
+                                ),
+                            )
+                        )
                     )
 
             async with wire_peer(path) as healthy:

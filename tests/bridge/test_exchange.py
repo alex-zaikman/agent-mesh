@@ -9,8 +9,12 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from agentmesh.bridge.client import BridgeClient, connect, parse_payload
-from agentmesh.bridge.errors import RemoteFailure, WaitPending
-from agentmesh.contract.envelope import Envelope
+from agentmesh.bridge.errors import (
+    BridgeProtocolError,
+    RemoteFailure,
+    SendUnconfirmed,
+    WaitPending,
+)
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     MAX_FRAME_BYTES,
@@ -25,7 +29,13 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.logs.context import correlation, current_correlation_id, current_delivery
 from tests.toolkit.bridgepeer import SidecarPeer
-from tests.toolkit.messages import a_delivery, an_envelope, redelivery
+from tests.toolkit.messages import (
+    RECEIPT,
+    REPLY,
+    a_delivery,
+    received,
+    redelivery,
+)
 from tests.toolkit.processes import guard_process_test
 
 
@@ -41,22 +51,24 @@ class TestExchange:
         model = Memo(text="one\n雪")
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.send_model("reviewer", model, done=True))
+            sent = peer.task(bridge.send_model("reviewer", model, **REPLY))
             request = await link.request()
             assert isinstance(request, Send)
             assert request == Send(
+                **REPLY,
                 id=request.id,
                 correlation_id=request.correlation_id,
                 target="reviewer",
                 payload=model.model_dump_json(),
-                done=True,
             )
             message_id = uuid4()
             await link.reply(
                 Sent(
                     id=request.id,
                     receipt=SendReceipt(
-                        message_id=message_id, correlation_id=request.correlation_id
+                        **RECEIPT,
+                        message_id=message_id,
+                        correlation_id=request.correlation_id,
                     ),
                 )
             )
@@ -65,7 +77,7 @@ class TestExchange:
             wait = peer.task(bridge.wait())
             request = await link.request()
             assert request == Wait(id=request.id, timeout=30)
-            delivered = Envelope(
+            delivered = received(
                 correlation_id=uuid4(),
                 sender="reviewer",
                 target="agent.author",
@@ -83,9 +95,9 @@ class TestExchange:
             link = await peer.connection()
             waiting = peer.task(bridge.wait())
             wait_request = await link.request()
-            first = peer.task(bridge.send("a", "one"))
+            first = peer.task(bridge.send("a", "one", **REPLY))
             first_request = await link.request()
-            second = peer.task(bridge.send("b", "two"))
+            second = peer.task(bridge.send("b", "two", **REPLY))
             second_request = await link.request()
 
             with pytest.raises(WaitPending):
@@ -100,6 +112,7 @@ class TestExchange:
                 Sent(
                     id=second_request.id,
                     receipt=SendReceipt(
+                        **RECEIPT,
                         message_id=second_id,
                         correlation_id=second_request.correlation_id,
                     ),
@@ -112,7 +125,9 @@ class TestExchange:
                 Sent(
                     id=first_request.id,
                     receipt=SendReceipt(
-                        message_id=first_id, correlation_id=first_request.correlation_id
+                        **RECEIPT,
+                        message_id=first_id,
+                        correlation_id=first_request.correlation_id,
                     ),
                 )
             )
@@ -121,12 +136,35 @@ class TestExchange:
             assert await waiting is None
 
     @guard_process_test
+    async def test_wrong_operation_invalidates_an_otherwise_matching_receipt(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with connect(peer.path) as bridge:
+            link = await peer.connection()
+            sent = peer.task(bridge.send("worker", "work", **REPLY))
+            request = await link.request()
+            await link.reply(
+                Sent(
+                    id=request.id,
+                    receipt=SendReceipt(
+                        **{**RECEIPT, "operation_id": uuid4()},
+                        message_id=uuid4(),
+                        correlation_id=request.correlation_id,
+                    ),
+                )
+            )
+            with pytest.raises(SendUnconfirmed) as error:
+                await sent
+            assert error.value.operation_id == request.operation_id
+            assert isinstance(error.value.reason, BridgeProtocolError)
+
+    @guard_process_test
     async def test_refusal_leaves_the_connection_usable(
         self, peer: SidecarPeer
     ) -> None:
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.send("denied", "hello"))
+            sent = peer.task(bridge.send("denied", "hello", **REPLY))
             request = await link.request()
             await link.reply(
                 Failure(
@@ -155,10 +193,10 @@ class TestExchange:
             with pytest.raises(ValidationError):
                 await bridge.wait(float("inf"))
             with pytest.raises(ProtocolError):
-                await bridge.send("reviewer", "x" * MAX_FRAME_BYTES)
+                await bridge.send("reviewer", "x" * MAX_FRAME_BYTES, **REPLY)
             with pytest.raises(ValidationError):
                 parse_payload(
-                    Envelope(
+                    received(
                         correlation_id=uuid4(),
                         sender="author",
                         target="agent.reviewer",
@@ -202,7 +240,7 @@ async def test_receive_restores_the_outer_scope_after_cancellation(
     peer: SidecarPeer,
 ) -> None:
     outer = uuid4()
-    message = an_envelope(correlation_id=uuid4())
+    message = received(correlation_id=uuid4())
     entered = asyncio.Event()
 
     async def receive(bridge: BridgeClient) -> UUID | None:

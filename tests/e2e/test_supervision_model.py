@@ -7,11 +7,12 @@ from hypothesis import strategies as st
 
 from agentmesh.broker.server import local_server
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.tasks import open_tasks
 from tests.toolkit.messages import a_delivery, a_wait
 from tests.toolkit.processes import guard_process_test
 from tests.toolkit.servers import pinned
 from tests.toolkit.sidecars import Sidecars, socket_path, wire_peer
-from tests.toolkit.supervision import HeldTurns, launch, publish, work
+from tests.toolkit.supervision import HeldTurns, launch, work
 
 AGENT = SpawnContract("worker")
 
@@ -24,16 +25,16 @@ class TestSupervisionModel:
         self, turns: list[list[bool]]
     ) -> None:
         runner = HeldTurns()
-        async with local_server(pinned()) as server:
-            sidecars = Sidecars(server)
+        async with local_server(pinned()) as server, open_tasks() as owner:
+            sidecars = Sidecars(server, owner)
             observer = await sidecars.observer(publish=(AGENT.subject,))
             with socket_path() as path:
                 async with (
                     sidecars.supervise(AGENT, path, launch(runner.runtime)),
                     wire_peer(path) as bridge,
-                    observer as broker,
+                    observer,
                 ):
-                    await publish(broker, work(AGENT.subject, "first"))
+                    await sidecars.publish(work(AGENT.subject, "first"))
                     assert await runner.started.get() == "first"
 
                     for index, waits in enumerate(turns):
@@ -43,16 +44,16 @@ class TestSupervisionModel:
                                 envelope = work(
                                     AGENT.subject, f"reply {index}/{request}"
                                 )
-                                await publish(broker, envelope)
+                                await sidecars.publish(envelope)
                                 assert await bridge.reply() == a_delivery(
-                                    message=envelope
+                                    message=envelope.expected()
                                 )
                             else:
                                 await bridge.send(a_wait(timeout=0))
                                 assert await bridge.reply() == a_delivery(message=None)
 
                         followup = f"turn {index}"
-                        await publish(broker, work(AGENT.subject, followup))
+                        await sidecars.publish(work(AGENT.subject, followup))
                         runner.release.release()
                         assert await runner.started.get() == followup
                     assert runner.max_active == 1

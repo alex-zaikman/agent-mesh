@@ -10,9 +10,8 @@ from uuid import UUID, uuid7
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge import SendReceipt
+from agentmesh.bridge import Refused, SendReceipt, current_delivery
 from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.logs.context import ContextFilter, current_correlation_id
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
@@ -60,7 +59,13 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
                 log.info("Handling job")
                 request_scope.put_nowait(current_correlation_id())
                 replies.put_nowait(
-                    await bridge.send_model("requester", RootModel(job.root.upper()))
+                    await bridge.send_model(
+                        "requester",
+                        RootModel(job.root.upper()),
+                        kind="result",
+                        conversation_id=current_delivery().conversation_id,
+                        in_reply_to=current_delivery().message_id,
+                    )
                 )
 
             async with InProcessRuntime(RootModel[str], handle) as runtime:
@@ -73,15 +78,18 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
         queue_group="workers",
     )
     previous = await mesh.spawn(target, worker)
-    await mesh.spawn(SpawnContract("requester", can_talk_to=("work.jobs",)), requester)
-    client = await senders.get()
+    source = await mesh.spawn(
+        SpawnContract("requester", can_talk_to=("work.jobs",)), requester
+    )
+    await senders.get()
 
-    with pytest.raises(RemoteFailure):
-        await client.send_model("forbidden", RootModel("hello"))
+    assert isinstance(
+        await mesh.start_task(source, "forbidden", RootModel("hello")), Refused
+    )
 
     supplied = uuid7()
-    receipt = await client.send_model(
-        "work.jobs", RootModel("hello"), correlation_id=supplied
+    receipt = await mesh.start_task(
+        source, "work.jobs", RootModel("hello"), correlation_id=supplied
     )
     assert receipt.correlation_id == supplied
     assert await request_scope.get() == supplied
@@ -102,7 +110,7 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
     current = await mesh.spawn(target, worker)
     await previous.stop()
     assert current.launch_id != previous.launch_id
-    receipt = await client.send_model("work.jobs", RootModel("again"))
+    receipt = await mesh.start_task(source, "work.jobs", RootModel("again"))
     assert receipt.correlation_id != supplied
     assert await request_scope.get() == receipt.correlation_id
     assert await results.get() == ("AGAIN", receipt.correlation_id)
@@ -174,10 +182,12 @@ async def test_agents_cannot_join_each_others_teardown(mesh: Mesh) -> None:
     connected: asyncio.Future[BridgeClient] = asyncio.get_running_loop().create_future()
     agents["left"] = await mesh.spawn(SpawnContract("left"), factory)
     agents["right"] = await mesh.spawn(SpawnContract("right"), factory)
-    await mesh.spawn(SpawnContract("owner", can_talk_to=("left", "right")), sender)
-    bridge = await connected
-    await bridge.send_model("left", RootModel("right"))
-    await bridge.send_model("right", RootModel("left"))
+    owner = await mesh.spawn(
+        SpawnContract("owner", can_talk_to=("left", "right")), sender
+    )
+    await connected
+    await mesh.start_task(owner, "left", RootModel("right"))
+    await mesh.start_task(owner, "right", RootModel("left"))
     assert {await refused.get(), await refused.get()} == {"left", "right"}
     async with asyncio.TaskGroup() as group:
         group.create_task(agents["left"].stop())

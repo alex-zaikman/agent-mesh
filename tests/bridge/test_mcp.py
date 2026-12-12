@@ -20,7 +20,15 @@ from agentmesh.contract.protocol import (
 )
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.mcpprocess import launch_shim, shim_parameters
-from tests.toolkit.messages import KNOWN_ID, a_delivery, a_failure, a_sent, an_envelope
+from tests.toolkit.messages import (
+    KNOWN_ID,
+    MCP_REPLY,
+    REPLY,
+    a_delivery,
+    a_failure,
+    a_sent,
+    received,
+)
 from tests.toolkit.processes import guard_process_test
 
 SEND = "send_message"
@@ -34,10 +42,14 @@ class TestMCP:
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             first = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "one"})
+                client.call_tool(
+                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "one"}
+                )
             )
             second = peer.task(
-                client.call_tool(SEND, {"target": "author", "payload": "two"})
+                client.call_tool(
+                    SEND, {**MCP_REPLY, "target": "author", "payload": "two"}
+                )
             )
             link = await peer.connection()
             requests = [await link.request(), await link.request()]
@@ -68,18 +80,18 @@ class TestMCP:
 
             send = peer.task(
                 client.call_tool(
-                    SEND, {"target": "reviewer", "payload": "draft", "done": True}
+                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "draft"}
                 )
             )
             link = await peer.connection()
             request = await link.request()
             assert isinstance(request, Send)
             assert request == Send(
+                **REPLY,
                 id=request.id,
                 correlation_id=request.correlation_id,
                 target="reviewer",
                 payload="draft",
-                done=True,
             )
             sent = a_sent(id=request.id, correlation_id=request.correlation_id)
             await link.reply(sent)
@@ -139,7 +151,9 @@ class TestMCP:
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             call = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "private"})
+                client.call_tool(
+                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "private"}
+                )
             )
             link = await peer.connection()
             request = await link.request()
@@ -154,11 +168,17 @@ class TestMCP:
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             call = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "draft"})
+                client.call_tool(
+                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "draft"}
+                )
             )
             link = await peer.connection()
             request = await link.request()
-            await link.reply(StorageRefused(id=request.id, message_id=KNOWN_ID))
+            await link.reply(
+                StorageRefused(
+                    operation_id=KNOWN_ID, id=request.id, message_id=KNOWN_ID
+                )
+            )
             result = await call
             assert result.is_error
             assert STORAGE_REFUSED in result.content[0].text
@@ -169,7 +189,9 @@ class TestMCP:
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             call = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "draft"})
+                client.call_tool(
+                    SEND, {**MCP_REPLY, "target": "reviewer", "payload": "draft"}
+                )
             )
             link = await peer.connection()
             await link.request()
@@ -178,7 +200,7 @@ class TestMCP:
             assert result.is_error
             assert result.content[0].text == (
                 "sidecar closed the connection. The send may already have been published. "
-                "Confirm whether the recipient received it before retrying."
+                "Recover with the same operation ID 01a258c6-89b3-7527-854f-558b3f537cf6."
             )
 
     @guard_process_test
@@ -234,7 +256,7 @@ class TestMCP:
                 )
                 link = await peer.connection()
                 request = await link.request()
-                envelope = an_envelope(payload="x" * (MAX_ENVELOPE_BYTES // 2))
+                envelope = received(payload="x" * (MAX_ENVELOPE_BYTES // 2))
                 await link.reply(a_delivery(id=request.id, message=envelope))
                 await readable.wait()
                 host.stdin.close()

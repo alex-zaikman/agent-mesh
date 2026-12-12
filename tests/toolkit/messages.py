@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid7
 
+from agentmesh.contract.conversation import Status
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.protocol import (
     Delivery,
@@ -48,6 +49,12 @@ def an_envelope(**fields: Any) -> Envelope:
         **{
             "correlation_id": KNOWN_ID,
             "sender": SENDER,
+            "operation_id": KNOWN_ID,
+            "task_id": KNOWN_ID,
+            "conversation_id": None,
+            "kind": "request",
+            "in_reply_to": None,
+            "done": False,
             "target": agent_subject(RECEIVER),
             "payload": PAYLOAD,
             **fields,
@@ -56,8 +63,34 @@ def an_envelope(**fields: Any) -> Envelope:
 
 
 def redelivery() -> Received:
+    return Received(**received(delivery_attempt=2, in_reply_to=uuid7()).model_dump())
+
+
+REPLY = {
+    "operation_id": KNOWN_ID,
+    "conversation_id": KNOWN_ID,
+    "in_reply_to": KNOWN_ID,
+    "kind": "result",
+}
+MCP_REPLY = {key: str(value) for key, value in REPLY.items()}
+RECEIPT = {
+    "operation_id": KNOWN_ID,
+    "task_id": KNOWN_ID,
+    "conversation_id": KNOWN_ID,
+    "status": Status.CLOSED,
+}
+
+
+def received(**fields: Any) -> Received:
     return Received(
-        **an_envelope().model_dump(), delivery_attempt=2, in_reply_to=uuid7()
+        **{
+            **an_envelope().model_dump(),
+            "conversation_id": KNOWN_ID,
+            "delivery_attempt": 1,
+            "status": Status.WAITING,
+            "actions": (),
+            **fields,
+        }
     )
 
 
@@ -67,6 +100,7 @@ def a_send(**fields: Any) -> Send:
         **{
             "id": 1,
             "target": RECEIVER,
+            **REPLY,
             "payload": PAYLOAD,
             "correlation_id": KNOWN_ID,
             **fields,
@@ -87,7 +121,9 @@ def a_sent(
         **{
             "id": 1,
             "receipt": SendReceipt(
-                message_id=message_id or uuid7(), correlation_id=correlation_id
+                message_id=message_id or uuid7(),
+                correlation_id=correlation_id,
+                **RECEIPT,
             ),
             **fields,
         }
@@ -96,7 +132,7 @@ def a_sent(
 
 def a_delivery(**fields: Any) -> Delivery:
     """Return a valid delivery of an envelope."""
-    return Delivery(**{"id": 1, "message": an_envelope(), **fields})
+    return Delivery(**{"id": 1, "message": received(), **fields})
 
 
 def a_failure(**fields: Any) -> Failure:

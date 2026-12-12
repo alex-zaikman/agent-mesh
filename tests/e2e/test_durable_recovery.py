@@ -17,7 +17,7 @@ from agentmesh.contract.subjects import MESH_STREAM
 from agentmesh.logs.context import current_delivery
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
-from agentmesh.spawner import NoticeKind, open_mesh
+from agentmesh.spawner import NoticeKind, open_mesh, presets
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.meshes import Participant
@@ -99,17 +99,28 @@ class TestRecovery:
         large = "x" * 400_000
 
         async def send_from_turn(text: str) -> None:
-            await worker.send("worker", large)
+            await worker.respond(
+                current_delivery(),
+                "worker",
+                large,
+                child=True,
+                operation_id=current_delivery().message_id,
+            )
 
         worker, source = Participant(send_from_turn), Participant()
         async with open_mesh(config, settings=settings) as mesh:
             agent = await worker.spawn(mesh, "worker")
             await agent.stop()
             await source.spawn(mesh, "sender", can_talk_to=["worker"])
-            inputs = [await source.send("worker", large) for _ in range(2)]
+            inputs = [
+                await source.send(
+                    "worker", large, delegates={"worker": presets.notification()}
+                )
+                for _ in range(2)
+            ]
             await worker.spawn(mesh, "worker", can_talk_to=["worker"])
-            notices = [(await worker.notices.get()).notice for _ in range(10)]
-            assert [event.kind for event in notices].count(NoticeKind.STORAGE_FULL) == 4
+            notices = [(await worker.notices.get()).notice for _ in range(8)]
+            assert [event.kind for event in notices].count(NoticeKind.STORAGE_FULL) == 2
             assert {
                 event.envelope_id
                 for event in notices

@@ -6,6 +6,7 @@ from uuid import UUID, uuid7
 
 from pydantic import Field, TypeAdapter, field_validator
 
+from agentmesh.contract.conversation import Kind
 from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
 from agentmesh.contract.wire import (
     WIRE_VERSION,
@@ -22,7 +23,7 @@ ENVELOPE_VERSION = WIRE_VERSION
 MAX_ENVELOPE_BYTES = 512 * 1024
 
 
-class Envelope(WireModel):
+class Message[Branch](WireModel):
     """One message: who sent it, the subject it is for, and its text."""
 
     v: int = exactly(ENVELOPE_VERSION)
@@ -34,8 +35,12 @@ class Envelope(WireModel):
     payload: str
     # How many agent turns the chain of messages has passed through.
     hops: Count = 0
-    # The sender marks the exchange as complete.
-    done: bool = False
+    task_id: UUID
+    operation_id: UUID
+    conversation_id: Branch
+    in_reply_to: UUID | None
+    kind: Kind
+    done: bool
 
     @field_validator("sender")
     @classmethod
@@ -50,6 +55,10 @@ class Envelope(WireModel):
         if CONCRETE_SUBJECT.fullmatch(target) is None:
             raise ValueError("not a subject of two or more names without wildcards")
         return target
+
+
+class Envelope(Message[UUID | None]):
+    """Carry a null branch until a logical recipient accepts the opener."""
 
 
 _ENVELOPE = TypeAdapter(Envelope)
