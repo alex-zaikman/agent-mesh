@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid7
 
 import pytest
 from mcp import Client
 
+from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
 from agentmesh.bus.errors import Rejected
+from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import FailureCode
 from agentmesh.logs.context import current_correlation_id, current_delivery
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import NoticeKind, open_mesh
+from agentmesh.spawner import NoticeKind, SpawnContract, StartedRuntime, open_mesh
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.meshes import Participant
@@ -246,3 +250,43 @@ class TestDurable:
                 assert not sent.is_error
                 release.set()
                 assert (await replies.get()).in_reply_to == receipt.message_id
+
+    async def test_uncovered_topic_allows_core_messages_but_not_durable_replies(
+        self,
+    ) -> None:
+        source, listener = Participant(), Participant()
+        async with open_mesh(pinned(jetstream=True)) as mesh:
+            with pytest.raises(ContractError, match="durable_roots"):
+                await listener.spawn(mesh, "reader", listen_to=["news.local"])
+            await listener.spawn(
+                mesh, "reader", durable=False, listen_to=["news.local"]
+            )
+            await source.spawn(mesh, "source", can_talk_to=["news.local"])
+            with pytest.raises(RemoteFailure) as error:
+                await source.send("news.local", "reply", in_reply_to=uuid7())
+            assert error.value.code == FailureCode.INVALID_REQUEST
+            await source.send("news.local", "announcement")
+            assert await listener.next() == "announcement"
+
+    async def test_startup_cannot_wait_for_work_that_requires_a_running_agent(
+        self,
+    ) -> None:
+        worker = Participant()
+
+        @asynccontextmanager
+        async def start(path: Path) -> AsyncIterator[StartedRuntime]:
+            async with connect(path) as bridge:
+                with pytest.raises(RemoteFailure) as error:
+                    await bridge.wait(60)
+                assert error.value.code == FailureCode.INVALID_REQUEST
+            async with worker.start(path) as runtime:
+                yield runtime
+
+        contract = SpawnContract("worker", durable=True, can_talk_to=("worker",))
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(pinned(jetstream=True)) as mesh,
+        ):
+            await mesh.spawn(contract, start)
+            await worker.send("worker", "ready")
+            assert await worker.next() == "ready"

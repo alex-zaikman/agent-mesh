@@ -11,10 +11,16 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.protocol import FailureCode, Send, Wait
+from agentmesh.contract.protocol import (
+    STORAGE_REFUSED,
+    FailureCode,
+    Send,
+    StorageRefused,
+    Wait,
+)
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.mcpprocess import launch_shim, shim_parameters
-from tests.toolkit.messages import a_delivery, a_failure, a_sent, an_envelope
+from tests.toolkit.messages import KNOWN_ID, a_delivery, a_failure, a_sent, an_envelope
 from tests.toolkit.processes import guard_process_test
 
 SEND = "send_message"
@@ -141,6 +147,21 @@ class TestMCP:
             result = await call
             assert result.is_error
             assert result.content[0].text == f"Sidecar request failed ({code}). {hint}"
+
+    @guard_process_test
+    async def test_storage_refusal_warns_that_delivery_may_have_occurred(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with Client(shim_parameters(peer.path)) as client:
+            call = peer.task(
+                client.call_tool(SEND, {"target": "reviewer", "payload": "draft"})
+            )
+            link = await peer.connection()
+            request = await link.request()
+            await link.reply(StorageRefused(id=request.id, message_id=KNOWN_ID))
+            result = await call
+            assert result.is_error
+            assert STORAGE_REFUSED in result.content[0].text
 
     @guard_process_test
     async def test_unacknowledged_send_warns_the_agent_before_it_retries(

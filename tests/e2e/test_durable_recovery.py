@@ -11,6 +11,7 @@ from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bus.consumers import Consumer
 from agentmesh.bus.errors import Rejected, Timeout
 from agentmesh.bus.streams import publish
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, DurableDelivery, FailureCode
 from agentmesh.contract.subjects import MESH_STREAM
 from agentmesh.logs.context import current_delivery
@@ -20,6 +21,7 @@ from agentmesh.spawner import NoticeKind, open_mesh
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.meshes import Participant
+from tests.toolkit.messages import an_envelope
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.sidecars import wire_peer
@@ -216,8 +218,17 @@ class TestRecovery:
                 "new",
             ]
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("max_deliver", 1),
+            ("stream_max_bytes", MAX_FRAME_BYTES),
+            ("durable_roots", ("agent", "jobs")),
+        ],
+        ids=["fewer-attempts", "less-storage", "different-subjects"],
+    )
     async def test_failed_reconfiguration_leaves_pending_work_for_compatible_rejoin(
-        self, tmp_path: Path
+        self, tmp_path: Path, field: str, value: int | tuple[str, ...]
     ) -> None:
         config = pinned(jetstream=True, store_dir=tmp_path)
         worker, source = Participant(), Participant()
@@ -226,8 +237,9 @@ class TestRecovery:
             await handle.stop()
             await source.spawn(mesh, "source", can_talk_to=["worker"])
             await source.send("worker", "pending")
-        async with open_mesh(config, settings=SidecarSettings(max_deliver=1)) as mesh:
-            with pytest.raises(Rejected, match="max_deliver"):
+        settings = SidecarSettings(**{field: value})
+        async with open_mesh(config, settings=settings) as mesh:
+            with pytest.raises(Rejected, match=field):
                 await worker.spawn(mesh, "worker")
         async with open_mesh(
             config, settings=SidecarSettings(max_deliver=6, ack_wait=3)
@@ -304,3 +316,76 @@ class TestRecovery:
                 mesh, "reader", listen_to=["jobs.a"], queue_group="first"
             )
             assert await reader.next() == "retained"
+
+    async def test_disconnected_waiter_returns_unread_work_to_the_handler(self) -> None:
+        attempts = asyncio.Queue()
+
+        async def handle(text: str) -> None:
+            attempts.put_nowait(current_delivery())
+
+        worker, source = Participant(handle), Participant()
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(
+                pinned(jetstream=True), settings=SidecarSettings(ack_wait=0.4)
+            ) as mesh,
+        ):
+            await worker.spawn(mesh, "worker")
+            await source.spawn(mesh, "source", can_talk_to=["worker"])
+            async with wire_peer(worker.path) as peer:
+                await peer.start_wait(timeout=10)
+                with peer.pause_reads() as readable:
+                    receipt = await source.send(
+                        "worker", "x" * (MAX_ENVELOPE_BYTES - 1024)
+                    )
+                    await readable.wait()
+                    peer.writer.transport.abort()
+            retry = await attempts.get()
+            assert retry.message_id == receipt.message_id
+            assert retry.delivery_attempt == 2
+            following = await source.send("worker", "next")
+            assert (await attempts.get()).message_id == following.message_id
+
+    async def test_invalid_reply_reference_does_not_block_the_next_job(self) -> None:
+        worker, source = Participant(), Participant()
+        async with open_mesh(pinned(jetstream=True)) as mesh:
+            await worker.spawn(mesh, "worker")
+            await source.spawn(mesh, "source", can_talk_to=["worker"])
+            invalid = an_envelope(
+                sender="source", target="agent.worker", payload='"bad"'
+            )
+            async with issued_connection(mesh, "source") as connection:
+                await publish(
+                    connection,
+                    invalid.target,
+                    encode_envelope(invalid),
+                    in_reply_to="invalid-id",
+                    timeout=HUNG_TEST_GUARD,
+                )
+            await source.send("worker", "valid")
+            assert await worker.next() == "valid"
+
+    async def test_lost_heartbeat_confirmation_leaves_work_available_for_retry(
+        self, broker_relay: BrokerRelay
+    ) -> None:
+        attempts = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def handle(text: str) -> None:
+            attempts.put_nowait(current_delivery())
+            await release.wait()
+
+        worker = Participant(handle)
+        settings = SidecarSettings(ack_wait=0.6, max_deliver=2)
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(pinned(jetstream=True), settings=settings) as mesh,
+        ):
+            await worker.spawn(mesh, "worker", can_talk_to=["worker"])
+            receipt = await worker.send("worker", "job")
+            first = await attempts.get()
+            await broker_relay.lose_next_response().wait()
+            release.set()
+            retry = await attempts.get()
+            assert first.message_id == retry.message_id == receipt.message_id
+            assert (first.delivery_attempt, retry.delivery_attempt) == (1, 2)
