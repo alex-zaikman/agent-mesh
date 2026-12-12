@@ -71,6 +71,7 @@ class CredentialHarness:
         *,
         version: int = INITIAL_VERSION,
         outcome: Failure | None = None,
+        receipt: pb.ProviderMutationReceipt | None = None,
     ) -> None:
         sandbox = self.grant.binding.sandbox
         if action is Action.ATTACH:
@@ -91,7 +92,11 @@ class CredentialHarness:
                 request_id=str(request_id),
                 expected_resource_version=version,
             ),
-            outcome if outcome is not None else response(receipt=self.receipt(action)),
+            outcome
+            if outcome is not None
+            else response(
+                receipt=receipt if receipt is not None else self.receipt(action)
+            ),
         )
 
     def status(
@@ -99,7 +104,7 @@ class CredentialHarness:
         action: Action,
         state: pb.ProviderReadinessState,
         *,
-        returned_receipt: str = RECEIPT_ID,
+        receipt: pb.ProviderMutationReceipt | None = None,
     ) -> None:
         sandbox = self.grant.binding.sandbox
         self.peer.expect(
@@ -111,7 +116,7 @@ class CredentialHarness:
             ),
             pb.GetSandboxProviderStatusResponse(
                 status=pb.ProviderReadinessStatus(
-                    receipt=self.receipt(action, receipt_id=returned_receipt),
+                    receipt=receipt if receipt is not None else self.receipt(action),
                     state=state,
                 )
             ),
@@ -147,3 +152,15 @@ class CredentialHarness:
     async def prepare_attached_revocation(self) -> UUID:
         await self.prepare_attachment()
         return await self.prepare_revocation()
+
+
+class DeadlineOnOwnershipRead(MutationJournal):
+    """Advance a controlled clock as the real ownership read finishes."""
+
+    def __init__(self, path: Path, clock: Clock) -> None:
+        super().__init__(path)
+        self.clock = clock
+
+    def require_attachable(self, grant: Grant) -> None:
+        super().require_attachable(grant)
+        self.clock.now = grant.deadline

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 # OpenShell 0.1.12 permits operators to reduce the replay window to one minute.
 MINIMUM_REPLAY_WINDOW = timedelta(minutes=1)
+GATEWAY_ERROR_DOMAIN = "openshell.nvidia.com"
 
 
 class ReconciliationRequired(CredentialError):
@@ -104,9 +105,11 @@ class OpenShellCredentials:
         grant = mutation.grant
         sandbox = grant.binding.sandbox
         await self._snapshot(sandbox)
+        if mutation.action is Action.ATTACH:
+            self._journal.require_attachable(grant)
         now = self._clock()
         if mutation.action is Action.ATTACH:
-            self._require_attachable(grant, now)
+            grant.require_live(now)
         if not timedelta(0) <= now - mutation.recorded_at < MINIMUM_REPLAY_WINDOW:
             raise ReconciliationRequired(
                 "the provider request is outside its replay window"
@@ -131,13 +134,17 @@ class OpenShellCredentials:
                 receipt = response.receipt
         except AioRpcError as error:
             info = from_grpc_error(error).error_info
+            if info is None or info.domain != GATEWAY_ERROR_DOMAIN:
+                raise
             if (
                 error.code() is StatusCode.ABORTED
-                and info is not None
                 and info.reason == "RESOURCE_VERSION_CONFLICT"
             ):
                 raise VersionConflict("the sandbox version changed") from error
-            if info is not None and info.reason == "REQUEST_OUTCOME_UNCERTAIN":
+            if info.reason in {
+                "REQUEST_OUTCOME_UNCERTAIN",
+                "CONFIG_OPERATION_STORAGE_UNCERTAIN",
+            }:
                 raise ReconciliationRequired(
                     "the gateway could not confirm the mutation"
                 ) from error
@@ -169,7 +176,8 @@ class OpenShellCredentials:
 
         match status.state, mutation.action:
             case pb.PROVIDER_READINESS_STATE_READY, Action.ATTACH:
-                self._require_attachable(grant, self._clock())
+                self._journal.require_attachable(grant)
+                grant.require_live(self._clock())
                 return Readiness.READY
             case pb.PROVIDER_READINESS_STATE_REVOKED, Action.DETACH:
                 return Readiness.REVOKED
@@ -181,10 +189,6 @@ class OpenShellCredentials:
                 return Readiness.PENDING
             case _:
                 return Readiness.FAILED
-
-    def _require_attachable(self, grant: Grant, now: datetime) -> None:
-        grant.require_live(now)
-        self._journal.require_attachable(grant)
 
     async def _snapshot(self, sandbox: SandboxIdentity) -> tuple[int, tuple[str, ...]]:
         response = await self._stub.GetSandbox(

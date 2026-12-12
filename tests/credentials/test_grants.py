@@ -71,3 +71,24 @@ class TestGrantPolicy:
                 deadline=DEADLINE,
                 supervised=True,
             )
+
+    def test_refuses_the_same_profile_in_another_workspace(
+        self, policy: GrantPolicy, binding: TaskBinding
+    ) -> None:
+        outside = binding.model_copy(
+            update={
+                "sandbox": binding.sandbox.model_copy(
+                    update={"workspace": "other-workspace"}
+                )
+            }
+        )
+        with pytest.raises(
+            GrantDenied, match="outside the credential policy workspace"
+        ):
+            policy.authorize(
+                outside,
+                requested_profile=PROFILE,
+                approved_profile=PROFILE,
+                deadline=DEADLINE,
+                supervised=True,
+            )

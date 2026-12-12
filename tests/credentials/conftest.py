@@ -36,8 +36,12 @@ def binding() -> TaskBinding:
 
 
 @pytest.fixture
-def policy(clock: Clock) -> GrantPolicy:
-    return GrantPolicy({PROFILE: PROVIDER, "other": "other-provider"}, clock=clock)
+def policy(clock: Clock, binding: TaskBinding) -> GrantPolicy:
+    return GrantPolicy(
+        binding.sandbox.workspace,
+        {PROFILE: PROVIDER, "other": "other-provider"},
+        clock=clock,
+    )
 
 
 @pytest.fixture

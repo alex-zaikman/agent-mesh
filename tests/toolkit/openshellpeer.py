@@ -18,6 +18,7 @@ from openshell._proto.openshell_pb2_grpc import (
 )
 
 from agentmesh.broker.server import HOST
+from agentmesh.credentials.openshell import GATEWAY_ERROR_DOMAIN
 from tests.toolkit.ports import ANY_FREE_PORT
 
 
@@ -27,6 +28,7 @@ class Failure:
 
     code: grpc.StatusCode
     reason: str = ""
+    domain: str = GATEWAY_ERROR_DOMAIN
 
 
 class OpenShellPeer(OpenShellServicer):
@@ -63,7 +65,11 @@ class OpenShellPeer(OpenShellServicer):
             trailers = ()
             if outcome.reason:
                 detail = Any()
-                detail.Pack(error_details_pb2.ErrorInfo(reason=outcome.reason))
+                detail.Pack(
+                    error_details_pb2.ErrorInfo(
+                        reason=outcome.reason, domain=outcome.domain
+                    )
+                )
                 status = status_pb2.Status(
                     code=outcome.code.value[0], message=outcome.reason, details=[detail]
                 )

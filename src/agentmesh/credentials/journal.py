@@ -33,7 +33,7 @@ class Mutation(BaseModel):
 
 
 class MutationJournal:
-    """Store mutation intents and their gateway receipts in a trusted SQLite file."""
+    """Store intents and receipts for one gateway in a trusted SQLite file."""
 
     def __init__(self, path: Path) -> None:
         self._path = path

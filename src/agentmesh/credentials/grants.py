@@ -65,11 +65,18 @@ def utc_now() -> datetime:
 
 
 class GrantPolicy:
-    """Resolve operator-approved profiles to preconfigured provider instances."""
+    """Resolve approved profiles to provider instances in one gateway workspace."""
 
     def __init__(
-        self, profiles: Mapping[str, str], *, clock: Callable[[], datetime] = utc_now
+        self,
+        workspace: str,
+        profiles: Mapping[str, str],
+        *,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
+        if not workspace:
+            raise ValueError("the credential policy requires a workspace")
+        self._workspace = workspace
         self._profiles = dict(profiles)
         self._clock = clock
 
@@ -85,6 +92,8 @@ class GrantPolicy:
         """Issue a grant from a trusted assignment and a requested profile."""
         if not supervised:
             raise GrantDenied("credential grants require a trusted supervisor")
+        if binding.sandbox.workspace != self._workspace:
+            raise GrantDenied("the sandbox is outside the credential policy workspace")
         if requested_profile != approved_profile or not (
             provider := self._profiles.get(approved_profile)
         ):

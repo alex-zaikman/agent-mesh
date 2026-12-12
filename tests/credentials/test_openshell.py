@@ -11,10 +11,11 @@ import pytest
 from grpc.aio import AioRpcError
 from openshell._proto import openshell_pb2 as pb
 
-from agentmesh.credentials.grants import CredentialError, GrantDenied
+from agentmesh.credentials.grants import CredentialError, GrantDenied, TaskBinding
 from agentmesh.credentials.journal import Action
 from agentmesh.credentials.openshell import (
     MINIMUM_REPLAY_WINDOW,
+    OpenShellCredentials,
     Readiness,
     ReconciliationRequired,
     VersionConflict,
@@ -25,6 +26,7 @@ from tests.credentials.kit import (
     PROVIDER,
     RECEIPT_ID,
     CredentialHarness,
+    DeadlineOnOwnershipRead,
 )
 from tests.toolkit.openshellpeer import Failure
 
@@ -102,10 +104,24 @@ class TestOpenShellCredentials:
                 ),
                 ReconciliationRequired,
             ),
+            (
+                Failure(
+                    grpc.StatusCode.UNAVAILABLE, "CONFIG_OPERATION_STORAGE_UNCERTAIN"
+                ),
+                ReconciliationRequired,
+            ),
+            (
+                Failure(
+                    grpc.StatusCode.ABORTED,
+                    "RESOURCE_VERSION_CONFLICT",
+                    domain="different",
+                ),
+                AioRpcError,
+            ),
         ],
     )
     async def test_reports_change_conflicts_and_unresolved_admissions(
-        self, harness: CredentialHarness, failure: Failure, error: type[CredentialError]
+        self, harness: CredentialHarness, failure: Failure, error: type[Exception]
     ) -> None:
         request_id = await harness.prepare_attachment()
         harness.snapshot(INITIAL_VERSION + 1)
@@ -114,12 +130,36 @@ class TestOpenShellCredentials:
             await harness.client().apply(request_id)
         assert await harness.client().observe(request_id) is Readiness.PENDING
 
-    async def test_refuses_a_task_bound_to_another_sandbox(
-        self, harness: CredentialHarness
+    @pytest.mark.parametrize(
+        "change_binding",
+        [
+            pytest.param(
+                lambda binding: binding.model_copy(update={"task_id": "different"}),
+                id="task",
+            ),
+            pytest.param(
+                lambda binding: binding.model_copy(update={"agent_id": "different"}),
+                id="agent",
+            ),
+            pytest.param(
+                lambda binding: binding.model_copy(
+                    update={
+                        "sandbox": binding.sandbox.model_copy(
+                            update={"id": "different"}
+                        )
+                    }
+                ),
+                id="sandbox",
+            ),
+        ],
+    )
+    async def test_refuses_an_assignment_with_a_different_binding(
+        self,
+        harness: CredentialHarness,
+        change_binding: Callable[[TaskBinding], TaskBinding],
     ) -> None:
         grant = harness.grant
-        wrong_sandbox = grant.binding.sandbox.model_copy(update={"id": "different"})
-        binding = grant.binding.model_copy(update={"sandbox": wrong_sandbox})
+        binding = change_binding(grant.binding)
         with pytest.raises(GrantDenied):
             await harness.client().prepare_attach(grant, binding)
         assert harness.journal().requests() == ()
@@ -228,7 +268,78 @@ class TestOpenShellCredentials:
         harness.status(
             Action.ATTACH,
             pb.PROVIDER_READINESS_STATE_READY,
-            returned_receipt="different",
+            receipt=harness.receipt(Action.ATTACH, receipt_id="different"),
         )
         with pytest.raises(CredentialError, match="different receipt"):
+            await client.observe(request_id)
+
+    async def test_does_not_acknowledge_an_attach_receipt_for_another_sandbox(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        receipt = harness.receipt(Action.ATTACH)
+        receipt.desired.sandbox_id = "another-sandbox"
+        harness.snapshot()
+        harness.mutation(Action.ATTACH, request_id, receipt=receipt)
+        client = harness.client()
+
+        with pytest.raises(CredentialError, match="receipt does not match"):
+            await client.apply(request_id)
+        assert await client.observe(request_id) is Readiness.PENDING
+
+    async def test_does_not_admit_work_from_ready_for_another_sandbox(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        harness.snapshot()
+        harness.mutation(Action.ATTACH, request_id)
+        client = harness.client()
+        await client.apply(request_id)
+        receipt = harness.receipt(Action.ATTACH)
+        receipt.desired.sandbox_id = "another-sandbox"
+        harness.status(
+            Action.ATTACH, pb.PROVIDER_READINESS_STATE_READY, receipt=receipt
+        )
+
+        with pytest.raises(CredentialError, match="receipt does not match"):
+            await client.observe(request_id)
+
+    async def test_ready_does_not_admit_work_while_revocation_is_pending(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        harness.snapshot()
+        harness.mutation(Action.ATTACH, request_id)
+        client = harness.client()
+        await client.apply(request_id)
+        await harness.prepare_revocation(version=INITIAL_VERSION + 1)
+        harness.status(Action.ATTACH, pb.PROVIDER_READINESS_STATE_READY)
+
+        with pytest.raises(GrantDenied):
+            await client.observe(request_id)
+
+    async def test_does_not_send_attach_if_ownership_read_reaches_deadline(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        harness.snapshot()
+        journal = DeadlineOnOwnershipRead(harness.journal_path, harness.clock)
+        client = OpenShellCredentials(harness.channel, journal, clock=harness.clock)
+
+        with pytest.raises(GrantDenied, match="expired"):
+            await client.apply(request_id)
+        assert await client.observe(request_id) is Readiness.PENDING
+
+    async def test_does_not_admit_ready_if_ownership_read_reaches_deadline(
+        self, harness: CredentialHarness
+    ) -> None:
+        request_id = await harness.prepare_attachment()
+        harness.snapshot()
+        harness.mutation(Action.ATTACH, request_id)
+        await harness.client().apply(request_id)
+        harness.status(Action.ATTACH, pb.PROVIDER_READINESS_STATE_READY)
+        journal = DeadlineOnOwnershipRead(harness.journal_path, harness.clock)
+        client = OpenShellCredentials(harness.channel, journal, clock=harness.clock)
+
+        with pytest.raises(GrantDenied, match="expired"):
             await client.observe(request_id)
