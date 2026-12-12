@@ -64,17 +64,19 @@ class TestDurable:
                 ("peer", None),
             ]
 
+    @pytest.mark.parametrize("ack_wait", [3.0, 4.1], ids=["whole", "fractional"])
     async def test_offline_recipient_resumes_across_restart(
-        self, tmp_path: Path
+        self, tmp_path: Path, ack_wait: float
     ) -> None:
         config = pinned(jetstream=True, store_dir=tmp_path)
+        settings = SidecarSettings(ack_wait=ack_wait)
         sender, worker = Participant(), Participant()
-        async with open_mesh(config) as mesh:
+        async with open_mesh(config, settings=settings) as mesh:
             agent = await worker.spawn(mesh, "worker")
             await agent.stop()
             await sender.spawn(mesh, "sender", durable=False, can_talk_to=["worker"])
             await sender.send("worker", "offline")
-        async with open_mesh(config) as mesh:
+        async with open_mesh(config, settings=settings) as mesh:
             await worker.spawn(mesh, "worker")
             assert await worker.next() == "offline"
 

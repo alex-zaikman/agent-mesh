@@ -236,7 +236,9 @@ def _uses_mesh_delivery_policy(config: ConsumerConfig) -> bool:
 def _retry_settings_match(
     config: ConsumerConfig, ack_wait: float, max_deliver: int
 ) -> bool:
-    return config.ack_wait == ack_wait and config.max_deliver == max_deliver
+    # Compare the readback with the integer nanoseconds nats-py actually sent.
+    expected = int(ack_wait * _NANOSECONDS) / _NANOSECONDS
+    return config.ack_wait == expected and config.max_deliver == max_deliver
 
 
 def _prevent_retry_reduction(current: int | None, requested: int) -> None:
