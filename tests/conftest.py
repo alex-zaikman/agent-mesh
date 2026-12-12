@@ -7,6 +7,7 @@ from __future__ import annotations
 pytest_plugins = [
     "tests.toolkit.ports",
     "tests.toolkit.environment",
+    "tests.toolkit.databases",
     "tests.toolkit.executables",
     "tests.toolkit.servers",
     "tests.toolkit.clients",

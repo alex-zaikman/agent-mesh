@@ -12,17 +12,24 @@ dependencies = [
     "pydantic>=2.12.5",
     "pydantic-settings>=2.16.4",
     "python-json-logger>=4.2.0",
+    "sqlalchemy>=2.1.10,<3",
 ]
 
 [project.optional-dependencies]
 mcp = ["aiolimiter==1.3.0", "anyio>=4.16.0,<5", "mcp==2.3.0"]
+openshell = [
+    "openshell==0.1.12",
+]
+postgres = [
+    "psycopg[binary]>=3.2,<4",
+]
 
 [project.scripts]
 agent-mesh-mcp = "agentmesh.bridge.cli:main"
 
 [dependency-groups]
 dev = [
-    "agent-mesh[mcp]",
+    "agent-mesh[mcp,openshell]",
     "hypothesis>=6.173.0",
     "import-linter>=2.17",
     "jsonschema>=4.26.0",
@@ -33,6 +40,8 @@ dev = [
     "pytest-randomly>=5.1.0",
     "pytest-xdist>=3.8.0",
     "ruff",
+    "types-grpcio>=1.85.0.20261122",
+    "types-protobuf>=6.32",
 ]
 
 [build-system]
@@ -81,6 +90,7 @@ exhaustive = true
 layers = [
     "spawner",
     "sidecar | steering",
+    "database",
     "bus | broker | credentials | runtimes | bridge",
     "logs | proc",
     "settings",
@@ -97,6 +107,7 @@ source_modules = [
     "agentmesh.broker",
     "agentmesh.contract",
     "agentmesh.credentials",
+    "agentmesh.database",
     "agentmesh.logs",
     "agentmesh.proc",
     "agentmesh.runtimes",
@@ -111,3 +122,11 @@ forbidden_modules = ["nats"]
 ignore_imports = [
     "agentmesh.spawner.** -> agentmesh.bus.**",
 ]
+
+[[tool.importlinter.contracts]]
+name = "Only the database package imports SQLAlchemy"
+type = "forbidden"
+source_modules = ["agentmesh"]
+forbidden_modules = ["sqlalchemy"]
+allow_indirect_imports = true
+ignore_imports = ["agentmesh.database.** -> sqlalchemy"]
