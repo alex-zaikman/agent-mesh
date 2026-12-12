@@ -90,6 +90,13 @@ On context exit the mesh stops the remaining launches and reaps the broker.
 An unexpected broker exit raises `ServerExited`. Open a fresh mesh to restart.
 Apply process isolation when a runtime needs hard termination.
 
+A failed daemon triggers a replacement on the same socket. The runtime
+factory opens a fresh bridge for each generation. Pass `on_notice` to
+`mesh.spawn` if the host needs to observe recovery. If the replacement
+fails, `agent.retry_runtime()` returns whether it reserved another attempt.
+Observe `NoticeKind.REPLACEMENT_READY` to know when that attempt is ready.
+`NoticeKind` and `AgentNotice` are available from `agentmesh.spawner`.
+
 The mesh carries one correlation ID per request and assigns each message its
 own ID. A new request gets a correlation ID automatically. The sidecar binds it
 for the handler turn, so replies and downstream sends inherit it. Configured

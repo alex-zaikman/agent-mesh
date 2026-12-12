@@ -10,6 +10,7 @@ from agentmesh.contract.spawn import SpawnContract as SpawnContract
 from agentmesh.runtimes.errors import LifecycleError as LifecycleError
 from agentmesh.sidecar.generation import RuntimeFactory as RuntimeFactory
 from agentmesh.sidecar.generation import StartedRuntime as StartedRuntime
+from agentmesh.sidecar.notices import NoticeKind as NoticeKind
 from agentmesh.spawner.agent import Agent as Agent
 from agentmesh.spawner.agent import AgentNotice as AgentNotice
 from agentmesh.spawner.errors import AgentNameInUse as AgentNameInUse
