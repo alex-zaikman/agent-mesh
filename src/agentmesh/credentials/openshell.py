@@ -1,0 +1,224 @@
+"""Attach approved providers through the optional OpenShell SDK."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+from grpc import StatusCode
+from grpc.aio import AioRpcError, Channel
+from openshell import from_grpc_error
+from openshell._proto import datamodel_pb2 as dm
+from openshell._proto import openshell_pb2 as pb
+from openshell._proto.openshell_pb2_grpc import OpenShellStub
+
+from agentmesh.credentials.grants import (
+    CredentialError,
+    Grant,
+    GrantDenied,
+    SandboxIdentity,
+    TaskBinding,
+    utc_now,
+)
+from agentmesh.credentials.journal import Action, Mutation, MutationJournal
+
+if TYPE_CHECKING:
+    from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
+
+
+# OpenShell 0.1.12 permits operators to reduce the replay window to one minute.
+MINIMUM_REPLAY_WINDOW = timedelta(minutes=1)
+
+
+class ReconciliationRequired(CredentialError):
+    """Keep the sandbox quarantined until its authority is reconciled."""
+
+
+class VersionConflict(CredentialError):
+    """Require the supervisor to revalidate ownership before a fresh mutation."""
+
+
+class Readiness(StrEnum):
+    """Report whether the exact mutation has taken effect in the sandbox."""
+
+    PENDING = "pending"
+    READY = "ready"
+    REVOKED = "revoked"
+    FAILED = "failed"
+
+
+class OpenShellCredentials:
+    """Manage access for dedicated sandboxes allocated with non-reused names."""
+
+    def __init__(
+        self,
+        channel: Channel,
+        journal: MutationJournal,
+        *,
+        rpc_timeout: float = 30.0,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self._stub: OpenShellAsyncStub = OpenShellStub(channel)
+        self._journal = journal
+        self._timeout = rpc_timeout
+        self._clock = clock
+
+    async def prepare_attach(self, grant: Grant, binding: TaskBinding) -> UUID:
+        """Record an attach intent for a live grant on a dedicated sandbox."""
+        return await self._prepare(Action.ATTACH, grant, binding)
+
+    async def prepare_detach(self, grant: Grant, binding: TaskBinding) -> UUID:
+        """Record a detach intent, including after the grant deadline."""
+        return await self._prepare(Action.DETACH, grant, binding)
+
+    async def _prepare(
+        self, action: Action, grant: Grant, binding: TaskBinding
+    ) -> UUID:
+        grant.require_binding(binding)
+        if action is Action.ATTACH:
+            grant.require_live(self._clock())
+        version, providers = await self._snapshot(binding.sandbox)
+        if action is Action.ATTACH:
+            grant.require_live(self._clock())
+            if grant.provider in providers:
+                raise GrantDenied("the provider is already attached to this sandbox")
+        mutation = Mutation(
+            request_id=uuid4(),
+            action=action,
+            grant=grant,
+            resource_version=version,
+            recorded_at=self._clock(),
+        )
+        self._journal.record(mutation)
+        return mutation.request_id
+
+    async def apply(self, request_id: UUID) -> None:
+        """Submit a recorded intent or replay it verbatim if unacknowledged."""
+        mutation, receipt_id = self._journal.load(request_id)
+        if receipt_id is not None:
+            return
+
+        grant = mutation.grant
+        sandbox = grant.binding.sandbox
+        await self._snapshot(sandbox)
+        now = self._clock()
+        if mutation.action is Action.ATTACH:
+            self._require_attachable(grant, now)
+        if not timedelta(0) <= now - mutation.recorded_at < MINIMUM_REPLAY_WINDOW:
+            raise ReconciliationRequired(
+                "the provider request is outside its replay window"
+            )
+        fields = {
+            "sandbox": sandbox.name,
+            "provider": grant.provider,
+            "workspace_scope": dm.WorkspaceSelector(workspace=sandbox.workspace),
+            "expected_resource_version": mutation.resource_version,
+            "request_id": str(request_id),
+        }
+        try:
+            if mutation.action is Action.ATTACH:
+                response = await self._stub.AttachSandboxProvider(
+                    pb.AttachSandboxProviderRequest(**fields), timeout=self._timeout
+                )
+                receipt = response.receipt
+            else:
+                response = await self._stub.DetachSandboxProvider(
+                    pb.DetachSandboxProviderRequest(**fields), timeout=self._timeout
+                )
+                receipt = response.receipt
+        except AioRpcError as error:
+            info = from_grpc_error(error).error_info
+            if (
+                error.code() is StatusCode.ABORTED
+                and info is not None
+                and info.reason == "RESOURCE_VERSION_CONFLICT"
+            ):
+                raise VersionConflict("the sandbox version changed") from error
+            if info is not None and info.reason == "REQUEST_OUTCOME_UNCERTAIN":
+                raise ReconciliationRequired(
+                    "the gateway could not confirm the mutation"
+                ) from error
+            raise
+        self._check_receipt(mutation, receipt)
+        self._journal.acknowledge(request_id, receipt.receipt_id)
+
+    async def observe(self, request_id: UUID) -> Readiness:
+        """Check the exact receipt before admitting work or releasing the sandbox."""
+        mutation, receipt_id = self._journal.load(request_id)
+        if receipt_id is None:
+            return Readiness.PENDING
+
+        grant = mutation.grant
+        sandbox = grant.binding.sandbox
+        response = await self._stub.GetSandboxProviderStatus(
+            pb.GetSandboxProviderStatusRequest(
+                workspace_scope=dm.WorkspaceSelector(workspace=sandbox.workspace),
+                sandbox=sandbox.name,
+                provider=grant.provider,
+                receipt_id=receipt_id,
+            ),
+            timeout=self._timeout,
+        )
+        status = response.status
+        self._check_receipt(mutation, status.receipt)
+        if status.receipt.receipt_id != receipt_id:
+            raise CredentialError("the gateway returned a different receipt")
+
+        match status.state, mutation.action:
+            case pb.PROVIDER_READINESS_STATE_READY, Action.ATTACH:
+                self._require_attachable(grant, self._clock())
+                return Readiness.READY
+            case pb.PROVIDER_READINESS_STATE_REVOKED, Action.DETACH:
+                return Readiness.REVOKED
+            case (
+                pb.PROVIDER_READINESS_STATE_PENDING
+                | pb.PROVIDER_READINESS_STATE_PERSISTED,
+                _,
+            ):
+                return Readiness.PENDING
+            case _:
+                return Readiness.FAILED
+
+    def _require_attachable(self, grant: Grant, now: datetime) -> None:
+        grant.require_live(now)
+        self._journal.require_attachable(grant)
+
+    async def _snapshot(self, sandbox: SandboxIdentity) -> tuple[int, tuple[str, ...]]:
+        response = await self._stub.GetSandbox(
+            pb.GetSandboxRequest(
+                workspace_scope=dm.WorkspaceSelector(workspace=sandbox.workspace),
+                name=sandbox.name,
+            ),
+            timeout=self._timeout,
+        )
+        remote = response.sandbox
+        if (
+            remote.metadata.id != sandbox.id
+            or remote.metadata.name != sandbox.name
+            or remote.metadata.workspace != sandbox.workspace
+            or not remote.metadata.resource_version
+            or not remote.HasField("spec")
+        ):
+            raise CredentialError("the gateway did not confirm the sandbox identity")
+        return remote.metadata.resource_version, tuple(remote.spec.providers)
+
+    @staticmethod
+    def _check_receipt(mutation: Mutation, receipt: pb.ProviderMutationReceipt) -> None:
+        sandbox = mutation.grant.binding.sandbox
+        kind = (
+            pb.PROVIDER_MUTATION_KIND_ATTACH
+            if mutation.action is Action.ATTACH
+            else pb.PROVIDER_MUTATION_KIND_DETACH
+        )
+        if (
+            not receipt.receipt_id
+            or receipt.kind != kind
+            or receipt.workspace != sandbox.workspace
+            or receipt.desired.sandbox != sandbox.name
+            or receipt.desired.sandbox_id != sandbox.id
+            or receipt.provider != mutation.grant.provider
+        ):
+            raise CredentialError("the gateway receipt does not match the mutation")
