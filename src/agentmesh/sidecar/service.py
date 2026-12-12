@@ -10,9 +10,9 @@ from pathlib import Path
 
 from agentmesh.bus.client import ConnectionState, Message, Subscription, connect
 from agentmesh.bus.errors import ConnectionClosed
-from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.logs.context import correlation
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
@@ -61,13 +61,15 @@ async def serve_supervised(
     *,
     settings: SidecarSettings | None = None,
     on_notice: Callable[[Notice], None] | None = None,
+    transport_closed: asyncio.Event | None = None,
+    on_replacement: Callable[[], None] | None = None,
     user: str | None = None,
     password: str | None = None,
     token: str | None = None,
     inbox_prefix: str | None = None,
 ) -> AsyncGenerator[Supervisor]:
     """Start one supervised runtime after opening the broker and bridge socket."""
-    lifetime = Lifetime(factory, on_notice)
+    lifetime = Lifetime(factory, on_notice, transport_closed, on_replacement)
     async with lifetime.open(
         contract,
         path,
@@ -82,6 +84,10 @@ async def serve_supervised(
         yield lifetime.supervisor
 
 
+class ServiceShutdownTimeout(TimeoutError):
+    """The sidecar lost confirmation that its runtime stopped."""
+
+
 class Lifetime:
     """Own the listener, all child tasks, and the connection through shutdown."""
 
@@ -89,14 +95,17 @@ class Lifetime:
         self,
         factory: RuntimeFactory | None = None,
         on_notice: Callable[[Notice], None] | None = None,
+        transport_closed: asyncio.Event | None = None,
+        on_replacement: Callable[[], None] | None = None,
     ) -> None:
         self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._stopped = asyncio.Event()
         self.supervisor = (
-            Supervisor(factory, on_notice, self._stopped)
+            Supervisor(factory, on_notice, self._stopped, on_replacement)
             if factory is not None
             else None
         )
+        self._transport_closed = transport_closed
         self._link: AgentLink | None = None
         self._runtime_owner: asyncio.Task[None] | None = None
 
@@ -114,8 +123,7 @@ class Lifetime:
         inbox_prefix: str | None,
     ) -> AsyncGenerator[None]:
         """Hand over the ready service and join its owner on exit."""
-        if contract.durable:
-            raise ContractError("the Core sidecar requires a non-durable contract")
+        contract.require_core()
         if settings is None:
             settings = SidecarSettings()
         owner = asyncio.create_task(
@@ -169,9 +177,30 @@ class Lifetime:
         assert self._link is not None and self.supervisor is not None
         envelope = self._link.decode(message)
         if envelope is not None and not self._link.offer(envelope):
-            self.supervisor.report(Notice(NoticeKind.OVERFLOW, envelope.id))
+            with correlation(envelope.correlation_id, message_id=envelope.id):
+                self.supervisor.report(Notice(NoticeKind.OVERFLOW, envelope.id))
 
     async def _run(
+        self,
+        contract: SpawnContract,
+        path: Path,
+        url: str,
+        user: str | None,
+        password: str | None,
+        token: str | None,
+        inbox_prefix: str | None,
+        settings: SidecarSettings,
+    ) -> None:
+        try:
+            await self._serve_transport(
+                contract, path, url, user, password, token, inbox_prefix, settings
+            )
+        finally:
+            if self._transport_closed is not None:
+                self._transport_closed.set()
+            await self._join_runtime(settings)
+
+    async def _serve_transport(
         self,
         contract: SpawnContract,
         path: Path,
@@ -212,7 +241,7 @@ class Lifetime:
                     path,
                     link,
                     [] if supervised else subscriptions,
-                    settings.socket_queue_bytes,
+                    settings,
                 )
             finally:
                 self._stop()
@@ -223,7 +252,7 @@ class Lifetime:
         path: Path,
         link: AgentLink,
         subscriptions: list[Subscription],
-        socket_queue_bytes: int,
+        settings: SidecarSettings,
     ) -> None:
         group = asyncio.TaskGroup()
         sessions: dict[asyncio.Task[None], Session] = {}
@@ -234,7 +263,9 @@ class Lifetime:
             ):
                 writer.transport.abort()
                 return
-            session = Session(reader, writer, link, queue_bytes=socket_queue_bytes)
+            session = Session(
+                reader, writer, link, queue_bytes=settings.socket_queue_bytes
+            )
             task = group.create_task(session.run())
             sessions[task] = session
             task.add_done_callback(sessions.pop)
@@ -249,7 +280,6 @@ class Lifetime:
         server = await asyncio.start_unix_server(
             accept, path, limit=MAX_FRAME_BYTES, start_serving=False
         )
-        result: BaseException | None = None
         async with server, group:
             readers = [
                 group.create_task(self._receive(sub, link)) for sub in subscriptions
@@ -262,27 +292,44 @@ class Lifetime:
                         await self._stopped.wait()
                     else:
                         self._runtime_owner = asyncio.create_task(
-                            self.supervisor.run(path, link, self._ready, close_sessions)
+                            self.supervisor.run(
+                                path, link, self._ready, close_sessions, settings
+                            )
                         )
-                        (result,) = await asyncio.gather(
-                            self._runtime_owner, return_exceptions=True
+                        stop = group.create_task(self._stopped.wait())
+                        await asyncio.wait(
+                            (self._runtime_owner, stop),
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                        if (
-                            isinstance(result, asyncio.CancelledError)
-                            and self._stopped.is_set()
-                        ):
-                            result = None
+                        stop.cancel()
             finally:
                 self._stop()
                 server.close()
                 server.abort_clients()
                 for reader in readers:
                     reader.cancel()
-        if result is not None:
-            raise result
+
+    async def _join_runtime(self, settings: SidecarSettings) -> None:
+        if self._runtime_owner is not None:
+            owner = self._runtime_owner
+            if self.supervisor is None or not self.supervisor.stalled:
+                await asyncio.wait((owner,), timeout=settings.shutdown_timeout)
+            if not owner.done():
+                owner.add_done_callback(_collect)
+                if self.supervisor is not None:
+                    forced = asyncio.create_task(self.supervisor.stop_runtime())
+                    forced.add_done_callback(_collect)
+                raise ServiceShutdownTimeout("sidecar runtime did not stop")
+            if not owner.cancelled():
+                owner.result()
 
     async def _receive(self, subscription: Subscription, link: AgentLink) -> None:
         try:
             await link.receive(subscription)
         except ConnectionClosed:
             await self.disconnected(ConnectionState.CLOSED)
+
+
+def _collect(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()

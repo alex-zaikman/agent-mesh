@@ -50,8 +50,10 @@ class TestDirectory:
         assert not directory.pending()
         assert directory.credential("ghost").password == "ghost-pass"
 
-    async def test_a_rejected_watch_that_finishes_on_the_deadline_rolls_back(
+    @pytest.mark.parametrize("wait", [0, 1], ids=["deadline", "ordinary"])
+    async def test_a_rejected_watch_rolls_back(
         self,
+        wait: float,
     ) -> None:
         directory = Directory(_idle_server())
         directory._install(SpawnContract("ghost"), "ghost-pass")
@@ -59,7 +61,7 @@ class TestDirectory:
         watched = asyncio.create_task(_reject())
         directory._flight = _Flight(previous, directory._intended, watched)
         with pytest.raises(ReloadRejected):
-            await directory._join(0)
+            await directory._join(wait)
         assert not directory.pending()
         with pytest.raises(NotIssued):
             directory.credential("ghost")

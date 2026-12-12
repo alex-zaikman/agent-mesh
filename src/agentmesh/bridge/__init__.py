@@ -4,3 +4,7 @@ The client, the stdio MCP shim, and the transports under them (Unix socket,
 vsock). This code runs inside the agent sandbox, so it is untrusted: it holds
 no credentials and never reaches the bus directly.
 """
+
+from agentmesh.contract.protocol import SendReceipt as SendReceipt
+from agentmesh.logs.context import correlation as correlation
+from agentmesh.logs.context import current_correlation_id as current_correlation_id

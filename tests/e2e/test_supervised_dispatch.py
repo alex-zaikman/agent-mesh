@@ -132,29 +132,36 @@ class TestSupervisedDispatch:
                 sidecars.serve(TEAMMATE) as teammate_path,
                 connect(teammate_path) as teammate,
             ):
-                await teammate.send(AGENT.name, work(AGENT.subject, "first").payload)
+                first = await teammate.send(
+                    AGENT.name, work(AGENT.subject, "first").payload
+                )
                 assert await teammate.wait() == an_envelope(
                     sender=AGENT.name,
                     target=TEAMMATE.subject,
                     payload="first",
+                    correlation_id=first.correlation_id,
                     hops=1,
                 ).model_copy(update={"id": ANY})
                 reply_id = await teammate.send(AGENT.name, "reply", done=True)
                 assert await results.get() == an_envelope(
-                    id=reply_id,
+                    id=reply_id.message_id,
+                    correlation_id=reply_id.correlation_id,
                     sender=TEAMMATE.name,
                     target=AGENT.subject,
                     payload="reply",
                     hops=2,
                     done=True,
                 )
-                await teammate.send(AGENT.name, work(AGENT.subject, "second").payload)
+                second = await teammate.send(
+                    AGENT.name, work(AGENT.subject, "second").payload
+                )
                 assert await teammate.wait(0) is None
                 release.set()
                 assert await teammate.wait() == an_envelope(
                     sender=AGENT.name,
                     target=TEAMMATE.subject,
                     payload="second",
+                    correlation_id=second.correlation_id,
                     hops=3,
                 ).model_copy(update={"id": ANY})
 

@@ -1,0 +1,401 @@
+"""Own one launch, its private socket and its exact credential."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from agentmesh.broker.directory import Credential, Directory
+from agentmesh.broker.errors import (
+    NotIssued,
+    ReloadRejected,
+    ServerStopped,
+    Unconfirmed,
+)
+from agentmesh.broker.server import RunningServer
+from agentmesh.bus.errors import ConnectionFailed
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.logs.context import correlation, current_correlation_id, log_identity
+from agentmesh.runtimes.errors import LifecycleError
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.service import ServiceShutdownTimeout, serve_supervised
+from agentmesh.sidecar.supervisor import Supervisor
+from agentmesh.spawner.errors import (
+    CleanupUnconfirmed,
+    MeshClosed,
+    ShutdownTimeout,
+    SidecarExited,
+)
+from agentmesh.spawner.operations import Operation, agent_owned
+from agentmesh.spawner.paths import socket_path
+from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class AgentNotice:
+    """An outcome associated with a specific launch."""
+
+    mesh_id: UUID
+    name: str
+    launch_id: UUID
+    notice: Notice
+    operation_id: UUID
+    correlation_id: UUID
+
+
+class Agent:
+    """Control one launch, even after its name has been reused."""
+
+    def __init__(self, launch: Launch) -> None:
+        self._launch = launch
+
+    @property
+    def name(self) -> str:
+        """Return the agent name."""
+        return self._launch.contract.name
+
+    @property
+    def launch_id(self) -> UUID:
+        """Return the identity of this specific launch."""
+        return self._launch.operation.id
+
+    def retry_runtime(self) -> bool:
+        """Reserve a replacement if the supervisor is paused."""
+        return self._launch.retry_runtime()
+
+    async def stop(self) -> None:
+        """Stop this launch and verify retirement."""
+        if agent_owned.get():
+            raise LifecycleError("agent code cannot join mesh teardown")
+        self._launch.request_stop(Operation.start())
+        try:
+            await asyncio.shield(self._launch.task)
+        finally:
+            if self._launch.task.done():
+                self._launch.observed = True
+
+
+class Launch:
+    """Keep teardown alive independently of spawn and stop waiters."""
+
+    def __init__(
+        self,
+        mesh_id: UUID,
+        operation: Operation,
+        server: RunningServer,
+        directory: Directory,
+        contract: SpawnContract,
+        factory: RuntimeFactory,
+        settings: SidecarSettings,
+        observer: Callable[[AgentNotice], None] | None,
+        retired: Callable[[Launch, Exception | None], None],
+        uncertain: Callable[[CleanupUnconfirmed], None],
+    ) -> None:
+        self.mesh_id = mesh_id
+        self.operation = operation
+        self.contract = contract
+        self.ready: asyncio.Future[Supervisor] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self.observed = False
+        self.handed_off = False
+        self.stopped = asyncio.Event()
+        self.deadline: float | None = None
+        self._stop_operation: Operation | None = None
+        self._retry_operation: Operation | None = None
+        self._server = server
+        self._directory = directory
+        self._settings = settings
+        self._observer = observer
+        self._factory = factory
+        self._retired = retired
+        self._uncertain = uncertain
+        self._issue: asyncio.Task[Credential] | None = None
+        self._credential: Credential | None = None
+        self._service: asyncio.Task[None] | None = None
+        self._transport_closed = asyncio.Event()
+        self._retirement: asyncio.Task[None] | None = None
+        self.task = asyncio.create_task(self._run())
+        self.task.add_done_callback(_collect)
+
+    def retry_runtime(self) -> bool:
+        """Reserve a retry with its own operation identity."""
+        operation = Operation.start()
+        accepted = (
+            not self.stopped.is_set()
+            and self.ready.done()
+            and self.ready.result().retry_runtime()
+        )
+        if accepted:
+            self._retry_operation = operation
+        self._log("retry reserved" if accepted else "retry refused", operation)
+        return accepted
+
+    def request_stop(self, operation: Operation) -> None:
+        """Close admission and interrupt blocked service entry once."""
+        if self.stopped.is_set() or self.task.done():
+            return
+        self._stop_operation = operation
+        self.deadline = (
+            asyncio.get_running_loop().time() + self._settings.shutdown_timeout
+        )
+        self.stopped.set()
+        if self._issue is not None and not self._issue.done():
+            self._issue.cancel()
+        if self._service is not None:
+            self._service.cancel()
+
+    async def _run(self) -> None:
+        self._log("launch started", self.operation)
+        failure = await self._serve()
+        operation = self._stop_operation or self.operation
+        cleanup: Exception | None = None
+        with correlation(operation.correlation_id):
+            try:
+                if self._retirement is None:
+                    await self._retire()
+                else:
+                    await self._retirement
+            except (
+                ServerStopped,
+                ReloadRejected,
+                Unconfirmed,
+                TimeoutError,
+                NotIssued,
+            ) as error:
+                if self._server.returncode is None:
+                    cleanup = CleanupUnconfirmed(
+                        f"retirement unconfirmed for {self.contract.name}"
+                    )
+                    cleanup.__cause__ = error
+            except Exception as error:  # noqa: BLE001 - still report the launch failure
+                cleanup = CleanupUnconfirmed(
+                    f"retirement unconfirmed for {self.contract.name}"
+                )
+                cleanup.__cause__ = error
+        if cleanup is None and not isinstance(failure, ShutdownTimeout):
+            self._retired(self, failure)
+        if isinstance(cleanup, CleanupUnconfirmed):
+            self._uncertain(cleanup)
+        self._log("launch ended", operation)
+        if failure is not None:
+            failure.add_note(
+                f"launch_id={self.operation.id} correlation_id={self.operation.correlation_id}"
+            )
+        if cleanup is not None and failure is not None:
+            raise ExceptionGroup("launch and cleanup failed", [failure, cleanup])
+        if cleanup is not None:
+            raise cleanup
+        if failure is not None:
+            raise failure
+
+    async def _serve(self) -> Exception | None:
+        loop = asyncio.get_running_loop()
+        startup_deadline = loop.time() + self._settings.startup_timeout
+        try:
+            async with asyncio.timeout_at(startup_deadline):
+                try:
+                    self._issue = asyncio.create_task(
+                        self._directory.issue(self.contract)
+                    )
+                    self._credential = await self._issue
+                except Unconfirmed as error:
+                    self._credential = error.credential
+                    raise
+                except asyncio.CancelledError:
+                    with suppress(NotIssued):
+                        self._credential = self._directory.credential(
+                            self.contract.name
+                        )
+                    if not self.stopped.is_set():
+                        raise
+            if self.stopped.is_set():
+                return MeshClosed("launch stopped during startup")
+            with socket_path() as path:
+                self._service = asyncio.create_task(self._serve_socket(path))
+                self._service.add_done_callback(lambda _: self._transport_closed.set())
+                self._retirement = asyncio.create_task(self._retire_after_transport())
+                wait = await asyncio.wait(
+                    (self.ready, self._service),
+                    timeout=max(0, startup_deadline - loop.time()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not wait[0]:
+                    self.request_stop(self.operation)
+                    await self._join_service()
+                    return TimeoutError("agent startup timed out")
+                await self._join_service()
+                if not self.stopped.is_set():
+                    return self._sidecar_exited()
+                if not self.handed_off:
+                    return MeshClosed("launch stopped before handoff")
+        except ServiceShutdownTimeout:
+            if self.handed_off and not self.stopped.is_set():
+                self._sidecar_exited()
+            return ShutdownTimeout(
+                f"runtime shutdown timed out for {self.contract.name}"
+            )
+        except Exception as error:  # noqa: BLE001 - keep failure until after retirement
+            if self.handed_off and not self.stopped.is_set():
+                return self._sidecar_exited(error)
+            return error
+        return None
+
+    def _sidecar_exited(self, cause: Exception | None = None) -> SidecarExited:
+        if self._server.returncode is None:
+            self.ready.result().report(Notice(NoticeKind.SIDECAR_EXITED))
+        failure = SidecarExited(f"sidecar exited for {self.contract.name}")
+        failure.__cause__ = cause
+        return failure
+
+    async def _serve_socket(self, path: Path) -> None:
+        assert self._credential is not None
+        credential = self._credential
+        token = agent_owned.set(True)
+        try:
+            with (
+                correlation(None),
+                log_identity(
+                    mesh_id=str(self.mesh_id),
+                    launch_id=str(self.operation.id),
+                    agent_name=self.contract.name,
+                ),
+            ):
+                async with serve_supervised(
+                    self.contract,
+                    path,
+                    self._server.url,
+                    self._factory,
+                    settings=self._settings,
+                    on_notice=self._notice,
+                    on_replacement=self._reserve_replacement,
+                    transport_closed=self._transport_closed,
+                    user=credential.user,
+                    password=credential.password,
+                    inbox_prefix=credential.inbox_prefix,
+                ) as supervisor:
+                    self.ready.set_result(supervisor)
+                    await supervisor.wait_stopping()
+        finally:
+            agent_owned.reset(token)
+
+    async def _join_service(self) -> None:
+        service = self._service
+        assert service is not None
+        stopping = asyncio.create_task(self.stopped.wait())
+        try:
+            await asyncio.wait((service, stopping), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopping.cancel()
+            with suppress(asyncio.CancelledError):
+                await stopping
+        if not service.done():
+            assert self.deadline is not None
+            remaining = self.deadline - asyncio.get_running_loop().time()
+            await asyncio.wait((service,), timeout=max(0, remaining))
+        if not service.done():
+            service.add_done_callback(_collect)
+            raise ServiceShutdownTimeout("service cleanup deadline expired")
+        if not service.cancelled():
+            service.result()
+
+    async def _retire_after_transport(self) -> None:
+        stopping = asyncio.create_task(self.stopped.wait())
+        closed = asyncio.create_task(self._transport_closed.wait())
+        try:
+            await asyncio.wait((stopping, closed), return_when=asyncio.FIRST_COMPLETED)
+            if not self._transport_closed.is_set():
+                assert self.deadline is not None
+                async with asyncio.timeout_at(self.deadline):
+                    await closed
+        finally:
+            stopping.cancel()
+            closed.cancel()
+            await asyncio.gather(stopping, closed, return_exceptions=True)
+        operation = self._stop_operation or self.operation
+        with correlation(operation.correlation_id):
+            await self._retire()
+
+    async def _retire(self) -> None:
+        credential = self._credential
+        if credential is None or self._server.returncode is not None:
+            return
+        deadline = self.deadline
+        if deadline is None:
+            deadline = (
+                asyncio.get_running_loop().time() + self._settings.shutdown_timeout
+            )
+        async with asyncio.timeout_at(deadline):
+            try:
+                await self._retire_issuance(credential)
+            except ReloadRejected, Unconfirmed, ConnectionFailed, NotRevoked:
+                self._log(
+                    "reconciling credential retirement",
+                    self._stop_operation or self.operation,
+                )
+                await self._retire_issuance(credential)
+
+    async def _retire_issuance(self, credential: Credential) -> None:
+        with suppress(ReloadRejected):
+            await self._directory.settle()
+        with suppress(NotIssued):
+            await self._directory.revoke(credential)
+        try:
+            survivor = self._directory.operator_credential()
+        except NotIssued:
+            # A rejected first issuance leaves no credentials to prove.
+            return
+        await confirm_revoked(self._server, credential, survivor)
+
+    def _reserve_replacement(self) -> None:
+        operation = Operation.start()
+        self._retry_operation = operation
+        self._log("replacement reserved", operation)
+
+    def _notice(self, notice: Notice) -> None:
+        operation = self._retry_operation or self.operation
+        if notice.kind in {
+            NoticeKind.REPLACEMENT_FAILED,
+            NoticeKind.REPLACEMENT_READY,
+            NoticeKind.REPLACEMENT_CANCELLED,
+        }:
+            self._retry_operation = None
+            self._log(notice.kind.value, operation)
+        if self._observer is not None:
+            self._observer(
+                AgentNotice(
+                    self.mesh_id,
+                    self.contract.name,
+                    self.operation.id,
+                    notice,
+                    operation.id,
+                    current_correlation_id() or operation.correlation_id,
+                )
+            )
+
+    def _log(self, event: str, operation: Operation) -> None:
+        logger.info(
+            "%s",
+            event,
+            extra={
+                "mesh_id": str(self.mesh_id),
+                "agent_name": self.contract.name,
+                "launch_id": str(self.operation.id),
+                "operation_id": str(operation.id),
+                "correlation_id": str(operation.correlation_id),
+            },
+        )
+
+
+def _collect(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()

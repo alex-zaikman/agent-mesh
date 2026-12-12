@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from agentmesh.contract.protocol import FailureCode
 
 
@@ -20,7 +22,8 @@ class BridgeProtocolError(BridgeError):
 class SendUnconfirmed(BridgeError):
     """A dispatched send lost its acknowledgement and may have published."""
 
-    def __init__(self, reason: BridgeError) -> None:
+    def __init__(self, reason: BridgeError, correlation_id: UUID | None = None) -> None:
+        self.correlation_id = correlation_id
         self.reason = reason
         super().__init__(f"{reason}. The send may already have been published.")
 
@@ -32,7 +35,10 @@ class WaitPending(BridgeError):
 class RemoteFailure(BridgeError):
     """The sidecar refused or failed a specific request."""
 
-    def __init__(self, code: FailureCode, detail: str) -> None:
+    def __init__(
+        self, code: FailureCode, detail: str, correlation_id: UUID | None = None
+    ) -> None:
+        self.correlation_id = correlation_id
         self.code = code
         self.detail = detail
         super().__init__(f"{code}: {detail}")

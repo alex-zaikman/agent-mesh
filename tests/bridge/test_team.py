@@ -36,26 +36,33 @@ class TestTeamHandoff:
                 review_wait = reviewer_peer.task(reviewer.call_tool(WAIT, {}))
                 reviewer_link = await reviewer_peer.connection()
                 waiting = await reviewer_link.request()
-                assert waiting == Wait(id=waiting.id)
+                assert waiting == Wait(id=waiting.id, timeout=30)
                 draft = "Draft ready\nReview the Unicode example: 雪"
                 handoff = author_peer.task(
                     author.call_tool(SEND, {"target": "reviewer", "payload": draft})
                 )
                 author_link = await author_peer.connection()
                 request = await author_link.request()
-                assert request == Send(id=request.id, target="reviewer", payload=draft)
-                receipt = a_sent(id=request.id)
+                assert isinstance(request, Send)
+                assert request == Send(
+                    id=request.id,
+                    correlation_id=request.correlation_id,
+                    target="reviewer",
+                    payload=draft,
+                )
+                receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
                 await author_link.reply(receipt)
                 incoming = an_envelope(
-                    id=receipt.message_id,
+                    id=receipt.receipt.message_id,
+                    correlation_id=receipt.receipt.correlation_id,
                     sender="author",
                     target="agent.reviewer",
                     payload=request.payload,
                 )
                 await reviewer_link.reply(a_delivery(id=waiting.id, message=incoming))
-                assert (await handoff).structured_content == {
-                    "message_id": str(incoming.id)
-                }
+                assert (await handoff).structured_content == receipt.receipt.model_dump(
+                    mode="json"
+                )
                 assert (await review_wait).structured_content == {
                     "message": incoming.model_dump(mode="json")
                 }
@@ -64,11 +71,19 @@ class TestTeamHandoff:
                     reviewer.call_tool(SEND, {"target": "outsider", "payload": "draft"})
                 )
                 request = await reviewer_link.request()
+                assert isinstance(request, Send)
                 assert request == Send(
-                    id=request.id, target="outsider", payload="draft"
+                    id=request.id,
+                    correlation_id=request.correlation_id,
+                    target="outsider",
+                    payload="draft",
                 )
                 await reviewer_link.reply(a_failure(id=request.id))
-                assert (await refused).is_error
+                refused_result = await refused
+                assert refused_result.is_error
+                assert refused_result.structured_content == {
+                    "correlation_id": str(request.correlation_id)
+                }
 
                 follow_up = author_peer.task(
                     author.call_tool(
@@ -76,12 +91,19 @@ class TestTeamHandoff:
                     )
                 )
                 request = await author_link.request()
+                assert isinstance(request, Send)
                 assert request == Send(
-                    id=request.id, target="reviewer", payload="checking in"
+                    id=request.id,
+                    correlation_id=request.correlation_id,
+                    target="reviewer",
+                    payload="checking in",
                 )
                 await author_link.close()
                 uncertain = await follow_up
                 assert uncertain.is_error
+                assert uncertain.structured_content == {
+                    "correlation_id": str(request.correlation_id)
+                }
                 assert (
                     "Confirm whether the recipient received it before retrying."
                     in uncertain.content[0].text
@@ -94,26 +116,38 @@ class TestTeamHandoff:
                 answer = "Review complete. The example is correct."
                 final_send = reviewer_peer.task(
                     reviewer.call_tool(
-                        SEND, {"target": "author", "payload": answer, "done": True}
+                        SEND,
+                        {
+                            "target": "author",
+                            "payload": answer,
+                            "done": True,
+                            "correlation_id": str(incoming.correlation_id),
+                        },
                     )
                 )
                 request = await reviewer_link.request()
+                assert isinstance(request, Send)
                 assert request == Send(
-                    id=request.id, target="author", payload=answer, done=True
+                    id=request.id,
+                    correlation_id=incoming.correlation_id,
+                    target="author",
+                    payload=answer,
+                    done=True,
                 )
-                receipt = a_sent(id=request.id)
+                receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
                 await reviewer_link.reply(receipt)
                 done = an_envelope(
-                    id=receipt.message_id,
+                    id=receipt.receipt.message_id,
+                    correlation_id=receipt.receipt.correlation_id,
                     sender="reviewer",
                     target="agent.author",
                     payload=request.payload,
                     done=request.done,
                 )
                 await author_reconnect.reply(a_delivery(id=waiting.id, message=done))
-                assert (await final_send).structured_content == {
-                    "message_id": str(done.id)
-                }
+                assert (
+                    await final_send
+                ).structured_content == receipt.receipt.model_dump(mode="json")
                 assert (await author_wait).structured_content == {
                     "message": done.model_dump(mode="json")
                 }

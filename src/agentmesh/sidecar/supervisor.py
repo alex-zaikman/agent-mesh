@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import Generation, RuntimeFactory
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
@@ -22,12 +23,23 @@ class Supervisor:
         factory: RuntimeFactory,
         observer: Callable[[Notice], None] | None,
         stopped: asyncio.Event,
+        on_replacement: Callable[[], None] | None = None,
     ) -> None:
         self._factory = factory
         self._observer = observer
         self._stopped = stopped
+        self._on_replacement = on_replacement
         self._generation: Generation | None = Generation(stopped, self.report)
         self._retry = asyncio.Event()
+
+    @property
+    def stopping(self) -> bool:
+        """Report whether the service has closed admission."""
+        return self._stopped.is_set()
+
+    async def wait_stopping(self) -> None:
+        """Wait until the service begins shutdown."""
+        await self._stopped.wait()
 
     def retry_runtime(self) -> bool:
         """Reserve one new attempt while paused."""
@@ -62,22 +74,35 @@ class Supervisor:
         self._retry.set()
         link.changed.set()
 
-    async def run(
+    @property
+    def stalled(self) -> bool:
+        """Report an expired deadline on the current generation."""
+        return self._generation is not None and self._generation.stalled
+
+    async def stop_runtime(self) -> None:
+        """Stop an owned runtime independently if its factory exit stalls."""
+        if self._generation is not None and self._generation.runtime is not None:
+            await self._generation.runtime.stop()
+
+    async def _run(
         self,
         path: Path,
         link: AgentLink,
         ready: asyncio.Future[None],
         close_sessions: Callable[[], Awaitable[None]],
+        settings: SidecarSettings,
     ) -> None:
         """Start a successor only after the previous generation has settled."""
         while not self._stopped.is_set():
             assert self._generation is not None
             failure = await self._generation.run(
-                self._factory, path, link, ready, close_sessions
+                self._factory, path, link, ready, close_sessions, settings
             )
             if self._stopped.is_set():
                 return
             if failure is None:
+                if self._on_replacement is not None:
+                    self._on_replacement()
                 self._generation = Generation(self._stopped, self.report)
                 continue
             if not ready.done():
@@ -88,3 +113,22 @@ class Supervisor:
             self.report(Notice.from_failure(NoticeKind.REPLACEMENT_FAILED, failure))
             await self._retry.wait()
             self._retry.clear()
+
+    async def run(
+        self,
+        path: Path,
+        link: AgentLink,
+        ready: asyncio.Future[None],
+        close_sessions: Callable[[], Awaitable[None]],
+        settings: SidecarSettings,
+    ) -> None:
+        """Run the generation loop and settle any reserved replacement on stop."""
+        try:
+            await self._run(path, link, ready, close_sessions, settings)
+        finally:
+            if (
+                ready.done()
+                and self._generation is not None
+                and not self._generation.promoted
+            ):
+                self.report(Notice(NoticeKind.REPLACEMENT_CANCELLED))

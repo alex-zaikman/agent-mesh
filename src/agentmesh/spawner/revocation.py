@@ -7,10 +7,14 @@ an unconfirmed reload.
 
 from __future__ import annotations
 
+import logging
+
 from agentmesh.broker.directory import Credential
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import connect
 from agentmesh.bus.errors import ConnectionFailed
+
+logger = logging.getLogger(__name__)
 
 _AUTHORIZATION = "authorization violation"
 
@@ -27,6 +31,7 @@ async def confirm_revoked(
     """Return once `retired` is refused and `survivor` still connects."""
     await _refused(server, retired)
     await _still_serving(server, survivor)
+    logger.info("Verified credential retirement")
 
 
 async def _refused(server: RunningServer, retired: Credential) -> None:
@@ -36,6 +41,7 @@ async def _refused(server: RunningServer, retired: Credential) -> None:
             user=retired.user,
             password=retired.password,
             reconnect=False,
+            bounded_close=True,
         ):
             pass
     except ConnectionFailed as error:
@@ -52,5 +58,6 @@ async def _still_serving(server: RunningServer, survivor: Credential) -> None:
         password=survivor.password,
         inbox_prefix=survivor.inbox_prefix,
         reconnect=False,
+        bounded_close=True,
     ) as connection:
         await connection.flush()

@@ -15,6 +15,9 @@ class NoticeKind(StrEnum):
     OVERFLOW = "overflow"
     TURN_FAILED = "turn_failed"
     TURN_INTERRUPTED = "turn_interrupted"
+    SIDECAR_EXITED = "sidecar_exited"
+    REPLACEMENT_READY = "replacement_ready"
+    REPLACEMENT_CANCELLED = "replacement_cancelled"
     REPLACEMENT_FAILED = "replacement_failed"
     CONTEXT_LOST = "context_lost"
 

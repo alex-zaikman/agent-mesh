@@ -30,7 +30,7 @@ from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.protocol import FailureCode, WaitTimeout
+from agentmesh.contract.protocol import FailureCode, SendReceipt, WaitTimeout
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
@@ -48,6 +48,7 @@ class SendArguments(ToolArguments):
 
     target: str = Field(description="A permitted agent name or a concrete subject.")
     payload: str = Field(description="The message as text.")
+    correlation_id: UUID | None = Field(default=None, strict=False)
     done: bool = Field(
         default=False, description="Set true to signal that the exchange is complete."
     )
@@ -58,14 +59,8 @@ class WaitArguments(ToolArguments):
 
     timeout: WaitTimeout | None = Field(
         default=None,
-        description="Nonnegative seconds, zero to poll, or null to wait indefinitely.",
+        description="Nonnegative seconds, zero to poll, or null to use the default.",
     )
-
-
-class SendResult(BaseModel):
-    """Identify the published message."""
-
-    message_id: UUID
 
 
 class WaitResult(BaseModel):
@@ -115,9 +110,9 @@ class Shim:
         definitions = (
             _define(
                 "send_message",
-                "Send text to an agent or a named subject and return its message ID.",
+                "Send text to an agent or a named subject and return its message and correlation IDs.",
                 SendArguments,
-                SendResult,
+                SendReceipt,
                 self._send,
             ),
             _define(
@@ -139,12 +134,14 @@ class Shim:
             self._client = await BridgeClient.open(self._path, settings=self._settings)
             return self._client
 
-    async def _send(self, arguments: SendArguments) -> SendResult:
+    async def _send(self, arguments: SendArguments) -> SendReceipt:
         client = await self._connection()
-        message_id = await client.send(
-            arguments.target, arguments.payload, done=arguments.done
+        return await client.send(
+            arguments.target,
+            arguments.payload,
+            done=arguments.done,
+            correlation_id=arguments.correlation_id,
         )
-        return SendResult(message_id=message_id)
 
     async def _wait(self, arguments: WaitArguments) -> WaitResult:
         client = await self._connection()
@@ -177,10 +174,11 @@ class Shim:
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except RemoteFailure as error:
-            return _remote_error(error.code)
+            return _remote_error(error.code, error.correlation_id)
         except SendUnconfirmed as error:
             return _error(
-                f"{error} Confirm whether the recipient received it before retrying."
+                f"{error} Confirm whether the recipient received it before retrying.",
+                error.correlation_id,
             )
         except ProtocolError:
             return _error(
@@ -203,9 +201,13 @@ class Shim:
             await self._client.close()
 
 
-def _error(message: str) -> CallToolResult:
+def _error(message: str, correlation_id: UUID | None = None) -> CallToolResult:
     return CallToolResult(
-        content=[TextContent(type="text", text=message)], is_error=True
+        content=[TextContent(type="text", text=message)],
+        is_error=True,
+        structured_content={"correlation_id": str(correlation_id)}
+        if correlation_id is not None
+        else None,
     )
 
 
@@ -229,7 +231,7 @@ def _invalid_arguments(tool: Tool, error: ValidationError) -> CallToolResult:
     return _error(" ".join(("Invalid tool arguments.", *hints.values())))
 
 
-def _remote_error(code: FailureCode) -> CallToolResult:
+def _remote_error(code: FailureCode, correlation_id: UUID | None) -> CallToolResult:
     match code:
         case FailureCode.SEND_REFUSED:
             hint = "Choose a permitted target."
@@ -237,7 +239,7 @@ def _remote_error(code: FailureCode) -> CallToolResult:
             hint = "Check the tool arguments and message size before trying again."
         case FailureCode.INTERNAL:
             hint = "Check that the sidecar is healthy before trying again."
-    return _error(f"Sidecar request failed ({code}). {hint}")
+    return _error(f"Sidecar request failed ({code}). {hint}", correlation_id)
 
 
 async def serve(path: Path, settings: WireSettings) -> None:

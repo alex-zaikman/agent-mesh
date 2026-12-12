@@ -17,6 +17,7 @@ from agentmesh.contract.protocol import (
     Failure,
     FailureCode,
     Send,
+    SendReceipt,
     Sent,
     Wait,
 )
@@ -44,6 +45,7 @@ def an_envelope(**fields: Any) -> Envelope:
     """Return a valid envelope from `SENDER` to `RECEIVER`."""
     return Envelope(
         **{
+            "correlation_id": KNOWN_ID,
             "sender": SENDER,
             "target": agent_subject(RECEIVER),
             "payload": PAYLOAD,
@@ -54,17 +56,35 @@ def an_envelope(**fields: Any) -> Envelope:
 
 def a_send(**fields: Any) -> Send:
     """Return a valid send request to `RECEIVER`."""
-    return Send(**{"id": 1, "target": RECEIVER, "payload": PAYLOAD, **fields})
+    return Send(
+        **{
+            "id": 1,
+            "target": RECEIVER,
+            "payload": PAYLOAD,
+            "correlation_id": KNOWN_ID,
+            **fields,
+        }
+    )
 
 
 def a_wait(**fields: Any) -> Wait:
-    """Return a valid wait request without a timeout."""
-    return Wait(**{"id": 1, **fields})
+    """Return a valid wait request with a finite timeout."""
+    return Wait(**{"id": 1, "timeout": 30, **fields})
 
 
-def a_sent(**fields: Any) -> Sent:
+def a_sent(
+    *, message_id: UUID | None = None, correlation_id: UUID = KNOWN_ID, **fields: Any
+) -> Sent:
     """Return a valid sent reply."""
-    return Sent(**{"id": 1, "message_id": uuid7(), **fields})
+    return Sent(
+        **{
+            "id": 1,
+            "receipt": SendReceipt(
+                message_id=message_id or uuid7(), correlation_id=correlation_id
+            ),
+            **fields,
+        }
+    )
 
 
 def a_delivery(**fields: Any) -> Delivery:

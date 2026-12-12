@@ -70,6 +70,7 @@ class TestSupervisedRecovery:
                         "count": 1,
                         "pid": started["pid"],
                         "payload": queued.payload,
+                        "correlation_id": str(queued.correlation_id),
                     }
             assert not path.exists()
             assert not is_running(int(started["pid"]))
@@ -164,6 +165,7 @@ class TestSupervisedRecovery:
                             "count": 1,
                             "pid": restarted["pid"],
                             "payload": message.payload,
+                            "correlation_id": str(message.correlation_id),
                         }
                         await replacement.command("accepted")
                         await replacement.command("done")
@@ -210,6 +212,7 @@ class TestSupervisedRecovery:
                     "count": 1,
                     "pid": started["pid"],
                     "payload": first.payload,
+                    "correlation_id": str(first.correlation_id),
                 }
                 if accepted:
                     await daemon.command("accepted")
@@ -299,6 +302,7 @@ class TestSupervisedRecovery:
                     assert control.retry_runtime()
                     assert not control.retry_runtime()
                     assert await runner.finish(1) == ["retained"]
+                    assert await notices.get() == Notice(NoticeKind.REPLACEMENT_READY)
                     assert notices.empty()
 
     @pytest.mark.parametrize("broker_lost", [False, True], ids=["stop", "broker-loss"])
@@ -342,6 +346,7 @@ class TestSupervisedRecovery:
                         "count": 1,
                         "pid": started["pid"],
                         "payload": message.payload,
+                        "correlation_id": str(message.correlation_id),
                     }
                     await daemon.command("accepted")
                     await receipt.wait()
@@ -433,6 +438,7 @@ class TestSupervisedRecovery:
                     "count": 1,
                     "pid": started["pid"],
                     "payload": first.payload,
+                    "correlation_id": str(first.correlation_id),
                 }
                 try:
                     await daemon.command("accepted")
@@ -452,6 +458,7 @@ class TestSupervisedRecovery:
                         "count": 2,
                         "pid": started["pid"],
                         "payload": second.payload,
+                        "correlation_id": str(second.correlation_id),
                     }
                     await daemon.command("accepted")
                     await receipt.wait()
