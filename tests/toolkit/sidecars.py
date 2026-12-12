@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -12,6 +12,7 @@ from contextlib import (
     suppress,
 )
 from pathlib import Path
+from socket import MSG_PEEK
 from tempfile import TemporaryDirectory
 
 from agentmesh.broker.directory import Credential, Directory
@@ -29,7 +30,10 @@ from agentmesh.contract.protocol import (
     encode_frame,
 )
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.service import serve
+from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.notices import Notice
+from agentmesh.sidecar.service import serve, serve_supervised
+from agentmesh.sidecar.supervisor import Supervisor
 from tests.toolkit.messages import a_failure, a_wait, an_envelope, sized
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
 
@@ -74,6 +78,29 @@ class Sidecars:
             ):
                 yield path
 
+    @asynccontextmanager
+    async def supervise(
+        self,
+        contract: SpawnContract,
+        path: Path,
+        factory: RuntimeFactory,
+        *,
+        on_notice: Callable[[Notice], None] | None = None,
+    ) -> AsyncGenerator[Supervisor]:
+        """Run a supervised sidecar with contract-derived grants."""
+        credential = await self._issue(contract)
+        async with serve_supervised(
+            contract,
+            path,
+            self._server.url,
+            factory,
+            on_notice=on_notice,
+            user=credential.user,
+            password=credential.password,
+            inbox_prefix=credential.inbox_prefix,
+        ) as control:
+            yield control
+
     async def observer(
         self, *, publish: tuple[str, ...], subscribe: tuple[str, ...] = ()
     ) -> AbstractAsyncContextManager[Connection]:
@@ -115,6 +142,16 @@ class WirePeer:
     async def reply(self) -> Response:
         """Read and validate one complete response."""
         return decode_response(await self.reader.readuntil(FRAME_END))
+
+    def has_eof(self) -> bool:
+        """Observe closure without waiting for the asyncio reader callback."""
+        socket = self.writer.get_extra_info("socket")
+        with socket.dup() as peer:
+            peer.setblocking(False)
+            try:
+                return peer.recv(1, MSG_PEEK) == b""
+            except BlockingIOError:
+                return False
 
     def pause_reads(self) -> AbstractContextManager[asyncio.Event]:
         """Pause incoming reads and observe the first unread bytes."""

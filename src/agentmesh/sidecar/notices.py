@@ -1,0 +1,49 @@
+"""Describe outcomes reported to the trusted sidecar caller."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from uuid import UUID
+
+from agentmesh.runtimes.daemon import DaemonError
+
+
+class NoticeKind(StrEnum):
+    """Outcomes reported to the trusted service caller."""
+
+    OVERFLOW = "overflow"
+    TURN_FAILED = "turn_failed"
+    TURN_INTERRUPTED = "turn_interrupted"
+    REPLACEMENT_FAILED = "replacement_failed"
+    CONTEXT_LOST = "context_lost"
+
+
+@dataclass(frozen=True)
+class Notice:
+    """Report an outcome without including payloads or launch arguments."""
+
+    kind: NoticeKind
+    envelope_id: UUID | None = None
+    accepted: bool | None = None
+    reason: str | None = None
+    status: int | None = None
+
+    @classmethod
+    def from_failure(
+        cls,
+        kind: NoticeKind,
+        error: BaseException,
+        *,
+        envelope_id: UUID | None = None,
+        accepted: bool | None = None,
+    ) -> Notice:
+        """Describe a failure without exposing arbitrary exception text."""
+        closure = error.closure if isinstance(error, DaemonError) else None
+        return cls(
+            kind,
+            envelope_id=envelope_id,
+            accepted=accepted,
+            reason=closure.reason if closure is not None else type(error).__name__,
+            status=closure.status if closure is not None else None,
+        )

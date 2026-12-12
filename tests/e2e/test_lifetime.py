@@ -23,6 +23,7 @@ from agentmesh.contract.envelope import (
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.service import serve
 from tests.toolkit.messages import (
     a_delivery,
@@ -184,23 +185,29 @@ class TestLifetime:
 
         assert sum(record.getMessage() == DROP_LOG for record in caplog.records) == 1
 
-    async def test_pending_send_queue_saturation_retires_only_that_socket(self) -> None:
+    @pytest.mark.parametrize("queue_frames", [1, 2])
+    async def test_pending_send_queue_saturation_retires_only_that_socket(
+        self, queue_frames: int
+    ) -> None:
+        settings = SidecarSettings(socket_queue_bytes=queue_frames * MAX_FRAME_BYTES)
         with socket_path() as path:
             async with (
                 sidecar_broker() as broker,
-                serve(AGENT, path, f"nats://{HOST}:{broker.port}"),
+                serve(AGENT, path, f"nats://{HOST}:{broker.port}", settings=settings),
                 wire_peer(path) as blocked,
                 wire_peer(path) as healthy,
             ):
                 await blocked.send(a_send(target="other"))
                 await broker.published
-                at_limit = sized(MAX_FRAME_BYTES, a_send, encode_frame).model_copy(
-                    update={"id": 2}
-                )
-                await blocked.send(at_limit, a_wait(id=3, timeout=0))
-                assert await blocked.reply() == a_delivery(id=3, message=None)
+                frame = sized(MAX_FRAME_BYTES, a_send, encode_frame)
+                queued = [
+                    frame.model_copy(update={"id": index + 2})
+                    for index in range(queue_frames)
+                ]
+                await blocked.send(*queued, a_wait(id=5, timeout=0))
+                assert await blocked.reply() == a_delivery(id=5, message=None)
 
-                await blocked.send(a_send(id=4, target="other"))
+                await blocked.send(a_send(id=6, target="other"))
                 with suppress(ConnectionResetError):
                     assert await blocked.reader.read() == b""
 

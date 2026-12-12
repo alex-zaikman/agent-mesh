@@ -12,6 +12,31 @@ from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
 class TestSubscribe:
+    async def test_ordered_ingress_continues_after_a_receiver_raises(
+        self, connections: OpenConnection
+    ) -> None:
+        received: asyncio.Queue[Message] = asyncio.Queue()
+        subject = "events.core"
+        refused = b"refused"
+        deliverable = b"next"
+
+        def receive(message: Message) -> None:
+            if message.payload == refused:
+                raise ValueError("private receiver details")
+            received.put_nowait(message)
+
+        async with (
+            connections() as publisher,
+            connections(on_core_message=receive) as subscriber,
+        ):
+            await subscriber.subscribe(subject)
+            await subscriber.flush()
+            await publisher.publish(subject, refused)
+            await publisher.publish(subject, deliverable)
+            await publisher.flush()
+            async with asyncio.timeout(HUNG_TEST_GUARD):
+                assert await received.get() == Message(subject, deliverable, None)
+
     async def test_star_receives_one_token_and_rest_receives_both_in_order(
         self, connections: OpenConnection
     ) -> None:

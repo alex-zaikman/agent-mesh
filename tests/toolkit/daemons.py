@@ -8,16 +8,33 @@ import json
 import socket
 import sys
 from collections.abc import AsyncIterator, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 from agentmesh.broker.server import HOST
 from agentmesh.runtimes.daemon import DaemonRuntime
 from tests.toolkit.ports import ANY_FREE_PORT
 from tests.toolkit.processes import HUNG_TEST_GUARD, kill, wait_through_guard
+from tests.toolkit.tasks import CompletionGate
 
 STARTUP_TIMEOUT = 8.0
 WAKE_TIMEOUT = 8.0
+
+
+class ObservedDaemon(DaemonRuntime):
+    """Expose the sidecar's real wake receipt and optional test gates."""
+
+    receipts: asyncio.Queue[asyncio.Event]
+    before_wake: asyncio.Event | None
+    completion: CompletionGate | None = None
+
+    async def wake(self, payload: str, *, receipt: asyncio.Event | None = None) -> None:
+        assert receipt is not None
+        self.receipts.put_nowait(receipt)
+        if self.before_wake is not None:
+            await self.before_wake.wait()
+        with self.completion.hold_next_task() if self.completion else nullcontext():
+            await super().wake(payload, receipt=receipt)
 
 
 class DaemonProgram:
@@ -40,7 +57,24 @@ class DaemonProgram:
         self, *, stop_timeout: float = 0, executable: str = sys.executable
     ) -> DaemonRuntime:
         """Configure a runtime with the real daemon and an empty environment."""
-        runtime = DaemonRuntime(
+        return self._runtime(DaemonRuntime, stop_timeout, executable)
+
+    def observed_runtime(
+        self,
+        *,
+        stop_timeout: float = 0,
+        before_wake: asyncio.Event | None = None,
+    ) -> ObservedDaemon:
+        """Observe receipt without replacing the daemon's control protocol."""
+        runtime = self._runtime(ObservedDaemon, stop_timeout, sys.executable)
+        runtime.receipts = asyncio.Queue()
+        runtime.before_wake = before_wake
+        return runtime
+
+    def _runtime[R: DaemonRuntime](
+        self, kind: type[R], stop_timeout: float, executable: str
+    ) -> R:
+        runtime = kind(
             [
                 executable,
                 "-I",
