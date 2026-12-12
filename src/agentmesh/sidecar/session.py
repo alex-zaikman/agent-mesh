@@ -11,7 +11,6 @@ from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
-    MAX_FRAME_BYTES,
     Delivery,
     Failure,
     FailureCode,
@@ -36,12 +35,14 @@ class Session:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         link: AgentLink,
+        *,
+        queue_bytes: int,
     ) -> None:
         self._reader = reader
         self._writer = writer
         self._link = link
-        self._send_queue: FrameQueue[Send] = FrameQueue()
-        self._replies: FrameQueue[tuple[int, bytes]] = FrameQueue()
+        self._send_queue: FrameQueue[Send] = FrameQueue(queue_bytes)
+        self._replies: FrameQueue[tuple[int, bytes]] = FrameQueue(queue_bytes)
         self._active: set[int] = set()
         self._wake = asyncio.Event()
         self._wait: PendingWait | None = None
@@ -203,12 +204,13 @@ class Session:
 class FrameQueue[T]:
     """Bound queued frames by bytes, excluding the frame a worker has taken."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
         self._queue: asyncio.Queue[tuple[T, int]] = asyncio.Queue()
         self._size = 0
 
     def put(self, item: T, size: int) -> None:
-        if self._size + size > MAX_FRAME_BYTES:
+        if self._size + size > self._max_bytes:
             raise asyncio.QueueFull
         self._size += size
         self._queue.put_nowait((item, size))

@@ -24,8 +24,6 @@ from agentmesh.sidecar.link import AgentLink
 
 logger = logging.getLogger(__name__)
 
-INBOX_CAPACITY = 32
-
 
 @dataclass(frozen=True)
 class StartedRuntime:

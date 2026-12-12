@@ -18,8 +18,8 @@ from agentmesh.contract.protocol import Delivery
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.runtimes.subprocess import SubprocessRuntime
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.supervisor import (
-    INBOX_CAPACITY,
     Notice,
     NoticeKind,
     StartedRuntime,
@@ -36,15 +36,16 @@ TEAMMATE = SpawnContract("teammate", can_talk_to=("worker",))
 
 
 class TestSupervisedDispatch:
+    @pytest.mark.parametrize("capacity", [1, 3])
     @guard_process_test
     async def test_overflow_keeps_connection_order_across_subjects_and_recovers_capacity(
-        self, sidecars: Sidecars
+        self, sidecars: Sidecars, monkeypatch: pytest.MonkeyPatch, capacity: int
     ) -> None:
+        monkeypatch.setenv(SidecarSettings.env_var("inbox_capacity"), str(capacity))
         runner = HeldTurns()
         notices: asyncio.Queue[Notice] = asyncio.Queue()
         admitted = [
-            work(AGENT.subject if i % 2 else TOPIC, str(i))
-            for i in range(INBOX_CAPACITY)
+            work(AGENT.subject if i % 2 else TOPIC, str(i)) for i in range(capacity)
         ]
         refused = work(TOPIC, "refused")
         observer = await sidecars.observer(publish=(TOPIC, AGENT.subject))
@@ -63,8 +64,8 @@ class TestSupervisedDispatch:
                 assert runner.started.empty()
 
                 runner.release.release()
-                assert await runner.finish(INBOX_CAPACITY) == [
-                    str(i) for i in range(INBOX_CAPACITY)
+                assert await runner.finish(capacity) == [
+                    str(i) for i in range(capacity)
                 ]
                 await publish(broker, work(TOPIC, "later"))
                 assert await runner.finish(1) == ["later"]

@@ -14,11 +14,11 @@ from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.session import Session
 from agentmesh.sidecar.supervisor import (
-    INBOX_CAPACITY,
     Notice,
     NoticeKind,
     RuntimeFactory,
@@ -34,6 +34,7 @@ async def serve(
     path: Path,
     url: str,
     *,
+    settings: SidecarSettings | None = None,
     user: str | None = None,
     password: str | None = None,
     token: str | None = None,
@@ -45,6 +46,7 @@ async def serve(
         contract,
         path,
         url,
+        settings=settings,
         user=user,
         password=password,
         token=token,
@@ -60,6 +62,7 @@ async def serve_supervised(
     url: str,
     factory: RuntimeFactory,
     *,
+    settings: SidecarSettings | None = None,
     on_notice: Callable[[Notice], None] | None = None,
     user: str | None = None,
     password: str | None = None,
@@ -72,6 +75,7 @@ async def serve_supervised(
         contract,
         path,
         url,
+        settings=settings,
         user=user,
         password=password,
         token=token,
@@ -106,6 +110,7 @@ class Lifetime:
         path: Path,
         url: str,
         *,
+        settings: SidecarSettings | None,
         user: str | None,
         password: str | None,
         token: str | None,
@@ -114,8 +119,12 @@ class Lifetime:
         """Hand over the ready service and join its owner on exit."""
         if contract.durable:
             raise ContractError("the Core sidecar requires a non-durable contract")
+        if settings is None:
+            settings = SidecarSettings()
         owner = asyncio.create_task(
-            self._run(contract, path, url, user, password, token, inbox_prefix)
+            self._run(
+                contract, path, url, user, password, token, inbox_prefix, settings
+            )
         )
         try:
             await asyncio.wait(
@@ -174,6 +183,7 @@ class Lifetime:
         password: str | None,
         token: str | None,
         inbox_prefix: str | None,
+        settings: SidecarSettings,
     ) -> None:
         supervised = self.supervisor is not None
         async with connect(
@@ -191,7 +201,7 @@ class Lifetime:
                 contract,
                 bus,
                 WireSettings().unknown_fields,
-                capacity=INBOX_CAPACITY if supervised else 1,
+                capacity=settings.inbox_capacity if supervised else 1,
                 can_dispatch=self._can_dispatch,
             )
             self._link = link
@@ -201,13 +211,22 @@ class Lifetime:
             ]
             await bus.flush()
             try:
-                await self._listen(path, link, [] if supervised else subscriptions)
+                await self._listen(
+                    path,
+                    link,
+                    [] if supervised else subscriptions,
+                    settings.socket_queue_bytes,
+                )
             finally:
                 self._stop()
                 link.discard()
 
     async def _listen(
-        self, path: Path, link: AgentLink, subscriptions: list[Subscription]
+        self,
+        path: Path,
+        link: AgentLink,
+        subscriptions: list[Subscription],
+        socket_queue_bytes: int,
     ) -> None:
         group = asyncio.TaskGroup()
         sessions: dict[asyncio.Task[None], Session] = {}
@@ -218,7 +237,7 @@ class Lifetime:
             ):
                 writer.transport.abort()
                 return
-            session = Session(reader, writer, link)
+            session = Session(reader, writer, link, queue_bytes=socket_queue_bytes)
             task = group.create_task(session.run())
             sessions[task] = session
             task.add_done_callback(sessions.pop)

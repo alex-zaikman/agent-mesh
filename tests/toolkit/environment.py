@@ -7,6 +7,7 @@ import os
 import pytest
 
 from agentmesh.settings.logs import LogSettings
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
 
 WIRE_UNKNOWN_FIELDS = WireSettings.env_var("unknown_fields")
@@ -41,6 +42,13 @@ def cleared_log_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Drop log variables so a developer's shell cannot change a test."""
     _drop_env(monkeypatch, LOG_LEVEL)
     _drop_env(monkeypatch, LOG_FORMAT)
+
+
+@pytest.fixture(autouse=True)
+def cleared_sidecar_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the host's sidecar tuning out of the test suite."""
+    for field in SidecarSettings.model_fields:
+        _drop_env(monkeypatch, SidecarSettings.env_var(field))
 
 
 @pytest.fixture

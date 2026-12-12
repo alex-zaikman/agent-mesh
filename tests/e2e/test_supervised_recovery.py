@@ -12,9 +12,9 @@ import pytest
 from agentmesh.broker.server import HOST, RunningServer
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.daemon import DaemonError
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.service import serve_supervised
 from agentmesh.sidecar.supervisor import (
-    INBOX_CAPACITY,
     Notice,
     NoticeKind,
     StartedRuntime,
@@ -35,6 +35,7 @@ class TestSupervisedRecovery:
     async def test_pending_wait_claims_head_when_initial_daemon_is_ready(
         self, sidecars: Sidecars
     ) -> None:
+        capacity = SidecarSettings().inbox_capacity
         observer = await sidecars.observer(publish=(AGENT.subject,))
         message = work(AGENT.subject, "queued at startup")
         queued = work(AGENT.subject, "arrived after the head")
@@ -58,7 +59,7 @@ class TestSupervisedRecovery:
                 async with wire_peer(path) as bridge:
                     await bridge.start_wait()
                     await publish(
-                        broker, message, *([queued] * (INBOX_CAPACITY - 1)), refused
+                        broker, message, *([queued] * (capacity - 1)), refused
                     )
                     assert await notices.get() == Notice(
                         NoticeKind.OVERFLOW, refused.id
@@ -395,6 +396,7 @@ class TestSupervisedRecovery:
     async def test_parsed_completion_wins_when_daemon_exits_before_wake_returns(
         self, sidecars: Sidecars
     ) -> None:
+        capacity = SidecarSettings().inbox_capacity
         first = work(AGENT.subject, "first completion")
         second = work(AGENT.subject, "second completion")
         tail = work(AGENT.subject, "unclaimed")
@@ -438,9 +440,7 @@ class TestSupervisedRecovery:
                 try:
                     await daemon.command("accepted")
                     await receipt.wait()
-                    await publish(
-                        broker, second, *([tail] * (INBOX_CAPACITY - 1)), refused
-                    )
+                    await publish(broker, second, *([tail] * (capacity - 1)), refused)
                     assert await notices.get() == Notice(
                         NoticeKind.OVERFLOW, refused.id
                     )
