@@ -118,6 +118,17 @@ broker must refuse any other subscription.
 
 ## Documentation
 
+Keep `README.md` short and written for someone discovering agent-mesh.
+Cover what it does, why someone would use it, and how to try it. Use at
+most one short example and link to runnable examples for more.
+
+Leave the README unchanged by default when adding features or completing
+milestones. Update it only when the overview or first steps would otherwise
+mislead readers, or when the developer asks. Replace outdated text instead
+of appending sections. Keep feature inventories, change history, design
+rationale, and implementation details out of the README. Express intent
+through clear names and focused functions in the code.
+
 Tracked Markdown is limited to `README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
 `SECURITY.md`, and skill files. Do not add other tracked `.md` files unless
 the developer asks.
