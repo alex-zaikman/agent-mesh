@@ -284,8 +284,12 @@ class Launch:
     def _disconnect_observed(self) -> bool:
         return self.ready.done() and self.ready.result().disconnected
 
-    def _sidecar_exited(self, cause: Exception | None = None) -> SidecarExited:
-        if self._server.returncode is None:
+    def _sidecar_exited(
+        self, cause: Exception | None = None
+    ) -> SidecarExited | ServerStopped:
+        if self._server.returncode is not None and cause is None:
+            return ServerStopped("broker stopped before the sidecar")
+        if self._server.returncode is None and self.handed_off:
             self.ready.result().report(Notice(NoticeKind.SIDECAR_EXITED))
         failure = SidecarExited(f"sidecar exited for {self.contract.name}")
         failure.__cause__ = cause

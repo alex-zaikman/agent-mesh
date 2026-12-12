@@ -36,6 +36,7 @@ from tests.toolkit.servers import pinned
 from tests.toolkit.supervision import SettlingRuntime
 
 
+@guard_process_test
 async def test_broker_loss_interrupts_empty_mesh(reporting_broker: StandIn) -> None:
     config = pinned(executable=reporting_broker.executable)
     with pytest.raises(ServerExited) as error:
@@ -48,6 +49,7 @@ async def test_broker_loss_interrupts_empty_mesh(reporting_broker: StandIn) -> N
 
 
 @pytest.mark.parametrize("handles_cancellation", [False, True])
+@guard_process_test
 async def test_turn_deadline_interrupts_even_when_runtime_handles_cancellation(
     handles_cancellation: bool,
 ) -> None:
@@ -204,6 +206,7 @@ async def test_daemon_loss_bounds_automatic_retirement(daemon: DaemonProgram) ->
             await agent.stop()
 
 
+@guard_process_test
 async def test_repeated_owner_cancellation_keeps_cancellation_after_cleanup() -> None:
     ready = asyncio.Event()
     exiting = asyncio.Event()

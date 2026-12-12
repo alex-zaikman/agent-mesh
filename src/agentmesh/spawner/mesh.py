@@ -10,6 +10,7 @@ from uuid import UUID
 from agentmesh.broker.directory import Directory
 from agentmesh.broker.errors import ReloadRejected, ServerStopped, Unconfirmed
 from agentmesh.broker.server import RunningServer, ServerConfig, local_server
+from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.errors import LifecycleError
@@ -40,6 +41,8 @@ class Mesh:
         self._launches: dict[str, Launch] = {}
         self._closed = False
         self._owner = asyncio.current_task()
+        self._interrupt_token = object()
+        self._interrupt_sent = False
         self._fatal: CleanupUnconfirmed | None = None
         self._failures: set[Launch] = set()
 
@@ -131,8 +134,29 @@ class Mesh:
             return
         self._closed = True
         self._fatal = error
-        if self._owner is not None:
-            self._owner.cancel()
+        self._interrupt_owner()
+
+    def _interrupt_owner(self) -> None:
+        self._closed = True
+        if self._owner is not None and not self._interrupt_sent:
+            self._interrupt_sent = self._owner.cancel(self._interrupt_token)
+
+    def _external_failures(self, error: BaseException | None) -> BaseException | None:
+        if self._owner is not None and self._interrupt_sent:
+            self._owner.uncancel()
+        if isinstance(error, BaseExceptionGroup):
+            return error.subgroup(
+                lambda item: (
+                    not isinstance(item, BaseExceptionGroup)
+                    and not self._is_mesh_interrupt(item)
+                )
+            )
+        return None if self._is_mesh_interrupt(error) else error
+
+    def _is_mesh_interrupt(self, error: BaseException | None) -> bool:
+        return isinstance(error, asyncio.CancelledError) and error.args == (
+            self._interrupt_token,
+        )
 
     async def _close(self) -> None:
         self._closed = True
@@ -140,27 +164,32 @@ class Mesh:
         launches = list(self._launches.values())
         for launch in launches:
             launch.request_stop(operation)
+        failures: list[BaseException] = []
         if launches:
             _, pending = await asyncio.wait(
                 [launch.task for launch in launches],
                 timeout=self._settings.shutdown_timeout,
             )
             if pending:
-                raise ShutdownTimeout("mesh cleanup deadline expired")
-        if self._server.returncode is not None:
-            return
-        failures = []
+                failures.append(ShutdownTimeout("mesh cleanup deadline expired"))
+        broker_exited = self._server.returncode is not None
         for launch in (*launches, *self._failures):
-            if launch.observed or launch.task.cancelled():
+            if launch.observed or not launch.task.done() or launch.task.cancelled():
                 continue
             launch.mark_observed()
             failure = launch.task.exception()
+            if broker_exited and isinstance(
+                failure, (ServerStopped, ConnectionClosed, ConnectionFailed)
+            ):
+                continue
             if (
                 failure is not None
                 and not isinstance(failure, MeshClosed)
                 and failure is not self._fatal
             ):
                 failures.append(failure)
+        if len(failures) == 1 and isinstance(failures[0], ShutdownTimeout):
+            raise failures[0]
         if failures:
             raise BaseExceptionGroup("mesh cleanup failed", failures)
 
@@ -178,20 +207,17 @@ async def open_mesh(
     """Run a local mesh and report an unexpected broker exit to its owner."""
     operation = Operation.start()
     operation.log("mesh opening", mesh_id=str(operation.id))
-    owner = asyncio.current_task()
-    assert owner is not None
-    intentional = False
+    closing_server = False
     status: int | None = None
     failure: BaseException | None = None
 
     async def watch(server: RunningServer) -> None:
         nonlocal status
         code = await server.wait_exited()
-        if not intentional:
+        if not closing_server:
             status = code
             assert mesh is not None
-            mesh._closed = True
-            owner.cancel()
+            mesh._interrupt_owner()
 
     watcher: asyncio.Task[None] | None = None
     mesh: Mesh | None = None
@@ -207,7 +233,8 @@ async def open_mesh(
             try:
                 yield mesh
             except BaseException as error:  # noqa: BLE001 - preserve body and cleanup errors
-                failure = error
+                if not mesh._is_mesh_interrupt(error):
+                    failure = error
             finally:
                 try:
                     await join_shutdown(asyncio.create_task(mesh._close()))
@@ -215,7 +242,7 @@ async def open_mesh(
                     repeated_cancellation = isinstance(
                         failure, asyncio.CancelledError
                     ) and isinstance(error, asyncio.CancelledError)
-                    if not repeated_cancellation:
+                    if not repeated_cancellation and not mesh._is_mesh_interrupt(error):
                         failure = (
                             error
                             if failure is None
@@ -224,25 +251,23 @@ async def open_mesh(
                             )
                         )
                 status = server.returncode if status is None else status
-                intentional = status is None
+                closing_server = True
     finally:
         if watcher is not None:
             await watcher
         if mesh is not None:
             await mesh._collect_reload()
         operation.log("mesh ended", mesh_id=str(operation.id))
+    if mesh is not None:
+        failure = mesh._external_failures(failure)
     if status is not None:
-        if owner.cancelling():
-            owner.uncancel()
-        if failure is not None and not isinstance(failure, asyncio.CancelledError):
+        if failure is not None:
             raise BaseExceptionGroup(
                 "broker exit and mesh failure", [ServerExited(status), failure]
             )
         raise ServerExited(status)
     if mesh is not None and mesh._fatal is not None:
-        if owner.cancelling():
-            owner.uncancel()
-        if failure is not None and not isinstance(failure, asyncio.CancelledError):
+        if failure is not None:
             raise BaseExceptionGroup(
                 "unconfirmed retirement and mesh failure", [mesh._fatal, failure]
             )
