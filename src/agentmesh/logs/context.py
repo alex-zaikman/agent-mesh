@@ -81,13 +81,7 @@ def child_correlation(environment: Mapping[str, str]) -> Generator[None]:
     value = environment.get(CORRELATION_ENV)
     record = environment.get(DELIVERY_ENV)
     delivery = DeliveryContext.model_validate_json(record) if record else None
-    with (
-        _delivery.set(delivery),
-        correlation(
-            UUID(value) if value is not None else None,
-            message_id=delivery.message_id if delivery else None,
-        ),
-    ):
+    with _runtime_correlation(value, delivery):
         yield
 
 
@@ -99,6 +93,14 @@ def wake_correlation(record: Mapping[str, object]) -> Generator[None]:
         raise ValueError("invalid wake correlation ID")
     data = record.get(WAKE_DELIVERY_FIELD)
     delivery = DeliveryContext.model_validate(data) if data is not None else None
+    with _runtime_correlation(value, delivery):
+        yield
+
+
+@contextmanager
+def _runtime_correlation(
+    value: str | None, delivery: DeliveryContext | None
+) -> Generator[None]:
     with (
         _delivery.set(delivery),
         correlation(
