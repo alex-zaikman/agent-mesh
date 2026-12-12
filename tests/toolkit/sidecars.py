@@ -29,8 +29,10 @@ from agentmesh.contract.protocol import (
     encode_frame,
 )
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
-from agentmesh.sidecar.supervisor import Notice, RuntimeFactory, Supervisor
+from agentmesh.sidecar.supervisor import Supervisor
 from tests.toolkit.messages import a_failure, a_wait, an_envelope, sized
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
 

@@ -13,7 +13,7 @@ from agentmesh.contract.envelope import decode_envelope
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.supervisor import StartedRuntime
+from agentmesh.sidecar.generation import StartedRuntime
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import a_delivery, a_send, a_sent, a_wait, an_envelope
 from tests.toolkit.processes import guard_process_test

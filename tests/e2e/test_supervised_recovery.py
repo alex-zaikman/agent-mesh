@@ -13,12 +13,9 @@ from agentmesh.broker.server import HOST, RunningServer
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.daemon import DaemonError
 from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.generation import StartedRuntime
+from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.service import serve_supervised
-from agentmesh.sidecar.supervisor import (
-    Notice,
-    NoticeKind,
-    StartedRuntime,
-)
 from tests.toolkit.daemons import WAKE_TIMEOUT, daemon_program
 from tests.toolkit.messages import a_delivery, a_wait
 from tests.toolkit.peers import sidecar_broker

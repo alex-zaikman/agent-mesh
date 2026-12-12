@@ -16,14 +16,11 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
+from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.link import AgentLink
+from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
-from agentmesh.sidecar.supervisor import (
-    Notice,
-    NoticeKind,
-    RuntimeFactory,
-    Supervisor,
-)
+from agentmesh.sidecar.supervisor import Supervisor
 
 logger = logging.getLogger(__name__)
 

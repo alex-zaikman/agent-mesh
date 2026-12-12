@@ -14,7 +14,7 @@ from agentmesh.bus.client import Connection
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.runtimes.runtime import Runtime
-from agentmesh.sidecar.supervisor import RuntimeFactory, StartedRuntime
+from agentmesh.sidecar.generation import RuntimeFactory, StartedRuntime
 from tests.toolkit.messages import an_envelope
 
 

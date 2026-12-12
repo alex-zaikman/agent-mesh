@@ -19,11 +19,8 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.runtimes.subprocess import SubprocessRuntime
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.supervisor import (
-    Notice,
-    NoticeKind,
-    StartedRuntime,
-)
+from agentmesh.sidecar.generation import StartedRuntime
+from agentmesh.sidecar.notices import Notice, NoticeKind
 from tests.toolkit.children import agent_program
 from tests.toolkit.messages import an_envelope
 from tests.toolkit.processes import guard_process_test

@@ -1,0 +1,194 @@
+"""Own one runtime attempt and arbitrate its wake turns."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from agentmesh.contract.envelope import Envelope
+from agentmesh.runtimes.daemon import (
+    DaemonClosure,
+    DaemonError,
+    DaemonInterrupted,
+    DaemonRuntime,
+)
+from agentmesh.runtimes.errors import LifecycleError
+from agentmesh.runtimes.runtime import Runtime
+from agentmesh.sidecar.link import AgentLink
+from agentmesh.sidecar.notices import Notice, NoticeKind
+
+
+@dataclass(frozen=True)
+class StartedRuntime:
+    """A ready runtime and the harness's context restoration outcome."""
+
+    runtime: Runtime
+    context_lost: bool = False
+
+
+# The factory owns partial startup on cancellation and runtime stop on exit.
+type RuntimeFactory = Callable[[Path], AbstractAsyncContextManager[StartedRuntime]]
+
+
+class Phase(StrEnum):
+    """Admission state of one runtime attempt."""
+
+    STARTING = "starting"
+    READY = "ready"
+    RETIRING = "retiring"
+
+
+class Generation:
+    """Own startup, dispatch, and retirement for one runtime."""
+
+    def __init__(
+        self, stopped: asyncio.Event, report: Callable[[Notice], None]
+    ) -> None:
+        self._stopped = stopped
+        self._report = report
+        self._phase = Phase.STARTING
+        self.entering = False
+        self._daemon: DaemonRuntime | None = None
+        self._closed: asyncio.Task[DaemonClosure] | None = None
+        self._turn: asyncio.Task[None] | None = None
+
+    def accepts_sessions(self) -> bool:
+        """Admit bridge connections during startup or while ready."""
+        if self._phase is Phase.STARTING:
+            return not self._stopped.is_set()
+        return self.can_dispatch()
+
+    def can_dispatch(self) -> bool:
+        """Admit delivery while ready and before retirement begins."""
+        return (
+            not self._stopped.is_set()
+            and self._phase is Phase.READY
+            and not (self._daemon is not None and self._daemon.is_closing)
+        )
+
+    async def run(
+        self,
+        factory: RuntimeFactory,
+        path: Path,
+        link: AgentLink,
+        ready: asyncio.Future[None],
+        close_sessions: Callable[[], Awaitable[None]],
+    ) -> BaseException | None:
+        """Run one attempt, returning only failures that occur before promotion."""
+        try:
+            async with AsyncExitStack() as lifetime:
+                try:
+                    started = await self._enter(factory, path, lifetime)
+                    if isinstance(started, BaseException):
+                        return started
+                    if self._stopped.is_set():
+                        return None
+                    return await self._serve(started, link, ready)
+                finally:
+                    self._phase = Phase.RETIRING
+                    await close_sessions()
+        finally:
+            # Factory exit stops the runtime so an active wake can settle.
+            await self._join()
+
+    async def _enter(
+        self, factory: RuntimeFactory, path: Path, lifetime: AsyncExitStack
+    ) -> StartedRuntime | BaseException:
+        self.entering = True
+        try:
+            return await lifetime.enter_async_context(factory(path))
+        except (Exception, asyncio.CancelledError) as error:
+            if self._stopped.is_set() and isinstance(error, asyncio.CancelledError):
+                raise
+            return error
+        finally:
+            self.entering = False
+
+    async def _serve(
+        self, started: StartedRuntime, link: AgentLink, ready: asyncio.Future[None]
+    ) -> DaemonError | None:
+        runtime = started.runtime
+        if isinstance(runtime, DaemonRuntime):
+            self._daemon = runtime
+            self._closed = asyncio.create_task(runtime.wait_closed())
+            self._closed.add_done_callback(lambda _: link.changed.set())
+            if runtime.is_closing:
+                # Stop accepting sessions before waiting for the exit reason.
+                self._phase = Phase.RETIRING
+                return DaemonError(await self._closed)
+
+        self._phase = Phase.READY
+        if started.context_lost:
+            self._report(Notice(NoticeKind.CONTEXT_LOST))
+        if not ready.done():
+            ready.set_result(None)
+        link.notify()
+
+        await self._dispatch(link, runtime)
+        return None
+
+    async def _join(self) -> None:
+        try:
+            if self._turn is not None:
+                await self._turn
+        finally:
+            self._turn = None
+            self._daemon = None
+            closed, self._closed = self._closed, None
+            if closed is not None:
+                await closed
+
+    async def _dispatch(self, link: AgentLink, runtime: Runtime) -> None:
+        while self.can_dispatch():
+            link.changed.clear()
+            if self._turn is not None and self._turn.done():
+                # Consume child cancellation independently of service cancellation.
+                if not self._turn.cancelled():
+                    self._turn.result()
+                self._turn = None
+            if self._turn is None and link.inbox is not None and not link.has_waiter():
+                envelope = link.claim()
+                self._turn = asyncio.create_task(self._wake(runtime, envelope))
+                self._turn.add_done_callback(lambda _: link.changed.set())
+            await link.changed.wait()
+
+    async def _wake(self, runtime: Runtime, envelope: Envelope) -> None:
+        if not self.can_dispatch():
+            if not self._stopped.is_set():
+                self._report(
+                    Notice(
+                        NoticeKind.TURN_FAILED,
+                        envelope.id,
+                        False,
+                        "daemon closed before wake",
+                    )
+                )
+            return
+
+        daemon = self._daemon
+        receipt = asyncio.Event() if daemon is not None else None
+        try:
+            if daemon is None:
+                await runtime.wake(envelope.payload)
+            else:
+                await daemon.wake(envelope.payload, receipt=receipt)
+        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the turn
+            if daemon is not None and isinstance(error, (DaemonError, LifecycleError)):
+                self._phase = Phase.RETIRING
+            kind = (
+                NoticeKind.TURN_INTERRUPTED
+                if isinstance(error, DaemonInterrupted)
+                else NoticeKind.TURN_FAILED
+            )
+            self._report(
+                Notice.from_failure(
+                    kind,
+                    error,
+                    envelope_id=envelope.id,
+                    accepted=receipt.is_set() if receipt is not None else None,
+                )
+            )
