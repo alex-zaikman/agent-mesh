@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -29,7 +29,8 @@ from agentmesh.contract.protocol import (
     encode_frame,
 )
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.service import serve
+from agentmesh.sidecar.service import serve, serve_supervised
+from agentmesh.sidecar.supervisor import Notice, RuntimeFactory, Supervisor
 from tests.toolkit.messages import a_failure, a_wait, an_envelope, sized
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
 
@@ -73,6 +74,29 @@ class Sidecars:
                 inbox_prefix=credential.inbox_prefix,
             ):
                 yield path
+
+    @asynccontextmanager
+    async def supervise(
+        self,
+        contract: SpawnContract,
+        path: Path,
+        factory: RuntimeFactory,
+        *,
+        on_notice: Callable[[Notice], None] | None = None,
+    ) -> AsyncGenerator[Supervisor]:
+        """Run a supervised sidecar with contract-derived grants."""
+        credential = await self._issue(contract)
+        async with serve_supervised(
+            contract,
+            path,
+            self._server.url,
+            factory,
+            on_notice=on_notice,
+            user=credential.user,
+            password=credential.password,
+            inbox_prefix=credential.inbox_prefix,
+        ) as control:
+            yield control
 
     async def observer(
         self, *, publish: tuple[str, ...], subscribe: tuple[str, ...] = ()

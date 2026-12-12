@@ -45,6 +45,28 @@ class Message:
     reply: str | None
 
 
+class CoreIngressClient(nats.NATS):
+    """Deliver Core messages synchronously in parser order."""
+
+    def __init__(self, receive: Callable[[Message], None]) -> None:
+        super().__init__()
+        self._receive = receive
+
+    def _build_message(  # pyrefly: ignore [bad-override]
+        self,
+        sid: int,
+        subject: bytes,
+        reply: bytes,
+        data: bytes,
+        headers: dict[str, str] | None,
+    ) -> None:
+        # nats-py 2.17 looks up the subscription first and skips its pending
+        # buffer when this hook returns None.
+        self._receive(
+            _message(super()._build_message(sid, subject, reply, data, headers))
+        )
+
+
 class Subscription:
     """Messages received on one subject."""
 
@@ -172,13 +194,20 @@ async def connect(
     on_disconnect: Callable[[ConnectionState], Awaitable[None]] | None = None,
     reconnect: bool = True,
     bounded_close: bool = False,
+    on_core_message: Callable[[Message], None] | None = None,
 ) -> AsyncGenerator[Connection]:
-    """Connect for the block. Bounded close caps drain at the flush deadline."""
+    """Connect for the block, optionally routing Core deliveries to a callback.
+
+    Core ingress is synchronous and bypasses subscription queues. Use that
+    connection only to register subscriptions, publish, and flush.
+    """
     callbacks = ConnectionCallbacks(on_disconnect)
     early_terminal = on_disconnect is not None and not reconnect and bounded_close
     # Own the client here. nats.connect hides it, so a handshake error would
     # leave its socket open until the exception is discarded.
-    client = nats.NATS()
+    client = (
+        nats.NATS() if on_core_message is None else CoreIngressClient(on_core_message)
+    )
     opened = False
     watcher: asyncio.Task[None] | None = None
     try:

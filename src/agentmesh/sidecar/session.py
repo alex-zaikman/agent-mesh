@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 
 from agentmesh.bus.errors import BusError
@@ -44,11 +45,17 @@ class Session:
         self._active: set[int] = set()
         self._wake = asyncio.Event()
         self._wait: PendingWait | None = None
+        self._draining = False
+
+    def close(self) -> None:
+        """Abort the transport and release any wait's dispatch priority."""
+        self._writer.transport.abort()
+        self._link.changed.set()
 
     async def run(self) -> None:
         """Serve until this peer disconnects or the service stops."""
         try:
-            with self._link.listen(self._wake):
+            with self._link.listen(self._wake, self._eligible):
                 await self._serve_requests()
         finally:
             self._clear_wait()
@@ -62,7 +69,7 @@ class Session:
             try:
                 await self._read()
             finally:
-                self._writer.transport.abort()
+                self.close()
                 sends.cancel()
                 writes.cancel()
 
@@ -106,13 +113,20 @@ class Session:
                 )
             )
             return
-        self._wait = PendingWait(request, self._wake, empty=self._link.inbox is None)
+        self._wait = PendingWait(
+            request, self._wait_changed, empty=self._link.inbox is None
+        )
+        self._wait_changed()
+
+    def _wait_changed(self) -> None:
         self._wake.set()
+        self._link.changed.set()
 
     def _clear_wait(self) -> None:
         if self._wait is not None:
             self._wait.cancel()
             self._wait = None
+            self._link.changed.set()
 
     async def _send(self) -> None:
         try:
@@ -124,7 +138,7 @@ class Session:
                 self._reply(response)
         except BusError, OSError, asyncio.QueueFull:
             # Losing the flush after publication leaves the send unconfirmed.
-            self._writer.transport.abort()
+            self.close()
 
     def _reply(self, response: Sent | Failure) -> None:
         assert response.id is not None
@@ -135,15 +149,29 @@ class Session:
     def _connected(self) -> bool:
         return not self._reader.at_eof() and not self._writer.is_closing()
 
+    def _eligible(self) -> bool:
+        return (
+            self._wait is not None
+            and self._wait.accepts_message()
+            and not self._draining
+            and self._connected()
+        )
+
     async def _write(self) -> None:
         try:
             while True:
                 await self._wake.wait()
                 self._wake.clear()
                 while self._connected() and self._submit_next_reply():
-                    await self._writer.drain()
+                    self._draining = True
+                    self._link.changed.set()
+                    try:
+                        await self._writer.drain()
+                    finally:
+                        self._draining = False
+                        self._link.changed.set()
         except OSError:
-            self._writer.transport.abort()
+            self.close()
 
     def _submit_next_reply(self) -> bool:
         reply = self._replies.take_nowait()
@@ -158,7 +186,7 @@ class Session:
         pending = self._wait
         if pending is None:
             return False
-        delivery = pending.delivery(self._link.inbox)
+        delivery = pending.delivery(self._link.inbox if self._eligible() else None)
         if delivery is None:
             return False
         self._writer.write(encode_frame(delivery))
@@ -166,7 +194,7 @@ class Session:
         if self._writer.is_closing():
             return False
         if delivery.message is not None:
-            self._link.delivered(delivery.message)
+            self._link.claim()
         self._active.remove(delivery.id)
         self._clear_wait()
         return True
@@ -203,32 +231,33 @@ class FrameQueue[T]:
 class PendingWait:
     """Own one wait's deadline and decide when a delivery is ready."""
 
-    def __init__(self, request: Wait, wake: asyncio.Event, *, empty: bool) -> None:
+    def __init__(
+        self, request: Wait, changed: Callable[[], None], *, empty: bool
+    ) -> None:
         self.request = request
-        self._wake = wake
         self._empty_poll = request.timeout == 0 and empty
         self._timer: asyncio.TimerHandle | None = None
         self._deadline: float | None = None
         if request.timeout:
             loop = asyncio.get_running_loop()
             self._deadline = loop.time() + request.timeout
-            self._timer = loop.call_at(self._deadline, self._expire)
-
-    def _expire(self) -> None:
-        self._deadline = 0
-        self._wake.set()
+            self._timer = loop.call_at(self._deadline, changed)
 
     def cancel(self) -> None:
         if self._timer is not None:
             self._timer.cancel()
 
-    def delivery(self, inbox: Envelope | None) -> Delivery | None:
-        """Return the reply to submit, or None while the wait is pending."""
+    def accepts_message(self) -> bool:
+        """Return whether this wait can still take a delivery."""
         expired = (
             self._deadline is not None
             and asyncio.get_running_loop().time() >= self._deadline
         )
-        if expired or self._empty_poll:
+        return not expired and not self._empty_poll
+
+    def delivery(self, inbox: Envelope | None) -> Delivery | None:
+        """Return the reply to submit, or None while the wait is pending."""
+        if not self.accepts_message():
             return Delivery(id=self.request.id, message=None)
         if inbox is None and self.request.timeout != 0:
             return None

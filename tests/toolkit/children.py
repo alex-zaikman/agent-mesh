@@ -24,11 +24,11 @@ from pathlib import Path
 mode = Path(sys.argv[1]).read_text().strip()
 record = Path(sys.argv[2])
 
-connection = socket.create_connection(($host, $port))
-try:
-    connection.sendall(("started %s\\n" % os.getpid()).encode())
-finally:
-    connection.close()
+def report(event):
+    with socket.create_connection(($host, $port)) as connection:
+        connection.sendall(("%s %s\\n" % (event, os.getpid())).encode())
+
+report("started")
 
 if mode == "echo":
     text = sys.stdin.read()
@@ -41,6 +41,7 @@ if mode == "echo":
     }
     with record.open("a") as handle:
         handle.write(json.dumps(payload) + "\\n")
+    report("recorded")
 elif mode.startswith("status "):
     sys.stdin.read()
     raise SystemExit(int(mode.removeprefix("status ")))
@@ -82,6 +83,7 @@ class Program:
         self.record = directory / "record"
         self._pids: list[int] = []
         self._started: asyncio.Queue[int] = asyncio.Queue()
+        self._recorded: asyncio.Queue[int] = asyncio.Queue()
 
     def argv(self) -> list[str]:
         """Return the absolute command for one run of this program."""
@@ -115,6 +117,10 @@ class Program:
         """Wait until the next child has started, and return its id."""
         return await self._started.get()
 
+    async def recorded(self) -> int:
+        """Wait until a child has written its stdin record."""
+        return await self._recorded.get()
+
     def kill(self) -> None:
         """Kill every child that started, if it still runs."""
         for pid in self._pids:
@@ -127,11 +133,13 @@ class Program:
         with contextlib.closing(writer):
             async for line in reader:
                 event, _, detail = line.decode().strip().partition(" ")
-                if event != "started":
-                    continue
                 pid = int(detail)
-                self._pids.append(pid)
-                self._started.put_nowait(pid)
+                match event:
+                    case "started":
+                        self._pids.append(pid)
+                        self._started.put_nowait(pid)
+                    case "recorded":
+                        self._recorded.put_nowait(pid)
 
 
 @asynccontextmanager

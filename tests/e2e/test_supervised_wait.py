@@ -1,0 +1,108 @@
+"""Pending supervised waits release priority when they cannot submit."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+
+import pytest
+
+from agentmesh.contract.envelope import decode_envelope
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.supervisor import StartedRuntime
+from tests.toolkit.clock import loop_clock
+from tests.toolkit.messages import a_delivery, a_send, a_wait, an_envelope
+from tests.toolkit.sidecars import Sidecars, large_delivery, socket_path, wire_peer
+from tests.toolkit.supervision import HeldTurns, launch, publish, work
+
+MARKER = "events.marker"
+AGENT = SpawnContract("worker", can_talk_to=(MARKER,))
+
+
+class TestSupervisedWait:
+    @pytest.mark.parametrize("next_consumer", ["bridge", "runtime"])
+    async def test_wait_behind_blocked_drain_yields_priority(
+        self, sidecars: Sidecars, next_consumer: str
+    ) -> None:
+        runner = HeldTurns()
+        observer = await sidecars.observer(
+            publish=(AGENT.subject,), subscribe=(MARKER,)
+        )
+        large = large_delivery(AGENT.subject)
+        next_message = work(AGENT.subject, "next")
+        with socket_path() as path:
+            async with (
+                sidecars.supervise(AGENT, path, launch(runner.runtime)),
+                wire_peer(path) as stalled,
+                wire_peer(path) as fresh,
+                observer as broker,
+            ):
+                marker = await broker.subscribe(MARKER)
+                await broker.flush()
+                await stalled.start_wait()
+                with stalled.pause_reads() as readable:
+                    await publish(broker, large)
+                    await readable.wait()
+                    await stalled.send(a_wait(), a_send(id=2, target=MARKER))
+                    sent = decode_envelope((await marker.next(None)).payload)
+                    assert sent == an_envelope(
+                        id=sent.id,
+                        sender=AGENT.name,
+                        target=MARKER,
+                        hops=large.hops + 1,
+                    )
+
+                    if next_consumer == "bridge":
+                        await fresh.start_wait()
+                    await publish(broker, next_message)
+                    if next_consumer == "bridge":
+                        assert await fresh.reply() == a_delivery(message=next_message)
+                    else:
+                        assert await runner.finish(1) == ["next"]
+
+    @pytest.mark.parametrize("discard", ["expire", "disconnect"])
+    async def test_unsubmitted_head_survives_a_wait_retired_during_startup(
+        self, sidecars: Sidecars, discard: str
+    ) -> None:
+        runner = HeldTurns()
+        entering = asyncio.Event()
+        ready = asyncio.Event()
+        observer = await sidecars.observer(publish=(AGENT.subject,))
+        message = work(AGENT.subject, "kept")
+
+        @asynccontextmanager
+        async def factory(path: Path) -> AsyncGenerator[StartedRuntime]:
+            entering.set()
+            await ready.wait()
+            async with launch(runner.runtime)(path) as runtime:
+                yield runtime
+
+        with socket_path() as path:
+            async with (
+                AsyncExitStack() as service,
+                observer as broker,
+                asyncio.TaskGroup() as group,
+            ):
+                starting = group.create_task(
+                    service.enter_async_context(
+                        sidecars.supervise(AGENT, path, factory)
+                    )
+                )
+                await entering.wait()
+                with loop_clock() as clock:
+                    async with wire_peer(path) as old, wire_peer(path) as poller:
+                        await old.start_wait(timeout=1 if discard == "expire" else None)
+                        await publish(broker, message)
+                        await poller.send(a_wait(timeout=0))
+                        assert await poller.reply() == a_delivery(message=None)
+                        if discard == "expire":
+                            clock.advance(2)
+                            assert await old.reply() == a_delivery(message=None)
+                        else:
+                            old.writer.write_eof()
+                            assert await old.reader.read() == b""
+                ready.set()
+                await starting
+                assert await runner.finish(1) == ["kept"]

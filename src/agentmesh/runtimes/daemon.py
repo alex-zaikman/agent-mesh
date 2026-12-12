@@ -153,6 +153,11 @@ class DaemonRuntime(Runtime):
         return self._closure
 
     @property
+    def is_closing(self) -> bool:
+        """Return whether the daemon has stopped admitting turns."""
+        return self._closing.is_set()
+
+    @property
     def _status(self) -> int | None:
         return None if self._process is None else self._process.returncode
 
