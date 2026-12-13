@@ -217,7 +217,7 @@ class Tasks:
             return
         for key, task in list(self._tasks.items()):
             if task.expired(now):
-                await finish(partial(self._journal.write, key, None))
+                await finish(partial(self._journal.expire, key, *task.timing))
                 self.summary(task)
                 del self._tasks[key]
                 self._dirty.discard(key)
@@ -307,11 +307,11 @@ class Tasks:
                 ):
                     used, limit = current.exhausted_usage(request.action)
                 if code == Reason.TURNS:
-                    used, limit = len(task.deliveries), task.budget.turns
+                    used, limit = task.turn_usage
                 if code == Reason.HOPS:
-                    used, limit = current.hops, task.budget.hops
+                    used, limit = task.hop_usage(current)
                 if code == Reason.EXPIRED:
-                    used, limit = self._clock() - task.created, task.budget.timeout
+                    used, limit = self._elapsed(task.timing)
             if task.id in self._tasks:
                 await self._save(task)
         self._record(
@@ -365,7 +365,7 @@ class Tasks:
             else:
                 # Only a trusted opener can resolve a destination without a task.
                 assert isinstance(request, Opening)
-                if await finish(partial(self._journal.expired, operation)):
+                if await finish(partial(self._journal.expiry, operation)):
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, None, started
                     )
@@ -421,6 +421,10 @@ class Tasks:
         kind = rules.start if rules else None
         if isinstance(request, Send) and isinstance(request.action, str):
             kind = request.action
+        previous = current.current if current else None
+        if step and not isinstance(outcome, Reason):
+            # Matching ingress can advance the branch before the publisher returns.
+            previous = step.previous
         logger.info(
             "conversation decision",
             extra={
@@ -431,7 +435,7 @@ class Tasks:
                 "operation_id": str(request.operation_id),
                 "envelope_id": str(step.message_id) if step else None,
                 "rule": rules.name if rules else None,
-                "previous": current.current if current else None,
+                "previous": previous,
                 "kind": kind,
                 "outcome": outcome,
                 "duration": perf_counter() - started,
@@ -490,15 +494,25 @@ class Tasks:
         """Commit before exposure and return the charge on proven cancellation."""
         started = perf_counter()
         async with self._lock:
-            prior = self._tasks.get(item.envelope.task_id)
-            if not prior:
-                decision = Reason.UNKNOWN
-            elif prior.expired(self._clock()):
-                decision = Reason.EXPIRED
-            else:
-                decision = await self._admit(prior, item, contract, eligible)
             task = self._tasks.get(item.envelope.task_id)
-            reason, used, limit = self._admission_usage(task, decision)
+            if task and not task.expired(self._clock()):
+                decision = await self._admit(task, item, contract, eligible)
+                task = self._tasks[task.id]
+                reason, used, limit = self._admission_usage(task, decision)
+            else:
+                timing = (
+                    task.timing
+                    if task
+                    else await finish(
+                        partial(self._journal.expiry, item.envelope.task_id)
+                    )
+                )
+                if timing:
+                    decision = reason = Reason.EXPIRED
+                    used, limit = self._elapsed(timing)
+                else:
+                    decision = Reason.UNKNOWN
+                    reason = used = limit = None
             if isinstance(decision, Received):
                 outcome = "admitted" if wake else "wait"
                 conversation = str(decision.conversation_id)
@@ -535,22 +549,24 @@ class Tasks:
                 )
             return decision
 
+    def _elapsed(self, timing: tuple[float, float]) -> tuple[float, float]:
+        created, timeout = timing
+        return self._clock() - created, timeout
+
     def _admission_usage(
-        self, task: Task | None, decision: Received | Reason | Duplicate
-    ) -> tuple[Reason | None, float | None, float | None]:
-        if not task:
-            return None, None, None
+        self, task: Task, decision: Received | Reason | Duplicate
+    ) -> tuple[Reason | None, float, float]:
         if decision == Reason.EXPIRED:
-            return Reason.EXPIRED, self._clock() - task.created, task.budget.timeout
+            return Reason.EXPIRED, *self._elapsed(task.timing)
         if isinstance(decision, Received) and decision.status == Status.EXHAUSTED:
             branch = task.branches[decision.conversation_id]
             if not task.allows_depth(branch.hops + 1):
-                return Reason.HOPS, branch.hops, task.budget.hops
+                return Reason.HOPS, *task.hop_usage(branch)
             if not task.turns_exhausted:
                 return Reason.EXHAUSTED, *branch.exhausted_usage()
             decision = Reason.TURNS
         reason = Reason.TURNS if decision == Reason.TURNS else None
-        return reason, len(task.deliveries), task.budget.turns
+        return reason, *task.turn_usage
 
     async def _admit(
         self,

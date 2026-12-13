@@ -26,9 +26,12 @@ from tests.toolkit.clock import Clock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
+    PublicationAttempt,
     assert_refused,
+    confirm_publication,
     disconnect_on_withdrawal,
     incoming,
+    observe_publication,
     opening,
     play,
     refuse_journal_updates,
@@ -39,32 +42,44 @@ from tests.toolkit.conversations import (
 
 
 class TestTasks:
-    @pytest.mark.parametrize("ingress", [False, True])
+    @pytest.mark.parametrize("failure", [confirm_publication, observe_publication])
     async def test_replay_requires_durable_evidence_after_a_write_failure(
-        self, tmp_path: Path, ingress: bool
+        self, tmp_path: Path, failure: PublicationAttempt
     ) -> None:
         root = opening()
         async with open_tasks(tmp_path) as owner:
             message = await reserve(owner, root)
             with refuse_journal_updates(tmp_path):
                 with pytest.raises(JournalUnavailable):
-                    if ingress:
-                        await owner.admit(
-                            incoming(message), WORKER, lambda: True, wake=True
-                        )
-                    else:
-                        await owner.confirm(message, root, SOURCE, False)
+                    await failure(owner, root, message)
                 with pytest.raises(SendUnconfirmed):
                     await owner.reserve(root, SOURCE, lambda: True)
             recovered = await owner.reserve(root, SOURCE, lambda: True)
             assert recovered.receipt.message_id == message.id
-            if ingress:
-                parent = await owner.admit(
-                    incoming(message, 2), WORKER, lambda: True, wake=True
-                )
-                assert parent.id == message.id
+
         async with open_tasks(tmp_path) as restored:
             assert await restored.reserve(root, SOURCE, lambda: True) == recovered
+            parent = await restored.admit(
+                incoming(message, 2), WORKER, lambda: True, wake=True
+            )
+            assert (parent.id, parent.status) == (message.id, Status.READY)
+
+    async def test_early_ingress_preserves_the_published_transition(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        async with open_tasks() as owner:
+            root = incoming(await reserve(owner, opening()))
+            parent = await owner.admit(root, WORKER, lambda: True, wake=True)
+            request = reply(parent, Kind.RESULT)
+            result = await reserve(owner, request)
+            await owner.admit(incoming(result), SOURCE, lambda: True, wake=True)
+            await owner.confirm(result, request, WORKER, False)
+        assert [
+            (record.previous, record.kind)
+            for record in caplog.records
+            if record.msg == "conversation decision" and record.outcome == "published"
+        ] == [(Kind.REQUEST, Kind.RESULT)]
 
     async def test_restore_distinguishes_reordered_grants_from_changed_authority(
         self, tmp_path: Path
@@ -407,6 +422,33 @@ class TestTasks:
                 str(item.envelope.task_id),
                 str(item.envelope.id),
                 Reason.UNKNOWN,
+            )
+
+    async def test_expired_delivery_keeps_its_deadline_notice_after_pruning(
+        self, tmp_path: Path
+    ) -> None:
+        clock = Clock(datetime(2026, 1, 1, tzinfo=UTC))
+        root = opening(Budget(timeout=1))
+        async with open_tasks(tmp_path, clock=clock.now.timestamp) as owner:
+            message = await reserve(owner, root)
+            await owner.confirm(message, root, SOURCE, False)
+        clock.now += timedelta(seconds=2)
+        notices = []
+        async with open_tasks(tmp_path, clock=clock.now.timestamp) as restored:
+            decision = await restored.admit(
+                incoming(message),
+                WORKER,
+                lambda: True,
+                wake=True,
+                report=notices.append,
+            )
+            assert decision == Reason.EXPIRED
+            (notice,) = notices
+            assert (notice.task_id, notice.reason, notice.used, notice.limit) == (
+                message.task_id,
+                Reason.EXPIRED,
+                2,
+                1,
             )
 
     async def test_queued_expiry_reports_elapsed_seconds_without_charging_a_turn(

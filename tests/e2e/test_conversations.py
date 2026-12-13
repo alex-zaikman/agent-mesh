@@ -10,7 +10,15 @@ from uuid import uuid7
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.bridge import CustomKind, Kind, Reason, SendReceipt, Status, correlation
+from agentmesh.bridge import (
+    CustomKind,
+    Kind,
+    Reason,
+    SendReceipt,
+    Status,
+    correlation,
+    current_delivery,
+)
 from agentmesh.bridge.client import connect
 from agentmesh.contract.conversation import Action
 from agentmesh.settings.sidecar import SidecarSettings
@@ -395,11 +403,30 @@ class TestConversations:
         with pytest.raises(ValueError, match="ceiling"):
             await worker.send("worker", "oversized", budget=Budget(turns=257))
 
+    @pytest.mark.parametrize(
+        ("route", "replacement", "subscriptions"),
+        [
+            pytest.param("worker", "worker", {}, id="private"),
+            pytest.param(
+                "jobs.run",
+                "other",
+                {"listen_to": ["jobs.run"], "queue_group": "pool"},
+                id="pool",
+            ),
+        ],
+    )
     async def test_committed_result_stays_closed_on_unacknowledged_retry(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        route: str,
+        replacement: str,
+        subscriptions: dict[str, object],
     ) -> None:
         config = pinned(jetstream=True, store_dir=tmp_path)
-        settings = SidecarSettings(ack_wait=0.5, retry_delays=(0.01,))
+        settings = SidecarSettings(
+            durable_roots=("agent", "jobs"), ack_wait=0.5, retry_delays=(0.01,)
+        )
 
         async def finish_before_ack(_: str) -> None:
             await worker.client.reply(Kind.RESULT, '"done"')
@@ -408,26 +435,28 @@ class TestConversations:
         owner, worker = Participant(), Participant(finish_before_ack)
         caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
         async with open_mesh(config, settings=settings) as mesh:
-            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
-            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
-            await owner.send("worker", "draft", budget=Budget(turns=2))
+            await owner.spawn(mesh, "owner", can_talk_to=[route])
+            await worker.spawn(mesh, "worker", can_talk_to=["owner"], **subscriptions)
+            await owner.send(route, "draft", budget=Budget(turns=2))
             first = await worker.messages.get()
             assert (await owner.messages.get()).status == Status.CLOSED
 
         worker = Participant()
         async with open_mesh(config, settings=settings) as mesh:
-            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
-            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
+            await owner.spawn(mesh, "owner", can_talk_to=[route])
+            await worker.spawn(
+                mesh, replacement, can_talk_to=["owner"], **subscriptions
+            )
             retry = await worker.messages.get()
             assert (
                 retry.message_id,
+                retry.conversation_id,
                 retry.delivery_attempt,
                 retry.status,
                 retry.actions,
-            ) == (first.message_id, 2, Status.CLOSED, ())
-            assert (
-                await worker.reply(retry, Kind.RESULT, "again")
-            ).code == Reason.CLOSED
+            ) == (first.message_id, first.conversation_id, 2, Status.CLOSED, ())
+            refused = await worker.reply(retry, Kind.RESULT, "again")
+            assert (refused.code, refused.actions) == (Reason.CLOSED, ())
             await worker.send("owner", "marker", conversation=presets.notification())
             assert [await owner.next(), await owner.next()] == ["done", "marker"]
         summary = [
@@ -436,6 +465,32 @@ class TestConversations:
             if r.msg == "task summary" and r.task_id == str(first.task_id)
         ][-1]
         assert (summary.turns, summary.retries, summary.sends) == (2, 1, 2)
+
+    async def test_only_independent_failure_retries_a_refused_reply(self) -> None:
+        attempts = asyncio.Queue()
+
+        async def handle(text: str) -> None:
+            delivery = current_delivery()
+            assert delivery is not None
+            refusal = await worker.client.reply(Kind.RESULT, '"extra"')
+            attempts.put_nowait(
+                (delivery.message_id, delivery.delivery_attempt, refusal.code)
+            )
+            if text == "fail" and delivery.delivery_attempt == 1:
+                raise RuntimeError("independent failure")
+
+        owner, worker = Participant(), Participant(handle)
+        settings = SidecarSettings(retry_delays=(0.01,))
+        async with open_mesh(pinned(jetstream=True), settings=settings) as mesh:
+            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
+            for text, expected in (("normal", [1]), ("fail", [1, 2]), ("marker", [1])):
+                sent = await owner.send(
+                    "worker", text, conversation=presets.notification()
+                )
+                assert [await attempts.get() for _ in expected] == [
+                    (sent.message_id, attempt, Reason.CLOSED) for attempt in expected
+                ]
 
     async def test_progress_survives_restart_and_reuses_admission(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture

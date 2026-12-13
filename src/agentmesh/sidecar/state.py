@@ -76,6 +76,7 @@ class Publication(BaseModel):
     parent: UUID | None
     branch: UUID | None
     source: UUID | None
+    previous: MessageKind | None = None
     published: bool = False
     storage_refused: bool = False
 
@@ -186,6 +187,17 @@ class Task(BaseModel):
     @property
     def turns_exhausted(self) -> bool:
         return len(self.deliveries) >= self.budget.turns
+
+    @property
+    def turn_usage(self) -> tuple[int, int]:
+        return len(self.deliveries), self.budget.turns
+
+    def hop_usage(self, branch: Branch) -> tuple[int, int]:
+        return branch.hops, self.budget.hops
+
+    @property
+    def timing(self) -> tuple[float, float]:
+        return self.created, self.budget.timeout
 
     def record_refusal(self, reason: Reason) -> None:
         self.refusals[reason] = self.refusals.get(reason, 0) + 1
@@ -353,6 +365,7 @@ class Task(BaseModel):
             parent=parent,
             branch=branch_id,
             source=source,
+            previous=self.branches[source].current if source else None,
         )
         if branch_id:
             self.branches[branch_id].pending = request.operation_id
@@ -460,6 +473,7 @@ class Task(BaseModel):
         if item.group and (
             branch.latest == message.id
             or branch.parents.get(Role.RESPONDER) == message.id
+            or branch.current in branch.rules.end
         ):
             branch.responder = worker
         self.deliveries[key] = Admission(

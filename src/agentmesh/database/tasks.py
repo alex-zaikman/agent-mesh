@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
-from sqlalchemy import URL, Column, Engine, MetaData, Table, Text, select
+from sqlalchemy import URL, Column, Engine, Float, MetaData, Table, Text, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -18,7 +18,12 @@ from agentmesh.runtimes.lifecycle import join_shutdown
 
 metadata = MetaData()
 tasks = Table(
-    "tasks", metadata, Column("id", Text, primary_key=True), Column("snapshot", Text)
+    "tasks",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("snapshot", Text),
+    Column("created", Float),
+    Column("timeout", Float),
 )
 
 
@@ -36,15 +41,23 @@ class Journal:
             active = select(tasks.c.snapshot).where(tasks.c.snapshot.is_not(None))
             return list(connection.scalars(active))
 
-    def expired(self, key: UUID) -> bool:
-        query = select(tasks.c.id).where(
+    def expire(self, key: UUID, created: float, timeout: float) -> None:
+        """Discard authority and keep only the timing needed for late deliveries."""
+        query = tasks.update().where(tasks.c.id == str(key))
+        with self._engine.begin() as connection:
+            connection.execute(
+                query.values(snapshot=None, created=created, timeout=timeout)
+            )
+
+    def expiry(self, key: UUID) -> tuple[float, float] | None:
+        query = select(tasks.c.created, tasks.c.timeout).where(
             tasks.c.id == str(key), tasks.c.snapshot.is_(None)
         )
         with self._engine.connect() as connection:
-            return connection.scalar(query) is not None
+            row = connection.execute(query).one_or_none()
+            return (row.created, row.timeout) if row else None
 
-    def write(self, key: UUID, snapshot: str | None) -> None:
-        # Retain only the ID after expiry so a retry cannot recreate authority.
+    def write(self, key: UUID, snapshot: str) -> None:
         query = insert(tasks).values(id=str(key), snapshot=snapshot)
         with self._engine.begin() as connection:
             connection.execute(

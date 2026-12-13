@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import UUID, uuid7
@@ -39,6 +39,17 @@ def refuse_journal_updates(store: Path) -> Iterator[None]:
             yield
         finally:
             connection.execute("DROP TRIGGER offline")
+
+
+type PublicationAttempt = Callable[[Tasks, Opening, Envelope], Awaitable[None]]
+
+
+async def confirm_publication(owner: Tasks, root: Opening, message: Envelope) -> None:
+    await owner.confirm(message, root, SOURCE, False)
+
+
+async def observe_publication(owner: Tasks, root: Opening, message: Envelope) -> None:
+    await owner.admit(incoming(message), WORKER, lambda: True, wake=True)
 
 
 def disconnect_on_withdrawal() -> bool:
