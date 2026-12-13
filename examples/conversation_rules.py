@@ -1,4 +1,8 @@
-"""Allow one clarification and show why a courtesy reply gets blocked."""
+"""Run two mock agents on a real local mesh.
+
+The agents use scripted messages without calling an LLM. The mesh allows
+one clarification and blocks the courtesy reply after the result.
+"""
 
 from __future__ import annotations
 
@@ -26,29 +30,30 @@ class Message(BaseModel):
     text: str
 
 
-def reply_to(kind: str, text: str) -> tuple[str, str]:
+def scripted_reply(kind: str, message: Message) -> tuple[str, Message]:
+    """Choose the mock agent's next message independently of the mesh rules."""
     match kind:
         case "request":
-            return "question", "Who is it for?"
+            return "question", Message(text="Who is it for?")
         case "question":
-            return "answer", "Ada"
+            return "answer", Message(text="Ada")
         case "answer":
-            return "result", f"Hello, {text}!"
+            return "result", Message(text=f"Hello, {message.text}!")
         case "result":
             # Deliberately try to reply after the conversation has closed.
-            return "thanks", "Thanks!"
+            return "thanks", Message(text="Thanks!")
         case _:
             raise ValueError(f"Unexpected message kind {kind}")
 
 
 async def collaborate(executable: Path) -> None:
-    requester = SpawnContract("requester", can_talk_to=("worker",))
-    worker = SpawnContract("worker", can_talk_to=(requester.name,))
+    requester_contract = SpawnContract("requester", can_talk_to=("worker",))
+    worker_contract = SpawnContract("worker", can_talk_to=(requester_contract.name,))
     loop = asyncio.get_running_loop()
     finished: asyncio.Future[tuple[str, SendReceipt | Refused]] = loop.create_future()
 
     @asynccontextmanager
-    async def start(path: Path) -> AsyncGenerator[StartedRuntime]:
+    async def start_mock_agent(path: Path) -> AsyncGenerator[StartedRuntime]:
         async with connect(path) as bridge:
 
             @in_process(Message)
@@ -60,22 +65,23 @@ async def collaborate(executable: Path) -> None:
                     f"{delivery.sender} [{delivery.kind}] {message.text}  |  replies = {replies or 'none'}"
                 )
 
-                kind, text = reply_to(delivery.kind, message.text)
-                reply = await bridge.reply(kind, Message(text=text))
-                if kind == "thanks" or isinstance(reply, Refused):
-                    finished.set_result((kind, reply))
+                kind, reply = scripted_reply(delivery.kind, message)
+                outcome = await bridge.reply(kind, reply)
+                if kind == "thanks" or isinstance(outcome, Refused):
+                    finished.set_result((kind, outcome))
 
             async with handle:
                 yield StartedRuntime(handle)
 
     async with open_mesh(ServerConfig(executable=executable)) as mesh:
         async with asyncio.timeout(10):
-            await mesh.spawn(worker, start)
-            author = await mesh.spawn(requester, start)
+            worker = await mesh.spawn(worker_contract, start_mock_agent)
+            requester = await mesh.spawn(requester_contract, start_mock_agent)
+            mock_request = Message(text="Write a greeting.")
             opened = await mesh.start_task(
-                author,
+                requester,
                 worker.name,
-                Message(text="Write a greeting."),
+                mock_request,
                 conversation=presets.collaboration(max_questions=1),
             )
             if isinstance(opened, Refused):
