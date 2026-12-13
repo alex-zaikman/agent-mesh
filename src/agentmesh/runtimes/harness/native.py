@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID, uuid7
 
 from agentmesh.contract.approval import Proposal, Verdict
+from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.trace import DeliveryContext
 from agentmesh.proc.child import drain
 from agentmesh.runtimes.launch import Child
@@ -35,7 +36,16 @@ class Server:
         await self.writer.drain()
 
     async def read(self) -> Frame:
-        return json.loads(await self.reader.readuntil(b"\n"))
+        frame = bytearray()
+        while len(frame) < MAX_FRAME_BYTES:
+            try:
+                frame.extend(await self.reader.readuntil())
+            except asyncio.LimitOverrunError as error:
+                frame.extend(await self.reader.readexactly(error.consumed))
+                continue
+            if len(frame) <= MAX_FRAME_BYTES:
+                return json.loads(frame)
+        raise ValueError("Codex event exceeds the frame limit")
 
     async def call(self, identifier: int, method: str, **params: Any) -> Frame:
         await self.send(id=identifier, method=method, params=params)

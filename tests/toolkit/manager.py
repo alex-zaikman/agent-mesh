@@ -79,7 +79,8 @@ class Provider:
 
 
 async def exercise(chat: LocalChat, target: Path) -> None:
-    root = chat.send("test")
+    # Exercise App Server events larger than the default subprocess buffer.
+    root = chat.send("友" * 25_000)
 
     async def expect(text: str) -> None:
         thread, message, _ = await chat.posts.get()

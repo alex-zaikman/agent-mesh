@@ -700,6 +700,16 @@ class Tasks:
     ) -> tuple[Reason | None, float, float]:
         if decision == Reason.EXPIRED:
             return Reason.EXPIRED, *self._elapsed(task.timing)
+        # A child result closes its branch but can spend the last shared turn.
+        if (
+            isinstance(decision, Received)
+            and task.turns_exhausted
+            and not any(
+                delivery.branch == decision.conversation_id and delivery.hops == 0
+                for delivery in task.deliveries.values()
+            )
+        ):
+            return Reason.TURNS, *task.turn_usage
         if isinstance(decision, Received) and decision.status == Status.EXHAUSTED:
             branch = task.branches[decision.conversation_id]
             if not task.allows_depth(branch.hops + 1):

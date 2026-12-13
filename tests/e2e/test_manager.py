@@ -244,6 +244,17 @@ class TestManager:
             await team.manager.client.delegate("peer", "review", parent=opening)
             await team.post(thread, Update("Work stopped (turns)."))
 
+    async def test_peer_result_consumes_last_turn(self, tmp_path: Path) -> None:
+        team = Workforce(tmp_path, turns=4)
+        async with team.run():
+            thread, opening = await team.start()
+            await team.manager.client.delegate("peer", "review", parent=opening)
+            peer = team.staff["peer"]
+            await peer.reply(await peer.messages.get(), Kind.RESULT, "reviewed")
+            await team.manager.messages.get()
+            team.chat.send("next")
+            await team.post(thread, Update("Work stopped (turns)."))
+
     async def test_fresh_request_replaces_retired_handles(self, tmp_path: Path) -> None:
         team = Workforce(tmp_path)
         async with team.run():
