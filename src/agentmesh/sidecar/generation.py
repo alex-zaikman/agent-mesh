@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
+from uuid import UUID
 
 from agentmesh.contract.protocol import Received
 from agentmesh.logs.context import message_context
@@ -19,9 +21,11 @@ from agentmesh.runtimes.daemon import (
 )
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
+from agentmesh.runtimes.sandbox import SandboxFactory
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.sandbox import DedicatedTurns, recover
 
 
 @dataclass(frozen=True)
@@ -33,7 +37,8 @@ class StartedRuntime:
 
 
 # The factory owns partial startup on cancellation and runtime stop on exit.
-type RuntimeFactory = Callable[[Path], AbstractAsyncContextManager[StartedRuntime]]
+type LocalFactory = Callable[[Path], AbstractAsyncContextManager[StartedRuntime]]
+type RuntimeFactory = LocalFactory | SandboxFactory
 
 
 class Phase(StrEnum):
@@ -60,6 +65,19 @@ class Generation:
         self._daemon: DaemonRuntime | None = None
         self._closed: asyncio.Task[DaemonClosure] | None = None
         self._turn: asyncio.Task[None] | None = None
+        self.dedicated: DedicatedTurns | None = None
+
+    async def cancel_turn(self, attempt: UUID) -> bool:
+        turn = self._turn
+        if (
+            not turn
+            or not self.dedicated
+            or self.dedicated.attempt != attempt
+            or not self.dedicated.interrupt()
+        ):
+            return False
+        await asyncio.shield(turn)
+        return True
 
     def accepts_sessions(self) -> bool:
         """Admit bridge connections during startup or while ready."""
@@ -85,6 +103,23 @@ class Generation:
         settings: SidecarSettings,
     ) -> BaseException | None:
         """Run one attempt, returning only failures that occur before promotion."""
+        if isinstance(factory, SandboxFactory):
+            async with factory.open(link.name) as runtime:
+                await recover(runtime, settings.shutdown_timeout)
+                if self._stopped.is_set():
+                    return None
+                self.dedicated = DedicatedTurns(
+                    runtime, link, settings, self.can_dispatch, self._report
+                )
+                self._promote(ready, link)
+                try:
+                    await self._dispatch(link, self.dedicated.run)
+                finally:
+                    self._phase = Phase.RETIRING
+                    self.dedicated.interrupt()
+                    await self._join()
+                    link.retire()
+            return None
         retirement: asyncio.TimerHandle | None = None
         try:
             async with AsyncExitStack() as lifetime:
@@ -123,7 +158,7 @@ class Generation:
 
     async def _enter(
         self,
-        factory: RuntimeFactory,
+        factory: LocalFactory,
         path: Path,
         lifetime: AsyncExitStack,
         timeout: float,
@@ -160,18 +195,20 @@ class Generation:
                 self._phase = Phase.RETIRING
                 return DaemonError(await self._closed)
 
-        self.promoted = True
-        self._phase = Phase.READY
         if started.context_lost:
             self._report(Notice(NoticeKind.CONTEXT_LOST))
+        self._promote(ready, link)
+        await self._dispatch(link, partial(self._wake, runtime, link, settings))
+        return None
+
+    def _promote(self, ready: asyncio.Future[None], link: AgentLink) -> None:
+        self.promoted = True
+        self._phase = Phase.READY
         if not ready.done():
             ready.set_result(None)
         else:
             self._report(Notice(NoticeKind.REPLACEMENT_READY))
         link.notify()
-
-        await self._dispatch(link, runtime, settings)
-        return None
 
     async def _join(self) -> None:
         try:
@@ -185,7 +222,7 @@ class Generation:
                 await closed
 
     async def _dispatch(
-        self, link: AgentLink, runtime: Runtime, settings: SidecarSettings
+        self, link: AgentLink, wake: Callable[[], Coroutine[object, object, None]]
     ) -> None:
         while self.can_dispatch():
             link.changed.clear()
@@ -195,7 +232,7 @@ class Generation:
                     self._turn.result()
                 self._turn = None
             if self._turn is None and link.inbox is not None and not link.has_waiter():
-                self._turn = asyncio.create_task(self._wake(runtime, link, settings))
+                self._turn = asyncio.create_task(wake())
                 self._turn.add_done_callback(lambda _: link.changed.set())
             await link.changed.wait()
 

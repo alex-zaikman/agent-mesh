@@ -28,6 +28,7 @@ from agentmesh.logs.context import (
 )
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.errors import LifecycleError
+from agentmesh.runtimes.sandbox import UnresolvedAllocation
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.notices import Notice, NoticeKind
@@ -82,6 +83,17 @@ class Agent:
     def retry_runtime(self) -> bool:
         """Reserve a replacement if the supervisor is paused."""
         return self._launch.retry_runtime()
+
+    @property
+    def active_turn_id(self) -> UUID | None:
+        """Return the current dedicated attempt, including preparation."""
+        return self._launch.ready.result().active_turn_id
+
+    async def cancel_turn(self, attempt_id: UUID) -> bool:
+        """Interrupt only this attempt and wait for its verified cleanup."""
+        if agent_owned.get():
+            raise LifecycleError("agent code cannot join turn teardown")
+        return await self._launch.ready.result().cancel_turn(attempt_id)
 
     async def stop(self) -> None:
         """Stop this launch and verify retirement."""
@@ -218,7 +230,9 @@ class Launch:
                         f"retirement unconfirmed for {self.contract.name}"
                     )
                     cleanup.__cause__ = error
-        if cleanup is None and not isinstance(failure, ShutdownTimeout):
+        if cleanup is None and not isinstance(
+            failure, (ShutdownTimeout, UnresolvedAllocation)
+        ):
             self._retired(self, failure)
         if cleanup is not None:
             self._uncertain(cleanup)
@@ -293,6 +307,12 @@ class Launch:
                     return self._sidecar_exited()
                 if not self.handed_off:
                     return MeshClosed("launch stopped before handoff")
+        except UnresolvedAllocation as error:
+            if self.handed_off:
+                self.ready.result().report(
+                    Notice.from_failure(NoticeKind.SIDECAR_EXITED, error)
+                )
+            return error
         except ServiceShutdownTimeout:
             if self.handed_off and (
                 self._disconnect_observed() or not self.stopped.is_set()

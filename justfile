@@ -38,3 +38,25 @@ imports:
 # Run the tests
 test:
     uv run pytest
+
+# Prepare a Linux glibc customer image with the private guest relay.
+sandbox-image image tag arch=`uname -m | sed 's/^arm64$/aarch64/'`:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bundle=$(mktemp -d)
+    trap 'rm -rf "$bundle"' EXIT
+    version=$(uv run --locked python -c 'import platform; print(platform.python_version())')
+    target="{{arch}}-unknown-linux-gnu"
+    uv python install --no-bin --install-dir .tools/guest "cpython-$version-linux-{{arch}}-gnu"
+    cp -R ".tools/guest/cpython-$version-linux-{{arch}}-gnu" "$bundle/python"
+    uv export --locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy -o "$bundle/requirements.txt" >/dev/null
+    uv pip install --only-binary :all: --require-hashes --python-platform "$target" --python-version "$version" --target "$bundle/wheels" -r "$bundle/requirements.txt"
+    mkdir -p "$bundle/agentmesh/bridge"
+    cp -R src/agentmesh/{__init__.py,contract,logs,settings} "$bundle/agentmesh/"
+    cp src/agentmesh/bridge/{__init__,client,errors,relay}.py "$bundle/agentmesh/bridge/"
+    find "$bundle/agentmesh" -name __pycache__ -prune -exec rm -rf {} +
+    docker build --network none -f docker/relay.Dockerfile --build-arg IMAGE="{{image}}" --build-arg SERIES="${version%.*}" -t "{{tag}}" "$bundle"
+
+# Exercise the packaged guest on an isolated Docker gateway and local NATS.
+qualify-openshell:
+    uv run --locked python -m tests.toolkit.qualification

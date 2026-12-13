@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from uuid import UUID
 
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import Generation, RuntimeFactory
@@ -42,6 +43,17 @@ class Supervisor:
         """Wait until the service begins shutdown."""
         await self._stopped.wait()
 
+    @property
+    def active_turn_id(self) -> UUID | None:
+        if self._generation and self._generation.dedicated:
+            return self._generation.dedicated.attempt
+        return None
+
+    async def cancel_turn(self, attempt: UUID) -> bool:
+        if not self._generation:
+            return False
+        return await self._generation.cancel_turn(attempt)
+
     def retry_runtime(self) -> bool:
         """Reserve one new attempt while paused."""
         if self._stopped.is_set() or self._generation is not None:
@@ -70,6 +82,8 @@ class Supervisor:
 
     def stop(self, owner: asyncio.Task[None], link: AgentLink) -> None:
         """Unblock the owner wherever it is waiting."""
+        if self._generation and self._generation.dedicated:
+            self._generation.dedicated.interrupt()
         if self._generation is not None and self._generation.entering:
             owner.cancel()
         self._retry.set()

@@ -45,7 +45,9 @@ class Session:
         link: AgentLink,
         *,
         queue_bytes: int,
+        turn_live: Callable[[], bool] | None = None,
     ) -> None:
+        self._turn_live = turn_live
         self._reader = reader
         self._writer = writer
         self._link = link
@@ -92,17 +94,41 @@ class Session:
                 if request.id in self._active:
                     raise ProtocolError("active request ID reused")
                 self._active.add(request.id)
+                if self._turn_live is not None:
+                    parent = self._opening_wake
+                    if (
+                        not isinstance(request, Send)
+                        or parent is None
+                        or request.conversation_id != parent.conversation_id
+                        or request.in_reply_to != parent.id
+                    ):
+                        self._reply(
+                            Failure(
+                                id=request.id,
+                                code=FailureCode.INVALID_REQUEST,
+                                detail="expected a send for the active delivery",
+                            )
+                        )
+                        continue
                 match request:
                     case Send() | Manage():
                         self._send_queue.put(request, len(data))
                     case Wait():
                         self._register_wait(request)
         except asyncio.IncompleteReadError as error:
+            if self._turn_live is not None and (
+                error.partial or self._active or self._draining
+            ):
+                raise ProtocolError("unfinished bridge exchange") from None
             if error.partial:
                 self._invalid_frame()
         except asyncio.LimitOverrunError, ProtocolError:
+            if self._turn_live is not None:
+                raise
             self._invalid_frame()
         except OSError, asyncio.QueueFull:
+            if self._turn_live is not None:
+                raise
             return
 
     def _invalid_frame(self) -> None:
@@ -161,9 +187,11 @@ class Session:
                             )
                     else:
                         async with asyncio.timeout(self._link.io_timeout):
-                            response = await self._link.send(request)
+                            response = await self._link.send(request, self._turn_live)
                 self._reply(response)
         except BridgeError, BusError, OSError, asyncio.QueueFull:
+            if self._turn_live is not None:
+                raise
             # Losing the flush after publication leaves the send unconfirmed.
             self.close()
 
@@ -204,6 +232,8 @@ class Session:
                         self._draining = False
                         self._link.changed.set()
         except OSError:
+            if self._turn_live is not None:
+                raise
             self.close()
 
     async def _submit_next_reply(self) -> bool:

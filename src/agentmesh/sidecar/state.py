@@ -428,21 +428,25 @@ class Task(BaseModel):
             else self.rules
         )
 
-    def observe(self, item: Incoming) -> Publication | None:
+    def publication(self, item: Incoming) -> Publication | None:
         message = item.envelope
         step = self.sends.get(operation_key(message.sender, message.operation_id))
         if not step or item.digest != step.digest:
             return None
-        self.confirm(step)
         return step
 
-    def admit(
-        self, item: Incoming, step: Publication, contract: SpawnContract
-    ) -> Received | Reason | Duplicate:
+    def _delivery(
+        self, item: Incoming, step: Publication, worker: str
+    ) -> tuple[str, Admission | None, UUID | None]:
         message = item.envelope
-        worker = contract.name
         key = delivery_key(message.id, worker, item.group, message.target)
         previous = self.deliveries.get(key)
+        return key, previous, previous.branch if previous else step.branch
+
+    def refusal(
+        self, item: Incoming, step: Publication, worker: str
+    ) -> Reason | Duplicate | None:
+        _, previous, branch_id = self._delivery(item, step, worker)
         if previous:
             if (
                 not item.consumer
@@ -452,16 +456,33 @@ class Task(BaseModel):
                 return Duplicate.COPY
             if previous.attempt >= item.attempt:
                 return Duplicate.STALE
-            branch_id = previous.branch
-            branch = self.branches[branch_id]
-        elif step.branch:
-            branch_id = step.branch
-            branch = self.branches[branch_id]
+        branch = self.branches[branch_id] if branch_id else None
+        if branch and not previous:
             to_worker = step.sender == branch.requester
             group = branch.group if to_worker else None
             recipient = branch.responder if to_worker else branch.requester
             if item.group != group or (not group and worker != recipient):
                 return Reason.PERMISSION
+        requester = branch.requester if branch else step.sender
+        rules = branch.rules if branch else self.opening_rules(step)
+        if (
+            worker == requester
+            and (item.group or not step.branch)
+            and not rules.one_way
+        ):
+            return Reason.SELF
+        if not previous and self.turns_exhausted:
+            return Reason.TURNS
+        return None
+
+    def admit(
+        self, item: Incoming, step: Publication, contract: SpawnContract
+    ) -> Received:
+        message = item.envelope
+        worker = contract.name
+        key, previous, branch_id = self._delivery(item, step, worker)
+        if branch_id:
+            branch = self.branches[branch_id]
         else:
             rules = self.opening_rules(step)
             branch_id = uuid7()
@@ -476,16 +497,8 @@ class Task(BaseModel):
                 hops=step.hops,
                 counts={step.kind: 1},
             )
-        if (
-            worker == branch.requester
-            and (item.group or not step.branch)
-            and not branch.rules.one_way
-        ):
-            return Reason.SELF
         if previous:
             self.retries += 1
-        elif self.turns_exhausted:
-            return Reason.TURNS
         self.branches[branch_id] = branch
         if item.group and (
             branch.latest == message.id

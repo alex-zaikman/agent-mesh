@@ -16,11 +16,11 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
+from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN, SandboxIdentity
 from agentmesh.credentials.grants import (
     CredentialError,
     Grant,
     GrantDenied,
-    SandboxIdentity,
     TaskBinding,
 )
 from agentmesh.credentials.journal import Action, Journal, Mutation
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
 # OpenShell 0.1.12 permits operators to reduce the replay window to one minute.
 MINIMUM_REPLAY_WINDOW = timedelta(minutes=1)
-GATEWAY_ERROR_DOMAIN = "openshell.nvidia.com"
 
 
 class ReconciliationRequired(CredentialError):
@@ -199,9 +198,9 @@ class OpenShellCredentials:
         )
         remote = response.sandbox
         if (
-            remote.metadata.id != sandbox.id
-            or remote.metadata.name != sandbox.name
-            or remote.metadata.workspace != sandbox.workspace
+            not sandbox.matches(
+                remote.metadata.workspace, remote.metadata.name, remote.metadata.id
+            )
             or not remote.metadata.resource_version
             or not remote.HasField("spec")
         ):

@@ -18,7 +18,7 @@ from openshell._proto.openshell_pb2_grpc import (
 )
 
 from agentmesh.broker.server import HOST
-from agentmesh.credentials.openshell import GATEWAY_ERROR_DOMAIN
+from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN
 from tests.toolkit.ports import ANY_FREE_PORT
 
 
@@ -29,6 +29,7 @@ class Failure:
     code: grpc.StatusCode
     reason: str = ""
     domain: str = GATEWAY_ERROR_DOMAIN
+    field: str | None = None
 
 
 class OpenShellPeer(OpenShellServicer):
@@ -84,6 +85,10 @@ class OpenShellPeer(OpenShellServicer):
                 status = status_pb2.Status(
                     code=outcome.code.value[0], message=outcome.reason, details=[detail]
                 )
+                if outcome.field:
+                    bad = error_details_pb2.BadRequest()
+                    bad.field_violations.add(field=outcome.field)
+                    status.details.add().Pack(bad)
                 trailers = (("grpc-status-details-bin", status.SerializeToString()),)
             await context.abort(
                 outcome.code, outcome.reason, trailing_metadata=trailers
@@ -92,9 +97,11 @@ class OpenShellPeer(OpenShellServicer):
 
 
 @asynccontextmanager
-async def serve_openshell() -> AsyncIterator[tuple[OpenShellPeer, grpc.aio.Channel]]:
+async def serve_openshell(
+    peer: OpenShellPeer | None = None,
+) -> AsyncIterator[tuple[OpenShellPeer, grpc.aio.Channel]]:
     """Start a scripted RPC endpoint and verify the entire script ran."""
-    peer = OpenShellPeer()
+    peer = peer or OpenShellPeer()
     server = grpc.aio.server()
     add_OpenShellServicer_to_server(peer, server)
     port = server.add_insecure_port(f"{HOST}:{ANY_FREE_PORT}")

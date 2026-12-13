@@ -8,6 +8,8 @@ from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from agentmesh.contract.sandbox import SandboxIdentity
+
 
 class CredentialError(RuntimeError):
     """Report a credential grant or reconciliation failure."""
@@ -15,16 +17,6 @@ class CredentialError(RuntimeError):
 
 class GrantDenied(CredentialError):
     """Refuse an unapproved, expired, or incorrectly bound grant."""
-
-
-class SandboxIdentity(BaseModel):
-    """Identify a sandbox allocated by the trusted runtime."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    workspace: str = Field(min_length=1)
-    name: str = Field(min_length=1)
-    id: str = Field(min_length=1)
 
 
 class TaskBinding(BaseModel):

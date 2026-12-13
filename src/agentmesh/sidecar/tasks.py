@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -59,6 +60,11 @@ PRUNE_INTERVAL = 30
 
 type Outcome = Sent | StorageRefused | Failure
 type Publisher = Callable[[Opening], Awaitable[Outcome]]
+
+
+@dataclass(frozen=True)
+class Preparation:
+    remaining: float
 
 
 def request_id(request: Opening | Send) -> int:
@@ -535,8 +541,9 @@ class Tasks:
         eligible: Callable[[], bool],
         *,
         wake: bool,
+        prepare: bool = False,
         report: Callable[[Notice], None] | None = None,
-    ) -> Received | Reason | Duplicate:
+    ) -> Received | Reason | Duplicate | Preparation:
         """Commit before exposure and return the charge on proven cancellation."""
         started = perf_counter()
         async with self._lock:
@@ -544,7 +551,9 @@ class Tasks:
             if task and not self._allows(contract.name, task.id, task):
                 return Reason.PERMISSION
             if task and not task.expired(self._clock()):
-                decision = await self._admit(task, item, contract, eligible)
+                decision = await self._admit(task, item, contract, eligible, prepare)
+                if isinstance(decision, Preparation):
+                    return decision
                 task = self._tasks[task.id]
                 reason, used, limit = self._admission_usage(task, decision)
             else:
@@ -622,14 +631,23 @@ class Tasks:
         item: Incoming,
         contract: SpawnContract,
         eligible: Callable[[], bool],
-    ) -> Received | Reason | Duplicate:
+        prepare: bool,
+    ) -> Received | Reason | Duplicate | Preparation:
         # Matching ingress confirms the send even if we later withdraw the handoff.
-        step = prior.observe(item)
+        step = prior.publication(item)
         if step is None:
             return Reason.UNKNOWN
-        self._dirty.add(prior.id)
+        if not step.published:
+            prior.confirm(step)
+            self._dirty.add(prior.id)
+        refusal = prior.refusal(item, step, contract.name)
+        if prepare and refusal is None:
+            # Keep matching ingress evidence even when provisioning later fails.
+            if prior.id in self._dirty:
+                await self._save(prior)
+            return Preparation(prior.deadline - self._clock())
         task = prior.proposal()
-        decision = task.admit(item, step, contract)
+        decision = refusal or task.admit(item, step, contract)
         if decision == Reason.TURNS:
             task.record_refusal(Reason.TURNS)
         await self._save_proposal(task, prior)

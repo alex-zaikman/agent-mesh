@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 
 from agentmesh.bus.client import (
@@ -21,6 +21,7 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.context import correlation, without_request_context
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.runtimes.sandbox import SandboxFactory
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
 from agentmesh.sidecar.durable import receive
@@ -115,6 +116,7 @@ class Lifetime:
         consumers: tuple[str, ...] | None = None,
     ) -> None:
         self._tasks = tasks
+        self._dedicated = isinstance(factory, SandboxFactory)
         self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._stopped = asyncio.Event()
         self.supervisor = (
@@ -261,6 +263,7 @@ class Lifetime:
                 report=self.supervisor.report if self.supervisor else None,
             )
             self._link = link
+            link.dedicated = self._dedicated
             subscriptions = [
                 await bus.subscribe(sub.subject, queue=sub.queue_group)
                 for sub in contract.subscriptions
@@ -309,12 +312,14 @@ class Lifetime:
                 session.close()
             await asyncio.gather(*sessions)
 
-        if path.exists(follow_symlinks=False):
-            raise FileExistsError(path)
-        server = await asyncio.start_unix_server(
-            accept, path, limit=MAX_FRAME_BYTES, start_serving=False
-        )
-        async with server, group:
+        server = None
+        if not self._dedicated:
+            if path.exists(follow_symlinks=False):
+                raise FileExistsError(path)
+            server = await asyncio.start_unix_server(
+                accept, path, limit=MAX_FRAME_BYTES, start_serving=False
+            )
+        async with server or nullcontext(), group:
             readers = [
                 group.create_task(self._receive(sub, link)) for sub in subscriptions
             ]
@@ -328,7 +333,8 @@ class Lifetime:
                     )
                 )
             try:
-                await server.start_serving()
+                if server:
+                    await server.start_serving()
                 if not self._stopped.is_set():
                     if self.supervisor is None:
                         self._ready.set_result(None)
@@ -347,8 +353,9 @@ class Lifetime:
                         stop.cancel()
             finally:
                 self._stop()
-                server.close()
-                server.abort_clients()
+                if server:
+                    server.close()
+                    server.abort_clients()
                 for reader in readers:
                     reader.cancel()
 
