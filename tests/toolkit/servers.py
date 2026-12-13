@@ -38,19 +38,19 @@ async def hold_open(
 
 @pytest.fixture
 def delayed_broker_exit(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
-    """Hold the real exit status until retirement joins the mesh watcher."""
+    """Hold the real exit status until the launch joins retirement."""
     visible = asyncio.Event()
-    watching = False
     wait = RunningServer.wait_exited
     status = RunningServer.returncode
 
     async def delayed(server: RunningServer) -> int:
-        nonlocal watching
-        if watching:
-            visible.set()
-        watching = True
         code = await wait(server)
-        await visible.wait()
+        # Only retirement has a waiting parent while the mesh is open.
+        while not visible.is_set():
+            if asyncio.capture_call_graph(limit=0).awaited_by:
+                visible.set()
+                break
+            await asyncio.sleep(0)
         return code
 
     def returncode(server: RunningServer) -> int | None:
