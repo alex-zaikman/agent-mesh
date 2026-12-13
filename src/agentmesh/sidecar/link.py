@@ -34,7 +34,13 @@ from agentmesh.contract.wire import UnknownFields
 from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
-from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
+from agentmesh.sidecar.state import (
+    Duplicate,
+    Incoming,
+    Opening,
+    Reserved,
+    envelope_digest,
+)
 from agentmesh.sidecar.tasks import Outcome, Tasks, request_id
 
 logger = logging.getLogger(__name__)
@@ -210,8 +216,11 @@ class AgentLink:
             self._room.set()
             if isinstance(decision, Received):
                 return decision
-            if decision is None:
+            if decision == Duplicate.COPY:
                 self.settle(Settlement.ACK)
+            elif decision == Duplicate.STALE:
+                # A late ACK would settle the newer worker's attempt too.
+                self.settle(Settlement.LEAVE_PENDING)
             elif decision == Reason.SELF and item.group:
                 # A different member of the shared consumer may accept this job.
                 self.settle(Settlement.RETRY)

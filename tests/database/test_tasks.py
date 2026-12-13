@@ -20,6 +20,7 @@ from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import Reason, Received, SendReceipt, Sent
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.sidecar.tasks import open_tasks
 from tests.toolkit.clock import Clock
 from tests.toolkit.conversations import (
@@ -30,6 +31,7 @@ from tests.toolkit.conversations import (
     incoming,
     opening,
     play,
+    refuse_journal_updates,
     reply,
     reserve,
     retiring_sender,
@@ -37,6 +39,33 @@ from tests.toolkit.conversations import (
 
 
 class TestTasks:
+    @pytest.mark.parametrize("ingress", [False, True])
+    async def test_replay_requires_durable_evidence_after_a_write_failure(
+        self, tmp_path: Path, ingress: bool
+    ) -> None:
+        root = opening()
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, root)
+            with refuse_journal_updates(tmp_path):
+                with pytest.raises(JournalUnavailable):
+                    if ingress:
+                        await owner.admit(
+                            incoming(message), WORKER, lambda: True, wake=True
+                        )
+                    else:
+                        await owner.confirm(message, root, SOURCE, False)
+                with pytest.raises(SendUnconfirmed):
+                    await owner.reserve(root, SOURCE, lambda: True)
+            recovered = await owner.reserve(root, SOURCE, lambda: True)
+            assert recovered.receipt.message_id == message.id
+            if ingress:
+                parent = await owner.admit(
+                    incoming(message, 2), WORKER, lambda: True, wake=True
+                )
+                assert parent.id == message.id
+        async with open_tasks(tmp_path) as restored:
+            assert await restored.reserve(root, SOURCE, lambda: True) == recovered
+
     async def test_restore_distinguishes_reordered_grants_from_changed_authority(
         self, tmp_path: Path
     ) -> None:
@@ -166,6 +195,55 @@ class TestTasks:
                 parent.id,
                 parent.conversation_id,
             )
+
+    async def test_pooled_revision_reserves_room_for_the_requester_inbox(self) -> None:
+        route = "jobs.run"
+        source = SpawnContract("r" * 100, can_talk_to=[route])
+        worker = SpawnContract(
+            "worker",
+            can_talk_to=[source.name],
+            listen_to=[route],
+            durable=True,
+            queue_group="pool",
+        )
+        endings = tuple(f"choice{i}" + "y" * 54 for i in range(24))
+        rules = Conversation(
+            name="review",
+            start=Kind.REQUEST,
+            end=endings,
+            rules={
+                Kind.REQUEST: {Role.RESPONDER: (Kind.RESULT,)},
+                Kind.RESULT: {Role.REQUESTER: (Kind.REVISION,)},
+                Kind.REVISION: {Role.RESPONDER: endings},
+            },
+        )
+        request = opening().model_copy(
+            update={"requester": source.name, "target": route, "conversation": rules}
+        )
+        async with open_tasks() as owner:
+            item = incoming(
+                (await owner.reserve(request, source, lambda: True)).envelope
+            )
+            item.consumer = item.group = worker.queue_group
+            parent = await owner.admit(item, worker, lambda: True, wake=True)
+            result = await owner.reserve(
+                reply(parent, Kind.RESULT), worker, lambda: True
+            )
+            draft = await owner.admit(
+                incoming(result.envelope), source, lambda: True, wake=True
+            )
+            revision = reply(draft, Kind.REVISION)
+            large = revision.model_copy(
+                update={"payload": "x" * (MAX_ENVELOPE_BYTES - 3500)}
+            )
+            with pytest.raises(ProtocolError, match="delivery limits"):
+                await owner.reserve(large, source, lambda: True)
+            retry = incoming(
+                (await owner.reserve(revision, source, lambda: True)).envelope
+            )
+            retry.consumer = retry.group = worker.queue_group
+            received = await owner.admit(retry, worker, lambda: True, wake=True)
+            assert {action.target for action in received.actions} == {source.subject}
 
     async def test_reserve_bounds_refreshed_actions_on_redelivery(self) -> None:
         endings = tuple(f"finish{i:02d}" + "x" * 56 for i in range(32))

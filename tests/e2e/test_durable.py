@@ -11,7 +11,7 @@ from uuid import uuid7
 import pytest
 from mcp import Client
 
-from agentmesh.bridge import Kind, MessageRef, correlation
+from agentmesh.bridge import Kind, MessageRef, Reason, correlation
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
@@ -267,7 +267,7 @@ class TestDurable:
                 release.set()
                 assert (await replies.get()).in_reply_to == receipt.message_id
 
-    async def test_uncovered_topic_allows_core_messages_but_not_durable_replies(
+    async def test_uncovered_topic_delivers_granted_work_to_core_listeners(
         self,
     ) -> None:
         source, listener = Participant(), Participant()
@@ -277,17 +277,22 @@ class TestDurable:
             await listener.spawn(
                 mesh, "reader", durable=False, listen_to=["news.local"]
             )
-            await source.spawn(mesh, "source", can_talk_to=["news.local"])
-            assert isinstance(
-                await source.client.delegate(
-                    "news.local",
-                    "reply",
-                    parent=MessageRef(message_id=uuid7(), conversation_id=uuid7()),
-                ),
-                Refused,
+            await source.spawn(mesh, "source", can_talk_to=["source", "news.local"])
+            await source.send("source", "no grant")
+            denied = await source.delegate(
+                await source.messages.get(), "news.local", "denied"
             )
+            assert denied.code == Reason.PERMISSION
+            root = await source.send(
+                "source", "publish", delegates={"source": presets.notification()}
+            )
+            await source.delegate(await source.messages.get(), "news.local", "granted")
             await source.send("news.local", "announcement")
-            assert await listener.next() == "announcement"
+            assert [await listener.next(), await listener.next()] == [
+                "granted",
+                "announcement",
+            ]
+            assert (await listener.messages.get()).task_id == root.task_id
 
     async def test_startup_cannot_wait_for_work_that_requires_a_running_agent(
         self,

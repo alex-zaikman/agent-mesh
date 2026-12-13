@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid7
@@ -24,6 +26,20 @@ WORKER = SpawnContract("worker", can_talk_to=["source"])
 def assert_refused(outcome: SendReceipt | Refused, reason: Reason) -> None:
     assert isinstance(outcome, Refused), outcome
     assert outcome.code == reason
+
+
+@contextmanager
+def refuse_journal_updates(store: Path) -> Iterator[None]:
+    """Keep reads available while real SQLite transactions fail."""
+    (database,) = store.rglob("*.sqlite")
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "CREATE TRIGGER offline BEFORE UPDATE ON tasks BEGIN SELECT RAISE(FAIL,'offline'); END"
+        )
+        try:
+            yield
+        finally:
+            connection.execute("DROP TRIGGER offline")
 
 
 def disconnect_on_withdrawal() -> bool:

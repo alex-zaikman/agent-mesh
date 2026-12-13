@@ -43,7 +43,14 @@ from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_j
 from agentmesh.logs.context import current_correlation_id
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.notices import Notice, NoticeKind
-from agentmesh.sidecar.state import Incoming, Opening, Reserved, Task, operation_key
+from agentmesh.sidecar.state import (
+    Duplicate,
+    Incoming,
+    Opening,
+    Reserved,
+    Task,
+    operation_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +63,18 @@ type Publisher = Callable[[Opening], Awaitable[Outcome]]
 def request_id(request: Opening | Send) -> int:
     """Use zero for a trusted start with no socket request."""
     return request.id if isinstance(request, Send) else 0
+
+
+def _pending(request: Opening | Send) -> SendUnconfirmed:
+    return SendUnconfirmed(
+        BridgeClosed("confirmation pending"),
+        request.correlation_id,
+        request.operation_id,
+    )
+
+
+def _conversation_id(request: Opening | Send) -> UUID | None:
+    return request.conversation_id if isinstance(request, Send) else None
 
 
 def _intent(request: Opening | Send) -> str:
@@ -233,7 +252,7 @@ class Tasks:
             await finish(partial(self._journal.remove, key))
             self._tasks.pop(key, None)
 
-    def _replay(
+    async def _replay(
         self, task: Task, request: Opening | Send, contract: SpawnContract, intent: str
     ) -> Outcome | Reason | None:
         existing = task.sends.get(operation_key(contract.name, request.operation_id))
@@ -241,6 +260,12 @@ class Tasks:
             return Reason.CONFLICT if isinstance(request, Opening) else None
         if existing.intent != intent:
             return Reason.CONFLICT
+        if task.id in self._dirty:
+            # A prior confirmation may have reached memory while the store was down.
+            try:
+                await self._save(task)
+            except JournalUnavailable as error:
+                raise _pending(request) from error
         index = request_id(request)
         if existing.storage_refused:
             return StorageRefused(
@@ -252,11 +277,7 @@ class Tasks:
             return Sent(
                 id=index, receipt=task.receipt(request, contract, self._clock())
             )
-        raise SendUnconfirmed(
-            BridgeClosed("confirmation pending"),
-            request.correlation_id,
-            request.operation_id,
-        )
+        raise _pending(request)
 
     async def _refuse(
         self,
@@ -266,7 +287,7 @@ class Tasks:
         task: Task | None,
         started: float,
     ) -> Sent:
-        branch = request.conversation_id if isinstance(request, Send) else None
+        branch = _conversation_id(request)
         actions = ()
         task_id = None
         used = limit = None
@@ -318,7 +339,7 @@ class Tasks:
         max_payload: int = MAX_ENVELOPE_BYTES,
     ) -> Reserved | Outcome:
         started = perf_counter()
-        branch = request.conversation_id if isinstance(request, Send) else None
+        branch = _conversation_id(request)
         operation = request.operation_id
         intent = _intent(request)
         async with self._lock:
@@ -334,7 +355,7 @@ class Tasks:
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, prior, started
                     )
-                replay = self._replay(prior, request, contract, intent)
+                replay = await self._replay(prior, request, contract, intent)
                 if isinstance(replay, Reason):
                     return await self._refuse(request, contract, replay, prior, started)
                 if replay:
@@ -447,6 +468,7 @@ class Tasks:
                 step.storage_refused = True
             else:
                 task.confirm(step)
+            self._dirty.add(task.id)
             await self._save(task)
             if refused:
                 return StorageRefused(
@@ -464,7 +486,7 @@ class Tasks:
         *,
         wake: bool,
         report: Callable[[Notice], None] | None = None,
-    ) -> Received | Reason | None:
+    ) -> Received | Reason | Duplicate:
         """Commit before exposure and return the charge on proven cancellation."""
         started = perf_counter()
         async with self._lock:
@@ -477,6 +499,12 @@ class Tasks:
                 decision = await self._admit(prior, item, contract, eligible)
             task = self._tasks.get(item.envelope.task_id)
             reason, used, limit = self._admission_usage(task, decision)
+            if isinstance(decision, Received):
+                outcome = "admitted" if wake else "wait"
+                conversation = str(decision.conversation_id)
+            else:
+                outcome = decision
+                conversation = None
             logger.info(
                 "delivery decision",
                 extra={
@@ -485,12 +513,8 @@ class Tasks:
                     "reason": reason,
                     "kind": item.envelope.kind,
                     "attempt": item.attempt,
-                    "conversation_id": str(decision.conversation_id)
-                    if isinstance(decision, Received)
-                    else None,
-                    "outcome": ("admitted" if wake else "wait")
-                    if isinstance(decision, Received)
-                    else decision or "duplicate",
+                    "conversation_id": conversation,
+                    "outcome": outcome,
                     "turns": len(task.deliveries) if task else None,
                     "used": used,
                     "limit": limit,
@@ -512,7 +536,7 @@ class Tasks:
             return decision
 
     def _admission_usage(
-        self, task: Task | None, decision: Received | Reason | None
+        self, task: Task | None, decision: Received | Reason | Duplicate
     ) -> tuple[Reason | None, float | None, float | None]:
         if not task:
             return None, None, None
@@ -534,15 +558,16 @@ class Tasks:
         item: Incoming,
         contract: SpawnContract,
         eligible: Callable[[], bool],
-    ) -> Received | Reason | None:
+    ) -> Received | Reason | Duplicate:
         # Matching ingress confirms the send even if we later withdraw the handoff.
         step = prior.observe(item)
         if step is None:
             return Reason.UNKNOWN
+        self._dirty.add(prior.id)
         task = prior.proposal()
         decision = task.admit(item, step, contract)
         if decision == Reason.TURNS:
-            task.record_refusal(decision)
+            task.record_refusal(Reason.TURNS)
         await self._save_proposal(task, prior)
         if isinstance(decision, Received) and (
             not eligible() or task.expired(self._clock())

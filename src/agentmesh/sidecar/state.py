@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from hashlib import sha256
 from uuid import UUID, uuid7
 
@@ -30,6 +31,11 @@ WAKE_CONTEXT_ALLOWANCE = 256
 MAX_ACTION_OVERHEAD = (
     len(Action(kind=CustomKind("x" * MAX_KIND_LENGTH), target="").model_dump_json()) + 1
 )  # Separator between actions.
+
+
+class Duplicate(StrEnum):
+    COPY = "duplicate"
+    STALE = "stale_attempt"
 
 
 class Opening(BaseModel):
@@ -264,6 +270,7 @@ class Task(BaseModel):
         max_payload: int,
     ) -> Reserved | Reason:
         parent = branch_id = source = None
+        destination = contract.subject
         rules = self.rules
         hops = 0
         kind = rules.start
@@ -293,6 +300,12 @@ class Task(BaseModel):
                 rules = branch.rules
                 branch_id = source
                 hops = branch.hops + 1
+                recipient = (
+                    Role.RESPONDER
+                    if contract.name == branch.requester
+                    else Role.REQUESTER
+                )
+                destination = branch.target(recipient)
         if subject == contract.subject and not rules.one_way:
             return Reason.SELF
         if not self.allows_depth(hops):
@@ -320,9 +333,6 @@ class Task(BaseModel):
             or len(encoded) > max_payload
         ):
             raise ProtocolError("message exceeds route limits")
-        destination = contract.subject
-        if branch_id and self.branches[branch_id].group:
-            destination = self.branches[branch_id].subject
         # Progress can unlock a larger action list when this parent is redelivered.
         overhead = WAKE_CONTEXT_ALLOWANCE
         if not message.done:
@@ -398,7 +408,7 @@ class Task(BaseModel):
 
     def admit(
         self, item: Incoming, step: Publication, contract: SpawnContract
-    ) -> Received | Reason | None:
+    ) -> Received | Reason | Duplicate:
         message = item.envelope
         worker = contract.name
         key = delivery_key(message.id, worker, item.group, message.target)
@@ -408,9 +418,10 @@ class Task(BaseModel):
                 not item.consumer
                 or previous.consumer != item.consumer
                 or previous.sequence != item.sequence
-                or previous.attempt >= item.attempt
             ):
-                return None
+                return Duplicate.COPY
+            if previous.attempt >= item.attempt:
+                return Duplicate.STALE
             branch_id = previous.branch
             branch = self.branches[branch_id]
         elif step.branch:

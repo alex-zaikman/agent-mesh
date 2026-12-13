@@ -15,9 +15,12 @@ from pathlib import Path
 from socket import MSG_PEEK
 from uuid import uuid7
 
+import pytest
+
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
+from agentmesh.bus.consumers import Delivery
 from agentmesh.contract import presets
 from agentmesh.contract.conversation import Budget
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
@@ -35,8 +38,10 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.wire import UnknownFields
 from agentmesh.logs.context import correlation
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.durable import _deliver
 from agentmesh.sidecar.generation import RuntimeFactory
-from agentmesh.sidecar.link import AgentLink
+from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
 from agentmesh.sidecar.state import Incoming, Opening
@@ -46,6 +51,46 @@ from agentmesh.spawner.paths import socket_path
 from tests.toolkit.messages import a_failure, a_wait
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
 from tests.toolkit.supervision import Work
+
+
+@asynccontextmanager
+async def pooled_attempt(
+    bus: Connection,
+    tasks: Tasks,
+    worker: SpawnContract,
+    delivery: Delivery,
+    settings: SidecarSettings,
+) -> AsyncGenerator[Received | None]:
+    """Hold an admitted worker until failure while other pulls reach the pool."""
+    assert worker.queue_group
+    link = AgentLink(
+        worker,
+        bus,
+        UnknownFields.REJECT,
+        tasks=tasks,
+        capacity=1,
+        can_dispatch=lambda: True,
+        io_timeout=HUNG_TEST_GUARD,
+    )
+    link.notify()
+    link.changed.clear()
+    async with asyncio.TaskGroup() as group:
+        group.create_task(
+            _deliver(
+                worker.queue_group,
+                delivery,
+                link,
+                settings,
+                lambda notice: pytest.fail(str(notice)),
+            )
+        )
+        await link.changed.wait()
+        message = await link.claim(lambda: True, wake=True)
+        try:
+            yield message
+        finally:
+            if message:
+                link.settle(Settlement.RETRY)
 
 
 def large_delivery(subject: str) -> Work:
