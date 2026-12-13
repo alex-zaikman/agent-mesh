@@ -7,7 +7,6 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid7
 
@@ -15,7 +14,7 @@ from agentmesh.contract.conversation import Budget, Conversation, Role, Status
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import Reason, Received, Refused, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.state import Incoming, Opening, Reserved
+from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
 from agentmesh.sidecar.tasks import Tasks, open_tasks
 from agentmesh.spawner import presets
 
@@ -89,7 +88,7 @@ def opening(budget: Budget | None = None) -> Opening:
 def incoming(message: Envelope, attempt: int = 1) -> Incoming:
     return Incoming(
         envelope=message,
-        digest=sha256(encode_envelope(message)).hexdigest(),
+        digest=envelope_digest(encode_envelope(message)),
         consumer="private",
         sequence=1,
         attempt=attempt,

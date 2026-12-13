@@ -10,7 +10,6 @@ from contextlib import (
     asynccontextmanager,
     suppress,
 )
-from hashlib import sha256
 from pathlib import Path
 from socket import MSG_PEEK
 from uuid import uuid7
@@ -44,7 +43,7 @@ from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
-from agentmesh.sidecar.state import Incoming, Opening
+from agentmesh.sidecar.state import Incoming, Opening, envelope_digest
 from agentmesh.sidecar.supervisor import Supervisor
 from agentmesh.sidecar.tasks import Tasks
 from agentmesh.spawner.paths import socket_path
@@ -268,9 +267,7 @@ async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
         delegates={},
     )
     message = (await owner.reserve(request, sender, lambda: True)).envelope
-    item = Incoming(
-        envelope=message, digest=sha256(encode_envelope(message)).hexdigest()
-    )
+    item = Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
     parent = await owner.admit(item, worker, lambda: True, wake=False)
     assert isinstance(parent, Received)
     return parent
