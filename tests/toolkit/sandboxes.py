@@ -34,6 +34,8 @@ from agentmesh.contract.team import Action, ListAgents
 from agentmesh.spawner.openshell import OpenShell
 from tests.toolkit.openshellpeer import Failure, OpenShellPeer, serve_openshell
 
+WORKSPACE = "mesh"
+
 
 class Compute(OpenShellPeer):
     def __init__(self) -> None:
@@ -60,7 +62,7 @@ class Compute(OpenShellPeer):
         self.preparing = asyncio.Event()
         self.attached: asyncio.Queue[str] = asyncio.Queue()
         self.detached: asyncio.Queue[str] = asyncio.Queue()
-        self.lookup_error: grpc.StatusCode | None = None
+        self.next_lookup: grpc.StatusCode | tuple[str, str] | None = None
         self.lookups: list[tuple[str, str]] = []
         self.lost_attach = False
         self.lost_detach = False
@@ -77,13 +79,15 @@ class Compute(OpenShellPeer):
         self, request: pb.GetProviderRequest, context: grpc.aio.ServicerContext
     ) -> pb.ProviderResponse:
         workspace = request.workspace_scope.workspace
-        self.lookups.append((workspace, request.name))
-        if self.lookup_error:
-            await context.abort(self.lookup_error, "private gateway diagnostic")
+        name = request.name
+        self.lookups.append((workspace, name))
+        outcome, self.next_lookup = self.next_lookup, None
+        if isinstance(outcome, grpc.StatusCode):
+            await context.abort(outcome, "private gateway diagnostic")
+        elif outcome is not None:
+            workspace, name = outcome
         return pb.ProviderResponse(
-            provider=dm.Provider(
-                metadata=dm.ObjectMeta(workspace=workspace, name=request.name)
-            )
+            provider=dm.Provider(metadata=dm.ObjectMeta(workspace=workspace, name=name))
         )
 
     def mutate(
@@ -352,7 +356,7 @@ async def compute(
                 channel,
                 gateway="local",
                 profiles=profiles,
-                workspace="mesh",
+                workspace=WORKSPACE,
                 state=directory,
                 image="prepared",
                 argv=("/bin/cat",),
