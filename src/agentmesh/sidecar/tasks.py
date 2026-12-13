@@ -135,8 +135,19 @@ class Tasks:
         self._lock = asyncio.Lock()
         self._next_expiry = float("inf")
 
+    async def seal(self, key: UUID) -> None:
+        """Keep the task closed even when its final write must be retried."""
+        async with self._lock:
+            task = self._tasks.get(key)
+            if task is not None and not task.expired(self._clock()):
+                task.sealed = True
+                self._dirty.add(key)
+                await self._save(task)
+
     @asynccontextmanager
-    async def mutation(self, key: UUID) -> AsyncGenerator[Task]:
+    async def mutation(
+        self, key: UUID, *, publish: Callable[[], None] | None = None
+    ) -> AsyncGenerator[Task]:
         async with self._lock:
             prior = self._tasks.get(key)
             if prior is None or prior.expired(self._clock()):
@@ -145,6 +156,12 @@ class Tasks:
             yield proposal
             if proposal != prior:
                 await self._save_proposal(proposal, prior)
+                if publish:
+                    try:
+                        publish()
+                    except BaseException:
+                        await self._undo(key, prior)
+                        raise
 
     def remaining(self, key: UUID) -> float:
         task = self._tasks.get(key)

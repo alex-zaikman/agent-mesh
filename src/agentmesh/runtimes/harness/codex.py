@@ -43,6 +43,9 @@ class Codex(Harness):
             "mcp_servers.mesh.enabled_tools": launch.tools,
             "mcp_servers.mesh.required": True,
         }
+        # Only the tools granted to this launch can run unattended.
+        for tool in launch.tools:
+            settings[f"mcp_servers.mesh.tools.{tool}.approval_mode"] = "approve"
         if self.reasoning_effort:
             settings["model_reasoning_effort"] = self.reasoning_effort
         for key, value in settings.items():

@@ -26,6 +26,7 @@ from agentmesh.contract.team import (
     Topic,
     project,
 )
+from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.logs.context import without_request_context
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.harness.api import Harness, load_harness
@@ -292,12 +293,16 @@ class Team:
         agent._launch.managed_stop = self._stop_handle
         try:
             if reservation:
+                assert spec.request
                 await reservation.commit(
                     agent.launch_id,
                     contract,
-                    bool(spec.policy and Action.SPAWN in spec.policy.actions),
+                    spec.request.lifetime,
+                    Action.SPAWN in auth.actions,
+                    partial(self._promote, member, reservation),
                 )
-                auth.ready = True
+            else:
+                self._refresh()
             if scope and scope not in self._timers:
                 self._timers[scope] = asyncio.get_running_loop().call_later(
                     self.tasks.remaining(scope),
@@ -305,11 +310,16 @@ class Team:
                     scope,
                     context=self._context.copy(),
                 )
-            self._refresh()
         except BaseException:
             await self._retire(member)
             raise
         return member
+
+    def _promote(self, member: Member, reservation: Reservation) -> None:
+        reservation.check()
+        self._current(member.agent)
+        member.authority.ready = True
+        self._refresh()
 
     async def stop(self, agent: Agent) -> None:
         _host()
@@ -364,9 +374,7 @@ class Team:
         _host()
         async with self._lock:
             try:
-                if self.tasks.remaining(task_id):
-                    async with self.tasks.mutation(task_id) as task:
-                        task.sealed = True
+                await self.tasks.seal(task_id)
             finally:
                 await self._release(task_id)
 
@@ -381,7 +389,13 @@ class Team:
                 await self._retire(member)
 
     def _expire(self, task_id: UUID) -> None:
-        self._schedule(self.release_children(task_id))
+        self._schedule(self._release_expired(task_id))
+
+    async def _release_expired(self, task_id: UUID) -> None:
+        try:
+            await self.release_children(task_id)
+        except JournalUnavailable:
+            logger.warning("task seal pending storage recovery task=%s", task_id)
 
     def _schedule(self, work: Coroutine[object, object, None]) -> None:
         task = asyncio.create_task(work, context=self._context.copy())
@@ -429,6 +443,7 @@ class Team:
                 )
                 if (
                     not parent
+                    or not self.tasks.remaining(wake.task_id)
                     or not parent.spec.policy
                     or not current()
                     or not parent.authority.allows(wake.task_id)
@@ -556,19 +571,5 @@ class Team:
             await self._retire(old)
             await reservation.retired()
             reservation.check()
-        member = await self._join(spec, reservation)
-        try:
-            return await reservation.finish(
-                ManagementResult(
-                    result=ManagementStatus.OK,
-                    operation_id=reservation.request.operation_id,
-                    name=contract.name,
-                    subject=contract.subject,
-                    launch_id=member.agent.launch_id,
-                    previous_launch_id=old.agent.launch_id if old else None,
-                    lifetime=spawn.lifetime,
-                )
-            )
-        except BaseException:
-            await self._retire(member)
-            raise
+        await self._join(spec, reservation)
+        return reservation.outcome

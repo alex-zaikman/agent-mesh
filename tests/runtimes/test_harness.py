@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -94,3 +95,20 @@ def test_duplicate_or_broken_plugins_are_isolated(
         load_harness("codex")
     with pytest.raises(ModuleNotFoundError):
         load_harness("broken")
+
+
+@pytest.mark.parametrize("previous", [None, "existing"])
+async def test_codex_approves_only_granted_mesh_tools(
+    tmp_path: Path, previous: str | None
+) -> None:
+    tools = ("send_message", "list_agents")
+    launch = Launch(
+        "worker", "role", tmp_path, tmp_path, tmp_path, {}, ("shim",), tools
+    )
+    async with Codex().bind(launch) as command:
+        args = command.arguments(previous)
+        config = tomllib.loads("\n".join(arg for arg in args if "=" in arg))
+        assert config["mcp_servers"]["mesh"]["tools"] == {
+            tool: {"approval_mode": "approve"} for tool in tools
+        }
+        assert "approval_policy" not in config

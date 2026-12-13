@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid7
 
 from agentmesh.contract.conversation import Budget, Conversation, Role, Status
@@ -28,12 +29,21 @@ def assert_refused(outcome: SendReceipt | Refused, reason: Reason) -> None:
 
 
 @contextmanager
-def refuse_journal_updates(store: Path) -> Iterator[None]:
+def refuse_journal_updates(
+    store: Path, *, phase: Literal["finished", "retired"] | None = None
+) -> Iterator[None]:
     """Keep reads available while real SQLite transactions fail."""
     (database,) = store.rglob("*.sqlite")
     with closing(sqlite3.connect(database)) as connection:
+        condition = ""
+        if phase:
+            condition = f"""WHEN EXISTS (
+                SELECT 1 FROM json_each(NEW.snapshot, '$.mutations') AS m
+                WHERE json_extract(m.value,'$.phase')='{phase}'
+                AND json_extract(OLD.snapshot, '$.mutations."' || m.key || '".phase') != '{phase}'
+            )"""
         connection.execute(
-            "CREATE TRIGGER offline BEFORE UPDATE ON tasks BEGIN SELECT RAISE(FAIL,'offline'); END"
+            f"CREATE TRIGGER offline BEFORE UPDATE ON tasks {condition} BEGIN SELECT RAISE(FAIL,'offline'); END"
         )
         try:
             yield

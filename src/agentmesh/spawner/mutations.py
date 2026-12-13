@@ -11,12 +11,13 @@ from agentmesh.contract.protocol import Manage, Received
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.team import (
     Action,
+    Lifetime,
     ManagementResult,
     ManagementStatus,
     SpawnAgent,
     StopAgent,
 )
-from agentmesh.sidecar.state import MutationRecord
+from agentmesh.sidecar.state import MutationRecord, Task
 from agentmesh.sidecar.tasks import Tasks
 
 
@@ -93,36 +94,53 @@ class Reservation:
                 update={"phase": "retired"}
             )
 
+    def _complete(self, task: Task, outcome: ManagementResult) -> None:
+        record = task.mutations[self.key]
+        task.mutations[self.key] = record.model_copy(
+            update={
+                "outcome": outcome,
+                "phase": "finished",
+                "charged": record.charged
+                and (
+                    record.phase == "retired"
+                    or outcome.result != ManagementStatus.DENIED
+                ),
+            }
+        )
+
     async def finish(self, outcome: ManagementResult) -> ManagementResult:
         async with self.tasks.mutation(self.wake.task_id) as task:
-            record = task.mutations[self.key]
-            task.mutations[self.key] = record.model_copy(
-                update={
-                    "outcome": outcome,
-                    "phase": "finished",
-                    "charged": record.charged
-                    and outcome.result != ManagementStatus.DENIED,
-                }
-            )
+            self._complete(task, outcome)
         return outcome
 
     async def commit(
-        self, launch: UUID, contract: SpawnContract, recursive: bool
+        self,
+        launch: UUID,
+        contract: SpawnContract,
+        lifetime: Lifetime,
+        recursive: bool,
+        publish: Callable[[], None],
     ) -> None:
+        """Publish only after the binding and the replay receipt share a commit."""
         self.check()
-        async with self.tasks.mutation(self.wake.task_id) as task:
+        async with self.tasks.mutation(self.wake.task_id, publish=publish) as task:
             record = task.mutations[self.key]
-            if (
-                task.sealed
-                or task.bindings.get(contract.name) != record.target
-                and contract.name in task.bindings
+            if task.sealed or (
+                contract.name in task.bindings
+                and task.bindings[contract.name] != record.target
             ):
                 raise ValueError("stale child")
             task.bindings[contract.name] = launch
-            if (
-                recursive
-                and self.name in task.delegates
-                and contract.name not in task.delegates
-            ):
-                task.delegates[contract.name] = task.delegates[self.name]
-        self.check()
+            if recursive and self.name in task.delegates:
+                task.delegates.setdefault(contract.name, task.delegates[self.name])
+            outcome = ManagementResult(
+                result=ManagementStatus.OK,
+                operation_id=self.request.operation_id,
+                name=contract.name,
+                subject=contract.subject,
+                launch_id=launch,
+                previous_launch_id=record.target,
+                lifetime=lifetime,
+            )
+            self._complete(task, outcome)
+        self.outcome = outcome
