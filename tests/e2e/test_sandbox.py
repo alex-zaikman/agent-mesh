@@ -6,6 +6,7 @@ import asyncio
 import logging
 from pathlib import Path
 
+import grpc
 import pytest
 
 from agentmesh.contract.protocol import FailureCode, Reason, Refused, SendReceipt
@@ -17,6 +18,7 @@ from agentmesh.spawner import (
     AgentNotice,
     Mesh,
     NoticeKind,
+    ProfileRefused,
     SpawnContract,
     UnresolvedAllocation,
     open_mesh,
@@ -80,6 +82,50 @@ class TestDedicatedTurns:
             refused = await source.send("worker", "new", credential_profile=PROFILE)
             assert isinstance(refused, Refused) and refused.code == Reason.PERMISSION
 
+    async def test_profile_guidance_respects_route_and_replay(
+        self, mesh: Mesh, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+        ):
+            source = Participant()
+            await source.spawn(
+                mesh,
+                "source",
+                durable=False,
+                can_talk_to=["worker", "local", "offline"],
+            )
+            await Participant().spawn(mesh, "local", durable=False)
+            worker = await mesh.spawn(WORKER, factory)
+            blocked = await source.send(
+                "blocked", "request", credential_profile=PROFILE
+            )
+            assert type(blocked) is Refused and blocked.code == Reason.PERMISSION
+            offline = await source.send(
+                "offline", "request", credential_profile=PROFILE
+            )
+            assert (
+                isinstance(offline, ProfileRefused)
+                and "running worker" in offline.detail
+            )
+            local = await source.send("local", "request", credential_profile=PROFILE)
+            assert (
+                isinstance(local, ProfileRefused) and "dedicated worker" in local.detail
+            )
+            typo = await source.send("worker", "request", credential_profile="typo")
+            assert isinstance(typo, ProfileRefused) and "profile name" in typo.detail
+            assert not peer.lookups and peer.created.empty()
+            await source.send(
+                "worker",
+                "request",
+                credential_profile=PROFILE,
+                operation_id=typo.operation_id,
+            )
+            assert await source.next() == "request"
+            await peer.deleted.get()
+            await worker.stop()
+
     async def test_removed_approval_terminates_queued_delivery(
         self, tmp_path: Path, broker_relay: BrokerRelay
     ) -> None:
@@ -105,6 +151,91 @@ class TestDedicatedTurns:
                 assert await source.next() == "next"
                 await worker.stop()
 
+    @pytest.mark.parametrize(
+        ("error", "reason"),
+        [
+            (grpc.StatusCode.NOT_FOUND, "ProviderNotFound"),
+            (grpc.StatusCode.PERMISSION_DENIED, "ProviderLookupDenied"),
+            (grpc.StatusCode.UNAVAILABLE, "ProviderLookupFailed"),
+        ],
+    )
+    async def test_provider_lookup_failure_before_allocation(
+        self, mesh: Mesh, tmp_path: Path, error: grpc.StatusCode, reason: str
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+        ):
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            peer.lookup_error = error
+            receipt = await source.send("worker", "first", credential_profile=PROFILE)
+            assert isinstance(receipt, SendReceipt)
+            event = await notices.get()
+            assert event.correlation_id == receipt.correlation_id
+            notice = event.notice
+            assert (
+                notice.kind,
+                notice.reason,
+                notice.envelope_id,
+                notice.task_id,
+                notice.operation_id,
+            ) == (
+                NoticeKind.TURN_FAILED,
+                reason,
+                receipt.message_id,
+                receipt.task_id,
+                receipt.operation_id,
+            )
+            assert peer.created.empty()
+            await source.send("worker", "ordinary")
+            assert await source.next() == "ordinary"
+            await peer.deleted.get()
+            peer.lookup_error = None
+            await source.send("worker", "corrected", credential_profile=PROFILE)
+            assert await source.next() == "corrected"
+            await peer.deleted.get()
+            assert peer.lookups == [(factory.workspace, PROVIDER)] * 2
+            await worker.stop()
+
+    async def test_durable_provider_lookup_retries_only_transient_errors(
+        self, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+            open_mesh(pinned(jetstream=True)) as mesh,
+        ):
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(
+                SpawnContract("worker", durable=True, can_talk_to=["source"]),
+                factory,
+                on_notice=notices.put_nowait,
+            )
+            peer.lookup_error = grpc.StatusCode.NOT_FOUND
+            await source.send("worker", "missing", credential_profile=PROFILE)
+            await broker_relay.terminated.wait()
+            assert (await notices.get()).notice.reason == "ProviderNotFound"
+            assert peer.created.empty() and broker_relay.retries == 0
+
+            peer.lookup_error = grpc.StatusCode.UNAVAILABLE
+            receipt = await source.send("worker", "retry", credential_profile=PROFILE)
+            assert (await notices.get()).notice.reason == "ProviderLookupFailed"
+            peer.lookup_error = None
+            assert await source.next() == "retry"
+            delivery = (await peer.started.get()).delivery
+            assert (
+                delivery.message_id,
+                delivery.delivery_attempt,
+                broker_relay.retries,
+            ) == (receipt.message_id, 2, 1)
+            await peer.deleted.get()
+            await worker.stop()
+
     async def test_cancel_pending_grant_before_relay(
         self, tmp_path: Path, mesh: Mesh
     ) -> None:
@@ -115,14 +246,24 @@ class TestDedicatedTurns:
             peer.ready.clear()
             source = Participant()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
-            worker = await mesh.spawn(WORKER, factory)
-            denied = await source.send(
-                "worker", "unknown", credential_profile="unknown"
-            )
-            assert isinstance(denied, Refused) and denied.code == Reason.PERMISSION
-            await source.send("worker", "cancel", credential_profile=PROFILE)
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            receipt = await source.send("worker", "cancel", credential_profile=PROFILE)
+            assert isinstance(receipt, SendReceipt)
             name = await peer.attached.get()
             assert await worker.cancel_turn(worker.active_turn_id)
+            event = await notices.get()
+            assert (
+                event.notice.kind,
+                event.correlation_id,
+                event.notice.task_id,
+                event.notice.operation_id,
+            ) == (
+                NoticeKind.TURN_INTERRUPTED,
+                receipt.correlation_id,
+                receipt.task_id,
+                receipt.operation_id,
+            )
             assert (
                 await peer.detached.get(),
                 await peer.deleted.get(),

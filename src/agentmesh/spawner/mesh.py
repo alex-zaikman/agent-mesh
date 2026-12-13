@@ -103,7 +103,9 @@ class Mesh:
         delegates grants that agent permission to open child work under
         the same budget. Retain operation_id to recover a lost receipt.
         credential_profile approves a configured service only for this opening
-        delivery to a named dedicated worker.
+        delivery to a named dedicated worker. A ProfileRefused result explains
+        local configuration errors. A receipt confirms publication. Observe the
+        worker's on_notice callback for provider lookup and execution failures.
         """
         if agent_owned.get():
             raise LifecycleError("agent code cannot start tasks")

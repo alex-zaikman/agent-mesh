@@ -83,6 +83,12 @@ class Handoff:
         )
 
 
+class ProfileRefused(Refused):
+    """Explain a host-only profile refusal without extending bridge frames."""
+
+    detail: str
+
+
 def request_id(request: Opening | Send) -> int:
     """Use zero for a trusted start with no socket request."""
     return request.id if isinstance(request, Send) else 0
@@ -211,9 +217,15 @@ class Tasks:
         finally:
             del self._publishers[name]
 
-    def _supports(self, name: str, profile: str) -> bool:
+    def _profile_error(self, name: str, profile: str) -> str | None:
         entry = self._publishers.get(name)
-        return entry is not None and profile in entry[1]
+        if entry is None:
+            return "Select a running worker by name."
+        if not entry[1]:
+            return "Select a dedicated worker with configured credential profiles."
+        if profile not in entry[1]:
+            return "Check the profile name against the worker's configured profiles."
+        return None
 
     async def start_task(
         self,
@@ -447,12 +459,20 @@ class Tasks:
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, None, started
                     )
-                if request.credential_profile is not None and not self._supports(
-                    request.target, request.credential_profile
-                ):
-                    return await self._refuse(
-                        request, contract, Reason.PERMISSION, None, started
+                if request.credential_profile is not None:
+                    detail = self._profile_error(
+                        request.target, request.credential_profile
                     )
+                    if detail:
+                        denied = await self._refuse(
+                            request, contract, Reason.PERMISSION, None, started
+                        )
+                        return Sent(
+                            id=denied.id,
+                            receipt=ProfileRefused(
+                                **denied.receipt.model_dump(), detail=detail
+                            ),
+                        )
                 task = Task(
                     id=operation,
                     created=self._clock(),
@@ -679,8 +699,9 @@ class Tasks:
         refusal = prior.refusal(item, step, contract.name)
         profile = step.credential_profile
         if refusal is None and profile is not None:
-            approved = step.subject == contract.subject and self._supports(
-                contract.name, profile
+            approved = (
+                step.subject == contract.subject
+                and self._profile_error(contract.name, profile) is None
             )
             if not approved or (
                 not prepare

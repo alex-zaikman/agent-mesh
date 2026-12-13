@@ -40,6 +40,18 @@ if TYPE_CHECKING:
 MINIMUM_REPLAY_WINDOW = timedelta(minutes=1)
 
 
+class ProviderNotFound(GrantDenied):
+    """Check the profile's provider name and gateway workspace."""
+
+
+class ProviderLookupDenied(GrantDenied):
+    """Check permission to read provider metadata in the workspace."""
+
+
+class ProviderLookupFailed(CredentialError):
+    """The gateway could not confirm provider metadata."""
+
+
 class OpenShellCredentials:
     """Manage access for dedicated sandboxes allocated with non-reused names."""
 
@@ -55,6 +67,25 @@ class OpenShellCredentials:
         self._journal = journal
         self._timeout = (settings or OpenShellSettings()).rpc_timeout
         self._clock = clock
+
+    async def check_provider(self, workspace: str, provider: str) -> None:
+        """Check the selected workspace provider before allocating compute."""
+        request = pb.GetProviderRequest(
+            workspace_scope=dm.WorkspaceSelector(workspace=workspace), name=provider
+        )
+        try:
+            result = await self._stub.GetProvider(request, timeout=self._timeout)
+        except AioRpcError as error:
+            match error.code():
+                case StatusCode.NOT_FOUND:
+                    raise ProviderNotFound from error
+                case StatusCode.PERMISSION_DENIED | StatusCode.UNAUTHENTICATED:
+                    raise ProviderLookupDenied from error
+                case _:
+                    raise ProviderLookupFailed from error
+        metadata = result.provider.metadata
+        if (metadata.workspace, metadata.name) != (workspace, provider):
+            raise ProviderLookupFailed
 
     async def prepare_attach(self, grant: Grant, binding: TaskBinding) -> UUID:
         """Record an attach intent for a live grant on a dedicated sandbox."""

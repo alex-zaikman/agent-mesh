@@ -22,6 +22,7 @@ from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.spawner import SpawnContract, UnresolvedAllocation, open_mesh
 from agentmesh.spawner.openshell import OpenShell
 from tests.toolkit.access import qualify_access
+from tests.toolkit.examples import run_example
 from tests.toolkit.gateway import WORKSPACE, connect, docker, images, isolated
 from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant
@@ -265,6 +266,30 @@ async def qualify(channel: grpc.aio.Channel, state: Path, image: str) -> None:
             await cleanup(unused, 30)
 
 
+async def profiled_example(directory: Path, image: str) -> None:
+    output = await asyncio.to_thread(
+        run_example,
+        "profiled_turn.py",
+        "--gateway",
+        (directory / "endpoint").read_text(),
+        "--tls",
+        str(directory / "tls"),
+        "--workspace",
+        WORKSPACE,
+        "--provider",
+        PROVIDER,
+        "--state",
+        str(directory / "demo"),
+        "--image",
+        image,
+        timeout=120,
+    )
+    assert "Cancelled attempt 1" in output and "Completed on attempt 2" in output, (
+        output
+    )
+    logger.info("profiled example cancelled and completed on redelivery")
+
+
 async def missing_image(channel: grpc.aio.Channel, state: Path) -> None:
     # Use a local-only registry address even if the driver's pull policy regresses.
     tag = f"localhost:1/agentmesh-test-{uuid4().hex}:missing"
@@ -291,6 +316,7 @@ async def main() -> None:
         async with isolated(Path(tmp)) as channel, asyncio.timeout(360):
             await qualify(channel, Path(tmp) / "state", image)
             async with qualify_access(channel, Path(tmp), image):
+                await profiled_example(Path(tmp), image)
                 for stage in (
                     "AttachSandboxProviderRequest",
                     "DetachSandboxProviderRequest",

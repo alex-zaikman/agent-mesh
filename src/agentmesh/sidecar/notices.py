@@ -52,6 +52,8 @@ class Notice:
         error: BaseException,
         *,
         envelope_id: UUID | None = None,
+        task_id: UUID | None = None,
+        operation_id: UUID | None = None,
         accepted: bool | None = None,
     ) -> Notice:
         """Describe a failure without exposing arbitrary exception text."""
@@ -62,6 +64,8 @@ class Notice:
         return cls(
             kind,
             envelope_id=envelope_id,
+            task_id=task_id,
+            operation_id=operation_id,
             accepted=accepted,
             reason=closure.reason if closure is not None else type(error).__name__,
             status=status,

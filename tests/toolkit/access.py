@@ -17,7 +17,7 @@ from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
 from agentmesh.contract.relay import GUEST_PYTHON
-from agentmesh.spawner import SpawnContract, open_mesh
+from agentmesh.spawner import NoticeKind, SpawnContract, open_mesh
 from agentmesh.spawner.openshell import OpenShell
 from tests.toolkit.gateway import WORKSPACE, connect, docker
 from tests.toolkit.grants import PROFILE, PROVIDER
@@ -191,7 +191,7 @@ async def qualify_access(
                 workspace=WORKSPACE,
                 state=directory / "profiled",
                 image=image,
-                profiles={PROFILE: PROVIDER},
+                profiles={PROFILE: PROVIDER, "missing": "absent-provider"},
                 argv=(
                     GUEST_PYTHON,
                     "-I",
@@ -205,10 +205,30 @@ async def qualify_access(
             )
             source = Participant()
             await source.spawn(mesh, "requester", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
             worker = await mesh.spawn(
-                SpawnContract("worker", can_talk_to=["requester"]), factory
+                SpawnContract("worker", can_talk_to=["requester"]),
+                factory,
+                on_notice=notices.put_nowait,
             )
             try:
+                missing = await source.send(
+                    "worker", "invalid", credential_profile="missing"
+                )
+                notice = (await notices.get()).notice
+                assert (
+                    notice.kind,
+                    notice.reason,
+                    notice.task_id,
+                    notice.operation_id,
+                ) == (
+                    NoticeKind.TURN_FAILED,
+                    "ProviderNotFound",
+                    missing.task_id,
+                    missing.operation_id,
+                )
+                assert gate.stopping.empty()
+                logger.info("missing provider reported before compute, reusing worker")
                 await source.send("worker", "use", credential_profile=PROFILE)
                 assert await source.next() == "approved"
                 name = await gate.stopping.get()

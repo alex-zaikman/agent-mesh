@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
 from agentmesh.credentials.grants import Grant, GrantDenied
-from agentmesh.logs.context import current_delivery, message_context
+from agentmesh.logs.context import correlation, current_delivery, message_context
 from agentmesh.runtimes.lifecycle import join_operation
 from agentmesh.runtimes.sandbox import (
     AllocationMode,
@@ -25,6 +25,7 @@ from agentmesh.sidecar.grants import Grants
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
+from agentmesh.sidecar.state import Incoming
 from agentmesh.sidecar.tasks import Handoff
 
 
@@ -137,6 +138,10 @@ class DedicatedTurns:
         item = self.link.inbox
         if item is None:
             return
+        with correlation(item.envelope.correlation_id, message_id=item.envelope.id):
+            await self._run_attempt(item)
+
+    async def _run_attempt(self, item: Incoming) -> None:
         window = await self.link.prepare()
         if not window or not self.dispatching():
             return
@@ -172,7 +177,15 @@ class DedicatedTurns:
                 if isinstance(error, (TimeoutError, asyncio.CancelledError))
                 else NoticeKind.TURN_FAILED
             )
-            self.report(Notice.from_failure(kind, error, envelope_id=item.envelope.id))
+            self.report(
+                Notice.from_failure(
+                    kind,
+                    error,
+                    envelope_id=item.envelope.id,
+                    task_id=item.envelope.task_id,
+                    operation_id=item.envelope.operation_id,
+                )
+            )
         finally:
             self.work = None
             self.link.withdraw(item)
@@ -200,10 +213,14 @@ class DedicatedTurns:
             deadline = datetime.now(UTC) + timedelta(
                 seconds=self.deadline - asyncio.get_running_loop().time()
             )
-            await sandbox.allocate()
             if profile:
                 if not self.grants:
                     raise GrantDenied("no grant policy")
+                await self.grants.check_provider(sandbox, profile)
+                if not self.live():
+                    raise TimeoutError
+            await sandbox.allocate()
+            if profile and self.grants:
                 self.grant = await self.grants.attach(sandbox, task, profile, deadline)
                 if not self.live():
                     raise TimeoutError

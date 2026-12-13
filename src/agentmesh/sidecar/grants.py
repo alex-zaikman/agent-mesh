@@ -39,6 +39,10 @@ class Grants:
     client: OpenShellCredentials
     journal: Journal
 
+    async def check_provider(self, sandbox: Sandbox, profile: str) -> None:
+        provider = self.policy.provider_for(profile)
+        await self.client.check_provider(sandbox.allocation.scope.workspace, provider)
+
     async def attach(
         self, sandbox: Sandbox, task: UUID, profile: str, deadline: datetime
     ) -> Grant:

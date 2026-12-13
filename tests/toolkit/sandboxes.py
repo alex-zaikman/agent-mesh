@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import grpc
+from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 
 from agentmesh.contract.conversation import Kind
@@ -59,6 +60,8 @@ class Compute(OpenShellPeer):
         self.preparing = asyncio.Event()
         self.attached: asyncio.Queue[str] = asyncio.Queue()
         self.detached: asyncio.Queue[str] = asyncio.Queue()
+        self.lookup_error: grpc.StatusCode | None = None
+        self.lookups: list[tuple[str, str]] = []
         self.lost_attach = False
         self.lost_detach = False
         self.reject_detach = False
@@ -69,6 +72,19 @@ class Compute(OpenShellPeer):
         self.revoked = asyncio.Event()
         self.revoked.set()
         self.receipts: dict[str, pb.ProviderMutationReceipt] = {}
+
+    async def GetProvider(
+        self, request: pb.GetProviderRequest, context: grpc.aio.ServicerContext
+    ) -> pb.ProviderResponse:
+        workspace = request.workspace_scope.workspace
+        self.lookups.append((workspace, request.name))
+        if self.lookup_error:
+            await context.abort(self.lookup_error, "private gateway diagnostic")
+        return pb.ProviderResponse(
+            provider=dm.Provider(
+                metadata=dm.ObjectMeta(workspace=workspace, name=request.name)
+            )
+        )
 
     def mutate(
         self,

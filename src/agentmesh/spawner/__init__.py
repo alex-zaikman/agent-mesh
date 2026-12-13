@@ -32,6 +32,7 @@ from agentmesh.runtimes.sandbox import UnresolvedAllocation as UnresolvedAllocat
 from agentmesh.sidecar.generation import RuntimeFactory as RuntimeFactory
 from agentmesh.sidecar.generation import StartedRuntime as StartedRuntime
 from agentmesh.sidecar.notices import NoticeKind as NoticeKind
+from agentmesh.sidecar.tasks import ProfileRefused as ProfileRefused
 from agentmesh.spawner.agent import Agent as Agent
 from agentmesh.spawner.agent import AgentNotice as AgentNotice
 from agentmesh.spawner.errors import AgentNameInUse as AgentNameInUse

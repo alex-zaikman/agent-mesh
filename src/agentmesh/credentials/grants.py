@@ -67,6 +67,13 @@ class GrantPolicy:
         self._profiles = dict(profiles)
         self._clock = clock
 
+    def provider_for(self, profile: str) -> str:
+        """Resolve an operator-approved profile without issuing a grant."""
+        provider = self._profiles.get(profile)
+        if not isinstance(provider, str) or not provider:
+            raise GrantDenied("the requested credential profile is not approved")
+        return provider
+
     def authorize(
         self,
         binding: TaskBinding,
@@ -77,27 +84,17 @@ class GrantPolicy:
         supervised: bool,
     ) -> Grant:
         """Issue a grant from a trusted assignment and a requested profile."""
-        match (
-            supervised,
-            binding.sandbox.workspace == self._workspace,
-            self._profiles.get(requested_profile),
-        ):
-            case False, _, _:
-                raise GrantDenied("credential grants require a trusted supervisor")
-            case _, False, _:
-                raise GrantDenied(
-                    "the sandbox is outside the credential policy workspace"
-                )
-            case True, True, str(provider) if (
-                provider and requested_profile == approved_profile
-            ):
-                grant = Grant(
-                    binding=binding,
-                    profile=approved_profile,
-                    provider=provider,
-                    deadline=deadline,
-                )
-                grant.require_live(self._clock(UTC))
-                return grant
-            case _:
-                raise GrantDenied("the requested credential profile is not approved")
+        if not supervised:
+            raise GrantDenied("credential grants require a trusted supervisor")
+        if binding.sandbox.workspace != self._workspace:
+            raise GrantDenied("the sandbox is outside the credential policy workspace")
+        if requested_profile != approved_profile:
+            raise GrantDenied("the requested credential profile is not approved")
+        grant = Grant(
+            binding=binding,
+            profile=approved_profile,
+            provider=self.provider_for(approved_profile),
+            deadline=deadline,
+        )
+        grant.require_live(self._clock(UTC))
+        return grant

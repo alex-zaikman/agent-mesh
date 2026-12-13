@@ -23,7 +23,12 @@ from agentmesh.sidecar.sandbox import recover
 
 
 class OpenShell(ProfiledFactory):
-    """Borrow a channel. Keep the same private directory for this agent on restart."""
+    """Run a prepared image using a borrowed gateway channel.
+
+    Map each host profile name to a provider instance in this workspace.
+    The worker checks the selected provider before allocating a sandbox.
+    Keep the same private state directory for this agent on restart.
+    """
 
     def __init__(
         self,
