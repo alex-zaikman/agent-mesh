@@ -65,5 +65,5 @@ class Journal(Protocol):
     def require_attachable(self, grant: Grant) -> None:
         """Check whether the owning grant is still eligible to attach."""
 
-    def requests(self) -> frozenset[UUID]:
-        """Discover recorded intents after a supervisor restart."""
+    def requests(self, *, sandbox_id: str | None = None) -> frozenset[UUID]:
+        """Discover recorded intents, optionally scoped to one sandbox."""

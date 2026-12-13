@@ -92,11 +92,9 @@ class Grants:
 
     def _recover(self, row: Allocation) -> tuple[Grant | None, Mutation | None]:
         records = []
-        for key in self.journal.requests():
+        for key in self.journal.requests(sandbox_id=row.identity.id):
             mutation, receipt = self.journal.load(key)
             binding = mutation.grant.binding
-            if binding.sandbox.id != row.sandbox_id:
-                continue
             if (
                 binding.sandbox != row.identity
                 or binding.agent_id != row.scope.agent

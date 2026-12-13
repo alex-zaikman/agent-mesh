@@ -26,6 +26,7 @@ from agentmesh.spawner import (
 )
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
+from tests.toolkit.databases import assert_turn_trace
 from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant, assert_delivery_notice, hold_task_commit
 from tests.toolkit.processes import HUNG_TEST_GUARD
@@ -252,11 +253,13 @@ class TestDedicatedTurns:
     async def test_durable_lookup_failure_then_cancel_before_ready(
         self, tmp_path: Path, broker_relay: BrokerRelay
     ) -> None:
+        store = tmp_path / "broker"
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
             compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
             open_mesh(
-                pinned(jetstream=True), settings=SidecarSettings(retry_delays=(0.02,))
+                pinned(jetstream=True, store_dir=store),
+                settings=SidecarSettings(retry_delays=(0.02,)),
             ) as mesh,
         ):
             source = Participant()
@@ -303,6 +306,7 @@ class TestDedicatedTurns:
             assert peer.detached.get_nowait() == replacement
             assert peer.lookups == [(factory.workspace, PROVIDER)] * 4
             assert peer.executions == 1
+        assert_turn_trace(store, tmp_path, receipt, {cancelled, replacement})
 
     async def test_cancel_pending_grant_before_relay(
         self, tmp_path: Path, mesh: Mesh

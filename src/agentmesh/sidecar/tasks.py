@@ -313,8 +313,18 @@ class Tasks:
             (t.deadline for t in self._tasks.values()), default=float("inf")
         )
 
+    async def _persist(self, task: Task) -> None:
+        await finish(
+            partial(
+                self._journal.write,
+                task.id,
+                task.correlation_id,
+                task.model_dump_json(),
+            )
+        )
+
     async def _save(self, task: Task) -> None:
-        await finish(partial(self._journal.write, task.id, task.model_dump_json()))
+        await self._persist(task)
         self._remember(task)
 
     async def _save_proposal(self, task: Task, prior: Task | None) -> None:
@@ -475,6 +485,7 @@ class Tasks:
                         )
                 task = Task(
                     id=operation,
+                    correlation_id=request.correlation_id,
                     created=self._clock(),
                     budget=request.budget,
                     rules=request.conversation,
@@ -748,9 +759,7 @@ class Tasks:
             for task in self._tasks.values():
                 self.summary(task)
                 if task.id in self._dirty:
-                    await finish(
-                        partial(self._journal.write, task.id, task.model_dump_json())
-                    )
+                    await self._persist(task)
 
     async def maintain(self) -> None:
         while True:

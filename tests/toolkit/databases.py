@@ -9,15 +9,48 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import URL, Engine, create_engine
+from sqlalchemy import URL, Engine, create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.schema import CreateSchema, DropSchema
+
+from agentmesh.contract.protocol import SendReceipt
+from agentmesh.credentials.journal import Action
+from agentmesh.database.allocations import allocations
+from agentmesh.database.connection import open_engine
+from agentmesh.database.journal import GrantRecord, MutationRecord
+from agentmesh.database.tasks import tasks
 
 
 def local_database(path: Path) -> URL:
     """Address a disposable local journal file."""
     return URL.create("sqlite", database=str(path))
+
+
+def assert_turn_trace(
+    store: Path, state: Path, receipt: SendReceipt, names: set[str]
+) -> None:
+    """Follow the operator's correlation ID across both persistent stores."""
+    (task_db,) = store.rglob("*.sqlite")
+    (worker_db,) = state.glob("*.sqlite")
+    correlation = receipt.correlation_id
+    with open_engine(local_database(task_db)) as engine, engine.connect() as db:
+        query = select(tasks.c.id).where(tasks.c.correlation_id == correlation)
+        assert db.scalars(query).one() == str(receipt.task_id)
+    with open_engine(local_database(worker_db)) as engine, engine.connect() as db:
+        query = (
+            select(allocations.c.name, MutationRecord.action)
+            .join(GrantRecord, allocations.c.sandbox_id == GrantRecord.sandbox_id)
+            .join(MutationRecord, MutationRecord.grant_id == GrantRecord.grant_id)
+            .where(
+                allocations.c.correlation_id == correlation,
+                GrantRecord.correlation_id == correlation,
+                GrantRecord.task_id == str(receipt.task_id),
+            )
+        )
+        assert sorted((name, action) for name, action in db.execute(query)) == sorted(
+            (name, action) for name in names for action in Action
+        )
 
 
 @contextmanager

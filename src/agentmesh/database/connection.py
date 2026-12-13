@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from sqlite3 import Connection
 
-from sqlalchemy import URL, Engine, create_engine, make_url
+from sqlalchemy import URL, Engine, create_engine, event, make_url
 
 from agentmesh.settings.database import DatabaseSettings
 
 type DatabaseTarget = str | URL | Engine
+
+
+def _enable_foreign_keys(connection: Connection, _record: object) -> None:
+    connection.execute("PRAGMA foreign_keys=ON")
 
 
 @contextmanager
@@ -25,6 +30,8 @@ def open_engine(database: DatabaseTarget | None = None) -> Generator[Engine]:
     url = make_url(database)
     require_persistent(url)
     engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
+    if engine.dialect.name == "sqlite":
+        event.listen(engine, "connect", _enable_foreign_keys)
     try:
         yield engine
     finally:

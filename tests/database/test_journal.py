@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -60,6 +61,42 @@ class TestMutationJournal:
                     assert reopened.load(record.request_id) == (record, None)
                     assert reopened.requests() == {row.request_id for row in records}
 
+    def test_recovery_selects_only_the_requested_sandbox(
+        self, journal_url: URL
+    ) -> None:
+        previous, _ = competing_grants(sandbox_id="worker-10")
+        current, _ = competing_grants(sandbox_id="worker-1")
+        attach = intent(Action.ATTACH, current)
+        detach = intent(Action.DETACH, current)
+        with open_journal(journal_url) as journal:
+            journal.record(intent(Action.ATTACH, previous))
+            journal.record(attach)
+            journal.acknowledge(attach.request_id, "receipt")
+            journal.record(detach)
+
+        with open_journal(journal_url) as reopened:
+            assert reopened.requests(sandbox_id=current.binding.sandbox.id) == {
+                attach.request_id,
+                detach.request_id,
+            }
+            assert not reopened.requests(sandbox_id="unused")
+
+    def test_replay_preserves_instants_and_unsigned_gateway_version(
+        self, journal_url: URL
+    ) -> None:
+        recorded = datetime(
+            2026, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(timedelta(hours=5))
+        )
+        grant, _ = competing_grants()
+        grant = grant.model_copy(update={"deadline": recorded + timedelta(minutes=1)})
+        attach = intent(Action.ATTACH, grant).model_copy(
+            update={"resource_version": 2**64 - 1, "recorded_at": recorded}
+        )
+        with open_journal(journal_url) as journal:
+            journal.record(attach)
+        with open_journal(journal_url) as reopened:
+            assert reopened.load(attach.request_id) == (attach, None)
+
     def test_concurrent_claims_commit_only_the_winning_grant(
         self, journal_url: URL
     ) -> None:
@@ -77,6 +114,17 @@ class TestMutationJournal:
         first, second = intent(Action.ATTACH, grant), intent(Action.ATTACH, grant)
         accepted, persisted = race_claims(journal_url, first, second)
         assert accepted == persisted == {first.request_id, second.request_id}
+
+    def test_changed_provider_cannot_reuse_a_grant_id(self, journal_url: URL) -> None:
+        grant, _ = competing_grants()
+        changed = grant.model_copy(update={"provider": "other"})
+        attach = intent(Action.ATTACH, grant)
+        with open_journal(journal_url) as journal:
+            journal.record(attach)
+            with pytest.raises(GrantDenied):
+                journal.record(intent(Action.DETACH, changed))
+            journal.require_attachable(grant)
+            assert journal.load(attach.request_id) == (attach, None)
 
     def test_duplicate_request_rolls_back_its_revocation(
         self, journal_url: URL

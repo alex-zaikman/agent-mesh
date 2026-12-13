@@ -14,6 +14,9 @@ never write a second copy. Subjects and the protocol live in `contract`,
 commands in the `justfile`, layer rules and tool settings in
 `pyproject.toml`, and test plumbing in `tests/toolkit/`.
 
+For data with a known schema, prefer typed database columns over JSON.
+Index fields used for frequent lookups.
+
 ## Design Invariants
 
 These are the properties the project exists to provide. A change that weakens

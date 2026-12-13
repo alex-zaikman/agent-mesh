@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from agentmesh.contract.relay import RelayExit, Start
 from agentmesh.contract.sandbox import SandboxIdentity
@@ -58,15 +58,9 @@ class Allocation(BaseModel):
     sandbox_id: str | None = None
     instance: str | None = None
     epoch: str | None = None
-    attach_request: UUID | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    attach_epoch: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    detach_request: UUID | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    attach_request: UUID | None = None
+    attach_epoch: str | None = None
+    detach_request: UUID | None = None
     stop_request: UUID | None = None
     stopped: bool = False
     released: bool = False
