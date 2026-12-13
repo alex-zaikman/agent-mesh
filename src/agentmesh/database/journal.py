@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, Engine, cast, select, type_coerce, update
+from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from agentmesh.credentials.grants import Grant, GrantDenied
+from agentmesh.contract.sandbox import SandboxIdentity
+from agentmesh.credentials.grants import Grant, GrantDenied, TaskBinding
 from agentmesh.credentials.journal import Action, Journal, Mutation
 from agentmesh.database.connection import (
     DatabaseTarget,
@@ -30,7 +32,7 @@ class SandboxOwner(JournalTable):
 
     workspace: Mapped[str] = mapped_column(primary_key=True)
     sandbox_id: Mapped[str] = mapped_column(primary_key=True)
-    grant_id: Mapped[str]
+    grant_id: Mapped[UUID]
     revoking: Mapped[bool]
 
     @classmethod
@@ -50,7 +52,7 @@ class SandboxOwner(JournalTable):
                     cls(
                         workspace=sandbox.workspace,
                         sandbox_id=sandbox.id,
-                        grant_id=str(grant.id),
+                        grant_id=grant.id,
                         revoking=False,
                     )
                 )
@@ -75,7 +77,7 @@ class SandboxOwner(JournalTable):
             .where(
                 cls.workspace == sandbox.workspace,
                 cls.sandbox_id == sandbox.id,
-                cls.grant_id == str(grant.id),
+                cls.grant_id == grant.id,
             )
             .values(revoking=revoking)
         )
@@ -90,9 +92,63 @@ class MutationRecord(JournalTable):
 
     __tablename__ = "mutations"
 
-    request_id: Mapped[str] = mapped_column(primary_key=True)
-    intent: Mapped[str]
+    request_id: Mapped[UUID] = mapped_column(primary_key=True)
+    action: Mapped[str]
+    grant_id: Mapped[UUID]
+    workspace: Mapped[str]
+    sandbox_id: Mapped[str] = mapped_column(index=True)
+    sandbox_name: Mapped[str]
+    task_id: Mapped[str]
+    agent_id: Mapped[str]
+    profile: Mapped[str]
+    provider: Mapped[str]
+    deadline: Mapped[datetime]
+    recorded_at: Mapped[datetime]
+    # The gateway's uint64 can exceed the signed integer range of both databases.
+    resource_version: Mapped[str]
     receipt_id: Mapped[str | None]
+
+    @classmethod
+    def from_mutation(cls, mutation: Mutation) -> MutationRecord:
+        grant = mutation.grant
+        binding = grant.binding
+        sandbox = binding.sandbox
+        return cls(
+            request_id=mutation.request_id,
+            action=mutation.action.value,
+            grant_id=grant.id,
+            workspace=sandbox.workspace,
+            sandbox_id=sandbox.id,
+            sandbox_name=sandbox.name,
+            task_id=binding.task_id,
+            agent_id=binding.agent_id,
+            profile=grant.profile,
+            provider=grant.provider,
+            deadline=grant.deadline.astimezone(UTC).replace(tzinfo=None),
+            recorded_at=mutation.recorded_at.astimezone(UTC).replace(tzinfo=None),
+            resource_version=str(mutation.resource_version),
+        )
+
+    def mutation(self) -> Mutation:
+        sandbox = SandboxIdentity(
+            workspace=self.workspace, id=self.sandbox_id, name=self.sandbox_name
+        )
+        grant = Grant(
+            id=self.grant_id,
+            binding=TaskBinding(
+                task_id=self.task_id, agent_id=self.agent_id, sandbox=sandbox
+            ),
+            profile=self.profile,
+            provider=self.provider,
+            deadline=self.deadline.replace(tzinfo=UTC),
+        )
+        return Mutation(
+            request_id=self.request_id,
+            action=Action(self.action),
+            grant=grant,
+            resource_version=int(self.resource_version),
+            recorded_at=self.recorded_at.replace(tzinfo=UTC),
+        )
 
 
 class MutationJournal:
@@ -121,27 +177,22 @@ class MutationJournal:
                     SandboxOwner.claim(db, mutation.grant)
                 case Action.DETACH:
                     SandboxOwner.begin_revocation(db, mutation.grant)
-            db.add(
-                MutationRecord(
-                    request_id=str(mutation.request_id),
-                    intent=mutation.model_dump_json(),
-                )
-            )
+            db.add(MutationRecord.from_mutation(mutation))
 
     def load(self, request_id: UUID) -> tuple[Mutation, str | None]:
         """Recover the original request and its receipt, if acknowledged."""
         with self._sessions() as db:
-            record = db.get(MutationRecord, str(request_id))
+            record = db.get(MutationRecord, request_id)
             if record is None:
                 raise KeyError(request_id)
-            return Mutation.model_validate_json(record.intent), record.receipt_id
+            return record.mutation(), record.receipt_id
 
     def acknowledge(self, request_id: UUID, receipt_id: str) -> None:
         """Save the receipt if it agrees with any previously recorded receipt."""
         statement = (
             update(MutationRecord)
             .where(
-                MutationRecord.request_id == str(request_id),
+                MutationRecord.request_id == request_id,
                 MutationRecord.receipt_id.is_(None)
                 | (MutationRecord.receipt_id == receipt_id),
             )
@@ -161,25 +212,16 @@ class MutationJournal:
         sandbox = grant.binding.sandbox
         with self._sessions() as db:
             owner = db.get(SandboxOwner, (sandbox.workspace, sandbox.id))
-            if owner is None or owner.grant_id != str(grant.id) or owner.revoking:
+            if owner is None or owner.grant_id != grant.id or owner.revoking:
                 raise GrantDenied("the grant no longer owns an eligible sandbox")
 
     def requests(self, *, sandbox_id: str | None = None) -> frozenset[UUID]:
         """Discover recorded intents, optionally scoped to one sandbox."""
+        statement = select(MutationRecord.request_id)
+        if sandbox_id is not None:
+            statement = statement.where(MutationRecord.sandbox_id == sandbox_id)
         with self._sessions() as db:
-            statement = select(MutationRecord.request_id)
-            if sandbox_id is not None:
-                # SQLite reads JSON directly from text. PostgreSQL requires a cast.
-                intent = (
-                    type_coerce(MutationRecord.intent, JSON)
-                    if db.get_bind().dialect.name == "sqlite"
-                    else cast(MutationRecord.intent, JSON)
-                )
-                statement = statement.where(
-                    intent["grant", "binding", "sandbox", "id"].as_string()
-                    == sandbox_id
-                )
-            return frozenset(UUID(key) for key in db.scalars(statement))
+            return frozenset(db.scalars(statement))
 
 
 @contextmanager

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -79,6 +80,22 @@ class TestMutationJournal:
                 detach.request_id,
             }
             assert not reopened.requests(sandbox_id="unused")
+
+    def test_replay_preserves_instants_and_unsigned_gateway_version(
+        self, journal_url: URL
+    ) -> None:
+        recorded = datetime(
+            2026, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(timedelta(hours=5))
+        )
+        grant, _ = competing_grants()
+        grant = grant.model_copy(update={"deadline": recorded + timedelta(minutes=1)})
+        attach = intent(Action.ATTACH, grant).model_copy(
+            update={"resource_version": 2**64 - 1, "recorded_at": recorded}
+        )
+        with open_journal(journal_url) as journal:
+            journal.record(attach)
+        with open_journal(journal_url) as reopened:
+            assert reopened.load(attach.request_id) == (attach, None)
 
     def test_concurrent_claims_commit_only_the_winning_grant(
         self, journal_url: URL
