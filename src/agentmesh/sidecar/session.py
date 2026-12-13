@@ -16,6 +16,8 @@ from agentmesh.contract.protocol import (
     DurableDelivery,
     Failure,
     FailureCode,
+    Manage,
+    Managed,
     Send,
     Sent,
     StorageRefused,
@@ -23,8 +25,10 @@ from agentmesh.contract.protocol import (
     decode_request,
     encode_frame,
 )
+from agentmesh.contract.team import MANAGEMENT_TIMEOUT
 from agentmesh.logs.context import correlation
 from agentmesh.sidecar.link import AgentLink, Settlement
+from agentmesh.sidecar.management import manage
 
 INVALID_FRAME = Failure(
     id=None, code=FailureCode.INVALID_REQUEST, detail="invalid request frame"
@@ -45,7 +49,8 @@ class Session:
         self._reader = reader
         self._writer = writer
         self._link = link
-        self._send_queue: FrameQueue[Send] = FrameQueue(queue_bytes)
+        self._opening_wake = link.wake
+        self._send_queue: FrameQueue[Send | Manage] = FrameQueue(queue_bytes)
         self._replies: FrameQueue[tuple[int, bytes]] = FrameQueue(queue_bytes)
         self._active: set[int] = set()
         self._wake = asyncio.Event()
@@ -88,7 +93,7 @@ class Session:
                     raise ProtocolError("active request ID reused")
                 self._active.add(request.id)
                 match request:
-                    case Send():
+                    case Send() | Manage():
                         self._send_queue.put(request, len(data))
                     case Wait():
                         self._register_wait(request)
@@ -143,14 +148,26 @@ class Session:
                 if not self._connected():
                     return
                 with correlation(request.correlation_id):
-                    async with asyncio.timeout(self._link.io_timeout):
-                        response = await self._link.send(request)
+                    if isinstance(request, Manage):
+                        async with asyncio.timeout(MANAGEMENT_TIMEOUT):
+                            response = await manage(
+                                request,
+                                self._link.authority,
+                                self._opening_wake,
+                                lambda: (
+                                    self._link.wake is self._opening_wake
+                                    and self._connected()
+                                ),
+                            )
+                    else:
+                        async with asyncio.timeout(self._link.io_timeout):
+                            response = await self._link.send(request)
                 self._reply(response)
         except BridgeError, BusError, OSError, asyncio.QueueFull:
             # Losing the flush after publication leaves the send unconfirmed.
             self.close()
 
-    def _reply(self, response: Sent | Failure | StorageRefused) -> None:
+    def _reply(self, response: Managed | Sent | Failure | StorageRefused) -> None:
         assert response.id is not None
         frame = encode_frame(response)
         self._replies.put((response.id, frame), len(frame))

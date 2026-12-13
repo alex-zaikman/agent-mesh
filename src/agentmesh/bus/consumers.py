@@ -177,10 +177,13 @@ async def ensure_consumer(
     ack_wait: float,
     max_deliver: int,
     timeout: float,
+    check_only: bool = False,
 ) -> None:
-    """Update retry settings without resetting consumer progress."""
+    """Check compatibility, optionally applying changes without resetting progress."""
     js = _jetstream(connection, timeout)
     if await _absent(js.consumer_info(stream, name)):
+        if check_only:
+            return
         await add_consumer(
             connection,
             stream,
@@ -203,6 +206,8 @@ async def ensure_consumer(
         return
     if info.num_pending or info.num_ack_pending:
         _prevent_retry_reduction(config.max_deliver, max_deliver)
+    if check_only:
+        return
 
     await _configure_consumer(
         js,

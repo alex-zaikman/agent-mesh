@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, Protocol
@@ -9,8 +10,10 @@ from typing import Any, Protocol
 import pytest
 
 from agentmesh.broker.server import RunningServer
-from agentmesh.bus.client import Connection, connect
-from agentmesh.spawner import Mesh
+from agentmesh.bus.client import Connection, _jetstream, connect
+from agentmesh.contract.subjects import MESH_STREAM
+from agentmesh.spawner import Agent, Mesh
+from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
 class OpenJetStream(Protocol):
@@ -48,3 +51,28 @@ async def issued_connection(mesh: Mesh, name: str) -> AsyncIterator[Connection]:
         inbox_prefix=credential.inbox_prefix,
     ) as connection:
         yield connection
+
+
+async def consumer_state(mesh: Mesh, agent: Agent, ack: int, pending: int) -> None:
+    """Wait for confirmed delivery and acknowledgment by provisioned name."""
+    operator = mesh._directory.operator_credential()
+    async with (
+        asyncio.timeout(HUNG_TEST_GUARD),
+        connect(
+            mesh._server.url,
+            user=operator.user,
+            password=operator.password,
+            inbox_prefix=operator.inbox_prefix,
+        ) as connection,
+    ):
+        js = _jetstream(connection, 5)
+        (name,) = agent._launch._consumers
+        while True:
+            info = await js.consumer_info(MESH_STREAM, name)
+            if (
+                info.ack_floor.consumer_seq,
+                info.delivered.consumer_seq,
+                info.num_pending,
+                info.num_ack_pending,
+            ) == (ack, ack, pending, 0):
+                return

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from uuid import UUID
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID, uuid7
 
 from pydantic import BaseModel
 
@@ -18,8 +20,11 @@ from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import covered
+from agentmesh.contract.team import TeamView
 from agentmesh.logs.context import without_request_context
 from agentmesh.runtimes.errors import LifecycleError
+from agentmesh.runtimes.harness.api import Harness
+from agentmesh.runtimes.harness.runner import Observer, atomic_write
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
@@ -33,6 +38,12 @@ from agentmesh.spawner.errors import (
     ServerExited,
     ShutdownTimeout,
 )
+from agentmesh.spawner.harness import (
+    HarnessConfig,
+    RuntimeBuilder,
+    local_builder,
+    prepare,
+)
 from agentmesh.spawner.operations import Operation, agent_owned
 
 
@@ -45,7 +56,12 @@ class Mesh:
         operation: Operation,
         tasks: Tasks,
         settings: SidecarSettings,
+        runtime_builder: RuntimeBuilder = local_builder,
     ) -> None:
+        self._builder = runtime_builder
+        self._views = TemporaryDirectory()
+        self._close_teams: list[Callable[[], Awaitable[None]]] = []
+        self._paths: dict[str, tuple[Path, Path]] = {}
         self._server = server
         self._operation = operation
         self._directory = Directory(server)
@@ -105,6 +121,62 @@ class Mesh:
             delegates=delegates,
             operation_id=operation_id,
         )
+
+    def _view_path(self) -> Path:
+        return Path(self._views.name) / str(uuid7())
+
+    def _check_paths(
+        self, config: HarnessConfig, replacing: str | None = None
+    ) -> tuple[Path, Path]:
+        paths = config.state_dir.resolve(), config.workspace.resolve()
+        occupied = {
+            p for name, pair in self._paths.items() if name != replacing for p in pair
+        }
+        if any(
+            left.is_relative_to(right) or right.is_relative_to(left)
+            for left, right in [
+                (paths[0], paths[1]),
+                *((item, other) for item in paths for other in occupied),
+            ]
+        ):
+            raise ValueError("each harness needs private directories")
+        return paths
+
+    def _release_paths(self, name: str, paths: tuple[Path, Path]) -> None:
+        if self._paths.get(name) is paths:
+            del self._paths[name]
+
+    async def spawn_harness(
+        self,
+        contract: SpawnContract,
+        *,
+        harness: str | Harness,
+        config: HarnessConfig,
+        options: Mapping[str, object] | None = None,
+        view: TeamView | None = None,
+        on_turn: Observer | None = None,
+        on_notice: Callable[[AgentNotice], None] | None = None,
+    ) -> Agent:
+        self._require_admission(contract)
+        paths = self._check_paths(config)
+        path = self._view_path() if view else None
+        if view:
+            view.validate_for(contract)
+        spec = prepare(contract, harness, config, options, path, on_turn)
+        factory = self._builder(spec)
+        if view and path:
+            atomic_write(path, view.model_dump_json())
+        self._paths[contract.name] = paths
+        try:
+            agent = await self.spawn(contract, factory, on_notice=on_notice)
+        except BaseException:
+            self._release_paths(contract.name, paths)
+            if path:
+                path.unlink(missing_ok=True)
+            raise
+        if path:
+            agent._launch.on_retired = lambda: path.unlink(missing_ok=True)
+        return agent
 
     async def spawn(
         self,
@@ -172,7 +244,9 @@ class Mesh:
             launch.mark_observed()
             raise
 
-    def _require_admission(self, contract: SpawnContract) -> None:
+    def _require_admission(
+        self, contract: SpawnContract, replacing: Launch | None = None
+    ) -> None:
         if agent_owned.get():
             raise LifecycleError("agent code cannot join mesh startup")
         if self._closed or self._server.returncode is not None:
@@ -184,11 +258,17 @@ class Mesh:
             for subject in contract.subscribe_subjects
         ):
             raise ContractError("durable subscription outside durable_roots")
-        if contract.name in self._launches:
+        if (
+            contract.name in self._launches
+            and self._launches[contract.name] is not replacing
+        ):
             raise AgentNameInUse(contract.name)
 
     def _retired(self, launch: Launch, failure: Exception | None) -> None:
         del self._launches[launch.contract.name]
+        self._paths.pop(launch.contract.name, None)
+        if launch.on_retired:
+            launch.on_retired()
         if failure is not None and launch.handed_off:
             self._failures.add(launch)
 
@@ -223,15 +303,30 @@ class Mesh:
 
     async def _close(self) -> None:
         self._closed = True
+        failures: list[BaseException] = []
+        deadline = asyncio.get_running_loop().time() + self._settings.shutdown_timeout
+        if self._close_teams:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    results = await asyncio.gather(
+                        *(close() for close in self._close_teams),
+                        return_exceptions=True,
+                    )
+                    failures.extend(
+                        result
+                        for result in results
+                        if isinstance(result, BaseException)
+                    )
+            except TimeoutError:
+                failures.append(ShutdownTimeout("team cleanup deadline expired"))
         operation = Operation.start()
         launches = list(self._launches.values())
         for launch in launches:
             launch.request_stop(operation)
-        failures: list[BaseException] = []
         if launches:
             _, pending = await asyncio.wait(
                 [launch.task for launch in launches],
-                timeout=self._settings.shutdown_timeout,
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
             )
             if pending:
                 failures.append(ShutdownTimeout("mesh cleanup deadline expired"))
@@ -268,6 +363,7 @@ async def open_mesh(
     config: ServerConfig,
     *,
     settings: SidecarSettings | None = None,
+    runtime_builder: RuntimeBuilder = local_builder,
     default_conversation: Conversation | None = None,
     budget: Budget | None = None,
     ceiling: Budget = DEFAULT_CEILING,
@@ -305,6 +401,7 @@ async def open_mesh(
                 operation,
                 tasks,
                 settings if settings is not None else SidecarSettings(),
+                runtime_builder,
             )
             watcher = asyncio.create_task(
                 watch(server), context=without_request_context()
@@ -335,6 +432,7 @@ async def open_mesh(
         if watcher is not None:
             await watcher
         if mesh is not None:
+            mesh._views.cleanup()
             await mesh._collect_reload()
         operation.log("mesh ended", mesh_id=str(operation.id))
     if mesh is not None:

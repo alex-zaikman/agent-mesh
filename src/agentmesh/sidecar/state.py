@@ -24,6 +24,7 @@ from agentmesh.contract.errors import ProtocolError, SendRefused
 from agentmesh.contract.protocol import Delegation, Reason, Received, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import AgentName, agent_subject
+from agentmesh.contract.team import ManagementResult
 
 # Limit repeated destinations in action snapshots passed through the environment.
 MAX_ROUTE_LENGTH = 1024
@@ -164,7 +165,20 @@ def delivery_key(
     )
 
 
+class MutationRecord(BaseModel, frozen=True):
+    actor: UUID
+    intent: str
+    action: str
+    target: UUID | None
+    charged: bool
+    phase: str = "reserved"
+    outcome: ManagementResult | None = None
+
+
 class Task(BaseModel):
+    mutations: dict[str, MutationRecord] = Field(default_factory=dict)
+    bindings: dict[str, UUID] = Field(default_factory=dict)
+    sealed: bool = False
     id: UUID
     created: float
     budget: Budget
@@ -209,6 +223,9 @@ class Task(BaseModel):
         """Isolate reservation and admission changes from the rollback snapshot."""
         return self.model_copy(
             update={
+                "delegates": self.delegates.copy(),
+                "mutations": self.mutations.copy(),
+                "bindings": self.bindings.copy(),
                 "sends": self.sends.copy(),
                 "deliveries": self.deliveries.copy(),
                 "refusals": self.refusals.copy(),

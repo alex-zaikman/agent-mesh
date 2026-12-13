@@ -215,6 +215,7 @@ class Generation:
         )
         if envelope is None:
             return
+        link.wake = envelope
         link.turn_active = True
         loop = asyncio.get_running_loop()
         stall = loop.call_later(
@@ -228,6 +229,7 @@ class Generation:
                 )
                 link.settle(Settlement.ACK if success else Settlement.RETRY)
         finally:
+            link.wake = None
             link.turn_active = False
             link.notify()
             stall.cancel()

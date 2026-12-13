@@ -9,6 +9,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from agentmesh.contract.team import (
+    MANAGE_OPTION,
+    SOCKET_OPTION,
+    VIEW_OPTION,
+    WAKE_OPTION,
+    Action,
+)
 from agentmesh.logs.context import child_correlation
 from agentmesh.settings.wire import WireSettings
 
@@ -17,8 +24,11 @@ def main() -> None:
     """Run the stdio MCP command."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--socket", required=True, type=Path, help="agent sidecar socket"
+        SOCKET_OPTION, required=True, type=Path, help="agent sidecar socket"
     )
+    parser.add_argument(VIEW_OPTION, type=Path)
+    parser.add_argument(WAKE_OPTION, action="store_true")
+    parser.add_argument(MANAGE_OPTION, action="append", type=Action, default=[])
     args = parser.parse_args()
 
     try:
@@ -34,4 +44,12 @@ def main() -> None:
         parser.exit(2, "Invalid agent-mesh wire settings.\n")
 
     with child_correlation(os.environ):
-        asyncio.run(serve(args.socket, settings))
+        asyncio.run(
+            serve(
+                args.socket,
+                settings,
+                args.team_view,
+                args.wake_only,
+                frozenset(args.manage),
+            )
+        )

@@ -24,6 +24,11 @@ postgres = [
     "psycopg[binary]>=3.2,<4",
 ]
 
+[project.entry-points."agent_mesh.harnesses.v1"]
+codex = "agentmesh.runtimes.harness.codex:Codex"
+claude = "agentmesh.runtimes.harness.claude:ClaudeCode"
+cursor = "agentmesh.runtimes.harness.cursor:Cursor"
+
 [project.scripts]
 agent-mesh-mcp = "agentmesh.bridge.cli:main"
 
