@@ -16,12 +16,11 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
-from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN
+from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN, SandboxIdentity
 from agentmesh.credentials.grants import (
     CredentialError,
     Grant,
     GrantDenied,
-    SandboxIdentity,
     TaskBinding,
 )
 from agentmesh.credentials.journal import Action, Journal, Mutation

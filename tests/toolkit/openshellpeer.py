@@ -18,7 +18,7 @@ from openshell._proto.openshell_pb2_grpc import (
 )
 
 from agentmesh.broker.server import HOST
-from agentmesh.credentials.openshell import GATEWAY_ERROR_DOMAIN
+from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN
 from tests.toolkit.ports import ANY_FREE_PORT
 
 

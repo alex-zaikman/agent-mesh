@@ -9,10 +9,10 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import URL
 
+from agentmesh.contract.sandbox import SandboxIdentity
 from agentmesh.credentials.grants import (
     Grant,
     GrantPolicy,
-    SandboxIdentity,
     TaskBinding,
 )
 from tests.credentials.kit import CredentialHarness
