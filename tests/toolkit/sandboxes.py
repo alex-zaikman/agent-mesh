@@ -1,0 +1,230 @@
+"""Model the remote compute boundary behind real OpenShell RPCs."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from uuid import uuid4
+
+import grpc
+from openshell._proto import openshell_pb2 as pb
+
+from agentmesh.contract.conversation import Kind
+from agentmesh.contract.protocol import (
+    Delegation,
+    Manage,
+    Send,
+    Sent,
+    Wait,
+    decode_response,
+    encode_frame,
+)
+from agentmesh.contract.relay import IDLE_COMMAND, RELAY_COMMAND, Setup, Start
+from agentmesh.contract.team import Action, ListAgents
+from agentmesh.spawner.openshell import OpenShell
+from tests.toolkit.openshellpeer import Failure, OpenShellPeer, serve_openshell
+
+
+class Compute(OpenShellPeer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.resources: dict[str, pb.Sandbox] = {}
+        self.created: asyncio.Queue[str] = asyncio.Queue()
+        self.started: asyncio.Queue[Start] = asyncio.Queue()
+        self.stopped: asyncio.Queue[str] = asyncio.Queue()
+        self.deleted: asyncio.Queue[str] = asyncio.Queue()
+        self.probe = asyncio.Event()
+        self.probe.set()
+        self.finish = asyncio.Event()
+        self.finish.set()
+        self.delete = asyncio.Event()
+        self.delete.set()
+        self.lose_create = False
+        self.reject: Failure | None = None
+        self.restrictions = []
+        self.lose_delete = False
+        self.stop_failed = False
+        self.relay = "normal"
+        self.replies = []
+        self.executions = 0
+        self.preparing = asyncio.Event()
+
+    async def CreateSandbox(
+        self, request: pb.CreateSandboxRequest, context: grpc.aio.ServicerContext
+    ) -> pb.SandboxResponse:
+        assert request.name not in self.resources and len(request.name) <= 19
+        assert (
+            tuple(request.spec.command) == IDLE_COMMAND and not request.spec.providers
+        )
+        if self.reject:
+            self.expect(request, self.reject)
+            return await self._respond(request, context)
+        sandbox = pb.Sandbox(spec=request.spec)
+        sandbox.metadata.name = request.name
+        sandbox.metadata.workspace = request.workspace_scope.workspace
+        sandbox.metadata.id = str(uuid4())
+        sandbox.metadata.labels.update(request.labels)
+        sandbox.metadata.resource_version = 1
+        sandbox.spec.provider_attachment_epoch = str(uuid4())
+        sandbox.status.phase = pb.SANDBOX_PHASE_READY
+        sandbox.status.main_process_instance_id = str(uuid4())
+        self.resources[request.name] = sandbox
+        self.created.put_nowait(request.name)
+        if self.lose_create:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
+        return pb.SandboxResponse(sandbox=sandbox)
+
+    async def GetSandbox(
+        self, request: pb.GetSandboxRequest, context: grpc.aio.ServicerContext
+    ) -> pb.SandboxResponse:
+        if request.name not in self.resources:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "gone")
+        return pb.SandboxResponse(sandbox=self.resources[request.name])
+
+    async def StopSandbox(
+        self, request: pb.StopSandboxRequest, context: grpc.aio.ServicerContext
+    ) -> pb.SandboxResponse:
+        if self.stop_failed:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "unknown")
+        sandbox = self.resources[request.name]
+        sandbox.status.phase = pb.SANDBOX_PHASE_STOPPED
+        self.stopped.put_nowait(request.name)
+        return pb.SandboxResponse(sandbox=sandbox)
+
+    async def DeleteSandbox(
+        self, request: pb.DeleteSandboxRequest, context: grpc.aio.ServicerContext
+    ) -> pb.DeleteSandboxResponse:
+        await self.delete.wait()
+        sandbox = self.resources.pop(request.name)
+        assert sandbox.status.phase == pb.SANDBOX_PHASE_STOPPED
+        self.deleted.put_nowait(request.name)
+        if self.lose_delete:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
+        return pb.DeleteSandboxResponse(sandbox_id=sandbox.metadata.id)
+
+    async def ExecSandboxInteractive(
+        self,
+        request_iterator: AsyncIterator[pb.ExecSandboxInput],
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[pb.ExecSandboxEvent]:
+        hello = (await anext(request_iterator)).start
+        assert (
+            tuple(hello.command) == RELAY_COMMAND
+            and hello.no_login_shell
+            and not hello.tty
+        )
+        assert hello.sandbox in self.resources
+        self.executions += 1
+        setup = Setup.model_validate_json(await read_record(request_iterator))
+        self.preparing.set()
+        await self.probe.wait()
+        if self.relay == "broken":
+            yield stdout(b"bad")
+            return
+        yield stdout(setup.probe[:4])
+        yield stdout(setup.probe[4:])
+        if self.relay == "premature":
+            yield stdout(b"early")
+        start = Start.model_validate_json(await read_record(request_iterator))
+        self.started.put_nowait(start)
+        yield stdout(start.admitted[:3])
+        yield stdout(start.admitted[3:])
+        await self.finish.wait()
+        if self.relay == "restricted":
+            for request in forbidden(start):
+                yield stdout(encode_frame(request))
+                self.restrictions.append(
+                    decode_response(await read_record(request_iterator))
+                )
+        if self.relay in ("normal", "restricted"):
+            delivery = start.delivery
+            frame = encode_frame(
+                Send(
+                    id=1,
+                    correlation_id=start.correlation_id,
+                    operation_id=uuid4(),
+                    conversation_id=delivery.conversation_id,
+                    in_reply_to=delivery.message_id,
+                    action=Kind.RESULT,
+                    payload=start.payload,
+                )
+            )
+            yield stdout(frame[:1])
+            yield stdout(frame[1:])
+            reply = decode_response(await read_record(request_iterator))
+            assert isinstance(reply, Sent)
+            self.replies.append(reply.receipt)
+        if self.relay == "truncated":
+            yield stdout(b"{")
+        if self.relay != "missing":
+            yield pb.ExecSandboxEvent(
+                exit=pb.ExecSandboxExit(exit_code=int(self.relay == "nonzero"))
+            )
+        if self.relay == "lost":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lost final status")
+
+
+def forbidden(start: Start) -> tuple[Wait, Manage, Send, Send]:
+    delivery = start.delivery
+    reference = ListAgents(
+        conversation_id=delivery.conversation_id,
+        in_reply_to=delivery.message_id,
+        delivery_attempt=delivery.delivery_attempt,
+    )
+    return (
+        Wait(id=2, timeout=0.0),
+        Manage(
+            id=3,
+            correlation_id=start.correlation_id,
+            action=Action.LIST,
+            arguments=reference,
+        ),
+        Send(
+            id=4,
+            correlation_id=start.correlation_id,
+            operation_id=uuid4(),
+            conversation_id=delivery.conversation_id,
+            in_reply_to=uuid4(),
+            action=Kind.RESULT,
+            payload="bad",
+        ),
+        Send(
+            id=5,
+            correlation_id=start.correlation_id,
+            operation_id=uuid4(),
+            conversation_id=delivery.conversation_id,
+            in_reply_to=delivery.message_id,
+            action=Delegation(delegate_to="stranger"),
+            payload="bad",
+        ),
+    )
+
+
+async def read_record(frames: AsyncIterator[pb.ExecSandboxInput]) -> bytes:
+    data = bytearray()
+    while not data.endswith(b"\n"):
+        data.extend((await anext(frames)).stdin)
+    return bytes(data)
+
+
+def stdout(data: bytes) -> pb.ExecSandboxEvent:
+    return pb.ExecSandboxEvent(stdout=pb.ExecSandboxStdout(data=data))
+
+
+@asynccontextmanager
+async def compute(directory: Path) -> AsyncIterator[tuple[Compute, OpenShell]]:
+    peer = Compute()
+    async with serve_openshell(peer) as (_, channel):
+        yield (
+            peer,
+            OpenShell(
+                channel,
+                gateway="local",
+                workspace="mesh",
+                state=directory,
+                image="prepared",
+                argv=("/bin/cat",),
+            ),
+        )

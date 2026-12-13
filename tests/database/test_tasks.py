@@ -21,7 +21,7 @@ from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import Reason, Received, SendReceipt, Sent
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.sidecar.tasks import open_tasks
+from agentmesh.sidecar.tasks import Preparation, open_tasks
 from tests.toolkit.clock import Clock
 from tests.toolkit.conversations import (
     SOURCE,
@@ -42,6 +42,24 @@ from tests.toolkit.conversations import (
 
 
 class TestTasks:
+    async def test_preparation_confirms_lost_flush_without_charging_or_claiming(
+        self, tmp_path: Path
+    ) -> None:
+        root = opening()
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, root)
+            result = await owner.admit(
+                incoming(message), WORKER, lambda: True, wake=True, prepare=True
+            )
+            assert isinstance(result, Preparation)
+        async with open_tasks(tmp_path) as restarted:
+            replay = await restarted.reserve(root, SOURCE, lambda: True)
+            assert replay.receipt.message_id == message.id
+            parent = await restarted.admit(
+                incoming(message), WORKER, lambda: True, wake=True
+            )
+            assert (parent.id, parent.delivery_attempt) == (message.id, 1)
+
     @pytest.mark.parametrize("failure", [confirm_publication, observe_publication])
     async def test_replay_requires_durable_evidence_after_a_write_failure(
         self, tmp_path: Path, failure: PublicationAttempt

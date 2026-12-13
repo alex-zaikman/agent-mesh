@@ -76,8 +76,14 @@ async def _deliver(
     item.sequence = delivery.sequence
     item.attempt = delivery.attempt
     item.group = link.group if name == link.group else None
+    if link.dedicated:
+        link.delivery_deadline = (
+            asyncio.get_running_loop().time() + settings.turn_timeout
+        )
     with link.track(item) as outcome:
-        confirmed = await _keep_alive(outcome, delivery, settings, link.io_timeout)
+        confirmed = await _keep_alive(
+            outcome, delivery, settings, link.io_timeout, link.delivery_deadline
+        )
         result = await outcome
     if result is Settlement.RETRY and delivery.attempt >= settings.max_deliver:
         logger.warning(
@@ -97,7 +103,10 @@ async def _deliver(
                 stream=MESH_STREAM,
             )
         )
-    elif not confirmed:
+    elif not confirmed or (
+        link.delivery_deadline is not None
+        and asyncio.get_running_loop().time() >= link.delivery_deadline
+    ):
         return
     elif result is Settlement.TERM:
         await delivery.term(timeout=link.io_timeout)
@@ -113,10 +122,12 @@ async def _keep_alive(
     delivery: Delivery,
     settings: SidecarSettings,
     io_timeout: float,
+    deadline: float | None = None,
 ) -> bool:
     """Return whether progress remained confirmed through the heartbeat window."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + settings.turn_timeout
+    if deadline is None:
+        deadline = loop.time() + settings.turn_timeout
     while not outcome.done():
         remaining = deadline - loop.time()
         if remaining <= 0:

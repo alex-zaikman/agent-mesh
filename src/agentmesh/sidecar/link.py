@@ -41,7 +41,7 @@ from agentmesh.sidecar.state import (
     Reserved,
     envelope_digest,
 )
-from agentmesh.sidecar.tasks import Outcome, Tasks, request_id
+from agentmesh.sidecar.tasks import Outcome, Preparation, Tasks, request_id
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,8 @@ class AgentLink:
         self.wake: Received | None = None
         self.authority = tasks.authorities.get(contract.name)
         self.turn_active = False
+        self.dedicated = False
+        self.delivery_deadline: float | None = None
         self.ready = asyncio.Event()
         self._outcome: asyncio.Future[Settlement] | None = None
         self._bus = bus
@@ -111,6 +113,10 @@ class AgentLink:
             if self._inbox and not self._claiming and self._can_dispatch()
             else None
         )
+
+    @property
+    def name(self) -> str:
+        return self._contract.name
 
     @property
     def durable(self) -> bool:
@@ -150,7 +156,7 @@ class AgentLink:
     def notify(self) -> None:
         """Reconsider dispatch in the supervisor and socket writers."""
         self.changed.set()
-        if self._can_dispatch():
+        if self._can_dispatch() and not (self.dedicated and self.turn_active):
             self.ready.set()
         for listener in self._listeners:
             listener.set()
@@ -195,6 +201,21 @@ class AgentLink:
     async def claim(
         self, eligible: Callable[[], bool], *, wake: bool
     ) -> Received | None:
+        result = await self._claim(eligible, wake=wake, prepare=False)
+        return result if isinstance(result, Received) else None
+
+    async def prepare(self) -> Preparation | None:
+        result = await self._claim(self._can_dispatch, wake=True, prepare=True)
+        return result if isinstance(result, Preparation) else None
+
+    def withdraw(self, item: Incoming) -> None:
+        if self._inbox and self._inbox[0] is item:
+            self._inbox.popleft()
+            self._room.set()
+
+    async def _claim(
+        self, eligible: Callable[[], bool], *, wake: bool, prepare: bool
+    ) -> Received | Preparation | None:
         item = self.inbox
         if item is None:
             return None
@@ -210,12 +231,18 @@ class AgentLink:
 
         try:
             decision = await self._tasks.admit(
-                item, self._contract, available, wake=wake, report=self._report
+                item,
+                self._contract,
+                available,
+                wake=wake,
+                prepare=prepare,
+                report=self._report,
             )
             if not self._inbox or self._inbox[0] is not item:
                 return None
-            self._inbox.popleft()
-            self._room.set()
+            if isinstance(decision, Preparation):
+                return decision
+            self.withdraw(item)
             if isinstance(decision, Received):
                 return decision
             if decision == Duplicate.COPY:
@@ -274,12 +301,17 @@ class AgentLink:
                 )
             )
 
-    async def send(self, request: Send | Opening) -> Outcome:
+    async def send(
+        self, request: Send | Opening, active: Callable[[], bool] | None = None
+    ) -> Outcome:
         """Reserve a step before publication. Never repeat an uncertain publish."""
         index = request_id(request)
         try:
             result = await self._tasks.reserve(
-                request, self._contract, self._can_dispatch, self._bus.max_payload
+                request,
+                self._contract,
+                active or self._can_dispatch,
+                self._bus.max_payload,
             )
         except JournalUnavailable:
             return Failure(

@@ -1,0 +1,238 @@
+"""Exercise actual Docker workloads through a provider-free OpenShell gateway."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import grpc
+from openshell._proto import datamodel_pb2 as dm
+from openshell._proto import openshell_pb2 as pb
+from openshell._proto.openshell_pb2_grpc import OpenShellStub
+
+from agentmesh.contract.relay import GUEST_PYTHON
+from agentmesh.runtimes.sandbox import SandboxError
+from agentmesh.sidecar.sandbox import cleanup
+from agentmesh.spawner import SpawnContract, open_mesh
+from agentmesh.spawner.openshell import OpenShell
+from tests.toolkit.gateway import WORKSPACE, connect, docker, images, isolated
+from tests.toolkit.meshes import Participant
+from tests.toolkit.servers import pinned
+
+logger = logging.getLogger(__name__)
+
+PROGRAM = """
+import asyncio,os,sys,json,subprocess
+from importlib.util import find_spec
+from pathlib import Path
+from agentmesh.bridge import Kind
+from agentmesh.bridge.client import connect
+from agentmesh.logs.context import child_correlation
+from agentmesh.contract.relay import SOCKET_ENV
+assert all(find_spec(p) is None for p in ('agentmesh.credentials','agentmesh.bus','nats','openshell'))
+assert not Path('/tmp/unexpected').exists()
+assert not Path('/tmp/ran').exists()
+Path('/tmp/ran').touch()
+os.mkfifo('/tmp/finish')
+for detached in (False,True):
+    subprocess.Popen(['/bin/sleep','300'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=detached)
+assert sys.argv[1:]==['a b', '', 'Δ', '$HOME']
+async def main():
+    with child_correlation(os.environ):
+        async with connect(os.environ[SOCKET_ENV]) as client:
+            data=sys.stdin.buffer.read().decode()
+            print("isolated")
+            await client.reply(Kind.RESULT,data)
+            Path('/tmp/finish').read_bytes()
+asyncio.run(main())
+"""
+
+
+def factory_for(channel: grpc.aio.Channel, state: Path, image: str) -> OpenShell:
+    return OpenShell(
+        channel,
+        gateway="test",
+        workspace=WORKSPACE,
+        state=state,
+        image=image,
+        argv=(
+            "/bin/sh",
+            "-c",
+            'exec "$@"',
+            "agent",
+            GUEST_PYTHON,
+            "-I",
+            "-c",
+            PROGRAM,
+            "a b",
+            "",
+            "Δ",
+            "$HOME",
+        ),
+    )
+
+
+async def witness(channel: grpc.aio.Channel, name: str, argv: list[str]) -> None:
+    stream = OpenShellStub(channel).ExecSandbox(
+        pb.ExecSandboxRequest(
+            workspace_scope=dm.WorkspaceSelector(workspace=WORKSPACE),
+            sandbox=name,
+            command=argv,
+            request_id=str(uuid4()),
+            no_login_shell=True,
+        ),
+        timeout=10,
+    )
+    exits = [event.exit.exit_code async for event in stream if event.HasField("exit")]
+    assert exits == [0], exits
+
+
+async def resources(channel: grpc.aio.Channel) -> list[pb.Sandbox]:
+    result = await OpenShellStub(channel).ListSandboxes(
+        pb.ListSandboxesRequest(
+            workspace_scope=dm.WorkspaceSelector(workspace=WORKSPACE)
+        ),
+        timeout=10,
+    )
+    return list(result.sandboxes)
+
+
+async def crash(directory: Path, image: str) -> None:
+    async with (
+        connect(directory) as channel,
+        factory_for(channel, directory / "state", image).open("worker") as runtime,
+    ):
+        identity = await runtime.new(uuid4()).allocate()
+        sys.stdout.write(identity.id + "\n")
+        sys.stdout.flush()
+        await asyncio.Event().wait()
+
+
+async def recover_crash(
+    factory: OpenShell, channel: grpc.aio.Channel, directory: Path, image: str
+) -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        __spec__.name,
+        "crash",
+        str(directory),
+        image,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert process.stdout
+        original = (await process.stdout.readline()).decode().strip()
+        assert original and [s.metadata.id for s in await resources(channel)] == [
+            original
+        ]
+    finally:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        await factory.reconcile("worker")
+    assert await resources(channel) == []
+    logger.info("host killed and original resource recovered id=%s", original)
+
+
+async def qualify(channel: grpc.aio.Channel, state: Path, image: str) -> None:
+    factory = factory_for(channel, state, image)
+    async with open_mesh(pinned()) as mesh:
+        source = Participant()
+        await source.spawn(mesh, "requester", durable=False, can_talk_to=["worker"])
+        worker = await mesh.spawn(
+            SpawnContract("worker", can_talk_to=["requester"]), factory
+        )
+        ids = set()
+        for value in ("mesh café", "hold"):
+            receipt = await source.send("worker", value)
+            assert await source.next() == value
+            reply = await source.messages.get()
+            assert (
+                reply.in_reply_to == receipt.message_id
+                and reply.task_id == receipt.task_id
+            )
+            attempt = worker.active_turn_id
+            (sandbox,) = await resources(channel)
+            identity = sandbox.metadata.id
+            assert attempt and identity not in ids and not sandbox.spec.providers
+            ids.add(identity)
+            workload = docker("ps", "-q", "--filter", f"name={identity}$")
+            processes = docker("top", workload, "-eo", "pid,pgid,sid,comm")
+            children = [
+                line.split()
+                for line in processes.splitlines()
+                if line.strip().endswith("sleep")
+            ]
+            assert len(children) == 2 and children[0][2] != children[1][2], children
+            logger.info("sandbox=%s two distinct child sessions verified", identity)
+            if value != "hold":
+                await witness(
+                    channel,
+                    sandbox.metadata.name,
+                    ["/bin/sh", "-c", "echo done >/tmp/finish"],
+                )
+            logger.info("correlated reply task=%s attempt=%s", reply.task_id, attempt)
+        assert await worker.cancel_turn(attempt)
+        assert await resources(channel) == []
+        assert not docker("ps", "-q", "--filter", f"name={identity}")
+        logger.info("running attempt and both child sessions removed")
+        await worker.stop()
+    async with factory.open("worker") as runtime:
+        resource = runtime.new(uuid4())
+        identity = await resource.allocate()
+        await resource.prepare_bridge(asyncio.get_running_loop().time() + 30)
+        logger.info("prepared without admission id=%s", identity.id)
+        resource.interrupt()
+        await witness(channel, identity.name, ["/bin/test", "!", "-e", "/tmp/ran"])
+        await resource.stop()
+        (stopped,) = await resources(channel)
+        assert (
+            stopped.metadata.id == identity.id
+            and stopped.status.phase == pb.SANDBOX_PHASE_STOPPED
+        )
+        assert resource.allocation.stopped and not resource.allocation.released
+        logger.info("STOPPED retained before release id=%s", identity.id)
+    await factory.reconcile("worker")
+    await factory.reconcile("worker")
+    logger.info("restart cleanup idempotent")
+    await recover_crash(factory, channel, state.parent, image)
+    incompatible = OpenShell(
+        channel,
+        gateway="test",
+        workspace=WORKSPACE,
+        state=state,
+        image=image,
+        argv=("/missing",),
+    )
+    async with incompatible.open("worker") as runtime:
+        unused = runtime.new(uuid4())
+        try:
+            await unused.allocate()
+            try:
+                await unused.prepare_bridge(asyncio.get_running_loop().time() + 15)
+            except SandboxError:
+                logger.info("missing executable refused before admission")
+            else:
+                raise AssertionError("incompatible image accepted")
+        finally:
+            await cleanup(unused, 30)
+
+
+async def main() -> None:
+    with TemporaryDirectory() as tmp, images() as image:
+        async with isolated(Path(tmp)) as channel, asyncio.timeout(180):
+            await qualify(channel, Path(tmp) / "state", image)
+        logger.info("qualification workspace empty and removed")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    if len(sys.argv) > 1:
+        asyncio.run(crash(Path(sys.argv[2]), sys.argv[3]))
+    else:
+        asyncio.run(main())

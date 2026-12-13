@@ -28,6 +28,7 @@ from agentmesh.runtimes.harness.api import Harness as Harness
 from agentmesh.runtimes.harness.api import Launch as Launch
 from agentmesh.runtimes.harness.api import load_harness as load_harness
 from agentmesh.runtimes.harness.runner import HarnessResumeError as HarnessResumeError
+from agentmesh.runtimes.sandbox import UnresolvedAllocation as UnresolvedAllocation
 from agentmesh.sidecar.generation import RuntimeFactory as RuntimeFactory
 from agentmesh.sidecar.generation import StartedRuntime as StartedRuntime
 from agentmesh.sidecar.notices import NoticeKind as NoticeKind
