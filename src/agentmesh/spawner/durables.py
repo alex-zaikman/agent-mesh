@@ -28,8 +28,18 @@ class Durables:
         self._lock = asyncio.Lock()
         self._ready = False
 
+    async def check_replacement(self, contract: SpawnContract) -> None:
+        """Check retained consumers before the incumbent loses its grant."""
+        if contract.durable:
+            await self._prepare(contract, None)
+
     async def provision(
         self, contract: SpawnContract, credential: Credential
+    ) -> tuple[str, ...]:
+        return await self._prepare(contract, credential)
+
+    async def _prepare(
+        self, contract: SpawnContract, credential: Credential | None
     ) -> tuple[str, ...]:
         async with self._lock:
             if self._ready and not contract.durable:
@@ -45,7 +55,7 @@ class Durables:
                 reconnect=False,
                 bounded_close=True,
             ) as connection:
-                if not self._ready:
+                if not self._ready and credential is not None:
                     await ensure_stream(
                         connection,
                         settings.durable_roots,
@@ -70,8 +80,11 @@ class Durables:
                         sub.subject,
                         ack_wait=settings.ack_wait,
                         max_deliver=settings.max_deliver,
+                        check_only=credential is None,
                         timeout=timeout,
                     )
+                    if credential is None:
+                        continue
                     await self._pulls.authorize(
                         connection, credential, sub, MESH_STREAM, name, timeout=timeout
                     )

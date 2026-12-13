@@ -95,13 +95,12 @@ class Runner:
         self.path = state / "sessions.json"
         self.digest = digest
         self.sessions: dict[str, str] = {}
-        self.context_lost = False
-        if self.path.exists():
+        self.context_lost = self.path.exists()
+        if self.context_lost and not fresh:
             saved = json.loads(self.path.read_bytes())
-            if not fresh and saved["digest"] == digest:
+            if saved["digest"] == digest:
                 self.sessions = saved["sessions"]
-            else:
-                self.context_lost = True
+                self.context_lost = False
         self._save(self.sessions)
 
     def _save(self, sessions: dict[str, str]) -> None:

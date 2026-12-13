@@ -7,18 +7,23 @@ from pathlib import Path
 
 import pytest
 
+from agentmesh.bus.errors import Rejected
 from agentmesh.spawner import (
     Action,
+    AgentNotice,
     HarnessProfile,
     ManagementPolicy,
     Mesh,
+    NoticeKind,
     SpawnContract,
     Team,
+    open_mesh,
     presets,
 )
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant
 from tests.toolkit.restart import exchange
+from tests.toolkit.servers import pinned
 
 
 async def test_recursive_team(mesh: Mesh, tmp_path: Path) -> None:
@@ -179,3 +184,70 @@ async def test_cursor_replacement_reuses_its_own_workspace(
         config=config,
     )
     assert team.view_for(successor).caller.display_name == "New"
+
+
+async def test_fresh_replacement_discards_unreadable_session_map(
+    mesh: Mesh, tmp_path: Path
+) -> None:
+    config = Harnesses(tmp_path).config("worker")
+    team = Team(mesh)
+    contract = SpawnContract("worker")
+    worker = await team.spawn(
+        contract,
+        display_name="Worker",
+        purpose="Review",
+        harness="codex",
+        config=config,
+    )
+    (config.state_dir / "sessions.json").write_text("{")
+    notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+    successor = await team.replace(
+        worker,
+        contract,
+        display_name="New",
+        purpose="Review",
+        harness="codex",
+        config=config,
+        on_notice=notices.put_nowait,
+    )
+    assert team.view_for(successor).caller.display_name == "New"
+    async with asyncio.timeout(5):
+        assert (await notices.get()).notice.kind == NoticeKind.CONTEXT_LOST
+
+
+async def test_incompatible_pool_replacement_keeps_worker(tmp_path: Path) -> None:
+    config = Harnesses(tmp_path).config("worker")
+    original = SpawnContract(
+        "worker", listen_to=["agent.first"], durable=True, queue_group="pool"
+    )
+    changed = SpawnContract(
+        "worker", listen_to=["agent.second"], durable=True, queue_group="pool"
+    )
+    async with open_mesh(pinned(jetstream=True)) as mesh:
+        team = Team(mesh)
+        worker = await team.spawn(
+            original,
+            display_name="Worker",
+            purpose="Review",
+            harness="codex",
+            config=config,
+        )
+        with pytest.raises(Rejected, match="incompatible durable"):
+            await team.replace(
+                worker,
+                changed,
+                display_name="New",
+                purpose="Review",
+                harness="codex",
+                config=config,
+            )
+        assert team.view_for(worker).caller.display_name == "Worker"
+        successor = await team.replace(
+            worker,
+            original,
+            display_name="New",
+            purpose="Review",
+            harness="codex",
+            config=config,
+        )
+        assert team.view_for(successor).caller.display_name == "New"

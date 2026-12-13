@@ -268,6 +268,8 @@ class Team:
                 old=old,
                 fresh=True,
             )
+            if self.mesh._durables:
+                await self.mesh._durables.check_replacement(contract)
             await self._retire(old)
             return (await self._join(spec)).agent
 
