@@ -60,6 +60,22 @@ class TestTasks:
             )
             assert (parent.id, parent.delivery_attempt) == (message.id, 1)
 
+    async def test_preparation_persists_confirmation_after_transient_write_failure(
+        self, tmp_path: Path
+    ) -> None:
+        root = opening()
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, root)
+            with refuse_journal_updates(tmp_path), pytest.raises(JournalUnavailable):
+                await confirm_publication(owner, root, message)
+            await owner.admit(
+                incoming(message), WORKER, lambda: True, wake=True, prepare=True
+            )
+            # Inspect disk before a graceful shutdown can flush dirty tasks.
+            async with open_tasks(tmp_path) as restored:
+                replay = await restored.reserve(root, SOURCE, lambda: True)
+                assert replay.receipt.message_id == message.id
+
     @pytest.mark.parametrize("failure", [confirm_publication, observe_publication])
     async def test_replay_requires_durable_evidence_after_a_write_failure(
         self, tmp_path: Path, failure: PublicationAttempt

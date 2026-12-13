@@ -17,6 +17,7 @@ class BrokerRelay:
     """Observe progress and control delivery of real broker traffic."""
 
     def __init__(self) -> None:
+        self.retries = 0
         self.progress: asyncio.Queue[None] = asyncio.Queue()
         self.held = asyncio.Event()
         self.release = asyncio.Event()
@@ -30,6 +31,8 @@ class BrokerRelay:
         return self._lost
 
     async def _outbound(self, data: bytes) -> bool:
+        if b"-NAK" in data:
+            self.retries += 1
         if b"+WPI" in data:
             self.progress.put_nowait(None)
         return False

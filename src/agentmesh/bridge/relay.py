@@ -11,8 +11,16 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agentmesh.contract.protocol import MAX_FRAME_BYTES
-from agentmesh.contract.relay import CHUNK_SIZE, SOCKET_ENV, RelayExit, Setup, Start
+from agentmesh.contract.protocol import FRAME_END, MAX_FRAME_BYTES
+from agentmesh.contract.relay import (
+    CHUNK_SIZE,
+    IDLE_ARGUMENT,
+    SOCKET_ENV,
+    Exchanges,
+    RelayExit,
+    Setup,
+    Start,
+)
 from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
 
 
@@ -39,10 +47,13 @@ async def probe(listener: socket.socket, path: str, challenge: bytes) -> None:
                 await writer.wait_closed()
 
 
-async def replies(source: StreamReader, client: StreamWriter) -> None:
+async def replies(
+    source: StreamReader, client: StreamWriter, exchanges: Exchanges
+) -> None:
     while data := await source.read(CHUNK_SIZE):
         client.write(data)
         await client.drain()
+        exchanges.answered(data)
     raise EOFError("relay input ended")
 
 
@@ -52,9 +63,13 @@ async def bridge(listener: socket.socket, source: StreamReader) -> None:
     reader, writer = await asyncio.open_unix_connection(sock=endpoint)
     try:
         async with asyncio.TaskGroup() as group:
-            pump = group.create_task(replies(source, writer))
+            exchanges = Exchanges()
+            pump = group.create_task(replies(source, writer, exchanges))
             while data := await reader.read(CHUNK_SIZE):
+                exchanges.received(data)
                 await asyncio.to_thread(output, data)
+            if exchanges.pending:
+                raise EOFError("client closed before reply")
             pump.cancel()
     finally:
         writer.close()
@@ -102,12 +117,12 @@ async def serve(listener: socket.socket, path: str) -> int:
         lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer
     )
     with closing(pipe):
-        setup = Setup.model_validate_json(await source.readuntil())
+        setup = Setup.model_validate_json(await source.readuntil(FRAME_END))
         executable = Path(setup.argv[0])
         if not executable.is_file() or not os.access(executable, os.X_OK):
             return RelayExit.LAUNCH
         await probe(listener, path, setup.probe)
-        work = Start.model_validate_json(await source.readuntil())
+        work = Start.model_validate_json(await source.readuntil(FRAME_END))
         output(work.admitted)
         async with asyncio.TaskGroup() as group:
             pump = group.create_task(bridge(listener, source))
@@ -119,7 +134,7 @@ async def serve(listener: socket.socket, path: str) -> int:
 
 
 async def main() -> int:
-    if sys.argv[1:] == ["idle"]:
+    if sys.argv[1:] == [IDLE_ARGUMENT]:
         await asyncio.Event().wait()
     try:
         with (

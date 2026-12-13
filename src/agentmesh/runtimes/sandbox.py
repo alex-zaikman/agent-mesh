@@ -7,12 +7,13 @@ from asyncio import StreamReader, StreamWriter
 from base64 import b32encode
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
-from typing import Literal, Protocol
+from enum import StrEnum
+from typing import Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from agentmesh.contract.relay import Start
+from agentmesh.contract.relay import RelayExit, Start
 from agentmesh.contract.sandbox import SandboxIdentity
 
 
@@ -24,6 +25,14 @@ class SandboxError(RuntimeError):
     """The sandbox could not accept or finish this attempt."""
 
 
+class RelayFailure(SandboxError):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(
+            RelayExit(status).name if status in RelayExit else "unknown relay exit"
+        )
+
+
 class Scope(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     gateway: str
@@ -31,11 +40,20 @@ class Scope(BaseModel):
     agent: str
 
 
+class AllocationMode(StrEnum):
+    PROVIDER_FREE = "provider-free"
+
+
+class AllocationResult(StrEnum):
+    DELETED = "deleted"
+    NOT_CREATED = "not-created"
+
+
 class Allocation(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     scope: Scope
     attempt: UUID
-    mode: Literal["provider-free"]
+    mode: AllocationMode
     sandbox_id: str | None = None
     instance: str | None = None
     epoch: str | None = None
@@ -43,7 +61,7 @@ class Allocation(BaseModel):
     stopped: bool = False
     released: bool = False
     delete_request: UUID | None = None
-    result: Literal["deleted", "not-created"] | None = None
+    result: AllocationResult | None = None
     unresolved: str | None = None
 
     @property
@@ -71,6 +89,7 @@ class Sandbox(Protocol):
     def allocation(self) -> Allocation: ...
     async def allocate(self) -> SandboxIdentity: ...
     async def prepare_bridge(self, deadline: float) -> None: ...
+    def can_start(self) -> bool: ...
     def start(self, work: Start) -> None: ...
     async def exchange(self, reader: StreamReader, writer: StreamWriter) -> None: ...
     def interrupt(self) -> None: ...

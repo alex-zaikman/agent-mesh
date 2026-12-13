@@ -435,13 +435,18 @@ class Task(BaseModel):
             return None
         return step
 
+    def _delivery(
+        self, item: Incoming, step: Publication, worker: str
+    ) -> tuple[str, Admission | None, UUID | None]:
+        message = item.envelope
+        key = delivery_key(message.id, worker, item.group, message.target)
+        previous = self.deliveries.get(key)
+        return key, previous, previous.branch if previous else step.branch
+
     def refusal(
         self, item: Incoming, step: Publication, worker: str
     ) -> Reason | Duplicate | None:
-        message = item.envelope
-        previous = self.deliveries.get(
-            delivery_key(message.id, worker, item.group, message.target)
-        )
+        _, previous, branch_id = self._delivery(item, step, worker)
         if previous:
             if (
                 not item.consumer
@@ -451,7 +456,6 @@ class Task(BaseModel):
                 return Duplicate.COPY
             if previous.attempt >= item.attempt:
                 return Duplicate.STALE
-        branch_id = previous.branch if previous else step.branch
         branch = self.branches[branch_id] if branch_id else None
         if branch and not previous:
             to_worker = step.sender == branch.requester
@@ -476,9 +480,7 @@ class Task(BaseModel):
     ) -> Received:
         message = item.envelope
         worker = contract.name
-        key = delivery_key(message.id, worker, item.group, message.target)
-        previous = self.deliveries.get(key)
-        branch_id = previous.branch if previous else step.branch
+        key, previous, branch_id = self._delivery(item, step, worker)
         if branch_id:
             branch = self.branches[branch_id]
         else:

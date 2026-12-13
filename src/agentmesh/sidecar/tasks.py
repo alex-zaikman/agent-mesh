@@ -637,14 +637,13 @@ class Tasks:
         step = prior.publication(item)
         if step is None:
             return Reason.UNKNOWN
-        pending = not step.published
-        prior.confirm(step)
-        if pending:
+        if not step.published:
+            prior.confirm(step)
             self._dirty.add(prior.id)
         refusal = prior.refusal(item, step, contract.name)
         if prepare and refusal is None:
             # Keep matching ingress evidence even when provisioning later fails.
-            if pending:
+            if prior.id in self._dirty:
                 await self._save(prior)
             return Preparation(prior.deadline - self._clock())
         task = prior.proposal()

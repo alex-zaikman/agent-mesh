@@ -8,16 +8,8 @@ from collections.abc import AsyncIterator
 from grpc.aio import StreamStreamCall
 from openshell._proto import openshell_pb2 as pb
 
-from agentmesh.contract.relay import CHUNK_SIZE, RelayExit, Setup, Start, record
-from agentmesh.runtimes.sandbox import SandboxError
-
-
-class RelayFailure(SandboxError):
-    def __init__(self, status: int) -> None:
-        self.status = status
-        super().__init__(
-            RelayExit(status).name if status in RelayExit else "unknown relay exit"
-        )
+from agentmesh.contract.relay import CHUNK_SIZE, Exchanges, Setup, Start, record
+from agentmesh.runtimes.sandbox import RelayFailure, SandboxError
 
 
 class Interactive:
@@ -28,6 +20,7 @@ class Interactive:
         self.events: AsyncIterator[pb.ExecSandboxEvent] = aiter(call)
         self.work: Start | None = None
         self.launched = False
+        self.exchanges = Exchanges()
 
     async def write(self, data: bytes) -> None:
         for offset in range(0, len(data), CHUNK_SIZE):
@@ -52,14 +45,18 @@ class Interactive:
                 return
         raise SandboxError("incomplete bridge probe")
 
+    def can_start(self) -> bool:
+        return self.work is None and not self.call.done()
+
     def start(self, work: Start) -> None:
-        if self.work is not None or self.call.done():
+        if not self.can_start():
             raise SandboxError("relay unavailable")
         self.work = work
 
     async def send(self, reader: asyncio.StreamReader) -> None:
         while data := await reader.read(CHUNK_SIZE):
             await self.write(data)
+            self.exchanges.answered(data)
 
     async def exchange(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -86,6 +83,7 @@ class Interactive:
                             pending = pending[len(prefix) :]
                             data = data[len(prefix) :]
                         if data:
+                            self.exchanges.received(data)
                             writer.write(data)
                             await writer.drain()
                     case "stderr":
@@ -100,3 +98,5 @@ class Interactive:
             raise SandboxError("incomplete relay result")
         if status:
             raise RelayFailure(status)
+        if self.exchanges.pending:
+            raise SandboxError("unfinished relay exchange")

@@ -20,6 +20,8 @@ from agentmesh.runtimes.interactive import Interactive
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.runtimes.sandbox import (
     Allocation,
+    AllocationMode,
+    AllocationResult,
     Allocations,
     SandboxError,
     Scope,
@@ -72,7 +74,10 @@ class OpenShellRuntime:
 
     def new(self, attempt: UUID) -> OpenShellSandbox:
         return OpenShellSandbox(
-            self, Allocation(scope=self.scope, attempt=attempt, mode="provider-free")
+            self,
+            Allocation(
+                scope=self.scope, attempt=attempt, mode=AllocationMode.PROVIDER_FREE
+            ),
         )
 
     async def pending(self) -> AsyncIterator[OpenShellSandbox]:
@@ -193,18 +198,21 @@ class OpenShellSandbox:
             if error.code() != StatusCode.NOT_FOUND:
                 raise
             if row.delete_request and row.released and row.stopped:
-                await self._save(result="deleted", unresolved=None)
+                await self._save(result=AllocationResult.DELETED, unresolved=None)
                 return pb.SANDBOX_PHASE_DELETING
             raise UnresolvedAllocation(row.name) from None
         await self._verify(response.sandbox)
         return response.sandbox.status.phase
 
-    async def _wait_ready(self) -> None:
-        phase = await self._read()
+    async def _wait_provisioned(self, phase: int) -> int:
         while phase in PROVISIONING:
             await asyncio.sleep(POLL_SECONDS)
             phase = await self._read()
-        if phase != pb.SANDBOX_PHASE_READY:
+        return phase
+
+    async def _wait_ready(self) -> None:
+        phase = await self._read()
+        if await self._wait_provisioned(phase) != pb.SANDBOX_PHASE_READY:
             raise SandboxError("sandbox unavailable")
 
     async def prepare_bridge(self, deadline: float) -> None:
@@ -233,6 +241,9 @@ class OpenShellSandbox:
             request, Setup(argv=self.runtime.argv, challenge=uuid4())
         )
 
+    def can_start(self) -> bool:
+        return self.stream is not None and self.stream.can_start()
+
     def start(self, work: Start) -> None:
         if self.stream is None:
             raise SandboxError("bridge unavailable")
@@ -253,7 +264,7 @@ class OpenShellSandbox:
         if not self.reserved or self.allocation.result:
             return
         if not self.submitted:
-            await self._save(result="not-created")
+            await self._save(result=AllocationResult.NOT_CREATED)
             return
         phase = await self._read()
         if self.allocation.result:
@@ -264,9 +275,7 @@ class OpenShellSandbox:
             ):
                 raise UnresolvedAllocation(self.allocation.name)
             return
-        while phase in PROVISIONING:
-            await asyncio.sleep(POLL_SECONDS)
-            phase = await self._read()
+        phase = await self._wait_provisioned(phase)
         if phase not in (pb.SANDBOX_PHASE_STOPPING, pb.SANDBOX_PHASE_STOPPED):
             token = self.allocation.stop_request or uuid4()
             if not self.allocation.stop_request:

@@ -227,7 +227,12 @@ _RESPONSE = TypeAdapter(Response, config=WIRE_CONFIG)
 
 def encode_frame(frame: Frame) -> bytes:
     """Return `frame` as one line, newline included."""
-    return encode(frame, MAX_FRAME_BYTES - len(FRAME_END)) + FRAME_END
+    return encode_line(frame)
+
+
+def encode_line(value: WireModel) -> bytes:
+    """Bound a protocol or relay record, including its terminator."""
+    return encode(value, MAX_FRAME_BYTES - len(FRAME_END)) + FRAME_END
 
 
 def decode_request(

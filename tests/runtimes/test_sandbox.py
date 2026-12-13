@@ -12,6 +12,7 @@ from grpc.aio import AioRpcError
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from agentmesh.runtimes.sandbox import AllocationResult
 from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.spawner import UnresolvedAllocation
 from tests.toolkit.openshellpeer import Failure
@@ -74,6 +75,29 @@ class TestSandboxRecovery:
                 await factory.reconcile("worker")
             assert (peer.stopped.qsize(), peer.deleted.qsize()) == (0, 0)
 
+    @pytest.mark.parametrize(
+        ("section", "field"),
+        [
+            ("status", "main_process_instance_id"),
+            ("spec", "provider_attachment_epoch"),
+        ],
+    )
+    async def test_release_cannot_transfer_to_changed_compute(
+        self, tmp_path: Path, section: str, field: str
+    ) -> None:
+        async with compute(tmp_path) as (peer, factory):
+            async with factory.open("worker") as runtime:
+                handle = runtime.new(uuid4())
+                original = await handle.allocate()
+                await handle.stop()
+                await handle.release()
+            remote = peer.resources[original.name]
+            setattr(getattr(remote, section), field, str(uuid4()))
+            with pytest.raises(UnresolvedAllocation):
+                await factory.reconcile("worker")
+            assert list(peer.resources) == [original.name]
+            assert peer.deleted.empty()
+
     async def test_field_rejection_keeps_next_attempt_available(
         self, tmp_path: Path
     ) -> None:
@@ -95,7 +119,7 @@ class TestSandboxRecovery:
             identity = await next_turn.allocate()
             await cleanup(next_turn, 5)
             assert (failed.allocation.result, await peer.deleted.get()) == (
-                "not-created",
+                AllocationResult.NOT_CREATED,
                 identity.name,
             )
 

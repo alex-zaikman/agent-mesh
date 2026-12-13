@@ -13,6 +13,7 @@ from openshell._proto import openshell_pb2 as pb
 
 from agentmesh.contract.conversation import Kind
 from agentmesh.contract.protocol import (
+    FRAME_END,
     Delegation,
     Manage,
     Send,
@@ -21,7 +22,13 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
-from agentmesh.contract.relay import IDLE_COMMAND, RELAY_COMMAND, Setup, Start
+from agentmesh.contract.relay import (
+    IDLE_COMMAND,
+    RELAY_COMMAND,
+    RelayExit,
+    Setup,
+    Start,
+)
 from agentmesh.contract.team import Action, ListAgents
 from agentmesh.spawner.openshell import OpenShell
 from tests.toolkit.openshellpeer import Failure, OpenShellPeer, serve_openshell
@@ -124,6 +131,8 @@ class Compute(OpenShellPeer):
             return
         yield stdout(setup.probe[:4])
         yield stdout(setup.probe[4:])
+        if self.relay == "disconnected":
+            return
         if self.relay == "premature":
             yield stdout(b"early")
         start = Start.model_validate_json(await read_record(request_iterator))
@@ -137,7 +146,7 @@ class Compute(OpenShellPeer):
                 self.restrictions.append(
                     decode_response(await read_record(request_iterator))
                 )
-        if self.relay in ("normal", "restricted"):
+        if self.relay in ("normal", "restricted", "unfinished"):
             delivery = start.delivery
             frame = encode_frame(
                 Send(
@@ -152,13 +161,16 @@ class Compute(OpenShellPeer):
             )
             yield stdout(frame[:1])
             yield stdout(frame[1:])
-            reply = decode_response(await read_record(request_iterator))
-            assert isinstance(reply, Sent)
+            if self.relay != "unfinished":
+                reply = decode_response(await read_record(request_iterator))
+                assert isinstance(reply, Sent)
         if self.relay == "truncated":
             yield stdout(b"{")
         if self.relay != "missing":
             yield pb.ExecSandboxEvent(
-                exit=pb.ExecSandboxExit(exit_code=int(self.relay == "nonzero"))
+                exit=pb.ExecSandboxExit(
+                    exit_code=RelayExit.CHILD if self.relay == "nonzero" else 0
+                )
             )
         if self.relay == "lost":
             await context.abort(grpc.StatusCode.UNAVAILABLE, "lost final status")
@@ -202,7 +214,7 @@ def forbidden(start: Start) -> tuple[Wait, Manage, Send, Send]:
 
 async def read_record(frames: AsyncIterator[pb.ExecSandboxInput]) -> bytes:
     data = bytearray()
-    while not data.endswith(b"\n"):
+    while not data.endswith(FRAME_END):
         data.extend((await anext(frames)).stdin)
     return bytes(data)
 

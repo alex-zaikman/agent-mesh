@@ -7,6 +7,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from agentmesh.runtimes.daemon import DaemonError
+from agentmesh.runtimes.sandbox import RelayFailure
 
 
 class NoticeKind(StrEnum):
@@ -55,10 +56,13 @@ class Notice:
     ) -> Notice:
         """Describe a failure without exposing arbitrary exception text."""
         closure = error.closure if isinstance(error, DaemonError) else None
+        status = closure.status if closure is not None else None
+        if isinstance(error, RelayFailure):
+            status = error.status
         return cls(
             kind,
             envelope_id=envelope_id,
             accepted=accepted,
             reason=closure.reason if closure is not None else type(error).__name__,
-            status=closure.status if closure is not None else None,
+            status=status,
         )

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import grpc
+import pytest
 from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
@@ -17,7 +18,7 @@ from openshell._proto.openshell_pb2_grpc import OpenShellStub
 from agentmesh.contract.relay import GUEST_PYTHON
 from agentmesh.runtimes.sandbox import SandboxError
 from agentmesh.sidecar.sandbox import cleanup
-from agentmesh.spawner import SpawnContract, open_mesh
+from agentmesh.spawner import SpawnContract, UnresolvedAllocation, open_mesh
 from agentmesh.spawner.openshell import OpenShell
 from tests.toolkit.gateway import WORKSPACE, connect, docker, images, isolated
 from tests.toolkit.meshes import Participant
@@ -223,10 +224,32 @@ async def qualify(channel: grpc.aio.Channel, state: Path, image: str) -> None:
             await cleanup(unused, 30)
 
 
+async def missing_image(channel: grpc.aio.Channel, state: Path) -> None:
+    # Use a local-only registry address even if the driver's pull policy regresses.
+    tag = f"localhost:1/agentmesh-test-{uuid4().hex}:missing"
+    factory = factory_for(channel, state, tag)
+    async with factory.open("worker") as runtime:
+        sandbox = runtime.new(uuid4())
+        with pytest.raises(SandboxError):
+            await sandbox.allocate()
+        (failed,) = await resources(channel)
+        assert failed.status.phase == pb.SANDBOX_PHASE_ERROR
+        assert not docker("image", "ls", "-q", tag)
+        # This driver drops failed compute during stop without confirming STOPPED.
+        with pytest.raises(UnresolvedAllocation):
+            await cleanup(sandbox, 30)
+        assert not sandbox.allocation.released and not sandbox.allocation.result
+    with pytest.raises(UnresolvedAllocation):
+        await factory.reconcile("worker")
+    assert await resources(channel) == []
+    logger.info("missing image refused, unconfirmed stop retained as unresolved")
+
+
 async def main() -> None:
     with TemporaryDirectory() as tmp, images() as image:
         async with isolated(Path(tmp)) as channel, asyncio.timeout(180):
             await qualify(channel, Path(tmp) / "state", image)
+            await missing_image(channel, Path(tmp) / "missing")
         logger.info("qualification workspace empty and removed")
 
 

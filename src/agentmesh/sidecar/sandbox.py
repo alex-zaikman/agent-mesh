@@ -10,8 +10,7 @@ from uuid import UUID, uuid4
 
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.logs.context import message_context
+from agentmesh.logs.context import current_delivery, message_context
 from agentmesh.runtimes.sandbox import Sandbox, SandboxRuntime, UnresolvedAllocation
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.link import AgentLink, Settlement
@@ -125,6 +124,8 @@ class DedicatedTurns:
             success = True
             self.link.settle(Settlement.ACK)
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the attempt
+            while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+                error = error.exceptions[0]
             kind = (
                 NoticeKind.TURN_INTERRUPTED
                 if isinstance(error, (TimeoutError, asyncio.CancelledError))
@@ -156,7 +157,9 @@ class DedicatedTurns:
             left, right = socket.socketpair()
             with left, right:
                 async with endpoint(left) as local, endpoint(right) as remote:
-                    wake = await self.link.claim(self.live, wake=True)
+                    wake = await self.link.claim(
+                        lambda: self.live() and sandbox.can_start(), wake=True
+                    )
                     if wake is None:
                         raise InterruptedError("handoff refused")
                     with message_context(wake):
@@ -181,9 +184,11 @@ class DedicatedTurns:
             queue_bytes=self.settings.socket_queue_bytes,
             turn_live=self.live,
         )
+        delivery = current_delivery()
+        assert delivery is not None
         start = Start(
             challenge=uuid4(),
-            delivery=DeliveryContext.model_validate(wake, from_attributes=True),
+            delivery=delivery,
             correlation_id=wake.correlation_id,
             payload=wake.payload,
         )

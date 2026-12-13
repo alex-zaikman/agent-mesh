@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agentmesh.contract.protocol import Wait, encode_frame
 from agentmesh.contract.relay import CHUNK_SIZE, RelayExit
 from tests.toolkit.guest import guest, start
 
@@ -65,3 +66,18 @@ with socket.socket(socket.AF_UNIX) as s:
             assert await relay.stdout.readexactly(7) == b"request"
             relay.stdin.write(b"ok")
             assert await relay.wait() == 0
+
+    async def test_client_close_before_reply_fails_the_relay(self) -> None:
+        program = """
+import os,socket,sys
+from agentmesh.contract.relay import SOCKET_ENV
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(os.environ[SOCKET_ENV])
+    client.sendall(sys.argv[1].encode())
+    sys.stdin.buffer.read()
+"""
+        request = encode_frame(Wait(id=1, timeout=0.0))
+        async with guest(sys.executable, "-c", program, request.decode()) as relay:
+            await start(relay, "test")
+            assert await relay.stdout.readexactly(len(request)) == request
+            assert await relay.wait() == RelayExit.TRANSPORT
