@@ -6,13 +6,17 @@ import asyncio
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
+
 from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
 from agentmesh.contract.team import ListAgents, ReplaceAgent, SpawnAgent, StopAgent
 from agentmesh.spawner import (
     Action,
     HarnessProfile,
+    LifecycleError,
     ManagementPolicy,
+    Mesh,
     SpawnContract,
     Team,
     open_mesh,
@@ -175,3 +179,33 @@ async def test_wake_identity_lifetime_and_scoping(tmp_path: Path) -> None:
         await root.stop()
         await owner.send("saved", "still live")
         assert await worker.next() == "still live"
+        snapshot = team.members
+        (orphan,) = snapshot
+        assert orphan.launch_id == result.launch_id
+        successor = await team.replace(
+            orphan,
+            SpawnContract("saved"),
+            display_name="New",
+            purpose="Review",
+            harness="cursor",
+            config=clients.config("successor"),
+        )
+        assert snapshot == (orphan,)
+        assert team.members == (successor,)
+        await team.stop(successor)
+        assert team.members == ()
+
+
+async def test_only_host_can_read_member_handles(mesh: Mesh) -> None:
+    team = Team(mesh)
+    refused = asyncio.Event()
+
+    async def inspect_team(_: str) -> None:
+        with pytest.raises(LifecycleError, match="host authority"):
+            _ = team.members
+        refused.set()
+
+    worker = Participant(inspect_team)
+    await worker.spawn(mesh, "worker", durable=False, can_talk_to=["worker"])
+    await worker.send("worker", "inspect")
+    await refused.wait()

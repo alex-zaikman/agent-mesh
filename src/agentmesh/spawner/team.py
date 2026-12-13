@@ -111,6 +111,12 @@ class Team:
         self._timers: dict[UUID, asyncio.TimerHandle] = {}
         mesh._close_teams.append(self._close)
 
+    @property
+    def members(self) -> tuple[Agent, ...]:
+        """Return a host-only snapshot of live handles, including persistent children."""
+        _host()
+        return tuple(m.agent for m in self._members.values() if m.authority.ready)
+
     def _current(self, agent: Agent) -> Member:
         member = self._members.get(agent.launch_id)
         if (
