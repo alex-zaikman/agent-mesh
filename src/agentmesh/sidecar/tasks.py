@@ -21,6 +21,7 @@ from agentmesh.contract.conversation import (
     DEFAULT_CEILING,
     Budget,
     Conversation,
+    Status,
 )
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, payload_text
 from agentmesh.contract.errors import SendRefused
@@ -40,7 +41,7 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import current_correlation_id
-from agentmesh.sidecar.state import Incoming, Opening, Task, operation_key
+from agentmesh.sidecar.state import Incoming, Opening, Reserved, Task, operation_key
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,7 @@ class Tasks:
         if now < self._next_expiry:
             return
         for key, task in list(self._tasks.items()):
-            if task.deadline <= now:
+            if task.expired(now):
                 await finish(partial(self._journal.write, key, None))
                 self.summary(task)
                 del self._tasks[key]
@@ -262,14 +263,23 @@ class Tasks:
         used = limit = None
         if task:
             task.refusals[code] = task.refusals.get(code, 0) + 1
-            if branch and task.branches[branch].role(contract.name):
+            if (
+                isinstance(request, Send)
+                and branch
+                and task.branches[branch].role(contract.name)
+            ):
+                current = task.branches[branch]
                 task_id = task.id
                 if code != Reason.EXPIRED:
-                    actions = task.snapshot(task.branches[branch], contract)[1]
+                    _, actions = task.snapshot(current, contract, request.in_reply_to)
+                if code == Reason.EXHAUSTED and not isinstance(
+                    request.action, Delegation
+                ):
+                    used, limit = current.exhausted_usage(request.action)
                 if code == Reason.TURNS:
                     used, limit = len(task.deliveries), task.budget.turns
                 if code == Reason.HOPS:
-                    used, limit = task.branches[branch].hops, task.budget.hops
+                    used, limit = current.hops, task.budget.hops
                 if code == Reason.EXPIRED:
                     used, limit = self._clock() - task.created, task.budget.timeout
             if task.id in self._tasks:
@@ -297,7 +307,7 @@ class Tasks:
         contract: SpawnContract,
         active: Callable[[], bool],
         max_payload: int = MAX_ENVELOPE_BYTES,
-    ) -> Envelope | Outcome:
+    ) -> Reserved | Outcome:
         started = perf_counter()
         branch = request.conversation_id if isinstance(request, Send) else None
         operation = request.operation_id
@@ -311,7 +321,7 @@ class Tasks:
             if isinstance(subject, Reason):
                 return await self._refuse(request, contract, subject, prior, started)
             if prior:
-                if prior.deadline <= self._clock():
+                if prior.expired(self._clock()):
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, prior, started
                     )
@@ -341,7 +351,7 @@ class Tasks:
             if isinstance(result, Reason):
                 return await self._refuse(request, contract, result, task, started)
             await self._save_proposal(task, prior)
-            if not active() or task.deadline <= self._clock():
+            if not active() or task.expired(self._clock()):
                 await self._undo(task.id, prior)
                 if not active():
                     raise BridgeClosed("requester stopped")
@@ -448,18 +458,19 @@ class Tasks:
         async with self._lock:
             prior = self._tasks.get(item.envelope.task_id)
             if not prior:
-                return Reason.UNKNOWN
-            if prior.deadline <= self._clock():
+                decision = Reason.UNKNOWN
+            elif prior.expired(self._clock()):
                 decision = Reason.EXPIRED
             else:
                 decision = await self._admit(prior, item, contract, eligible)
-            task = self._tasks[prior.id]
-            used, limit = self.admission_usage(item.envelope, decision)
+            task = self._tasks.get(item.envelope.task_id)
+            reason, used, limit = self.admission_usage(item.envelope, decision)
             logger.info(
                 "delivery decision",
                 extra={
-                    "task_id": str(task.id),
+                    "task_id": str(item.envelope.task_id),
                     "envelope_id": str(item.envelope.id),
+                    "reason": reason,
                     "kind": item.envelope.kind,
                     "attempt": item.attempt,
                     "conversation_id": str(decision.conversation_id)
@@ -468,7 +479,7 @@ class Tasks:
                     "outcome": ("admitted" if wake else "wait")
                     if isinstance(decision, Received)
                     else decision or "duplicate",
-                    "turns": len(task.deliveries),
+                    "turns": len(task.deliveries) if task else None,
                     "used": used,
                     "limit": limit,
                     "duration": perf_counter() - started,
@@ -478,11 +489,22 @@ class Tasks:
 
     def admission_usage(
         self, message: Envelope, decision: Received | Reason | None
-    ) -> tuple[float, float]:
-        task = self._tasks[message.task_id]
+    ) -> tuple[Reason | None, float | None, float | None]:
+        task = self._tasks.get(message.task_id)
+        if not task:
+            return None, None, None
         if decision == Reason.EXPIRED:
-            return self._clock() - task.created, task.budget.timeout
-        return len(task.deliveries), task.budget.turns
+            return Reason.EXPIRED, self._clock() - task.created, task.budget.timeout
+        if isinstance(decision, Received) and decision.status != Status.CLOSED:
+            branch = task.branches[decision.conversation_id]
+            if branch.hops >= task.budget.hops:
+                return Reason.HOPS, branch.hops, task.budget.hops
+            if decision.status == Status.EXHAUSTED and not task.turns_exhausted:
+                return Reason.EXHAUSTED, *branch.exhausted_usage()
+            if task.turns_exhausted:
+                decision = Reason.TURNS
+        reason = Reason.TURNS if decision == Reason.TURNS else None
+        return reason, len(task.deliveries), task.budget.turns
 
     async def _admit(
         self,
@@ -501,10 +523,10 @@ class Tasks:
             task.refusals[decision] = task.refusals.get(decision, 0) + 1
         await self._save_proposal(task, prior)
         if isinstance(decision, Received) and (
-            not eligible() or self._clock() >= task.deadline
+            not eligible() or task.expired(self._clock())
         ):
             await self._undo(task.id, prior)
-            if self._clock() >= task.deadline:
+            if task.expired(self._clock()):
                 return Reason.EXPIRED
             raise InterruptedError("handoff withdrawn")
         return decision

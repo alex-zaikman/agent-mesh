@@ -82,7 +82,8 @@ class SendArguments(ToolArguments):
 
 
 class SendResult(RootModel[SendReceipt | Refused]):
-    pass
+    # MCP 2025-11-25 requires an explicit object root even for a union.
+    model_config = ConfigDict(json_schema_extra={"type": "object"})
 
 
 class WaitArguments(ToolArguments):

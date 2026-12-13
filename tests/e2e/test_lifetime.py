@@ -186,7 +186,7 @@ class TestLifetime:
                     operation_id=operation,
                     conversation_id=parent.conversation_id,
                     in_reply_to=parent.id,
-                    task_id=published.task_id,
+                    task_id=parent.task_id,
                     hops=1,
                     done=True,
                 )

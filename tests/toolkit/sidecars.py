@@ -222,7 +222,7 @@ async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
         conversation=presets.request_reply(),
         delegates={},
     )
-    message = await owner.reserve(request, sender, lambda: True)
+    message = (await owner.reserve(request, sender, lambda: True)).envelope
     item = Incoming(
         envelope=message, digest=sha256(encode_envelope(message)).hexdigest()
     )

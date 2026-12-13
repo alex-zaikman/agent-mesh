@@ -37,6 +37,16 @@ WAIT = "wait_for_message"
 
 class TestMCP:
     @guard_process_test
+    async def test_stdio_client_can_discover_both_tools(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with launch_shim(peer.path) as host:
+            await host.initialize()
+            await host.send("tools/list", {}, request_id=1)
+            tools = (await host.response())["result"]["tools"]
+            assert {tool["name"] for tool in tools} == {SEND, WAIT}
+
+    @guard_process_test
     async def test_concurrent_first_calls_share_one_sidecar_socket(
         self, peer: SidecarPeer
     ) -> None:

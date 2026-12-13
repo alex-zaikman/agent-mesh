@@ -121,7 +121,16 @@ class TestConversations:
             ]
             await a.reply(updates[-1], Kind.ANSWER, "second")
             answer = await b.messages.get()
-            assert (await b.reply(parent, Kind.RESULT, "stale")).code == Reason.UNKNOWN
+            replay = await b.reply(
+                parent, Kind.UPDATE, "checking", operation_id=operation
+            )
+            assert (replay.message_id, replay.status, replay.actions) == (
+                first.message_id,
+                Status.WAITING,
+                (),
+            )
+            stale = await b.reply(parent, Kind.RESULT, "stale")
+            assert (stale.code, stale.actions) == (Reason.UNKNOWN, ())
             await b.reply(answer, Kind.RESULT, "done")
             result = await a.messages.get()
             assert (result.status, result.hops, result.actions) == (
@@ -288,6 +297,82 @@ class TestConversations:
             notice.used,
             notice.limit,
         ) == (NoticeKind.BUDGET_EXHAUSTED, first.task_id, Reason.TURNS, 1, 1)
+
+    async def test_mesh_defaults_survive_partial_task_overrides(self) -> None:
+        owner, worker = Participant(), Participant()
+        async with open_mesh(
+            pinned(),
+            default_conversation=presets.request_reply(),
+            budget=Budget(hops=1, turns=1),
+            ceiling=Budget(turns=3),
+        ) as mesh:
+            await owner.spawn(mesh, "owner", durable=False, can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", durable=False, can_talk_to=["owner"])
+            with pytest.raises(ValueError, match="turns"):
+                await owner.send("worker", "oversized", budget=Budget(turns=4))
+            await owner.send("worker", "default")
+            last = await worker.messages.get()
+            assert (last.status, last.actions) == (Status.EXHAUSTED, ())
+            notice = worker.notices.get_nowait().notice
+            assert (notice.task_id, notice.reason, notice.used, notice.limit) == (
+                last.task_id,
+                Reason.TURNS,
+                1,
+                1,
+            )
+
+            await owner.send("worker", "override", budget=Budget(turns=2))
+            request = await worker.messages.get()
+            assert request.actions == (Action(kind=Kind.RESULT, target="agent.owner"),)
+            await worker.reply(request, Kind.RESULT, "done")
+            assert (await owner.messages.get()).status == Status.CLOSED
+            await owner.send(
+                "worker",
+                "review",
+                conversation=presets.review(),
+                budget=Budget(turns=3),
+            )
+            await worker.reply(await worker.messages.get(), Kind.RESULT, "draft")
+            draft = await owner.messages.get()
+            assert (draft.status, draft.actions) == (Status.EXHAUSTED, ())
+            notice = owner.notices.get_nowait().notice
+            assert (notice.task_id, notice.reason, notice.used, notice.limit) == (
+                draft.task_id,
+                Reason.HOPS,
+                1,
+                1,
+            )
+            assert (await owner.reply(draft, Kind.ACCEPT, "yes")).code == Reason.HOPS
+
+    async def test_revision_exhausts_last_permitted_result(self, mesh: Mesh) -> None:
+        owner, worker = Participant(), Participant()
+        await owner.spawn(mesh, "owner", durable=False, can_talk_to=["worker"])
+        await worker.spawn(mesh, "worker", durable=False, can_talk_to=["owner"])
+        review = Conversation(
+            **{**presets.review().model_dump(), "limits": {Kind.RESULT: 1}}
+        )
+        await owner.send("worker", "review", conversation=review)
+        await worker.reply(await worker.messages.get(), Kind.RESULT, "draft")
+        await owner.reply(await owner.messages.get(), Kind.REVISION, "redo")
+        revision = await worker.messages.get()
+        assert (revision.status, revision.actions) == (Status.EXHAUSTED, ())
+        notice = worker.notices.get_nowait().notice
+        assert (
+            notice.kind,
+            notice.task_id,
+            notice.reason,
+            notice.used,
+            notice.limit,
+        ) == (NoticeKind.BUDGET_EXHAUSTED, revision.task_id, Reason.EXHAUSTED, 1, 1)
+        refused = await worker.reply(revision, Kind.RESULT, "another")
+        assert (refused.code, refused.actions, refused.used, refused.limit) == (
+            Reason.EXHAUSTED,
+            (),
+            1,
+            1,
+        )
+        await worker.send("owner", "marker", conversation=presets.notification())
+        assert [await owner.next(), await owner.next()] == ["draft", "marker"]
 
     async def test_only_live_host_handles_can_open_work(self, mesh: Mesh) -> None:
         attempts = asyncio.Queue()

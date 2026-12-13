@@ -14,6 +14,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from agentmesh.database.connection import open_engine
+from agentmesh.runtimes.lifecycle import join_shutdown
 
 metadata = MetaData()
 tasks = Table(
@@ -60,18 +61,10 @@ class Journal:
 async def finish[T](operation: Callable[[], T]) -> T:
     """Drain a submitted transaction before releasing its owner's lock."""
     task = asyncio.create_task(asyncio.to_thread(operation))
-    cancelled = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            cancelled = error
-        except SQLAlchemyError as error:
-            raise JournalUnavailable("task store unavailable") from error
-    value = task.result()
-    if cancelled is not None:
-        raise cancelled
-    return value
+    try:
+        return await join_shutdown(task)
+    except SQLAlchemyError as error:
+        raise JournalUnavailable("task store unavailable") from error
 
 
 @asynccontextmanager

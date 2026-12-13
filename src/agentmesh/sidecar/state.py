@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from hashlib import sha256
 from uuid import UUID, uuid7
 
@@ -44,6 +45,16 @@ class Opening(BaseModel):
 
 def operation_key(sender: str, operation: UUID) -> str:
     return f"{sender}:{operation}"
+
+
+def envelope_digest(payload: bytes) -> str:
+    return sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True)
+class Reserved:
+    envelope: Envelope
+    payload: bytes
 
 
 class Publication(BaseModel):
@@ -92,6 +103,13 @@ class Branch(BaseModel):
         if role == Role.RESPONDER:
             return agent_subject(self.requester)
         return self.subject if self.group else agent_subject(self.responder)
+
+    def exhausted_usage(self, attempted: MessageKind | None = None) -> tuple[int, int]:
+        """Report the attempted cap or the first blocked choice in rule order."""
+        choices = self.rules.rules[self.current].values()
+        blocked = [kind for kinds in choices for kind in kinds]
+        kind = attempted if attempted in blocked else blocked[0]
+        return self.counts.get(kind, 0), self.rules.limits[kind]
 
     def advance(self, step: Publication) -> None:
         # A pooled responder may be replaced while its publication is in flight.
@@ -156,6 +174,9 @@ class Task(BaseModel):
     def deadline(self) -> float:
         return self.created + self.budget.timeout
 
+    def expired(self, now: float) -> bool:
+        return now >= self.deadline
+
     @property
     def turns_exhausted(self) -> bool:
         return len(self.deliveries) >= self.budget.turns
@@ -174,7 +195,7 @@ class Task(BaseModel):
         )
 
     def snapshot(
-        self, branch: Branch, contract: SpawnContract
+        self, branch: Branch, contract: SpawnContract, parent: UUID | None
     ) -> tuple[Status, tuple[Action, ...]]:
         role = branch.role(contract.name)
         if role is None:
@@ -184,7 +205,7 @@ class Task(BaseModel):
             return decision.status, ()
         if branch.hops >= self.budget.hops or self.turns_exhausted:
             return Status.EXHAUSTED, ()
-        if role not in branch.parents or branch.pending is not None:
+        if branch.parents.get(role) != parent or branch.pending is not None:
             return Status.WAITING, ()
         try:
             target = contract.send_subject(branch.target(role))
@@ -233,7 +254,7 @@ class Task(BaseModel):
         subject: str,
         intent: str,
         max_payload: int,
-    ) -> Envelope | Reason:
+    ) -> Reserved | Reason:
         parent = branch_id = source = None
         rules = self.rules
         hops = 0
@@ -264,7 +285,7 @@ class Task(BaseModel):
                 rules = branch.rules
                 branch_id = source
                 hops = branch.hops + 1
-        if subject == contract.subject and rules.start not in rules.end:
+        if subject == contract.subject and not rules.one_way:
             return Reason.SELF
         if hops > self.budget.hops:
             return Reason.HOPS
@@ -305,7 +326,7 @@ class Task(BaseModel):
             message_id=message.id,
             sender=contract.name,
             subject=subject,
-            digest=sha256(encoded).hexdigest(),
+            digest=envelope_digest(encoded),
             intent=intent,
             kind=kind,
             hops=hops,
@@ -315,7 +336,7 @@ class Task(BaseModel):
         )
         if branch_id:
             self.branches[branch_id].pending = request.operation_id
-        return message
+        return Reserved(message, encoded)
 
     def confirm(self, step: Publication) -> None:
         if not step.published:
@@ -326,7 +347,9 @@ class Task(BaseModel):
     def receipt(self, request: Opening | Send, contract: SpawnContract) -> SendReceipt:
         step = self.sends[operation_key(contract.name, request.operation_id)]
         if step.branch:
-            status, actions = self.snapshot(self.branches[step.branch], contract)
+            status, actions = self.snapshot(
+                self.branches[step.branch], contract, step.parent
+            )
         else:
             status = (
                 Status.CLOSED
@@ -401,7 +424,7 @@ class Task(BaseModel):
         if (
             worker == branch.requester
             and (item.group or not step.branch)
-            and branch.rules.start not in branch.rules.end
+            and not branch.rules.one_way
         ):
             return Reason.SELF
         if previous:
@@ -426,11 +449,7 @@ class Task(BaseModel):
         role = branch.role(worker)
         if role and branch.latest == message.id:
             branch.parents[role] = message.id
-        status, actions = self.snapshot(branch, contract)
-        if not role or branch.parents.get(role) != message.id:
-            actions = ()
-            if status == Status.READY:
-                status = Status.WAITING
+        status, actions = self.snapshot(branch, contract, message.id)
         fields = message.model_dump()
         fields["conversation_id"] = branch_id
         return Received(

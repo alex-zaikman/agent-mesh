@@ -13,7 +13,7 @@ from agentmesh.contract.conversation import Budget, Conversation, Role, Status
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import Reason, Received, Refused, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.state import Incoming, Opening
+from agentmesh.sidecar.state import Incoming, Opening, Reserved
 from agentmesh.sidecar.tasks import Tasks, open_tasks
 from agentmesh.spawner import presets
 
@@ -75,8 +75,8 @@ def incoming(message: Envelope, attempt: int = 1) -> Incoming:
 async def reserve(owner: Tasks, request: Opening | Send) -> Envelope:
     sender = SOURCE if isinstance(request, Opening) else WORKER
     result = await owner.reserve(request, sender, lambda: True)
-    assert isinstance(result, Envelope)
-    return result
+    assert isinstance(result, Reserved)
+    return result.envelope
 
 
 def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
@@ -131,6 +131,6 @@ async def play(store: Path, commands: list[str]) -> None:
                 continue
             done = action == "result"
             updates += int(not done)
-            assert outcome.hops == updates + int(done)
-            receipt = await owner.confirm(outcome, command, WORKER, False)
+            assert outcome.envelope.hops == updates + int(done)
+            receipt = await owner.confirm(outcome.envelope, command, WORKER, False)
             last = (command, receipt)

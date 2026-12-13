@@ -162,6 +162,10 @@ class Conversation(BaseModel):
             raise ValueError("every kind must be reachable and lead to an ending")
         return self
 
+    @property
+    def one_way(self) -> bool:
+        return self.start in self.end
+
     def evaluate(
         self, current: MessageKind, counts: Mapping[MessageKind, int], role: Role
     ) -> Decision:

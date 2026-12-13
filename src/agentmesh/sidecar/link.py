@@ -8,7 +8,6 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum, auto
-from hashlib import sha256
 
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.bus.client import Connection, Message, Subscription
@@ -18,7 +17,7 @@ from agentmesh.bus.errors import (
     StreamFull,
 )
 from agentmesh.bus.streams import publish
-from agentmesh.contract.envelope import Envelope, decode_envelope, encode_envelope
+from agentmesh.contract.envelope import Envelope, decode_envelope
 from agentmesh.contract.errors import ContractError, ProtocolError
 from agentmesh.contract.protocol import (
     Failure,
@@ -35,7 +34,7 @@ from agentmesh.contract.wire import UnknownFields
 from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
-from agentmesh.sidecar.state import Incoming, Opening
+from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
 from agentmesh.sidecar.tasks import Outcome, Tasks, request_id
 
 logger = logging.getLogger(__name__)
@@ -163,7 +162,7 @@ class AgentLink:
         return Incoming(
             envelope=envelope,
             group=message.group,
-            digest=sha256(message.payload).hexdigest(),
+            digest=envelope_digest(message.payload),
         )
 
     async def receive(self, subscription: Subscription) -> None:
@@ -209,6 +208,15 @@ class AgentLink:
                 return None
             self._inbox.popleft()
             self._room.set()
+            reason, used, limit = self._tasks.admission_usage(item.envelope, decision)
+            if reason:
+                self._notice(
+                    NoticeKind.BUDGET_EXHAUSTED,
+                    item.envelope,
+                    reason,
+                    used=used,
+                    limit=limit,
+                )
             if isinstance(decision, Received):
                 return decision
             if decision is None:
@@ -218,18 +226,16 @@ class AgentLink:
                 self.settle(Settlement.RETRY)
             else:
                 self.settle(Settlement.TERM)
-            if decision in (Reason.TURNS, Reason.EXPIRED):
-                used, limit = self._tasks.admission_usage(item.envelope, decision)
-                self._notice(
-                    NoticeKind.BUDGET_EXHAUSTED,
-                    item.envelope,
-                    decision,
-                    used=used,
-                    limit=limit,
-                )
             return None
         except JournalUnavailable:
-            logger.warning("Delivery deferred while task store unavailable")
+            logger.warning(
+                "Delivery %s while task store unavailable",
+                "deferred" if item.consumer else "dropped",
+                extra={
+                    "task_id": str(item.envelope.task_id),
+                    "envelope_id": str(item.envelope.id),
+                },
+            )
             if self._inbox and self._inbox[0] is item:
                 self._inbox.popleft()
                 self._room.set()
@@ -288,7 +294,7 @@ class AgentLink:
                 code=FailureCode.INVALID_REQUEST,
                 detail="invalid target or payload",
             )
-        if not isinstance(result, Envelope):
+        if not isinstance(result, Reserved):
             if (
                 isinstance(result, Sent)
                 and isinstance(result.receipt, Refused)
@@ -309,21 +315,22 @@ class AgentLink:
             return result
         try:
             async with asyncio.timeout(self.io_timeout):
-                refused = await self._publish(result)
-            return await self._tasks.confirm(result, request, self._contract, refused)
+                refused = await self._publish(result.envelope, result.payload)
+            return await self._tasks.confirm(
+                result.envelope, request, self._contract, refused
+            )
         except asyncio.CancelledError:
-            self._notice(NoticeKind.UNCONFIRMED, result, "interrupted")
+            self._notice(NoticeKind.UNCONFIRMED, result.envelope, "interrupted")
             raise
         except (BusError, TimeoutError, JournalUnavailable) as error:
-            self._notice(NoticeKind.UNCONFIRMED, result, type(error).__name__)
+            self._notice(NoticeKind.UNCONFIRMED, result.envelope, type(error).__name__)
             raise SendUnconfirmed(
                 BridgeClosed("broker confirmation lost"),
                 request.correlation_id,
                 request.operation_id,
             ) from error
 
-    async def _publish(self, envelope: Envelope) -> bool:
-        payload = encode_envelope(envelope)
+    async def _publish(self, envelope: Envelope, payload: bytes) -> bool:
         stream = self._stream
         if not stream or not covered(envelope.target, stream.durable_roots):
             await self._bus.publish(envelope.target, payload)

@@ -94,7 +94,7 @@ class TestTasks:
             sent = await reserve(owner, question)
             asked = await owner.admit(incoming(sent), SOURCE, lambda: True, wake=True)
             answer = reply(asked, Kind.ANSWER)
-            response = await owner.reserve(answer, SOURCE, lambda: True)
+            response = (await owner.reserve(answer, SOURCE, lambda: True)).envelope
             current = await owner.admit(
                 incoming(response), WORKER, lambda: True, wake=True
             )
@@ -110,10 +110,12 @@ class TestTasks:
             assert_refused(rejected.receipt, Reason.UNKNOWN)
             replay = await owner.reserve(question, WORKER, lambda: True)
             assert replay.receipt.message_id == sent.id
-            assert [a.kind for a in replay.receipt.actions] == [
-                Kind.UPDATE,
-                Kind.RESULT,
-            ]
+            assert (replay.receipt.status, replay.receipt.actions) == (
+                Status.WAITING,
+                (),
+            )
+            assert rejected.receipt.actions == ()
+            assert [a.kind for a in current.actions] == [Kind.UPDATE, Kind.RESULT]
             denied = await owner.reserve(
                 reply(current, Kind.QUESTION), WORKER, lambda: True
             )
@@ -141,17 +143,21 @@ class TestTasks:
         replacement = SpawnContract("other", **pool)
         async with open_tasks(tmp_path) as owner:
             request = opening().model_copy(update={"target": route})
-            item = incoming(await owner.reserve(request, source, lambda: True))
+            item = incoming(
+                (await owner.reserve(request, source, lambda: True)).envelope
+            )
             item.consumer = item.group = worker.queue_group
             parent = await owner.admit(item, worker, lambda: True, wake=True)
             update = await owner.reserve(reply(parent, "update"), worker, lambda: True)
         async with open_tasks(tmp_path) as owner:
             item.attempt = 2
             retry = await owner.admit(item, replacement, lambda: True, wake=True)
-            await owner.admit(incoming(update), source, lambda: True, wake=False)
-            result = await owner.reserve(
-                reply(retry, "result"), replacement, lambda: True
+            await owner.admit(
+                incoming(update.envelope), source, lambda: True, wake=False
             )
+            result = (
+                await owner.reserve(reply(retry, "result"), replacement, lambda: True)
+            ).envelope
             assert (result.hops, result.in_reply_to, result.conversation_id) == (
                 2,
                 parent.id,
@@ -251,6 +257,24 @@ class TestTasks:
                 incoming(item.envelope, 2), other, lambda: True, wake=True
             )
             assert retry == winner.model_copy(update={"delivery_attempt": 2})
+
+    async def test_missing_journal_reports_why_a_recovered_delivery_was_rejected(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async with open_tasks() as owner:
+            item = incoming(await reserve(owner, opening()))
+        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        async with open_tasks() as empty:
+            assert (
+                await empty.admit(item, WORKER, lambda: True, wake=True)
+                == Reason.UNKNOWN
+            )
+            record = caplog.records[-1]
+            assert (record.task_id, record.envelope_id, record.outcome) == (
+                str(item.envelope.task_id),
+                str(item.envelope.id),
+                Reason.UNKNOWN,
+            )
 
     async def test_queued_expiry_reports_elapsed_seconds_without_charging_a_turn(
         self, caplog: pytest.LogCaptureFixture
