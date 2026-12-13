@@ -209,6 +209,13 @@ class Tasks:
         await finish(partial(self._journal.write, task.id, task.model_dump_json()))
         self._remember(task)
 
+    async def _save_proposal(self, task: Task, prior: Task | None) -> None:
+        try:
+            await self._save(task)
+        except asyncio.CancelledError:
+            await self._undo(task.id, prior)
+            raise
+
     async def _undo(self, key: UUID, prior: Task | None) -> None:
         if prior is not None:
             for branch in self._tasks[key].branches.keys() - prior.branches.keys():
@@ -333,11 +340,7 @@ class Tasks:
             result = task.reserve(request, contract, subject, intent, max_payload)
             if isinstance(result, Reason):
                 return await self._refuse(request, contract, result, task, started)
-            try:
-                await self._save(task)
-            except asyncio.CancelledError:
-                await self._undo(task.id, prior)
-                raise
+            await self._save_proposal(task, prior)
             if not active() or task.deadline <= self._clock():
                 await self._undo(task.id, prior)
                 if not active():
@@ -496,11 +499,7 @@ class Tasks:
         decision = task.admit(item, step, contract)
         if decision == Reason.TURNS:
             task.refusals[decision] = task.refusals.get(decision, 0) + 1
-        try:
-            await self._save(task)
-        except asyncio.CancelledError:
-            await self._undo(task.id, prior)
-            raise
+        await self._save_proposal(task, prior)
         if isinstance(decision, Received) and (
             not eligible() or self._clock() >= task.deadline
         ):
