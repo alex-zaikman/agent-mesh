@@ -25,9 +25,62 @@ from agentmesh.spawner import (
 from tests.toolkit.executables import StandIn
 from tests.toolkit.processes import guard_process_test, is_running, kill
 from tests.toolkit.servers import pinned
+from tests.toolkit.supervision import launch
 
 
 class TestMeshBrokerLoss:
+    @guard_process_test
+    async def test_disconnect_before_broker_status_reports_only_broker_loss(
+        self, reporting_broker: StandIn, delayed_broker_exit: asyncio.Event
+    ) -> None:
+        notices = []
+        messages = asyncio.Queue()
+        with pytest.raises(ServerExited) as error:
+            async with open_mesh(
+                pinned(executable=reporting_broker.executable)
+            ) as mesh:
+                await mesh.spawn(
+                    SpawnContract("worker"),
+                    launch(InProcessRuntime(RootModel[str], messages.put)),
+                    on_notice=notices.append,
+                )
+                kill(await reporting_broker.started())
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    delayed_broker_exit.set()
+        assert (error.value.returncode, notices) == (-signal.SIGKILL, [])
+
+    @guard_process_test
+    async def test_broker_status_before_runtime_exit_reports_only_broker_loss(
+        self, reporting_broker: StandIn
+    ) -> None:
+        notices = []
+        release = asyncio.Event()
+        messages = asyncio.Queue()
+
+        @asynccontextmanager
+        async def held(_: Path) -> AsyncGenerator[StartedRuntime]:
+            async with InProcessRuntime(RootModel[str], messages.put) as runtime:
+                try:
+                    yield StartedRuntime(runtime)
+                finally:
+                    await release.wait()
+
+        with pytest.raises(ServerExited) as error:
+            async with open_mesh(
+                pinned(executable=reporting_broker.executable)
+            ) as mesh:
+                await mesh.spawn(
+                    SpawnContract("worker"), held, on_notice=notices.append
+                )
+                kill(await reporting_broker.started())
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    release.set()
+        assert (error.value.returncode, notices) == (-signal.SIGKILL, [])
+
     @guard_process_test
     async def test_broker_loss_cleans_up_active_turn_and_pending_spawn(
         self, reporting_broker: StandIn
