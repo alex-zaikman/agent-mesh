@@ -284,10 +284,10 @@ async def profiled_example(directory: Path, image: str) -> None:
         image,
         timeout=120,
     )
-    assert "Cancelled attempt 1" in output and "Completed on attempt 2" in output, (
-        output
-    )
-    logger.info("profiled example cancelled and completed on redelivery")
+    assert (
+        "Cancelled attempt 1" in output and "Received result on attempt 2" in output
+    ), output
+    logger.info("profiled example cancelled and received a result on redelivery")
 
 
 async def missing_image(channel: grpc.aio.Channel, state: Path) -> None:

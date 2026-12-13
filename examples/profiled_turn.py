@@ -19,8 +19,10 @@ import grpc
 from pydantic import RootModel
 
 from agentmesh.contract.relay import GUEST_PYTHON
+from agentmesh.contract.sandbox import POLL_SECONDS
 from agentmesh.logs.context import current_delivery
 from agentmesh.runtimes.handler import InProcessRuntime
+from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import (
     AgentNotice,
     NoticeKind,
@@ -69,7 +71,9 @@ async def run(server: Path, factory: OpenShell) -> None:
         async with InProcessRuntime(RootModel[int], receive) as runtime:
             yield StartedRuntime(runtime)
 
-    async with open_mesh(ServerConfig(executable=server, jetstream=True)) as mesh:
+    settings = SidecarSettings()
+    config = ServerConfig(executable=server, jetstream=True)
+    async with open_mesh(config, settings=settings) as mesh:
         source = await mesh.spawn(
             SpawnContract("source", can_talk_to=["worker"]), requester
         )
@@ -106,7 +110,17 @@ async def run(server: Path, factory: OpenShell) -> None:
                 raise SystemExit(f"{notice.kind} for {notice.task_id}: {notice.reason}")
             number, message_id = event
             if number > 1:
-                print(f"Completed on attempt {number}")
+                # The result can arrive while the guest still awaits confirmation.
+                async with asyncio.timeout(
+                    settings.turn_timeout + settings.shutdown_timeout
+                ):
+                    while worker.active_turn_id is not None and events.empty():
+                        await asyncio.sleep(POLL_SECONDS)
+                if not events.empty():
+                    raise SystemExit(
+                        f"Unexpected event after result: {events.get_nowait()}"
+                    )
+                print(f"Received result on attempt {number}")
                 break
             update_id = message_id
             attempt = worker.active_turn_id

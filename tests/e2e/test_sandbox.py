@@ -329,6 +329,30 @@ class TestDedicatedTurns:
             ) == (name, name, 0)
             await worker.stop()
 
+    async def test_changed_receipt_during_probe_prevents_guest_start(
+        self, mesh: Mesh, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+        ):
+            peer.probe.clear()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            receipt = await source.send("worker", "work", credential_profile=PROFILE)
+            assert isinstance(receipt, SendReceipt)
+            await peer.preparing.wait()
+            (attachment,) = peer.receipts.values()
+            attachment.provider = "unexpected-provider"
+            peer.probe.set()
+
+            name = await peer.deleted.get()
+            assert peer.started.empty() and peer.detached.get_nowait() == name
+            assert_delivery_notice(await notices.get(), NoticeKind.TURN_FAILED, receipt)
+            await worker.stop()
+
     async def test_expiry_during_profiled_commit_withdraws_charge(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -538,9 +562,13 @@ class TestDedicatedTurns:
             await factory.reconcile(WORKER.name)
             assert peer.resources == {}
 
-    @pytest.mark.parametrize("profile", [None, PROFILE])
+    @pytest.mark.parametrize(("profile", "grants"), [(None, 0), (PROFILE, 2)])
     async def test_durable_retry_allocates_after_cancel_and_reuses_delivery(
-        self, profile: str | None, tmp_path: Path, broker_relay: BrokerRelay
+        self,
+        profile: str | None,
+        grants: int,
+        tmp_path: Path,
+        broker_relay: BrokerRelay,
     ) -> None:
         async with (
             compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
@@ -573,9 +601,7 @@ class TestDedicatedTurns:
             ) == (receipt.message_id, receipt.message_id, 2, "repeat")
             await peer.deleted.get()
             await peer.deleted.get()
-            assert (
-                peer.attached.qsize() == peer.detached.qsize() == (2 if profile else 0)
-            )
+            assert peer.attached.qsize() == peer.detached.qsize() == grants
             await worker.stop()
 
     async def test_wait_management_stale_parent_and_denied_route_preserve_reply(
