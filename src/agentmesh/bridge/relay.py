@@ -31,20 +31,24 @@ def output(data: bytes) -> None:
 
 async def probe(listener: socket.socket, path: str, challenge: bytes) -> None:
     loop = asyncio.get_running_loop()
+
+    async def transfer(sender: socket.socket, receiver: socket.socket) -> None:
+        await loop.sock_sendall(sender, challenge)
+        remaining = challenge
+        while remaining:
+            chunk = await loop.sock_recv(receiver, len(remaining))
+            if not chunk or not remaining.startswith(chunk):
+                raise ConnectionError("socket probe failed")
+            remaining = remaining[len(chunk) :]
+
     with socket.socket(socket.AF_UNIX) as client:
         client.setblocking(False)
         await loop.sock_connect(client, path)
         endpoint, _ = await loop.sock_accept(listener)
         with endpoint:
-            await loop.sock_sendall(client, challenge)
-            reader, writer = await asyncio.open_unix_connection(sock=endpoint)
-            try:
-                if await reader.readexactly(len(challenge)) != challenge:
-                    raise ValueError("socket probe failed")
-                output(challenge)
-            finally:
-                writer.close()
-                await writer.wait_closed()
+            await transfer(client, endpoint)
+            await transfer(endpoint, client)
+    output(challenge)
 
 
 async def replies(

@@ -308,6 +308,10 @@ class Launch:
                 if not self.handed_off:
                     return MeshClosed("launch stopped before handoff")
         except UnresolvedAllocation as error:
+            if self.handed_off:
+                self.ready.result().report(
+                    Notice.from_failure(NoticeKind.SIDECAR_EXITED, error)
+                )
             return error
         except ServiceShutdownTimeout:
             if self.handed_off and (

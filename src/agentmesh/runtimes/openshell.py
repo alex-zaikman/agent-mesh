@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
 
 LABEL = "agentmesh-allocation"
+IDENTITY_CONFLICT = "mutation identity conflict"
 POLL_SECONDS = 0.2
 PROVISIONING = {pb.SANDBOX_PHASE_PROVISIONING, pb.SANDBOX_PHASE_STARTING}
 
@@ -109,7 +110,11 @@ class OpenShellSandbox:
         await join_shutdown(asyncio.create_task(commit()))
 
     async def unresolved(self, reason: str) -> None:
-        if self.reserved and not self.allocation.result:
+        if (
+            self.reserved
+            and not self.allocation.result
+            and not self.allocation.unresolved
+        ):
             await self._save(unresolved=reason)
 
     async def _reserve(self) -> None:
@@ -187,6 +192,9 @@ class OpenShellSandbox:
 
     async def _read(self) -> int:
         row = self.allocation
+        # A later lookup by name cannot explain a conflicting mutation target.
+        if row.unresolved == IDENTITY_CONFLICT:
+            raise UnresolvedAllocation(row.name)
         try:
             response = await self.runtime.stub.GetSandbox(
                 pb.GetSandboxRequest(
@@ -280,7 +288,7 @@ class OpenShellSandbox:
             token = self.allocation.stop_request or uuid4()
             if not self.allocation.stop_request:
                 await self._save(stop_request=token)
-            await self.runtime.stub.StopSandbox(
+            response = await self.runtime.stub.StopSandbox(
                 pb.StopSandboxRequest(
                     workspace_scope=self.runtime.workspace,
                     name=self.allocation.name,
@@ -288,6 +296,11 @@ class OpenShellSandbox:
                 ),
                 timeout=self.runtime.timeout,
             )
+            try:
+                await self._verify(response.sandbox)
+            except UnresolvedAllocation:
+                await self._save(unresolved=IDENTITY_CONFLICT)
+                raise
         while await self._read() != pb.SANDBOX_PHASE_STOPPED:
             await asyncio.sleep(POLL_SECONDS)
         await self._save(stopped=True)
@@ -311,7 +324,7 @@ class OpenShellSandbox:
             token = row.delete_request or uuid4()
             if not row.delete_request:
                 await self._save(delete_request=token)
-            await self.runtime.stub.DeleteSandbox(
+            response = await self.runtime.stub.DeleteSandbox(
                 pb.DeleteSandboxRequest(
                     workspace_scope=self.runtime.workspace,
                     name=row.name,
@@ -319,6 +332,10 @@ class OpenShellSandbox:
                 ),
                 timeout=self.runtime.timeout,
             )
+            absent = response.outcome == pb.DELETION_OUTCOME_ALREADY_ABSENT
+            if response.sandbox_id != ("" if absent else row.sandbox_id):
+                await self._save(unresolved=IDENTITY_CONFLICT)
+                raise UnresolvedAllocation(row.name)
         elif phase != pb.SANDBOX_PHASE_DELETING or not row.delete_request:
             raise UnresolvedAllocation(row.name)
         while not self.allocation.result:

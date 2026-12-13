@@ -53,6 +53,7 @@ class Compute(OpenShellPeer):
         self.restrictions = []
         self.lose_delete = False
         self.stop_failed = False
+        self.conflict: str | None = None
         self.relay = "normal"
         self.executions = 0
         self.preparing = asyncio.Event()
@@ -97,7 +98,10 @@ class Compute(OpenShellPeer):
         sandbox = self.resources[request.name]
         sandbox.status.phase = pb.SANDBOX_PHASE_STOPPED
         self.stopped.put_nowait(request.name)
-        return pb.SandboxResponse(sandbox=sandbox)
+        response = pb.SandboxResponse(sandbox=sandbox)
+        if self.conflict == "stop":
+            response.sandbox.metadata.id = str(uuid4())
+        return response
 
     async def DeleteSandbox(
         self, request: pb.DeleteSandboxRequest, context: grpc.aio.ServicerContext
@@ -108,7 +112,12 @@ class Compute(OpenShellPeer):
         self.deleted.put_nowait(request.name)
         if self.lose_delete:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
-        return pb.DeleteSandboxResponse(sandbox_id=sandbox.metadata.id)
+        return pb.DeleteSandboxResponse(
+            outcome=pb.DELETION_OUTCOME_COMPLETED,
+            sandbox_id=str(uuid4())
+            if self.conflict == "delete"
+            else sandbox.metadata.id,
+        )
 
     async def ExecSandboxInteractive(
         self,

@@ -7,12 +7,19 @@ from pathlib import Path
 
 import pytest
 
+from agentmesh.bridge.relay import probe
 from agentmesh.contract.protocol import Wait, encode_frame
 from agentmesh.contract.relay import CHUNK_SIZE, RelayExit
-from tests.toolkit.guest import guest, start
+from tests.toolkit.guest import guest, one_way_socket, start
 
 
 class TestGuestRelay:
+    async def test_probe_rejects_a_broken_return_path(self) -> None:
+        challenge = b"round-trip"
+        async with one_way_socket(challenge) as (listener, path):
+            with pytest.raises(ConnectionError):
+                await probe(listener, path, challenge)
+
     async def test_literal_command_only_runs_after_start_and_gets_exact_stdin(
         self, tmp_path: Path
     ) -> None:

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
 from agentmesh.logs.context import current_delivery, message_context
+from agentmesh.runtimes.lifecycle import join_operation
 from agentmesh.runtimes.sandbox import Sandbox, SandboxRuntime, UnresolvedAllocation
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.link import AgentLink, Settlement
@@ -73,6 +74,7 @@ class DedicatedTurns:
         self.report = report
         self.active: Sandbox | None = None
         self.work: asyncio.Task[None] | None = None
+        self.draining: asyncio.Task[None] | None = None
         self.cancelled = False
         self.deadline = 0.0
 
@@ -142,6 +144,9 @@ class DedicatedTurns:
                 self.link.settle(Settlement.LEAVE_PENDING)
                 raise
             finally:
+                if self.draining is not None:
+                    await join_operation(self.draining)
+                    self.draining = None
                 self.active = None
             if not success:
                 self.link.settle(Settlement.RETRY)
@@ -154,18 +159,28 @@ class DedicatedTurns:
                 raise TimeoutError
             await sandbox.allocate()
             await sandbox.prepare_bridge(self.deadline)
-            left, right = socket.socketpair()
-            with left, right:
-                async with endpoint(left) as local, endpoint(right) as remote:
-                    wake = await self.link.claim(
-                        lambda: self.live() and sandbox.can_start(), wake=True
-                    )
-                    if wake is None:
-                        raise InterruptedError("handoff refused")
-                    with message_context(wake):
-                        await self._run_session(sandbox, wake, *local, *remote)
+            # A cancelled session can still be draining a task journal write.
+            session = asyncio.create_task(self._handoff(sandbox))
+            try:
+                await asyncio.shield(session)
+            except asyncio.CancelledError:
+                session.cancel()
+                self.draining = session
+                raise
             if not self.live():
                 raise TimeoutError
+
+    async def _handoff(self, sandbox: Sandbox) -> None:
+        left, right = socket.socketpair()
+        with left, right:
+            async with endpoint(left) as local, endpoint(right) as remote:
+                wake = await self.link.claim(
+                    lambda: self.live() and sandbox.can_start(), wake=True
+                )
+                if wake is None:
+                    raise InterruptedError("handoff refused")
+                with message_context(wake):
+                    await self._run_session(sandbox, wake, *local, *remote)
 
     async def _run_session(
         self,

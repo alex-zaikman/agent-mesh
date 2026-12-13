@@ -23,7 +23,7 @@ from agentmesh.spawner import (
 )
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.meshes import Participant
+from tests.toolkit.meshes import Participant, hold_task_commit
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.sandboxes import compute
 from tests.toolkit.servers import pinned
@@ -134,6 +134,54 @@ class TestDedicatedTurns:
                 peer.started.qsize(),
             ) == (NoticeKind.TURN_FAILED, reason, status, starts)
             await worker.stop()
+
+    async def test_cancel_stops_compute_while_a_guest_send_is_draining(
+        self, mesh: Mesh, tmp_path: Path
+    ) -> None:
+        async with (
+            compute(tmp_path) as (peer, factory),
+            asyncio.timeout(HUNG_TEST_GUARD),
+        ):
+            peer.finish.clear()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory)
+            await source.send("worker", "cancel")
+            await peer.started.get()
+            attempt = worker.active_turn_id
+            async with asyncio.TaskGroup() as group, hold_task_commit(mesh) as writing:
+                peer.finish.set()
+                await writing.wait()
+                cancelled = group.create_task(worker.cancel_turn(attempt))
+                assert await peer.stopped.get() == await peer.created.get()
+                assert worker.active_turn_id == attempt and not cancelled.done()
+            assert cancelled.result() and source.messages.empty()
+            assert (peer.deleted.qsize(), peer.stopped.qsize()) == (1, 0)
+            await worker.stop()
+
+    async def test_cleanup_failure_after_reply_reports_exit_to_observer(
+        self, mesh: Mesh, tmp_path: Path
+    ) -> None:
+        async with (
+            compute(tmp_path) as (peer, factory),
+            asyncio.timeout(HUNG_TEST_GUARD),
+        ):
+            peer.stop_failed = True
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            await source.send("worker", "done")
+            assert await source.next() == "done"
+            notice = (await notices.get()).notice
+            assert (notice.kind, notice.reason) == (
+                NoticeKind.SIDECAR_EXITED,
+                UnresolvedAllocation.__name__,
+            )
+            with pytest.raises(UnresolvedAllocation):
+                await worker.stop()
+            peer.stop_failed = False
+            await factory.reconcile(WORKER.name)
 
     async def test_unconfirmed_stop_retains_launch_until_recovery(
         self, tmp_path: Path

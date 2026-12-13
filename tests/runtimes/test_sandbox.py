@@ -98,6 +98,22 @@ class TestSandboxRecovery:
             assert list(peer.resources) == [original.name]
             assert peer.deleted.empty()
 
+    @pytest.mark.parametrize(("operation", "deletes"), [("stop", 0), ("delete", 1)])
+    async def test_conflicting_mutation_reply_blocks_recovery(
+        self, tmp_path: Path, operation: str, deletes: int
+    ) -> None:
+        async with compute(tmp_path) as (peer, factory):
+            async with factory.open("worker") as runtime:
+                sandbox = runtime.new(uuid4())
+                await sandbox.allocate()
+                peer.conflict = operation
+                with pytest.raises(UnresolvedAllocation):
+                    await cleanup(sandbox, 5)
+            peer.conflict = None
+            with pytest.raises(UnresolvedAllocation):
+                await factory.reconcile("worker")
+            assert (peer.stopped.qsize(), peer.deleted.qsize()) == (1, deletes)
+
     async def test_field_rejection_keeps_next_attempt_available(
         self, tmp_path: Path
     ) -> None:

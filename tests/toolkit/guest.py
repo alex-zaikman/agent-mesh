@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -11,8 +12,25 @@ from uuid import uuid4
 from agentmesh.contract.relay import Setup, Start, record
 from agentmesh.contract.trace import DeliveryContext
 from agentmesh.sidecar.tasks import open_tasks
+from agentmesh.spawner.paths import socket_path
 from tests.toolkit.conversations import WORKER, incoming, opening, reserve
 from tests.toolkit.processes import HUNG_TEST_GUARD
+
+
+@asynccontextmanager
+async def one_way_socket(challenge: bytes) -> AsyncGenerator[tuple[socket.socket, str]]:
+    """Queue a readable probe whose peer has already closed its return path."""
+    with socket_path() as path, socket.socket(socket.AF_UNIX) as listener:
+        listener.setblocking(False)
+        listener.bind(str(path))
+        listener.listen(2)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.setblocking(False)
+            loop = asyncio.get_running_loop()
+            await loop.sock_connect(client, str(path))
+            await loop.sock_sendall(client, challenge)
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            yield listener, str(path)
 
 
 @asynccontextmanager
