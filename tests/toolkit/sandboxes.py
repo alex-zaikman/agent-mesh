@@ -47,7 +47,6 @@ class Compute(OpenShellPeer):
         self.lose_delete = False
         self.stop_failed = False
         self.relay = "normal"
-        self.replies = []
         self.executions = 0
         self.preparing = asyncio.Event()
 
@@ -155,7 +154,6 @@ class Compute(OpenShellPeer):
             yield stdout(frame[1:])
             reply = decode_response(await read_record(request_iterator))
             assert isinstance(reply, Sent)
-            self.replies.append(reply.receipt)
         if self.relay == "truncated":
             yield stdout(b"{")
         if self.relay != "missing":
