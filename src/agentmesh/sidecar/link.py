@@ -354,6 +354,7 @@ class AgentLink:
                         used=result.receipt.used,
                         limit=result.receipt.limit,
                         task_id=result.receipt.task_id,
+                        conversation_id=result.receipt.conversation_id,
                         operation_id=request.operation_id,
                     )
                 )

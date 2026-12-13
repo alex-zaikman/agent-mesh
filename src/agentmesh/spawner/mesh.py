@@ -19,7 +19,7 @@ from agentmesh.contract.conversation import DEFAULT_CEILING, Budget, Conversatio
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import covered
+from agentmesh.contract.subjects import covered, matches
 from agentmesh.contract.team import TeamView
 from agentmesh.logs.context import without_request_context
 from agentmesh.runtimes.errors import LifecycleError
@@ -73,6 +73,7 @@ class Mesh:
             else None
         )
         self._launches: dict[str, Launch] = {}
+        self._private: set[str] = set()
         self._closed = False
         self._owner = asyncio.current_task()
         self._interrupt_token = object()
@@ -250,6 +251,14 @@ class Mesh:
             launch.mark_observed()
             raise
 
+    def _check_private(self, contract: SpawnContract) -> None:
+        if any(
+            matches(pattern, subject)
+            for pattern in contract.listen_to
+            for subject in self._private
+        ):
+            raise ContractError("listener overlaps a private manager route")
+
     def _require_admission(
         self, contract: SpawnContract, replacing: Launch | None = None
     ) -> None:
@@ -257,6 +266,7 @@ class Mesh:
             raise LifecycleError("agent code cannot join mesh startup")
         if self._closed or self._server.returncode is not None:
             raise MeshClosed("mesh is closed")
+        self._check_private(contract)
         if self._durables is None:
             contract.require_core()
         elif contract.durable and any(

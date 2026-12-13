@@ -48,12 +48,17 @@ class Codex(Harness):
             settings[f"mcp_servers.mesh.tools.{tool}.approval_mode"] = "approve"
         if self.reasoning_effort:
             settings["model_reasoning_effort"] = self.reasoning_effort
+        server = ["app-server"]
+        if self.model:
+            server.extend(("-c", "model=" + json.dumps(self.model)))
         for key, value in settings.items():
-            args.extend(("-c", key + "=" + json.dumps(value, ensure_ascii=False)))
+            option = ("-c", key + "=" + json.dumps(value, ensure_ascii=False))
+            args.extend(option)
+            server.extend(option)
 
         def arguments(previous: str | None) -> tuple[str, ...]:
             if previous:
                 return ("exec", "resume", *args, previous, "-")
             return ("exec", *args, "-")
 
-        yield Command(arguments, _session)
+        yield Command(arguments, _session, server_args=tuple(server))

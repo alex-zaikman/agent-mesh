@@ -207,7 +207,9 @@ class Lifetime:
         if item is not None and not self._link.offer(item):
             envelope = item.envelope
             with correlation(envelope.correlation_id, message_id=envelope.id):
-                self.supervisor.report(Notice(NoticeKind.OVERFLOW, envelope.id))
+                self.supervisor.report(
+                    Notice(NoticeKind.OVERFLOW, envelope.id, task_id=envelope.task_id)
+                )
 
     async def _run(
         self,

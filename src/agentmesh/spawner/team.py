@@ -35,6 +35,7 @@ from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.management import Authority
 from agentmesh.spawner.agent import Agent, AgentNotice
+from agentmesh.spawner.approvals import Approvals
 from agentmesh.spawner.errors import AgentNameInUse
 from agentmesh.spawner.harness import HarnessConfig, prepare
 from agentmesh.spawner.mesh import Mesh
@@ -60,6 +61,7 @@ class Candidate:
     workspace_files: frozenset[Path]
     factory: RuntimeFactory
     notice: Callable[[AgentNotice], None] | None
+    authority: Authority
     parent: UUID | None = None
     origin: UUID | None = None
     request: SpawnAgent | None = None
@@ -94,10 +96,14 @@ class Team:
         topics: Sequence[Topic] = (),
         profiles: Mapping[str, HarnessProfile] | None = None,
         capacity: int | None = None,
+        approvals: Approvals | None = None,
+        on_notice: Callable[[AgentNotice], None] | None = None,
     ) -> None:
         _host()
         if capacity is not None and capacity < 1:
             raise ValueError("capacity must be positive")
+        self.approvals = approvals
+        self._on_notice = on_notice
         self.mesh = mesh
         self.tasks = mesh._tasks
         self._context = without_request_context()
@@ -197,6 +203,18 @@ class Team:
             policy.identity() if policy else "",
             fresh,
         )
+        auth = Authority(spec.actions, partial(self._dispatch, contract.name))
+        if self.approvals:
+            auth.approve = partial(self.approvals.request, contract.name, auth)
+            spec = replace(spec, approvals=True)
+            if config.native_approvals:
+                spec = replace(
+                    spec,
+                    gate=partial(
+                        self.approvals.request, contract.name, auth, native=True
+                    ),
+                    report=self.approvals.report,
+                )
         files = frozenset(workspace / path for path in spec.provider.workspace_files)
         for file in files - (old.spec.workspace_files if old else frozenset()):
             if file.exists(follow_symlinks=False) or (
@@ -212,6 +230,7 @@ class Team:
             files,
             self.mesh._builder(spec),
             on_notice,
+            auth,
         )
         self._view(candidate)
         return candidate
@@ -289,16 +308,24 @@ class Team:
         scope = (
             spec.origin if spec.request and spec.request.lifetime == "task" else None
         )
-        auth = Authority(
-            spec.policy.actions if spec.policy else frozenset(),
-            partial(self._dispatch, contract.name),
-            scope,
-            ready=reservation is None,
-        )
+        auth = spec.authority
+        auth.task_id = scope
+        auth.ready = reservation is None
         self.tasks.authorities[contract.name] = auth
         self.mesh._paths[contract.name] = paths
+
+        def notify(event: AgentNotice) -> None:
+            if self._on_notice:
+                self._on_notice(event)
+            if spec.notice:
+                spec.notice(event)
+
         try:
-            agent = await self.mesh.spawn(contract, spec.factory, on_notice=spec.notice)
+            agent = await self.mesh.spawn(
+                contract,
+                spec.factory,
+                on_notice=notify if self._on_notice else spec.notice,
+            )
         except BaseException:
             if self.tasks.authorities.get(contract.name) is auth:
                 del self.tasks.authorities[contract.name]
@@ -562,6 +589,8 @@ class Team:
                 >= policy.max_children
             ):
                 raise ValueError("child limit reached")
+            if policy.worker_names is not None and args.name not in policy.worker_names:
+                raise ValueError("unapproved worker name")
             parent.spec.contract.send_subject(args.name)
             if not set(args.peers) <= policy.peers.intersection(self.mesh._launches):
                 raise ValueError("unapproved peers")

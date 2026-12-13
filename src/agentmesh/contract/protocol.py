@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import Field, TypeAdapter, model_validator
 
+from agentmesh.contract.approval import Consent, Proposal
 from agentmesh.contract.conversation import Actions, MessageKind, Status
 from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.team import (
@@ -181,6 +182,24 @@ class Failure(WireModel):
     detail: Annotated[str, Field(max_length=MAX_DETAIL_CHARS)]
 
 
+class Ask(WireModel):
+    type: Literal["ask"] = "ask"
+    id: Count
+    correlation_id: UUID
+    arguments: Proposal
+
+    @property
+    def operation_id(self) -> UUID:
+        return self.arguments.operation_id
+
+
+class Decided(WireModel):
+    type: Literal["decided"] = "decided"
+    id: Count
+    correlation_id: UUID
+    receipt: Consent
+
+
 class Manage(WireModel):
     type: Literal["manage"] = "manage"
     id: Count
@@ -213,9 +232,9 @@ class Managed(WireModel):
     receipt: ManagementResult
 
 
-type Request = Annotated[Send | Wait | Manage, Field(discriminator="type")]
+type Request = Annotated[Send | Wait | Manage | Ask, Field(discriminator="type")]
 type Response = Annotated[
-    Sent | Managed | Delivery | DurableDelivery | StorageRefused | Failure,
+    Sent | Managed | Decided | Delivery | DurableDelivery | StorageRefused | Failure,
     Field(discriminator="type"),
 ]
 type Frame = Request | Response

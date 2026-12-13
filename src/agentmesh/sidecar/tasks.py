@@ -197,6 +197,24 @@ class Tasks:
         task = self._tasks.get(key)
         return max(0, task.deadline - self._clock()) if task else 0
 
+    def unfinished(self, requester: str) -> bool:
+        """Detect surviving, unsealed openings before a new host takes over."""
+        return any(
+            not task.sealed
+            and not task.expired(self._clock())
+            and operation_key(requester, task.id) in task.sends
+            for task in self._tasks.values()
+        )
+
+    def approval_window(self, key: UUID) -> float:
+        task = self._tasks.get(key)
+        if not task or task.sealed or task.turns_exhausted:
+            return 0
+        for branch in task.branches.values():
+            if branch.rules == task.rules and branch.current in branch.rules.end:
+                return 0
+        return self.remaining(key)
+
     def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
         authority = self.authorities.get(name)
         if authority and not authority.allows(key):
@@ -667,6 +685,7 @@ class Tasks:
                         used=used,
                         limit=limit,
                         task_id=item.envelope.task_id,
+                        conversation_id=item.envelope.conversation_id,
                         operation_id=item.envelope.operation_id,
                     )
                 )

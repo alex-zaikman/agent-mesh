@@ -45,6 +45,7 @@ from agentmesh.spawner.harness import HarnessConfig as HarnessConfig
 from agentmesh.spawner.harness import HarnessSpec as HarnessSpec
 from agentmesh.spawner.harness import RuntimeBuilder as RuntimeBuilder
 from agentmesh.spawner.harness import local_builder as local_builder
+from agentmesh.spawner.manager import Manager as Manager
 from agentmesh.spawner.mesh import Mesh as Mesh
 from agentmesh.spawner.mesh import open_mesh as open_mesh
 from agentmesh.spawner.policy import HarnessProfile as HarnessProfile

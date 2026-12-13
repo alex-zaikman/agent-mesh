@@ -17,6 +17,7 @@ from agentmesh.spawner.harness import HarnessConfig
 class ManagementPolicy:
     actions: frozenset[Action]
     profiles: frozenset[str] = frozenset()
+    worker_names: frozenset[str] | None = None
     peers: frozenset[str] = frozenset()
     future: frozenset[str] = frozenset()
     max_children: int = 4
@@ -29,7 +30,7 @@ class ManagementPolicy:
         return json.dumps(asdict(self), sort_keys=True, default=sorted)
 
     def __post_init__(self) -> None:
-        for name in self.peers | self.future:
+        for name in self.peers | self.future | (self.worker_names or frozenset()):
             name_token(name)
         if (
             not self.actions <= frozenset(Action)
@@ -40,7 +41,12 @@ class ManagementPolicy:
             raise ValueError("invalid management bounds")
         child = self.child
         if child and not (
-            child.actions <= self.actions
+            (
+                self.worker_names is None
+                or child.worker_names is not None
+                and child.worker_names <= self.worker_names
+            )
+            and child.actions <= self.actions
             and child.profiles <= self.profiles
             and child.peers <= self.peers
             and child.future <= self.future

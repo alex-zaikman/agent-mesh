@@ -76,7 +76,9 @@ class TestSupervisedDispatch:
                 assert await runner.started.get() == "active"
 
                 await sidecars.publish(*admitted, refused)
-                assert await notices.get() == Notice(NoticeKind.OVERFLOW, refused.id)
+                assert await notices.get() == Notice(
+                    NoticeKind.OVERFLOW, refused.id, task_id=refused.receipt.task_id
+                )
                 assert runner.started.empty()
 
                 runner.release.release()
@@ -218,7 +220,10 @@ class TestSupervisedDispatch:
             ):
                 await sidecars.publish(failing, work(AGENT.subject, "recovered"))
                 assert await notices.get() == Notice(
-                    NoticeKind.TURN_FAILED, failing.id, reason=reason
+                    NoticeKind.TURN_FAILED,
+                    failing.id,
+                    reason=reason,
+                    task_id=failing.receipt.task_id,
                 )
                 assert await handled.get() == "recovered"
 

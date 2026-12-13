@@ -263,6 +263,8 @@ class Generation:
         link.wake = envelope
         link.turn_active = True
         loop = asyncio.get_running_loop()
+        if link.authority:
+            link.authority.deadline = loop.time() + settings.turn_timeout
         stall = loop.call_later(
             settings.turn_timeout + settings.shutdown_timeout, self._stop_stalled, link
         )
@@ -274,6 +276,8 @@ class Generation:
                 )
                 link.settle(Settlement.ACK if success else Settlement.RETRY)
         finally:
+            if link.authority:
+                link.authority.deadline = None
             link.wake = None
             link.turn_active = False
             link.notify()
@@ -290,6 +294,7 @@ class Generation:
                         envelope.id,
                         False,
                         "daemon closed before wake",
+                        task_id=envelope.task_id,
                     )
                 )
             return False
@@ -319,6 +324,7 @@ class Generation:
                     kind,
                     error,
                     envelope_id=envelope.id,
+                    task_id=envelope.task_id,
                     accepted=receipt.is_set() if receipt is not None else None,
                 )
             )
