@@ -414,7 +414,6 @@ class Team:
         self, name: str, request: Manage, wake: Received, current: Callable[[], bool]
     ) -> ManagementResult:
         denied = ManagementResult(result="denied", operation_id=request.operation_id)
-        reservation = None
         try:
             async with asyncio.timeout(self.tasks.remaining(wake.task_id)), self._lock:
                 parent = next(

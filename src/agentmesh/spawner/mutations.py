@@ -31,7 +31,6 @@ class Reservation:
         self.request = request
         self.current = current
         self.key = f"{actor}:{request.operation_id}"
-        self.active = False
         self.outcome = ManagementResult(
             result="unconfirmed", operation_id=request.operation_id
         )
@@ -67,8 +66,7 @@ class Reservation:
             ):
                 raise ValueError("creation limit reached")
             if isinstance(args, SpawnAgent) and (
-                self.wake.task_id != task.id
-                or task.turns_exhausted
+                task.turns_exhausted
                 or not task.allows_depth(self.wake.hops + 1)
                 or args.name in task.bindings
             ):
@@ -80,7 +78,6 @@ class Reservation:
                 target=args.launch_id if isinstance(args, StopAgent) else None,
                 charged=charged,
             )
-        self.active = True
         return None
 
     async def retired(self) -> None:
@@ -99,8 +96,6 @@ class Reservation:
                     "charged": record.charged and outcome.result != "denied",
                 }
             )
-        self.active = False
-        self.outcome = outcome
         return outcome
 
     async def commit(
