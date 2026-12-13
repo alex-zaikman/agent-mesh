@@ -11,7 +11,7 @@ from uuid import UUID, uuid7
 
 from agentmesh.contract.conversation import Budget, Conversation, Role, Status
 from agentmesh.contract.envelope import Envelope, encode_envelope
-from agentmesh.contract.protocol import Reason, Received, Send
+from agentmesh.contract.protocol import Reason, Received, Refused, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.state import Incoming, Opening
 from agentmesh.sidecar.tasks import Tasks, open_tasks
@@ -19,6 +19,11 @@ from agentmesh.spawner import presets
 
 SOURCE = SpawnContract("source", can_talk_to=["worker"])
 WORKER = SpawnContract("worker", can_talk_to=["source"])
+
+
+def assert_refused(outcome: SendReceipt | Refused, reason: Reason) -> None:
+    assert isinstance(outcome, Refused), outcome
+    assert outcome.code == reason
 
 
 def retiring_sender() -> Callable[[], bool]:

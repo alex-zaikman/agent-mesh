@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -52,6 +53,17 @@ type Publisher = Callable[[Opening], Awaitable[Outcome]]
 def request_id(request: Opening | Send) -> int:
     """Use zero for a trusted start with no socket request."""
     return request.id if isinstance(request, Send) else 0
+
+
+def _intent(request: Opening | Send) -> str:
+    """Ignore mapping order on replay, preserving choice order and payload text."""
+    exclude = {"id", "correlation_id"}
+    if isinstance(request, Opening):
+        fields = request.model_dump(mode="json", exclude=exclude)
+        data = json.dumps(fields, sort_keys=True, ensure_ascii=False)
+    else:
+        data = request.model_dump_json(exclude=exclude)
+    return sha256(data.encode()).hexdigest()
 
 
 def _subject(
@@ -282,9 +294,7 @@ class Tasks:
         started = perf_counter()
         branch = request.conversation_id if isinstance(request, Send) else None
         operation = request.operation_id
-        intent = sha256(
-            request.model_dump_json(exclude={"id", "correlation_id"}).encode()
-        ).hexdigest()
+        intent = _intent(request)
         async with self._lock:
             key = self._branches.get(branch) if branch else operation
             prior = self._tasks.get(key) if key else None

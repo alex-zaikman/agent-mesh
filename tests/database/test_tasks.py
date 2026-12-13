@@ -14,14 +14,16 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
-from agentmesh.contract.conversation import Budget
-from agentmesh.contract.protocol import Reason, Received
+from agentmesh.contract import presets
+from agentmesh.contract.conversation import Budget, Conversation, Kind, Role, Status
+from agentmesh.contract.protocol import Reason, Received, SendReceipt, Sent
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.tasks import open_tasks
 from tests.toolkit.clock import Clock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
+    assert_refused,
     incoming,
     opening,
     play,
@@ -32,6 +34,98 @@ from tests.toolkit.conversations import (
 
 
 class TestTasks:
+    async def test_restore_distinguishes_reordered_grants_from_changed_authority(
+        self, tmp_path: Path
+    ) -> None:
+        grants = {SOURCE.name: presets.notification(), WORKER.name: presets.review()}
+        root = opening(Budget(turns=2)).model_copy(update={"delegates": grants})
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, root)
+            parent = await owner.admit(
+                incoming(message), WORKER, lambda: True, wake=True
+            )
+
+        async with open_tasks(tmp_path) as owner:
+            changed_review = grants[WORKER.name].model_dump()
+            changed_review["rules"][Kind.RESULT][Role.REQUESTER] = (
+                Kind.REVISION,
+                Kind.ACCEPT,
+            )
+            reordered = Conversation.model_validate(changed_review)
+            for change in (
+                {"payload": "changed"},
+                {"delegates": {WORKER.name: grants[WORKER.name]}},
+                {"delegates": {**grants, WORKER.name: reordered}},
+            ):
+                changed = root.model_copy(update=change)
+                rejected = await owner.reserve(changed, SOURCE, lambda: True)
+                assert rejected.receipt.code == Reason.CONFLICT
+            restored = root.model_copy(
+                update={
+                    "delegates": dict(reversed(grants.items())),
+                    "correlation_id": uuid7(),
+                }
+            )
+            replay = await owner.reserve(restored, SOURCE, lambda: True)
+            assert isinstance(replay.receipt, SendReceipt)
+            assert (replay.receipt.message_id, replay.receipt.correlation_id) == (
+                message.id,
+                restored.correlation_id,
+            )
+            result = await reserve(owner, reply(parent, Kind.RESULT))
+            delivered = await owner.admit(
+                incoming(result), SOURCE, lambda: True, wake=True
+            )
+            assert (delivered.task_id, delivered.status) == (
+                root.operation_id,
+                Status.CLOSED,
+            )
+
+    async def test_old_delivery_and_replay_cannot_reset_clarification_after_restart(
+        self, tmp_path: Path
+    ) -> None:
+        root = opening(Budget(turns=4)).model_copy(
+            update={"conversation": presets.collaboration(max_questions=1)}
+        )
+        async with open_tasks(tmp_path) as owner:
+            original = incoming(await reserve(owner, root))
+            parent = await owner.admit(original, WORKER, lambda: True, wake=True)
+            question = reply(parent, Kind.QUESTION)
+            sent = await reserve(owner, question)
+            asked = await owner.admit(incoming(sent), SOURCE, lambda: True, wake=True)
+            answer = reply(asked, Kind.ANSWER)
+            response = await owner.reserve(answer, SOURCE, lambda: True)
+            current = await owner.admit(
+                incoming(response), WORKER, lambda: True, wake=True
+            )
+
+        async with open_tasks(tmp_path) as owner:
+            original.attempt += 1
+            stale = await owner.admit(original, WORKER, lambda: True, wake=True)
+            assert (stale.status, stale.actions) == (Status.WAITING, ())
+            rejected = await owner.reserve(
+                reply(stale, Kind.RESULT), WORKER, lambda: True
+            )
+            assert isinstance(rejected, Sent)
+            assert_refused(rejected.receipt, Reason.UNKNOWN)
+            replay = await owner.reserve(question, WORKER, lambda: True)
+            assert replay.receipt.message_id == sent.id
+            assert [a.kind for a in replay.receipt.actions] == [
+                Kind.UPDATE,
+                Kind.RESULT,
+            ]
+            denied = await owner.reserve(
+                reply(current, Kind.QUESTION), WORKER, lambda: True
+            )
+            assert (denied.receipt.code, denied.receipt.actions) == (
+                Reason.KIND,
+                current.actions,
+            )
+            final = await reserve(owner, reply(current, Kind.RESULT))
+            assert (final.hops, final.in_reply_to) == (3, response.id)
+            closed = await owner.admit(incoming(final), SOURCE, lambda: True, wake=True)
+            assert closed.status == Status.CLOSED
+
     async def test_late_progress_keeps_the_replacement_workers_parent(
         self, tmp_path: Path
     ) -> None:
