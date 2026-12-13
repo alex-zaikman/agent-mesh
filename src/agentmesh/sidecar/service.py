@@ -26,6 +26,7 @@ from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
 from agentmesh.sidecar.durable import receive
 from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.grants import ProfiledFactory
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
@@ -116,6 +117,9 @@ class Lifetime:
         consumers: tuple[str, ...] | None = None,
     ) -> None:
         self._tasks = tasks
+        self._profiles = (
+            factory.profiles if isinstance(factory, ProfiledFactory) else frozenset()
+        )
         self._dedicated = isinstance(factory, SandboxFactory)
         self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._stopped = asyncio.Event()
@@ -271,7 +275,7 @@ class Lifetime:
             ]
             await bus.flush()
             try:
-                with self._tasks.register(contract.name, link.send):
+                with self._tasks.register(contract.name, link.send, self._profiles):
                     await self._listen(
                         path,
                         bus,

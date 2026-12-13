@@ -1,4 +1,4 @@
-"""Own provider-free OpenShell compute. Only the trusted sidecar releases it."""
+"""Own dedicated OpenShell compute. Only the trusted sidecar releases it."""
 
 from __future__ import annotations
 
@@ -15,7 +15,11 @@ from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
 from agentmesh.contract.relay import IDLE_COMMAND, RELAY_COMMAND, Setup, Start
-from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN, SandboxIdentity
+from agentmesh.contract.sandbox import (
+    GATEWAY_ERROR_DOMAIN,
+    POLL_SECONDS,
+    SandboxIdentity,
+)
 from agentmesh.runtimes.interactive import Interactive
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.runtimes.sandbox import (
@@ -34,7 +38,6 @@ if TYPE_CHECKING:
 
 LABEL = "agentmesh-allocation"
 IDENTITY_CONFLICT = "mutation identity conflict"
-POLL_SECONDS = 0.2
 PROVISIONING = {pb.SANDBOX_PHASE_PROVISIONING, pb.SANDBOX_PHASE_STARTING}
 
 
@@ -55,12 +58,12 @@ def rejected(error: AioRpcError) -> bool:
     )
 
 
-class OpenShellRuntime:
+class OpenShellRuntime[Store: Allocations]:
     def __init__(
         self,
         channel: Channel,
         scope: Scope,
-        store: Allocations,
+        store: Store,
         image: str,
         argv: tuple[str, ...],
         settings: OpenShellSettings,
@@ -73,12 +76,12 @@ class OpenShellRuntime:
         self.argv = argv
         self.timeout = settings.rpc_timeout
 
-    def new(self, attempt: UUID) -> OpenShellSandbox:
+    def new(
+        self, attempt: UUID, mode: AllocationMode = AllocationMode.PROVIDER_FREE
+    ) -> OpenShellSandbox:
         return OpenShellSandbox(
             self,
-            Allocation(
-                scope=self.scope, attempt=attempt, mode=AllocationMode.PROVIDER_FREE
-            ),
+            Allocation(scope=self.scope, attempt=attempt, mode=mode),
         )
 
     async def pending(self) -> AsyncIterator[OpenShellSandbox]:
@@ -100,6 +103,35 @@ class OpenShellSandbox:
         self.submitted = recovering
         self.recovering = recovering
         self.stream: Interactive | None = None
+        self.providers: tuple[str, ...] = ()
+        self.expected_epoch: str | None = None
+
+    async def link_attach(self, request: UUID) -> None:
+        await self._save(attach_request=request)
+
+    def expect(self, provider: str | None, epoch: str) -> None:
+        if self.allocation.mode != AllocationMode.PROFILED or not epoch:
+            raise UnresolvedAllocation(self.allocation.name)
+        providers = (provider,) if provider else ()
+        if (
+            self.expected_epoch
+            and self.providers == providers
+            and self.expected_epoch != epoch
+        ):
+            raise UnresolvedAllocation(self.allocation.name)
+        self.providers = providers
+        self.expected_epoch = epoch
+
+    async def verify(self, *, detaching: str | None = None) -> None:
+        if await self._read(detaching=detaching) != pb.SANDBOX_PHASE_READY:
+            raise SandboxError("sandbox unavailable")
+        # Preserve the verified epoch before a child can outlive its supervisor.
+        if self.providers and not self.allocation.attach_epoch:
+            await self._save(attach_epoch=self.expected_epoch)
+
+    async def revoked(self, request: UUID, epoch: str) -> None:
+        self.expect(None, epoch)
+        await self._save(detach_request=request, epoch=epoch)
 
     async def _save(self, **fields: object) -> None:
         async def commit() -> None:
@@ -151,9 +183,20 @@ class OpenShellSandbox:
         await self._wait_ready()
         return self.allocation.identity
 
-    async def _verify(self, remote: pb.Sandbox) -> None:
+    async def _verify(
+        self, remote: pb.Sandbox, *, detaching: str | None = None
+    ) -> None:
         row = self.allocation
         meta = remote.metadata
+        providers = self.providers
+        expected = self.expected_epoch or row.epoch
+        if detaching:
+            if row.mode != AllocationMode.PROFILED or not row.attach_request:
+                raise UnresolvedAllocation(row.name)
+            # A lost attach reply permits detaching this provider only. It
+            # supplies no epoch evidence for execution or containment.
+            providers = (detaching,)
+            expected = self.expected_epoch
         if (
             not meta.id
             or meta.workspace != row.scope.workspace
@@ -161,7 +204,7 @@ class OpenShellSandbox:
             or meta.labels.get(LABEL) != str(row.attempt)
             or not meta.resource_version
             or not remote.HasField("spec")
-            or remote.spec.providers
+            or tuple(remote.spec.providers) != providers
             or remote.spec.restart_policy != pb.SANDBOX_RESTART_POLICY_NEVER
         ):
             raise UnresolvedAllocation(row.name)
@@ -171,7 +214,7 @@ class OpenShellSandbox:
             raise UnresolvedAllocation(row.name)
         instance = remote.status.main_process_instance_id
         epoch = remote.spec.provider_attachment_epoch
-        if (row.epoch and row.epoch != epoch) or (
+        if (expected and expected != epoch) or (
             row.instance and instance and row.instance != instance
         ):
             raise UnresolvedAllocation(row.name)
@@ -190,7 +233,7 @@ class OpenShellSandbox:
                 epoch=epoch or row.epoch,
             )
 
-    async def _read(self) -> int:
+    async def _read(self, *, detaching: str | None = None) -> int:
         row = self.allocation
         # A later lookup by name cannot explain a conflicting mutation target.
         if row.unresolved == IDENTITY_CONFLICT:
@@ -209,7 +252,7 @@ class OpenShellSandbox:
                 await self._save(result=AllocationResult.DELETED, unresolved=None)
                 return pb.SANDBOX_PHASE_DELETING
             raise UnresolvedAllocation(row.name) from None
-        await self._verify(response.sandbox)
+        await self._verify(response.sandbox, detaching=detaching)
         return response.sandbox.status.phase
 
     async def _wait_provisioned(self, phase: int) -> int:
@@ -306,7 +349,9 @@ class OpenShellSandbox:
         await self._save(stopped=True)
 
     async def release(self) -> None:
-        if not self.allocation.stopped:
+        if not self.allocation.stopped or (
+            self.allocation.attach_request and not self.allocation.detach_request
+        ):
             raise UnresolvedAllocation(self.allocation.name)
         if not self.allocation.released:
             await self._save(released=True)

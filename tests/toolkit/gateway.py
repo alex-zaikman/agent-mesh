@@ -162,7 +162,9 @@ async def isolated(directory: Path) -> AsyncGenerator[grpc.aio.Channel]:
 
 
 @asynccontextmanager
-async def connect(directory: Path) -> AsyncGenerator[grpc.aio.Channel]:
+async def connect(
+    directory: Path, *interceptors: grpc.aio.ClientInterceptor
+) -> AsyncGenerator[grpc.aio.Channel]:
     tls = directory / "tls"
     creds = grpc.ssl_channel_credentials(
         (tls / "ca.crt").read_bytes(),
@@ -170,7 +172,7 @@ async def connect(directory: Path) -> AsyncGenerator[grpc.aio.Channel]:
         (tls / "client/tls.crt").read_bytes(),
     )
     async with grpc.aio.secure_channel(
-        (directory / "endpoint").read_text(), creds
+        (directory / "endpoint").read_text(), creds, interceptors=interceptors
     ) as channel:
         await asyncio.wait_for(channel.channel_ready(), 20)
         yield channel

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
+POLL_SECONDS = 0.2
 GATEWAY_ERROR_DOMAIN = "openshell.nvidia.com"
 
 

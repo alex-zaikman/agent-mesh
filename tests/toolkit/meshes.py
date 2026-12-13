@@ -24,6 +24,7 @@ from agentmesh.spawner import (
     Agent,
     AgentNotice,
     Mesh,
+    NoticeKind,
     SpawnContract,
     StartedRuntime,
     open_mesh,
@@ -34,6 +35,17 @@ from agentmesh.spawner.revocation import confirm_revoked
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
+
+
+def assert_delivery_notice(
+    event: AgentNotice, kind: NoticeKind, receipt: SendReceipt
+) -> None:
+    notice = event.notice
+    assert notice.kind == kind
+    assert event.correlation_id == receipt.correlation_id
+    assert notice.envelope_id == receipt.message_id
+    assert notice.task_id == receipt.task_id
+    assert notice.operation_id == receipt.operation_id
 
 
 @asynccontextmanager

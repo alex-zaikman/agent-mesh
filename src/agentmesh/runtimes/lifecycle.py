@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from enum import Enum, auto
 
+from agentmesh.proc.tasks import join_shutdown
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
 
@@ -113,20 +114,6 @@ def _failure(task: asyncio.Task[None]) -> BaseException | None:
     if task.cancelled():
         return None
     return task.exception()
-
-
-async def join_shutdown[T](task: asyncio.Task[T]) -> T:
-    """Wait until `task` finishes. A cancelled waiter stays until then."""
-    captured: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            captured = error
-    result = task.result()
-    if captured is not None:
-        raise captured
-    return result
 
 
 async def join_operation(task: asyncio.Task[None]) -> None:

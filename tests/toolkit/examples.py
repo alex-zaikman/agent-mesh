@@ -10,13 +10,15 @@ from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 
 
-def run_example(filename: str, *arguments: str) -> str:
+def run_example(
+    filename: str, *arguments: str, timeout: float = HUNG_TEST_GUARD
+) -> str:
     script = Path(__file__).parents[2] / "examples" / filename
     result = subprocess.run(
         [sys.executable, str(script), str(pinned().executable), *arguments],
         capture_output=True,
         text=True,
         check=True,
-        timeout=HUNG_TEST_GUARD,
+        timeout=timeout,
     )
     return result.stdout

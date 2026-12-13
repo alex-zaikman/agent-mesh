@@ -90,7 +90,11 @@ class Agent:
         return self._launch.ready.result().active_turn_id
 
     async def cancel_turn(self, attempt_id: UUID) -> bool:
-        """Interrupt only this attempt and wait for its verified cleanup."""
+        """Interrupt this attempt and wait for verified cleanup.
+
+        JetStream may redeliver the task in a fresh sandbox after cleanup.
+        Core NATS does not retry a cancelled delivery.
+        """
         if agent_owned.get():
             raise LifecycleError("agent code cannot join turn teardown")
         return await self._launch.ready.result().cancel_turn(attempt_id)

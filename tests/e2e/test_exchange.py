@@ -17,13 +17,19 @@ from agentmesh.contract.envelope import (
     decode_envelope,
     encode_envelope,
 )
-from agentmesh.contract.protocol import FailureCode, Reason, SendReceipt
+from agentmesh.contract.protocol import Delivery, FailureCode, Reason, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject
 from agentmesh.spawner import presets
+from tests.toolkit.grants import PROFILE
 from tests.toolkit.messages import a_send, an_envelope
 from tests.toolkit.processes import HUNG_TEST_GUARD
-from tests.toolkit.sidecars import Sidecars, wire_peer
+from tests.toolkit.sidecars import (
+    Sidecars,
+    opening_delivery,
+    unused_publisher,
+    wire_peer,
+)
 from tests.toolkit.supervision import Work
 
 ALICE = SpawnContract("alice", can_talk_to=("bob",))
@@ -31,6 +37,26 @@ BOB = SpawnContract("bob", can_talk_to=("alice",))
 
 
 class TestExchange:
+    async def test_pending_wait_skips_profiled_opening_after_policy_removal(
+        self, sidecars: Sidecars
+    ) -> None:
+        with sidecars.tasks.register(BOB.name, unused_publisher, frozenset({PROFILE})):
+            approved = await opening_delivery(sidecars.tasks, BOB, PROFILE)
+        observer = await sidecars.observer(publish=(BOB.subject,))
+        async with (
+            sidecars.serve(BOB) as path,
+            wire_peer(path) as peer,
+            observer as broker,
+            asyncio.timeout(HUNG_TEST_GUARD),
+        ):
+            await peer.start_wait()
+            await broker.publish(BOB.subject, encode_envelope(approved.envelope))
+            ordinary = await opening_delivery(sidecars.tasks, BOB)
+            await broker.publish(BOB.subject, encode_envelope(ordinary.envelope))
+            response = await peer.reply()
+            assert isinstance(response, Delivery) and response.message
+            assert response.message.id == ordinary.envelope.id
+
     async def test_a_wait_and_concurrent_sends_share_one_socket(
         self, sidecars: Sidecars
     ) -> None:

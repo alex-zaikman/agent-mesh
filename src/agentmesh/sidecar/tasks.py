@@ -40,6 +40,7 @@ from agentmesh.contract.protocol import (
     StorageRefused,
 )
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.credentials.grants import Grant
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import current_correlation_id
 from agentmesh.runtimes.lifecycle import join_shutdown
@@ -65,6 +66,27 @@ type Publisher = Callable[[Opening], Awaitable[Outcome]]
 @dataclass(frozen=True)
 class Preparation:
     remaining: float
+    profile: str | None = None
+
+
+@dataclass(frozen=True)
+class Handoff:
+    grant: Grant | None
+    start: Callable[[Received], bool]
+
+    def matches(self, profile: str, task: UUID, worker: str) -> bool:
+        return (
+            self.grant is not None
+            and self.grant.profile == profile
+            and self.grant.binding.task_id == str(task)
+            and self.grant.binding.agent_id == worker
+        )
+
+
+class ProfileRefused(Refused):
+    """Explain a host-only profile refusal without extending bridge frames."""
+
+    detail: str
 
 
 def request_id(request: Opening | Send) -> int:
@@ -88,6 +110,8 @@ def _intent(request: Opening | Send) -> str:
     """Ignore mapping order on replay, preserving choice order and payload text."""
     exclude = {"id", "correlation_id"}
     if isinstance(request, Opening):
+        if request.credential_profile is None:
+            exclude.add("credential_profile")
         fields = request.model_dump(mode="json", exclude=exclude)
         data = json.dumps(fields, sort_keys=True, ensure_ascii=False)
     else:
@@ -134,7 +158,7 @@ class Tasks:
         self._default = default
         self._budget = Budget().resolve(budget, ceiling)
         self._ceiling = ceiling
-        self._publishers: dict[str, Publisher] = {}
+        self._publishers: dict[str, tuple[Publisher, frozenset[str]]] = {}
         self._tasks: dict[UUID, Task] = {}
         self._branches: dict[UUID, UUID] = {}
         self._dirty: set[UUID] = set()
@@ -182,14 +206,26 @@ class Tasks:
         return True
 
     @contextmanager
-    def register(self, name: str, publish: Publisher) -> Generator[None]:
+    def register(
+        self, name: str, publish: Publisher, profiles: frozenset[str] = frozenset()
+    ) -> Generator[None]:
         if name in self._publishers:
             raise ValueError("duplicate live requester")
-        self._publishers[name] = publish
+        self._publishers[name] = publish, profiles
         try:
             yield
         finally:
             del self._publishers[name]
+
+    def _profile_error(self, name: str, profile: str) -> str | None:
+        entry = self._publishers.get(name)
+        if entry is None:
+            return "Select a running worker by name."
+        if not entry[1]:
+            return "Select a dedicated worker with configured credential profiles."
+        if profile not in entry[1]:
+            return "Check the profile name against the worker's configured profiles."
+        return None
 
     async def start_task(
         self,
@@ -200,6 +236,7 @@ class Tasks:
         conversation: Conversation | None = None,
         budget: Budget | None = None,
         delegates: Mapping[str, Conversation] | None = None,
+        credential_profile: str | None = None,
         operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         """Start through the live requester's sidecar from the trusted host."""
@@ -210,10 +247,11 @@ class Tasks:
             conversation=conversation or self._default,
             budget=self._budget.resolve(budget, self._ceiling),
             delegates={} if delegates is None else delegates,
+            credential_profile=credential_profile,
             operation_id=operation_id or uuid7(),
             correlation_id=current_correlation_id() or uuid7(),
         )
-        result = await self._publishers[requester](request)
+        result = await self._publishers[requester][0](request)
         if isinstance(result, Failure):
             raise RemoteFailure(
                 result.code,
@@ -421,6 +459,20 @@ class Tasks:
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, None, started
                     )
+                if request.credential_profile is not None:
+                    detail = self._profile_error(
+                        request.target, request.credential_profile
+                    )
+                    if detail:
+                        denied = await self._refuse(
+                            request, contract, Reason.PERMISSION, None, started
+                        )
+                        return Sent(
+                            id=denied.id,
+                            receipt=ProfileRefused(
+                                **denied.receipt.model_dump(), detail=detail
+                            ),
+                        )
                 task = Task(
                     id=operation,
                     created=self._clock(),
@@ -542,6 +594,7 @@ class Tasks:
         *,
         wake: bool,
         prepare: bool = False,
+        handoff: Handoff | None = None,
         report: Callable[[Notice], None] | None = None,
     ) -> Received | Reason | Duplicate | Preparation:
         """Commit before exposure and return the charge on proven cancellation."""
@@ -551,7 +604,9 @@ class Tasks:
             if task and not self._allows(contract.name, task.id, task):
                 return Reason.PERMISSION
             if task and not task.expired(self._clock()):
-                decision = await self._admit(task, item, contract, eligible, prepare)
+                decision = await self._admit(
+                    task, item, contract, eligible, prepare, handoff
+                )
                 if isinstance(decision, Preparation):
                     return decision
                 task = self._tasks[task.id]
@@ -632,6 +687,7 @@ class Tasks:
         contract: SpawnContract,
         eligible: Callable[[], bool],
         prepare: bool,
+        handoff: Handoff | None,
     ) -> Received | Reason | Duplicate | Preparation:
         # Matching ingress confirms the send even if we later withdraw the handoff.
         step = prior.publication(item)
@@ -641,18 +697,31 @@ class Tasks:
             prior.confirm(step)
             self._dirty.add(prior.id)
         refusal = prior.refusal(item, step, contract.name)
+        profile = step.credential_profile
+        if refusal is None and profile is not None:
+            approved = (
+                step.subject == contract.subject
+                and self._profile_error(contract.name, profile) is None
+            )
+            if not approved or (
+                not prepare
+                and not (handoff and handoff.matches(profile, prior.id, contract.name))
+            ):
+                refusal = Reason.PERMISSION
         if prepare and refusal is None:
             # Keep matching ingress evidence even when provisioning later fails.
             if prior.id in self._dirty:
                 await self._save(prior)
-            return Preparation(prior.deadline - self._clock())
+            return Preparation(prior.deadline - self._clock(), profile)
         task = prior.proposal()
         decision = refusal or task.admit(item, step, contract)
         if decision == Reason.TURNS:
             task.record_refusal(Reason.TURNS)
         await self._save_proposal(task, prior)
         if isinstance(decision, Received) and (
-            not eligible() or task.expired(self._clock())
+            not eligible()
+            or task.expired(self._clock())
+            or (handoff is not None and not handoff.start(decision))
         ):
             await self._undo(task.id, prior)
             if task.expired(self._clock()):

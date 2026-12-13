@@ -23,6 +23,7 @@ from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
 from agentmesh.runtimes.sandbox import SandboxFactory
 from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.grants import ProfiledFactory
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.sandbox import DedicatedTurns, recover
@@ -104,12 +105,19 @@ class Generation:
     ) -> BaseException | None:
         """Run one attempt, returning only failures that occur before promotion."""
         if isinstance(factory, SandboxFactory):
-            async with factory.open(link.name) as runtime:
-                await recover(runtime, settings.shutdown_timeout)
+            async with AsyncExitStack() as stack:
+                grants = None
+                if isinstance(factory, ProfiledFactory):
+                    runtime, grants = await stack.enter_async_context(
+                        factory.managed(link.name)
+                    )
+                else:
+                    runtime = await stack.enter_async_context(factory.open(link.name))
+                await recover(runtime, settings.shutdown_timeout, grants)
                 if self._stopped.is_set():
                     return None
                 self.dedicated = DedicatedTurns(
-                    runtime, link, settings, self.can_dispatch, self._report
+                    runtime, link, settings, self.can_dispatch, self._report, grants
                 )
                 self._promote(ready, link)
                 try:

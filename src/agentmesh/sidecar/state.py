@@ -40,6 +40,7 @@ class Duplicate(StrEnum):
 
 
 class Opening(BaseModel):
+    credential_profile: str | None = None
     requester: str
     target: str
     conversation: Conversation
@@ -67,6 +68,7 @@ class Reserved:
 class Publication(BaseModel):
     """Keep digests instead of the message body."""
 
+    credential_profile: str | None = None
     message_id: UUID
     sender: str
     subject: str
@@ -372,6 +374,9 @@ class Task(BaseModel):
         if len(encoded) + overhead > MAX_ENVELOPE_BYTES:
             raise ProtocolError("message exceeds delivery limits")
         self.sends[operation_key(contract.name, request.operation_id)] = Publication(
+            credential_profile=request.credential_profile
+            if isinstance(request, Opening)
+            else None,
             message_id=message.id,
             sender=contract.name,
             subject=subject,
@@ -431,7 +436,7 @@ class Task(BaseModel):
     def publication(self, item: Incoming) -> Publication | None:
         message = item.envelope
         step = self.sends.get(operation_key(message.sender, message.operation_id))
-        if not step or item.digest != step.digest:
+        if not step or item.digest != step.digest or step.subject != message.target:
             return None
         return step
 

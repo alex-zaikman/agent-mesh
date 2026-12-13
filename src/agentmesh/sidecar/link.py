@@ -31,6 +31,7 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import MESH_STREAM, covered
 from agentmesh.contract.wire import UnknownFields
+from agentmesh.credentials.grants import GrantDenied
 from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
@@ -41,7 +42,7 @@ from agentmesh.sidecar.state import (
     Reserved,
     envelope_digest,
 )
-from agentmesh.sidecar.tasks import Outcome, Preparation, Tasks, request_id
+from agentmesh.sidecar.tasks import Handoff, Outcome, Preparation, Tasks, request_id
 
 logger = logging.getLogger(__name__)
 
@@ -199,9 +200,13 @@ class AgentLink:
         return True
 
     async def claim(
-        self, eligible: Callable[[], bool], *, wake: bool
+        self,
+        eligible: Callable[[], bool],
+        *,
+        wake: bool,
+        handoff: Handoff | None = None,
     ) -> Received | None:
-        result = await self._claim(eligible, wake=wake, prepare=False)
+        result = await self._claim(eligible, wake=wake, prepare=False, handoff=handoff)
         return result if isinstance(result, Received) else None
 
     async def prepare(self) -> Preparation | None:
@@ -214,7 +219,12 @@ class AgentLink:
             self._room.set()
 
     async def _claim(
-        self, eligible: Callable[[], bool], *, wake: bool, prepare: bool
+        self,
+        eligible: Callable[[], bool],
+        *,
+        wake: bool,
+        prepare: bool,
+        handoff: Handoff | None = None,
     ) -> Received | Preparation | None:
         item = self.inbox
         if item is None:
@@ -236,6 +246,7 @@ class AgentLink:
                 available,
                 wake=wake,
                 prepare=prepare,
+                handoff=handoff,
                 report=self._report,
             )
             if not self._inbox or self._inbox[0] is not item:
@@ -245,6 +256,11 @@ class AgentLink:
             self.withdraw(item)
             if isinstance(decision, Received):
                 return decision
+            if handoff and handoff.grant and isinstance(decision, Reason):
+                # The dedicated owner settles only once revocation has finished.
+                raise GrantDenied("profiled delivery refused")
+            if decision == Reason.PERMISSION:
+                self._notice(NoticeKind.TURN_FAILED, item.envelope, decision)
             if decision == Duplicate.COPY:
                 self.settle(Settlement.ACK)
             elif decision == Duplicate.STALE:
