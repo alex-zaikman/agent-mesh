@@ -32,6 +32,8 @@ from agentmesh.contract.protocol import (
     DurableDelivery,
     Failure,
     FailureCode,
+    Manage,
+    Managed,
     Received,
     Refused,
     Response,
@@ -43,6 +45,12 @@ from agentmesh.contract.protocol import (
     Wait,
     decode_response,
     encode_frame,
+)
+from agentmesh.contract.team import (
+    MANAGEMENT_TIMEOUT,
+    Action,
+    ListAgents,
+    ManagementResult,
 )
 from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
@@ -62,7 +70,7 @@ logger = logging.getLogger(__name__)
 class PendingRequest:
     """A dispatched request awaiting a matching reply."""
 
-    reply_type: type[Sent | Delivery]
+    reply_type: type[Sent | Delivery | Managed]
     outcome: asyncio.Future[Response | BridgeError]
     correlation_id: UUID | None
     operation_id: UUID | None
@@ -71,6 +79,13 @@ class PendingRequest:
         """Reject a frame that belongs to a different operation or conversation."""
         if self.reply_type is Delivery:
             accepted = (Failure, Delivery, DurableDelivery)
+        elif self.reply_type is Managed:
+            accepted = (Failure, Managed)
+            if isinstance(reply, Managed) and (
+                reply.correlation_id != self.correlation_id
+                or reply.receipt.operation_id != self.operation_id
+            ):
+                raise BridgeProtocolError("wrong management receipt")
         else:
             accepted = (Failure, Sent, StorageRefused)
         if not isinstance(reply, accepted):
@@ -181,6 +196,22 @@ class BridgeClient:
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
 
+    async def manage(self, action: Action, arguments: ListAgents) -> ManagementResult:
+        request = Manage(
+            id=self._allocate_id(),
+            correlation_id=current_correlation_id() or uuid7(),
+            action=action,
+            arguments=arguments,
+        )
+        try:
+            return (await self._exchange(request, Managed)).receipt
+        except BridgeError:
+            if request.operation_id is None:
+                raise
+            return ManagementResult(
+                result="unconfirmed", operation_id=request.operation_id
+            )
+
     async def wait(self, timeout: float | None = None) -> Received | None:
         """Receive next while idle. Durable turns must return before receiving again.
 
@@ -231,8 +262,8 @@ class BridgeClient:
         self._next_id += 1
         return request_id
 
-    async def _exchange[Result: (Sent, Delivery)](
-        self, request: Send | Wait, reply_type: type[Result]
+    async def _exchange[Result: (Sent, Delivery, Managed)](
+        self, request: Send | Wait | Manage, reply_type: type[Result]
     ) -> Result:
         frame = encode_frame(request)
         correlation_id = (
@@ -248,7 +279,7 @@ class BridgeClient:
                     reply_type,
                     outcome,
                     correlation_id,
-                    request.operation_id if isinstance(request, Send) else None,
+                    request.operation_id if not isinstance(request, Wait) else None,
                 )
                 try:
                     self._writer.write(frame)
@@ -256,6 +287,8 @@ class BridgeClient:
                 except OSError:
                     self._retire(BridgeClosed("sidecar connection lost while writing"))
             delay = request.timeout if isinstance(request, Wait) else 0
+            if isinstance(request, Manage):
+                delay = MANAGEMENT_TIMEOUT
             async with asyncio.timeout_at(deadline + delay):
                 reply = await asyncio.shield(outcome)
         except TimeoutError:
@@ -269,7 +302,7 @@ class BridgeClient:
                 self._retire(BridgeClosed("sidecar request cancelled after dispatch"))
             raise
         if isinstance(reply, BridgeError):
-            if not isinstance(request, Wait):
+            if isinstance(request, Send):
                 raise SendUnconfirmed(
                     type(reply)(str(reply)), correlation_id, request.operation_id
                 )

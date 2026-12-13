@@ -42,6 +42,7 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import current_correlation_id
 from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.state import (
     Duplicate,
@@ -121,6 +122,7 @@ class Tasks:
         budget: Budget,
         ceiling: Budget,
     ) -> None:
+        self.authorities: dict[str, Authority] = {}
         self._journal = journal
         self._clock = clock
         self._default = default
@@ -132,6 +134,29 @@ class Tasks:
         self._dirty: set[UUID] = set()
         self._lock = asyncio.Lock()
         self._next_expiry = float("inf")
+
+    @asynccontextmanager
+    async def mutation(self, key: UUID) -> AsyncGenerator[Task]:
+        async with self._lock:
+            prior = self._tasks.get(key)
+            if prior is None or prior.expired(self._clock()):
+                raise ValueError("task expired")
+            proposal = prior.proposal()
+            yield proposal
+            if proposal != prior:
+                await self._save_proposal(proposal, prior)
+
+    def remaining(self, key: UUID) -> float:
+        task = self._tasks.get(key)
+        return max(0, task.deadline - self._clock()) if task else 0
+
+    def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
+        authority = self.authorities.get(name)
+        if authority and not authority.allows(key):
+            return False
+        if task and name in task.bindings:
+            return bool(authority and authority.launch_id == task.bindings[name])
+        return True
 
     @contextmanager
     def register(self, name: str, publish: Publisher) -> Generator[None]:
@@ -347,6 +372,10 @@ class Tasks:
             prior = self._tasks.get(key) if key else None
             if not active():
                 raise BridgeClosed("requester stopped")
+            if key and not self._allows(contract.name, key, prior):
+                return await self._refuse(
+                    request, contract, Reason.PERMISSION, prior, started
+                )
             subject = _subject(request, contract, prior)
             if isinstance(subject, Reason):
                 return await self._refuse(request, contract, subject, prior, started)
@@ -495,6 +524,8 @@ class Tasks:
         started = perf_counter()
         async with self._lock:
             task = self._tasks.get(item.envelope.task_id)
+            if task and not self._allows(contract.name, task.id, task):
+                return Reason.PERMISSION
             if task and not task.expired(self._clock()):
                 decision = await self._admit(task, item, contract, eligible)
                 task = self._tasks[task.id]

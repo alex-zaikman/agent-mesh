@@ -1,0 +1,60 @@
+"""Claude Code print mode."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from pydantic import Field
+
+from agentmesh.contract.team import DESTINATIONS, PARTICIPANTS, WAIT_TOOL, Action
+from agentmesh.runtimes.harness.api import (
+    Command,
+    Harness,
+    Launch,
+    ModelName,
+    result_session,
+)
+
+
+class ClaudeCode(Harness):
+    model: ModelName | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    max_budget_usd: float | None = Field(default=None, gt=0)
+
+    @asynccontextmanager
+    async def bind(self, launch: Launch) -> AsyncGenerator[Command]:
+        role = launch.config_dir / "role"
+        role.write_text(launch.role)
+        config = launch.config_dir / "mcp.json"
+        config.write_text(launch.mcp_config())
+        args = [
+            "-p",
+            "--output-format",
+            "json",
+            "--strict-mcp-config",
+            "--mcp-config",
+            str(config),
+            "--append-system-prompt-file",
+            str(role),
+            "--system-prompt-snapshot",
+            "off",
+            "--tools",
+            "",
+        ]
+        for key, value in self.model_dump(exclude_none=True).items():
+            args.extend(("--" + key.replace("_", "-"), str(value)))
+        denied = {WAIT_TOOL, PARTICIPANTS, DESTINATIONS, *Action}.difference(
+            launch.tools
+        )
+        for flag, tools in (
+            ("--allowedTools", launch.tools),
+            ("--disallowedTools", sorted(denied)),
+        ):
+            args.extend((flag, ",".join("mcp__mesh__" + tool for tool in tools)))
+
+        def arguments(previous: str | None) -> tuple[str, ...]:
+            return tuple(args) + (("--resume", previous) if previous else ())
+
+        yield Command(arguments, result_session)

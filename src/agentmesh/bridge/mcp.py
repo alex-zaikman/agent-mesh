@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -43,6 +44,19 @@ from agentmesh.contract.protocol import (
     SendReceipt,
     WaitTimeout,
 )
+from agentmesh.contract.team import (
+    ARGUMENTS,
+    DESTINATIONS,
+    PARTICIPANTS,
+    SEND_TOOL,
+    WAIT_TOOL,
+    Action,
+    Destinations,
+    ListAgents,
+    ManagementResult,
+    Participants,
+    TeamView,
+)
 from agentmesh.contract.trace import MessageRef
 from agentmesh.logs.context import (
     correlation,
@@ -55,8 +69,6 @@ from agentmesh.settings.wire import WireSettings
 CALLS_PER_SECOND = 20
 STDOUT_DRAIN_GRACE = 0.25
 CORRELATION_META = "agentmesh/correlation_id"
-SEND_TOOL = "send_message"
-WAIT_TOOL = "wait_for_message"
 
 
 class ToolArguments(BaseModel):
@@ -109,7 +121,7 @@ class ToolDefinition:
     invoke: Callable[[dict[str, object]], Awaitable[BaseModel]]
 
 
-def _define[Arguments: ToolArguments, Result: BaseModel](
+def _define[Arguments: BaseModel, Result: BaseModel](
     name: str,
     description: str,
     arguments: type[Arguments],
@@ -133,7 +145,14 @@ def _define[Arguments: ToolArguments, Result: BaseModel](
 class Shim:
     """Own tool dispatch and lazily connect to the assigned sidecar."""
 
-    def __init__(self, path: Path, settings: WireSettings) -> None:
+    def __init__(
+        self,
+        path: Path,
+        settings: WireSettings,
+        view: Path | None = None,
+        wake_only: bool = False,
+        actions: frozenset[Action] = frozenset(),
+    ) -> None:
         self._path = path
         self._settings = settings
         self._lifecycle = asyncio.Lock()
@@ -156,6 +175,50 @@ class Shim:
             ),
         )
         self._tools = {definition.schema.name: definition for definition in definitions}
+
+        if wake_only:
+            del self._tools[WAIT_TOOL]
+        self._view = view
+        if view is not None:
+            self._tools[PARTICIPANTS] = _define(
+                PARTICIPANTS,
+                "List visible teammates.",
+                ToolArguments,
+                Participants,
+                self._participants,
+            )
+            self._tools[DESTINATIONS] = _define(
+                DESTINATIONS,
+                "List permitted routes.",
+                ToolArguments,
+                Destinations,
+                self._destinations,
+            )
+        for action in sorted(actions):
+            self._tools[action] = _define(
+                action,
+                "Manage direct children using this wake's message ID, conversation and attempt.",
+                ARGUMENTS[action],
+                ManagementResult,
+                partial(self._manage, action),
+            )
+
+    async def _manage(self, action: Action, args: ListAgents) -> ManagementResult:
+        return await (await self._connection()).manage(action, args)
+
+    def _read(self) -> TeamView:
+        assert self._view is not None
+        try:
+            return TeamView.model_validate_json(self._view.read_bytes())
+        except OSError, ValidationError:
+            raise BridgeError("Team view unavailable.") from None
+
+    async def _participants(self, _: ToolArguments) -> Participants:
+        view = self._read()
+        return Participants(caller=view.caller, participants=view.participants)
+
+    async def _destinations(self, _: ToolArguments) -> Destinations:
+        return Destinations(destinations=self._read().destinations)
 
     async def _connection(self) -> BridgeClient:
         async with self._lifecycle:
@@ -349,9 +412,15 @@ def _remote_error(code: FailureCode, correlation_id: UUID | None) -> CallToolRes
     return _error(f"Sidecar request failed ({code}). {hint}", correlation_id)
 
 
-async def serve(path: Path, settings: WireSettings) -> None:
+async def serve(
+    path: Path,
+    settings: WireSettings,
+    view: Path | None = None,
+    wake_only: bool = False,
+    actions: frozenset[Action] = frozenset(),
+) -> None:
     """Serve stdio until the harness closes its input."""
-    shim = Shim(path, settings)
+    shim = Shim(path, settings, view, wake_only, actions)
     server = Server(
         "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
     )

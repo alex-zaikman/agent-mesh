@@ -74,6 +74,8 @@ class AgentLink:
         self.io_timeout = io_timeout
         self._stream = stream
         self._report = report
+        self.wake: Received | None = None
+        self.authority = tasks.authorities.get(contract.name)
         self.turn_active = False
         self.ready = asyncio.Event()
         self._outcome: asyncio.Future[Settlement] | None = None

@@ -1,0 +1,181 @@
+"""Scripted CLI peer. Talk to the installed shim as an MCP host."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import sys
+import tomllib
+import traceback
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from mcp import Client
+from mcp.client.stdio import StdioServerParameters
+
+
+def flag(key: str) -> str:
+    return sys.argv[sys.argv.index(key) + 1]
+
+
+def configuration() -> tuple[str, dict[str, Any]]:
+    if sys.argv[1] == "exec":
+        config = tomllib.loads("\n".join(value for value in sys.argv if "=" in value))
+        return config["developer_instructions"], config["mcp_servers"]["mesh"]
+    if "--mesh" in sys.argv:
+        return flag("--role"), json.loads(Path(flag("--mesh")).read_text())[
+            "mcpServers"
+        ]["mesh"]
+    if "--workspace" in sys.argv:
+        return Path("AGENTS.md").read_text(), json.loads(
+            Path(".cursor/mcp.json").read_text()
+        )["mcpServers"]["mesh"]
+    role = Path(flag("--append-system-prompt-file")).read_text()
+    return role, json.loads(Path(flag("--mcp-config")).read_text())["mcpServers"][
+        "mesh"
+    ]
+
+
+def wait_for_worker() -> None:
+    with Path("answer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+async def main() -> None:
+    role, server = configuration()
+    wake = json.load(sys.stdin)
+    if "--mesh" in sys.argv:
+        wake = {"delivery": wake["context"], "payload": wake["text"]}
+    delivery = wake["delivery"]
+    parent = {
+        "conversation_id": delivery["conversation_id"],
+        "in_reply_to": delivery["message_id"],
+    }
+    ref = {**parent, "delivery_attempt": delivery["delivery_attempt"]}
+    path = Path(delivery["task_id"])
+    session = str(uuid4())
+    if path.exists():
+        saved = json.loads(path.read_bytes())
+        session = saved["session"]
+        assert session in sys.argv
+        if role not in ("worker", "owner"):
+            parent = saved["parent"]
+    else:
+        path.write_text(
+            json.dumps({"session": session, "parent": parent, "first": wake["payload"]})
+        )
+    async with Client(
+        StdioServerParameters(command=server["command"], args=server["args"])
+    ) as client:
+
+        async def call(tool: str, **kwargs: Any) -> dict[str, Any]:
+            response = await client.call_tool(tool, kwargs)
+            assert not response.is_error, response
+            assert response.structured_content is not None
+            return response.structured_content
+
+        tools = [tool.name for tool in (await client.list_tools()).tools]
+        assert "wait_for_message" not in tools
+        if "list_participants" in tools:
+            await call("list_participants")
+            await call("list_destinations")
+        if role in ("worker", "owner"):
+            match delivery["kind"]:
+                case "request":
+                    receipt = await call(
+                        "send_message", **parent, action="question", payload="suffix?"
+                    )
+                case "question":
+                    await asyncio.to_thread(wait_for_worker)
+                    receipt = await call(
+                        "send_message", **parent, action="answer", payload="雪"
+                    )
+                case "answer":
+                    receipt = await call(
+                        "send_message",
+                        **parent,
+                        action="result",
+                        payload=saved["first"] + wake["payload"],
+                    )
+                case "result":
+                    receipt = {"message_id": delivery["message_id"]}
+                case _:
+                    raise ValueError("unexpected delivery")
+        elif "spawn_agent" in tools and delivery["kind"] == "request":
+            target, alias = (
+                ("reviewer", "review") if role == "manager" else ("checker", "check")
+            )
+            args = dict(
+                **ref,
+                name=target,
+                harness=alias,
+                role=target,
+                purpose=target,
+                operation_id=str(uuid4()),
+            )
+            result = await call("spawn_agent", **args)
+            assert result["result"] == "ok", result
+            assert await call("spawn_agent", **args) == result
+            assert (await call("spawn_agent", **(args | {"purpose": "changed"})))[
+                "result"
+            ] == "conflict"
+            assert (await call("list_agents", **ref))["children"][0][
+                "launch_id"
+            ] == result["launch_id"]
+            receipt = await call(
+                "send_message",
+                **parent,
+                action={"delegate_to": target},
+                payload=wake["payload"],
+            )
+        else:
+            if "replace_agent" in tools:
+                child = (await call("list_agents", **ref))["children"][0]
+                args = dict(
+                    **ref,
+                    launch_id=child["launch_id"],
+                    operation_id=str(uuid4()),
+                    role="successor",
+                )
+                new = await call("replace_agent", **args)
+                assert new["result"] == "ok", new
+                assert await call("replace_agent", **args) == new
+                assert (
+                    await call(
+                        "stop_agent",
+                        **ref,
+                        launch_id=child["launch_id"],
+                        operation_id=str(uuid4()),
+                    )
+                )["result"] == "denied"
+                stop = dict(
+                    **ref, launch_id=new["launch_id"], operation_id=str(uuid4())
+                )
+                assert (await call("stop_agent", **stop))["result"] == "ok"
+                assert (await call("stop_agent", **stop))["result"] == "ok"
+                assert (await call("list_agents", **ref))["children"] == []
+            receipt = await call(
+                "send_message", **parent, action="result", payload=wake["payload"]
+            )
+        assert "message_id" in receipt, receipt
+    if "--mesh" in sys.argv:
+        sys.stdout.write(json.dumps({"ok": True, "session": session}))
+    elif sys.argv[1] == "exec":
+        sys.stdout.write(
+            json.dumps({"type": "thread.started", "thread_id": session})
+            + '\n{"type":"turn.completed"}\n'
+        )
+    else:
+        sys.stdout.write(
+            json.dumps({"type": "result", "is_error": False, "session_id": session})
+        )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except BaseException:
+        Path("failure").write_text(traceback.format_exc())
+        raise

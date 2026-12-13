@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 
 
 async def spawn(
@@ -18,6 +19,7 @@ async def spawn(
     stdout: int | None = None,
     stderr: int | None = None,
     env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
     handoff: Callable[[], Awaitable[None]] | None = None,
 ) -> asyncio.subprocess.Process:
     """Start `argv` and return the child.
@@ -31,7 +33,9 @@ async def spawn(
     command = tuple(argv)
     child_env = None if env is None else dict(env)
     launch = asyncio.ensure_future(
-        _launch(command, stdin=stdin, stdout=stdout, stderr=stderr, env=child_env)
+        _launch(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, env=child_env, cwd=cwd
+        )
     )
     process: asyncio.subprocess.Process | None = None
     try:
@@ -83,6 +87,7 @@ async def _launch(
     stdout: int | None,
     stderr: int | None,
     env: dict[str, str] | None,
+    cwd: Path | None,
 ) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
         *argv,
@@ -90,6 +95,7 @@ async def _launch(
         stdout=stdout,
         stderr=stderr,
         env=env,
+        cwd=cwd,
     )
 
 

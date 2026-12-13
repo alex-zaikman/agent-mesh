@@ -22,12 +22,18 @@ class Child:
     """Launch with an explicit environment and stop with a bounded grace period."""
 
     def __init__(
-        self, argv: Sequence[str], env: Mapping[str, str], stop_timeout: float
+        self,
+        argv: Sequence[str],
+        env: Mapping[str, str],
+        stop_timeout: float,
+        *,
+        cwd: Path | None = None,
     ) -> None:
         if not argv or not Path(argv[0]).is_absolute():
             raise ValueError("argv must start with an absolute executable path")
         if not math.isfinite(stop_timeout) or stop_timeout < 0:
             raise ValueError("stop timeout must be a finite, nonnegative number")
+        self._cwd = cwd
         self._argv = tuple(argv)
         self._env = dict(env)
         self._stop_timeout = stop_timeout
@@ -51,6 +57,7 @@ class Child:
                 stdout=stdout,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=env,
+                cwd=self._cwd,
             )
         except OSError as error:
             number = error_number(error)

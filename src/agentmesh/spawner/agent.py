@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +87,12 @@ class Agent:
         """Stop this launch and verify retirement."""
         if agent_owned.get():
             raise LifecycleError("agent code cannot join mesh teardown")
+        if self._launch.managed_stop:
+            await self._launch.managed_stop(self)
+            return
+        await self._stop()
+
+    async def _stop(self) -> None:
         self._launch.request_stop(Operation.start())
         try:
             await asyncio.shield(self._launch.task)
@@ -120,6 +126,8 @@ class Launch:
     ) -> None:
         self.mesh_id = mesh_id
         self.operation = operation
+        self.managed_stop: Callable[[Agent], Awaitable[None]] | None = None
+        self.on_retired: Callable[[], None] | None = None
         self.contract = contract
         self.ready: asyncio.Future[Supervisor] = (
             asyncio.get_running_loop().create_future()

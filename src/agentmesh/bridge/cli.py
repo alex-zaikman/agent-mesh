@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from agentmesh.contract.team import Action
 from agentmesh.logs.context import child_correlation
 from agentmesh.settings.wire import WireSettings
 
@@ -19,6 +20,9 @@ def main() -> None:
     parser.add_argument(
         "--socket", required=True, type=Path, help="agent sidecar socket"
     )
+    parser.add_argument("--team-view", type=Path)
+    parser.add_argument("--wake-only", action="store_true")
+    parser.add_argument("--manage", action="append", type=Action, default=[])
     args = parser.parse_args()
 
     try:
@@ -34,4 +38,12 @@ def main() -> None:
         parser.exit(2, "Invalid agent-mesh wire settings.\n")
 
     with child_correlation(os.environ):
-        asyncio.run(serve(args.socket, settings))
+        asyncio.run(
+            serve(
+                args.socket,
+                settings,
+                args.team_view,
+                args.wake_only,
+                frozenset(args.manage),
+            )
+        )

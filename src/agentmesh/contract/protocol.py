@@ -8,13 +8,23 @@ carries the request's `id`. The `type` field selects the frame.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, model_validator
 
 from agentmesh.contract.conversation import Actions, MessageKind, Status
 from agentmesh.contract.envelope import Envelope, Message
+from agentmesh.contract.team import (
+    ARGUMENTS,
+    Action,
+    ListAgents,
+    ManagementResult,
+    Mutation,
+    ReplaceAgent,
+    SpawnAgent,
+    StopAgent,
+)
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
     Count,
@@ -171,9 +181,41 @@ class Failure(WireModel):
     detail: Annotated[str, Field(max_length=MAX_DETAIL_CHARS)]
 
 
-type Request = Annotated[Send | Wait, Field(discriminator="type")]
+class Manage(WireModel):
+    type: Literal["manage"] = "manage"
+    id: Count
+    correlation_id: UUID
+    action: Action
+    arguments: SpawnAgent | StopAgent | ReplaceAgent | ListAgents
+
+    @model_validator(mode="after")
+    def check_action(self) -> Self:
+        if (
+            type(self.arguments) is not ARGUMENTS[self.action]
+            or len(self.arguments.model_dump_json().encode()) > 32768
+        ):
+            raise ValueError("invalid management request")
+        return self
+
+    @property
+    def operation_id(self) -> UUID | None:
+        return (
+            self.arguments.operation_id
+            if isinstance(self.arguments, Mutation)
+            else None
+        )
+
+
+class Managed(WireModel):
+    type: Literal["managed"] = "managed"
+    id: Count
+    correlation_id: UUID
+    receipt: ManagementResult
+
+
+type Request = Annotated[Send | Wait | Manage, Field(discriminator="type")]
 type Response = Annotated[
-    Sent | Delivery | DurableDelivery | StorageRefused | Failure,
+    Sent | Managed | Delivery | DurableDelivery | StorageRefused | Failure,
     Field(discriminator="type"),
 ]
 type Frame = Request | Response

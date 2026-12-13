@@ -1,0 +1,1 @@
+"""Example customer adapter distribution."""

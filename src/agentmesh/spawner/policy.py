@@ -1,0 +1,55 @@
+"""Host-only limits and approved child configurations."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from uuid import UUID
+
+from agentmesh.contract.subjects import name_token
+from agentmesh.contract.team import Action
+from agentmesh.runtimes.harness.api import Harness
+from agentmesh.spawner.harness import HarnessConfig
+
+
+@dataclass(frozen=True, kw_only=True)
+class ManagementPolicy:
+    actions: frozenset[Action]
+    profiles: frozenset[str] = frozenset()
+    peers: frozenset[str] = frozenset()
+    future: frozenset[str] = frozenset()
+    max_children: int = 4
+    max_depth: int = 1
+    max_creations: int = 8
+    persistent: bool = False
+    child: ManagementPolicy | None = None
+
+    def __post_init__(self) -> None:
+        for name in self.peers | self.future:
+            name_token(name)
+        if (
+            not self.actions <= frozenset(Action)
+            or not 0 < self.max_children <= 16
+            or not 0 < self.max_creations <= 128
+            or not 0 < self.max_depth <= 16
+        ):
+            raise ValueError("invalid management bounds")
+        child = self.child
+        if child and not (
+            child.actions <= self.actions
+            and child.profiles <= self.profiles
+            and child.peers <= self.peers
+            and child.future <= self.future
+            and child.max_depth <= self.max_depth
+            and child.max_children <= self.max_children
+            and child.max_creations <= self.max_creations
+            and (self.persistent or not child.persistent)
+        ):
+            raise ValueError("child authority exceeds parent policy")
+
+
+@dataclass(frozen=True, kw_only=True)
+class HarnessProfile:
+    harness: str
+    configure: Callable[[UUID], HarnessConfig]
+    accepts: Callable[[Harness], bool]
