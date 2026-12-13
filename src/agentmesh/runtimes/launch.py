@@ -28,11 +28,13 @@ class Child:
         stop_timeout: float,
         *,
         cwd: Path | None = None,
+        group: bool = False,
     ) -> None:
         if not argv or not Path(argv[0]).is_absolute():
             raise ValueError("argv must start with an absolute executable path")
         if not math.isfinite(stop_timeout) or stop_timeout < 0:
             raise ValueError("stop timeout must be a finite, nonnegative number")
+        self._group = group
         self._cwd = cwd
         self._argv = tuple(argv)
         self._env = dict(env)
@@ -58,6 +60,7 @@ class Child:
                 stderr=asyncio.subprocess.DEVNULL,
                 env=env,
                 cwd=self._cwd,
+                group=self._group,
             )
         except OSError as error:
             number = error_number(error)
@@ -70,6 +73,7 @@ class Child:
             process,
             self._stop_timeout,
             partial(_ignored_stop, process, self._stop_timeout),
+            group=self._group,
         )
 
 

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from agentmesh.contract.trace import DeliveryContext
-from agentmesh.spawner import SpawnContract, open_mesh
+from agentmesh.spawner import Action, ManagementPolicy, SpawnContract, Team, open_mesh
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
@@ -33,13 +33,21 @@ async def phase(root: Path, opening: bool) -> None:
             config=clients.config("owner"),
             on_turn=observe,
         )
-        worker = await mesh.spawn_harness(
-            SpawnContract("worker", ["owner"], durable=True),
-            harness="claude",
-            config=clients.config("worker"),
-            on_turn=observe,
-        )
+        team = Team(mesh, capacity=2)
+        contract = SpawnContract("worker", ["owner"], durable=True)
+        options = {
+            "display_name": "Worker",
+            "purpose": "Work",
+            "harness": "claude",
+            "config": clients.config("worker"),
+            "on_turn": observe,
+            "can_manage_agents": ManagementPolicy(
+                actions=frozenset({Action.LIST, Action.STOP})
+            ),
+        }
+        worker = await team.spawn(contract, **options)
         if opening:
+            worker = await team.replace(worker, contract, **options)
             with (clients.config("owner").workspace / "answer.lock").open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 await mesh.start_task(owner, "worker", "first")

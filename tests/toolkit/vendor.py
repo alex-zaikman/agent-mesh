@@ -44,7 +44,11 @@ def wait_for_worker() -> None:
 
 
 async def main() -> None:
+    if sys.argv[1:] == ["mcp", "enable", "mesh"]:
+        assert "mesh" in json.loads(Path(".cursor/mcp.json").read_text())["mcpServers"]
+        return
     role, server = configuration()
+    role = role.splitlines()[-1]
     wake = json.load(sys.stdin)
     if "--mesh" in sys.argv:
         wake = {"delivery": wake["context"], "payload": wake["text"]}
@@ -56,6 +60,8 @@ async def main() -> None:
     ref = {**parent, "delivery_attempt": delivery["delivery_attempt"]}
     path = Path(delivery["task_id"])
     session = str(uuid4())
+    if delivery["kind"] in ("answer", "result"):
+        assert path.exists()
     if path.exists():
         saved = json.loads(path.read_bytes())
         session = saved["session"]
@@ -78,6 +84,23 @@ async def main() -> None:
 
         tools = [tool.name for tool in (await client.list_tools()).tools]
         assert "wait_for_message" not in tools
+        if role in ("manager", "reviewer"):
+            assert set(tools) == {
+                "list_participants",
+                "list_destinations",
+                "send_message",
+                "spawn_agent",
+                "list_agents",
+                "replace_agent",
+                "stop_agent",
+            }
+        if role == "checker":
+            assert set(tools) == {
+                "list_participants",
+                "list_destinations",
+                "send_message",
+            }
+            wake["payload"] = json.dumps("checked " + json.loads(wake["payload"]))
         if "list_participants" in tools:
             await call("list_participants")
             await call("list_destinations")
@@ -103,7 +126,7 @@ async def main() -> None:
                     receipt = {"message_id": delivery["message_id"]}
                 case _:
                     raise ValueError("unexpected delivery")
-        elif "spawn_agent" in tools and delivery["kind"] == "request":
+        elif role in ("manager", "reviewer") and delivery["kind"] == "request":
             target, alias = (
                 ("reviewer", "review") if role == "manager" else ("checker", "check")
             )
@@ -131,7 +154,7 @@ async def main() -> None:
                 payload=wake["payload"],
             )
         else:
-            if "replace_agent" in tools:
+            if role in ("manager", "reviewer"):
                 child = (await call("list_agents", **ref))["children"][0]
                 args = dict(
                     **ref,

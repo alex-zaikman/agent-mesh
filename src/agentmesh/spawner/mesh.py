@@ -132,9 +132,19 @@ class Mesh:
         occupied = {
             p for name, pair in self._paths.items() if name != replacing for p in pair
         }
-        if paths[0] == paths[1] or occupied.intersection(paths):
+        if any(
+            left.is_relative_to(right) or right.is_relative_to(left)
+            for left, right in [
+                (paths[0], paths[1]),
+                *((item, other) for item in paths for other in occupied),
+            ]
+        ):
             raise ValueError("each harness needs private directories")
         return paths
+
+    def _release_paths(self, name: str, paths: tuple[Path, Path]) -> None:
+        if self._paths.get(name) is paths:
+            del self._paths[name]
 
     async def spawn_harness(
         self,
@@ -150,16 +160,19 @@ class Mesh:
         self._require_admission(contract)
         paths = self._check_paths(config)
         path = self._view_path() if view else None
-        if view and path:
+        if view:
             view.validate_for(contract)
-            atomic_write(path, view.model_dump_json())
         spec = prepare(contract, harness, config, options, path, on_turn)
         factory = self._builder(spec)
+        if view and path:
+            atomic_write(path, view.model_dump_json())
         self._paths[contract.name] = paths
         try:
             agent = await self.spawn(contract, factory, on_notice=on_notice)
         except BaseException:
-            self._paths.pop(contract.name, None)
+            self._release_paths(contract.name, paths)
+            if path:
+                path.unlink(missing_ok=True)
             raise
         if path:
             agent._launch.on_retired = lambda: path.unlink(missing_ok=True)
@@ -290,17 +303,30 @@ class Mesh:
 
     async def _close(self) -> None:
         self._closed = True
-        for close in self._close_teams:
-            await close()
+        failures: list[BaseException] = []
+        deadline = asyncio.get_running_loop().time() + self._settings.shutdown_timeout
+        if self._close_teams:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    results = await asyncio.gather(
+                        *(close() for close in self._close_teams),
+                        return_exceptions=True,
+                    )
+                    failures.extend(
+                        result
+                        for result in results
+                        if isinstance(result, BaseException)
+                    )
+            except TimeoutError:
+                failures.append(ShutdownTimeout("team cleanup deadline expired"))
         operation = Operation.start()
         launches = list(self._launches.values())
         for launch in launches:
             launch.request_stop(operation)
-        failures: list[BaseException] = []
         if launches:
             _, pending = await asyncio.wait(
                 [launch.task for launch in launches],
-                timeout=self._settings.shutdown_timeout,
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
             )
             if pending:
                 failures.append(ShutdownTimeout("mesh cleanup deadline expired"))

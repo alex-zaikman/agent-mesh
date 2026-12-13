@@ -13,9 +13,12 @@ from agentmesh.runtimes.harness.api import (
     private_file,
     result_session,
 )
+from agentmesh.runtimes.harness.runner import invoke
+from agentmesh.runtimes.launch import Child
 
 
 class Cursor(Harness):
+    profile_dirs = (("CURSOR_CONFIG_DIR", ".cursor"),)
     model: ModelName | None = None
 
     @asynccontextmanager
@@ -33,4 +36,12 @@ class Cursor(Harness):
             private_file(launch.workspace / "AGENTS.md", launch.role),
             private_file(directory / "mcp.json", launch.mcp_config()),
         ):
+            approval = Child(
+                (str(launch.executable), "mcp", "enable", "mesh"),
+                launch.env,
+                2,
+                cwd=launch.workspace,
+                group=True,
+            )
+            await invoke(approval, b"")
             yield Command(arguments, result_session)

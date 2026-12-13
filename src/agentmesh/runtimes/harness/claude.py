@@ -19,6 +19,7 @@ from agentmesh.runtimes.harness.api import (
 
 
 class ClaudeCode(Harness):
+    profile_dirs = (("CLAUDE_CONFIG_DIR", ".claude"),)
     model: ModelName | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     max_budget_usd: float | None = Field(default=None, gt=0)

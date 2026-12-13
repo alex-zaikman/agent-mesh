@@ -10,7 +10,7 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -44,6 +44,7 @@ class Command:
 
 
 class Harness(BaseModel, ABC):
+    profile_dirs: ClassVar[tuple[tuple[str, str], ...]] = ()
     model_config = ConfigDict(
         frozen=True,
         strict=True,

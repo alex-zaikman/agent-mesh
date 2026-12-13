@@ -1,11 +1,14 @@
-"""Launch a trusted manager that can create a single reviewer."""
+"""Launch a trusted manager that can create a single reviewer.
+
+Use absolute paths. Provision unattended Codex access under
+ROOT/{requester,manager,reviewer}/state/home/.codex before running.
+"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 from pathlib import Path
-from uuid import UUID
 
 from agentmesh.spawner import (
     Action,
@@ -22,8 +25,8 @@ from agentmesh.spawner import (
 
 
 async def run(server: Path, cli: Path, shim: Path, root: Path, question: str) -> str:
-    def config(key: str | UUID) -> HarnessConfig:
-        directory = root / str(key)
+    def config(key: str) -> HarnessConfig:
+        directory = root / key
         return HarnessConfig(
             executable=cli,
             shim=shim,
@@ -35,7 +38,7 @@ async def run(server: Path, cli: Path, shim: Path, root: Path, question: str) ->
 
     profile = HarnessProfile(
         harness="codex",
-        configure=config,
+        configure=lambda _: config("reviewer"),
         accepts=lambda provider: provider.model_dump(exclude_none=True) == {},
     )
     policy = ManagementPolicy(
@@ -68,7 +71,7 @@ async def run(server: Path, cli: Path, shim: Path, root: Path, question: str) ->
             delegates={"manager": presets.request_reply()},
         )
         if isinstance(sent, Refused):
-            raise TypeError(sent.code)
+            raise RuntimeError(f"Task refused ({sent.code})")  # noqa: TRY004 - domain refusal
         try:
             return await asyncio.wait_for(result, 300)
         finally:

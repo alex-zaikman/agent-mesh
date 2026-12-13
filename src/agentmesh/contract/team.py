@@ -24,6 +24,12 @@ WAIT_TOOL = "wait_for_message"
 PARTICIPANTS = "list_participants"
 DESTINATIONS = "list_destinations"
 MANAGEMENT_TIMEOUT = 75
+SOCKET_OPTION = "--socket"
+VIEW_OPTION = "--team-view"
+WAKE_OPTION = "--wake-only"
+MANAGE_OPTION = "--manage"
+
+type AssignedRole = Annotated[str, Field(min_length=1, max_length=8192)]
 type Label = Annotated[str, Field(min_length=1, max_length=256)]
 type Identifier = Annotated[UUID, Field(strict=False)]
 type Lifetime = Literal["task", "persistent"]
@@ -152,7 +158,7 @@ class Mutation(ListAgents):
 class SpawnAgent(Mutation):
     name: AgentName
     purpose: Label
-    role: Annotated[str, Field(min_length=1, max_length=8192)]
+    role: AssignedRole
     harness: Label
     options: Options = Field(default_factory=dict)
     peers: list[AgentName] = Field(default_factory=list, max_length=32)
@@ -166,7 +172,7 @@ class StopAgent(Mutation):
 class ReplaceAgent(StopAgent):
     harness: Label | None = None
     purpose: Label | None = None
-    role: Annotated[str, Field(min_length=1, max_length=8192)] | None = None
+    role: AssignedRole | None = None
     options: Options | None = None
 
 
@@ -188,8 +194,16 @@ class ChildInfo(WireModel):
     status: Literal["registered", "stopping", "unknown"]
 
 
+class ManagementStatus(StrEnum):
+    OK = "ok"
+    DENIED = "denied"
+    CONFLICT = "conflict"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
+
+
 class ManagementResult(WireModel):
-    result: Literal["ok", "denied", "conflict", "unconfirmed", "failed"]
+    result: ManagementStatus
     operation_id: UUID | None = None
     name: str | None = None
     subject: str | None = None

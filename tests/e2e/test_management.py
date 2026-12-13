@@ -1,0 +1,160 @@
+"""Exercise raw management frames over the assigned sidecar socket."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from uuid import uuid4
+
+from agentmesh.bridge.client import connect
+from agentmesh.contract.team import ListAgents, ReplaceAgent, SpawnAgent, StopAgent
+from agentmesh.spawner import (
+    Action,
+    HarnessProfile,
+    ManagementPolicy,
+    SpawnContract,
+    Team,
+    open_mesh,
+    presets,
+)
+from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.meshes import Participant
+from tests.toolkit.processes import guard_process_test
+from tests.toolkit.servers import pinned
+
+
+@guard_process_test
+async def test_wake_identity_lifetime_and_scoping(tmp_path: Path) -> None:
+    release = asyncio.Queue()
+
+    async def hold(_: str) -> None:
+        await release.get()
+
+    clients = Harnesses(tmp_path)
+    manager = Participant(hold)
+    worker = Participant()
+    owner = Participant()
+    profile = HarnessProfile(
+        harness="cursor", configure=clients.config, accepts=lambda c: c.model is None
+    )
+    policy = ManagementPolicy(
+        actions=frozenset(Action) - {Action.STOP},
+        profiles=frozenset({"review"}),
+        persistent=True,
+        child=ManagementPolicy(
+            actions=frozenset({Action.SPAWN}),
+            profiles=frozenset({"review"}),
+            max_depth=2,
+        ),
+        max_depth=2,
+    )
+    async with open_mesh(
+        pinned(),
+        runtime_builder=lambda spec: (
+            manager.start if spec.contract.name == "manager" else worker.start
+        ),
+    ) as mesh:
+        team = Team(mesh, profiles={"review": profile}, capacity=3)
+        await owner.spawn(
+            mesh, "owner", durable=False, can_talk_to=["manager", "temp", "saved"]
+        )
+        root = await team.spawn(
+            SpawnContract("manager", ["temp", "saved"]),
+            display_name="Manager",
+            purpose="Manage",
+            config=clients.config("manager"),
+            harness="codex",
+            can_manage_agents=policy,
+        )
+        receipt = await owner.send(
+            "manager", "first", delegates={"manager": presets.request_reply()}
+        )
+        wake = await manager.messages.get()
+        ref = {
+            "in_reply_to": wake.message_id,
+            "conversation_id": wake.conversation_id,
+            "delivery_attempt": wake.delivery_attempt,
+        }
+        assert (
+            await manager.client.manage(Action.LIST, ListAgents(**ref))
+        ).result == "denied"
+        async with connect(manager.path) as client:
+            assert (
+                await client.manage(
+                    Action.LIST, ListAgents(**(ref | {"delivery_attempt": 2}))
+                )
+            ).result == "denied"
+            args = SpawnAgent(
+                **ref,
+                name="temp",
+                role="help",
+                purpose="tasks",
+                harness="review",
+                operation_id=uuid4(),
+            )
+            invalid = args.model_copy(
+                update={"options": {"model": "blocked"}, "operation_id": uuid4()}
+            )
+            assert (await client.manage(Action.SPAWN, invalid)).result == "denied"
+            temp = await client.manage(Action.SPAWN, args)
+            assert temp.result == "ok"
+            saved = await client.manage(
+                Action.SPAWN,
+                args.model_copy(
+                    update={
+                        "operation_id": uuid4(),
+                        "name": "saved",
+                        "lifetime": "persistent",
+                    }
+                ),
+            )
+            assert saved.result == "ok"
+            assert (
+                await client.manage(
+                    Action.STOP,
+                    StopAgent(**ref, launch_id=saved.launch_id, operation_id=uuid4()),
+                )
+            ).result == "denied"
+            await team.release_children(receipt.task_id)
+            assert [
+                c.launch_id
+                for c in (await client.manage(Action.LIST, ListAgents(**ref))).children
+            ] == [saved.launch_id]
+            assert (
+                await client.manage(
+                    Action.SPAWN, args.model_copy(update={"operation_id": uuid4()})
+                )
+            ).result == "denied"
+            release.put_nowait(None)
+            await owner.send("manager", "second")
+            second = await manager.messages.get()
+            ref = {
+                "in_reply_to": second.message_id,
+                "conversation_id": second.conversation_id,
+                "delivery_attempt": second.delivery_attempt,
+            }
+            assert (
+                await client.manage(Action.LIST, ListAgents(**ref))
+            ).result == "denied"
+        async with connect(manager.path) as client:
+            assert [
+                c.launch_id
+                for c in (await client.manage(Action.LIST, ListAgents(**ref))).children
+            ] == [saved.launch_id]
+            result = await client.manage(
+                Action.REPLACE,
+                ReplaceAgent(
+                    **ref,
+                    launch_id=saved.launch_id,
+                    operation_id=uuid4(),
+                    role="updated",
+                ),
+            )
+            assert result.result == "ok"
+            assert [
+                c.launch_id
+                for c in (await client.manage(Action.LIST, ListAgents(**ref))).children
+            ] == [result.launch_id]
+        await root.stop()
+        await owner.send("saved", "still live")
+        assert await worker.next() == "still live"

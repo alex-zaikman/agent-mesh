@@ -9,7 +9,13 @@ from uuid import UUID
 
 from agentmesh.contract.protocol import Manage, Received
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.team import Action, ManagementResult, SpawnAgent, StopAgent
+from agentmesh.contract.team import (
+    Action,
+    ManagementResult,
+    ManagementStatus,
+    SpawnAgent,
+    StopAgent,
+)
 from agentmesh.sidecar.state import MutationRecord
 from agentmesh.sidecar.tasks import Tasks
 
@@ -32,7 +38,7 @@ class Reservation:
         self.current = current
         self.key = f"{actor}:{request.operation_id}"
         self.outcome = ManagementResult(
-            result="unconfirmed", operation_id=request.operation_id
+            result=ManagementStatus.UNCONFIRMED, operation_id=request.operation_id
         )
 
     def check(self) -> None:
@@ -55,7 +61,8 @@ class Reservation:
             if prior := task.mutations.get(self.key):
                 if prior.intent != intent:
                     return ManagementResult(
-                        result="conflict", operation_id=self.request.operation_id
+                        result=ManagementStatus.CONFLICT,
+                        operation_id=self.request.operation_id,
                     )
                 return prior.outcome or self.outcome
             charged = self.request.action != Action.STOP
@@ -93,7 +100,8 @@ class Reservation:
                 update={
                     "outcome": outcome,
                     "phase": "finished",
-                    "charged": record.charged and outcome.result != "denied",
+                    "charged": record.charged
+                    and outcome.result != ManagementStatus.DENIED,
                 }
             )
         return outcome
@@ -111,6 +119,10 @@ class Reservation:
             ):
                 raise ValueError("stale child")
             task.bindings[contract.name] = launch
-            if recursive and contract.name not in task.delegates:
+            if (
+                recursive
+                and self.name in task.delegates
+                and contract.name not in task.delegates
+            ):
                 task.delegates[contract.name] = task.delegates[self.name]
         self.check()

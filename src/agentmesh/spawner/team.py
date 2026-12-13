@@ -17,6 +17,7 @@ from agentmesh.contract.team import (
     Action,
     ChildInfo,
     ManagementResult,
+    ManagementStatus,
     Participant,
     ReplaceAgent,
     SpawnAgent,
@@ -33,6 +34,7 @@ from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.management import Authority
 from agentmesh.spawner.agent import Agent, AgentNotice
+from agentmesh.spawner.errors import AgentNameInUse
 from agentmesh.spawner.harness import HarnessConfig, prepare
 from agentmesh.spawner.mesh import Mesh
 from agentmesh.spawner.mutations import Reservation
@@ -155,7 +157,7 @@ class Team:
         on_turn: Observer | None = None,
         on_notice: Callable[[AgentNotice], None] | None = None,
         old: Member | None = None,
-        nonce: str = "",
+        fresh: bool = False,
     ) -> Candidate:
         self.mesh._require_admission(contract, old.agent._launch if old else None)
         if old and contract.name != old.agent.name:
@@ -181,7 +183,8 @@ class Team:
             path,
             on_turn,
             policy.actions if policy else frozenset(),
-            repr(policy) + nonce,
+            policy.identity() if policy else "",
+            fresh,
         )
         candidate = Candidate(
             contract,
@@ -251,7 +254,7 @@ class Team:
                 on_turn=on_turn,
                 on_notice=on_notice,
                 old=old,
-                nonce=str(uuid7()),
+                fresh=True,
             )
             await self._retire(old)
             return (await self._join(spec)).agent
@@ -277,8 +280,9 @@ class Team:
         try:
             agent = await self.mesh.spawn(contract, spec.factory, on_notice=spec.notice)
         except BaseException:
-            self.tasks.authorities.pop(contract.name, None)
-            self.mesh._paths.pop(contract.name, None)
+            if self.tasks.authorities.get(contract.name) is auth:
+                del self.tasks.authorities[contract.name]
+            self.mesh._release_paths(contract.name, paths)
             spec.path.unlink(missing_ok=True)
             raise
         member = Member(agent, spec, auth)
@@ -400,7 +404,9 @@ class Team:
         self, name: str, request: Manage, wake: Received, current: Callable[[], bool]
     ) -> ManagementResult:
         if len(self._pending) >= 64 or self.mesh._closed:
-            return ManagementResult(result="denied", operation_id=request.operation_id)
+            return ManagementResult(
+                result=ManagementStatus.DENIED, operation_id=request.operation_id
+            )
         work = asyncio.create_task(
             self._operate(name, request, wake, current), context=self._context.copy()
         )
@@ -413,7 +419,9 @@ class Team:
     async def _operate(
         self, name: str, request: Manage, wake: Received, current: Callable[[], bool]
     ) -> ManagementResult:
-        denied = ManagementResult(result="denied", operation_id=request.operation_id)
+        denied = ManagementResult(
+            result=ManagementStatus.DENIED, operation_id=request.operation_id
+        )
         try:
             async with asyncio.timeout(self.tasks.remaining(wake.task_id)), self._lock:
                 parent = next(
@@ -435,7 +443,7 @@ class Team:
                 }
                 if request.action == Action.LIST:
                     return ManagementResult(
-                        result="ok",
+                        result=ManagementStatus.OK,
                         children=tuple(
                             sorted(
                                 (m.info() for m in children.values()),
@@ -454,14 +462,14 @@ class Team:
                     return await self._apply(
                         parent, parent.spec.policy, children, reservation
                     )
-                except ValueError, SendRefused, LookupError:
+                except ValueError, SendRefused, AgentNameInUse:
                     return await reservation.finish(denied)
         except ValueError, SendRefused:
             return denied
         except Exception:  # noqa: BLE001 - do not expose host failures
             logger.warning("management interrupted operation=%s", request.operation_id)
             return ManagementResult(
-                result="unconfirmed", operation_id=request.operation_id
+                result=ManagementStatus.UNCONFIRMED, operation_id=request.operation_id
             )
 
     async def _apply(
@@ -482,7 +490,7 @@ class Team:
                 await self._retire(old)
                 return await reservation.finish(
                     ManagementResult(
-                        result="ok",
+                        result=ManagementStatus.OK,
                         operation_id=args.operation_id,
                         launch_id=args.launch_id,
                     )
@@ -524,12 +532,11 @@ class Team:
         ):
             raise ValueError("unapproved profile")
         profile = self._profiles[spawn.harness]
-        identity = uuid7()
-        config = profile.configure(identity)
-        from_config = replace(config, role=config.role + "\n" + spawn.role)
         provider = load_harness(profile.harness).model_validate(spawn.options)
         if not profile.accepts(provider):
             raise ValueError("unapproved options")
+        config = profile.configure(uuid7())
+        from_config = replace(config, role=config.role + "\n" + spawn.role)
         spec = self._prepare(
             contract,
             display_name=spawn.name,
@@ -538,7 +545,7 @@ class Team:
             config=from_config,
             old=old,
             can_manage_agents=policy.child,
-            nonce=str(identity),
+            fresh=True,
         )
         spec.parent = parent.agent.launch_id
         spec.origin = reservation.wake.task_id
@@ -553,7 +560,7 @@ class Team:
         try:
             return await reservation.finish(
                 ManagementResult(
-                    result="ok",
+                    result=ManagementStatus.OK,
                     operation_id=reservation.request.operation_id,
                     name=contract.name,
                     subject=contract.subject,

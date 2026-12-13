@@ -1,14 +1,16 @@
 """Launch, stop, and reap one direct child.
 
 The caller owns the stdio it passes and the environment, including an empty
-mapping. A child stays in the caller's process group.
+mapping. By default a child stays in the caller's process group.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -20,6 +22,7 @@ async def spawn(
     stderr: int | None = None,
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
+    group: bool = False,
     handoff: Callable[[], Awaitable[None]] | None = None,
 ) -> asyncio.subprocess.Process:
     """Start `argv` and return the child.
@@ -34,7 +37,13 @@ async def spawn(
     child_env = None if env is None else dict(env)
     launch = asyncio.ensure_future(
         _launch(
-            command, stdin=stdin, stdout=stdout, stderr=stderr, env=child_env, cwd=cwd
+            command,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=child_env,
+            cwd=cwd,
+            group=group,
         )
     )
     process: asyncio.subprocess.Process | None = None
@@ -46,7 +55,7 @@ async def spawn(
         process = None
         return delivered
     except BaseException:
-        await _cleanup(launch, process)
+        await _cleanup(launch, process, group)
         raise
 
 
@@ -54,6 +63,8 @@ async def stop(
     process: asyncio.subprocess.Process,
     grace: float,
     on_timeout: Callable[[], None],
+    *,
+    group: bool = False,
 ) -> None:
     """Stop `process` and reap it.
 
@@ -62,6 +73,20 @@ async def stop(
     the caller owns that warning. A timeout or a cancelled wait then sends
     SIGKILL. Reap finishes before cancellation propagates.
     """
+    if group:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        # Descendants can keep stdout open after the leader exits.
+        escalation = asyncio.get_running_loop().call_later(
+            grace, _kill_group, process.pid
+        )
+        try:
+            await process.wait()
+        finally:
+            escalation.cancel()
+            _kill_group(process.pid)
+            await _reap(process)
+        return
     deadline: asyncio.TimerHandle | None = None
     try:
         if process.returncode is None:
@@ -80,6 +105,11 @@ async def stop(
         await _reap(process)
 
 
+def _kill_group(pid: int) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
+
+
 async def _launch(
     argv: tuple[str, ...],
     *,
@@ -88,6 +118,7 @@ async def _launch(
     stderr: int | None,
     env: dict[str, str] | None,
     cwd: Path | None,
+    group: bool,
 ) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
         *argv,
@@ -96,21 +127,24 @@ async def _launch(
         stderr=stderr,
         env=env,
         cwd=cwd,
+        start_new_session=group,
     )
 
 
 async def _cleanup(
     launch: asyncio.Task[asyncio.subprocess.Process],
     process: asyncio.subprocess.Process | None,
+    group: bool,
 ) -> None:
     # Own the cleanup task so a further cancellation cannot drop it.
-    work = asyncio.ensure_future(_release(launch, process))
+    work = asyncio.ensure_future(_release(launch, process, group))
     await _shielded(work)
 
 
 async def _release(
     launch: asyncio.Task[asyncio.subprocess.Process],
     process: asyncio.subprocess.Process | None,
+    group: bool,
 ) -> None:
     """Reap a child the caller will not receive.
 
@@ -128,7 +162,7 @@ async def _release(
             return
         process = launch.result()
     if process is not None:
-        await _abandon(process)
+        await _abandon(process, group)
 
 
 async def _join_launch(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
@@ -144,11 +178,11 @@ async def _join_launch(launch: asyncio.Task[asyncio.subprocess.Process]) -> None
         raise error
 
 
-async def _abandon(process: asyncio.subprocess.Process) -> None:
+async def _abandon(process: asyncio.subprocess.Process, group: bool) -> None:
     _close_stdin(process)
     draining = asyncio.ensure_future(_discard(process))
     try:
-        await stop(process, 0, _quiet)
+        await stop(process, 0, _quiet, group=group)
     finally:
         await _shielded(draining)
 
@@ -167,10 +201,10 @@ async def _discard(process: asyncio.subprocess.Process) -> None:
     streams = [
         stream for stream in (process.stdout, process.stderr) if stream is not None
     ]
-    await asyncio.gather(*(_drain(stream) for stream in streams))
+    await asyncio.gather(*(drain(stream) for stream in streams))
 
 
-async def _drain(stream: asyncio.StreamReader) -> None:
+async def drain(stream: asyncio.StreamReader) -> None:
     while await stream.read(65536):
         pass
 

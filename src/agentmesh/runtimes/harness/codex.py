@@ -25,6 +25,7 @@ def _session(output: bytes) -> str:
 
 
 class Codex(Harness):
+    profile_dirs = (("CODEX_HOME", ".codex"),)
     model: ModelName | None = None
     reasoning_effort: (
         Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None

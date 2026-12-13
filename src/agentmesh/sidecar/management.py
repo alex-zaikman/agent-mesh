@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from agentmesh.contract.protocol import Manage, Managed, Received
-from agentmesh.contract.team import Action, ManagementResult
+from agentmesh.contract.team import Action, ManagementResult, ManagementStatus
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,9 @@ async def manage(
     current: Callable[[], bool],
 ) -> Managed:
     args = request.arguments
-    result = ManagementResult(result="denied", operation_id=request.operation_id)
+    result = ManagementResult(
+        result=ManagementStatus.DENIED, operation_id=request.operation_id
+    )
     if (
         wake
         and current()

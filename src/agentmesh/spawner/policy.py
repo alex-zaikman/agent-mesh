@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from uuid import UUID
 
 from agentmesh.contract.subjects import name_token
@@ -23,6 +24,9 @@ class ManagementPolicy:
     max_creations: int = 8
     persistent: bool = False
     child: ManagementPolicy | None = None
+
+    def identity(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, default=sorted)
 
     def __post_init__(self) -> None:
         for name in self.peers | self.future:

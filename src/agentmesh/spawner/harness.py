@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -12,7 +13,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.team import DESTINATIONS, PARTICIPANTS, SEND_TOOL, Action
+from agentmesh.contract.team import (
+    DESTINATIONS,
+    MANAGE_OPTION,
+    PARTICIPANTS,
+    SEND_TOOL,
+    SOCKET_OPTION,
+    VIEW_OPTION,
+    WAKE_OPTION,
+    Action,
+)
 from agentmesh.runtimes.harness.api import Harness, Launch, load_harness
 from agentmesh.runtimes.harness.runner import Observer, Runner
 from agentmesh.runtimes.lifecycle import Lifecycle
@@ -38,6 +48,7 @@ class HarnessSpec:
     actions: frozenset[Action]
     on_turn: Observer | None
     authority: str
+    fresh: bool
 
 
 type RuntimeBuilder = Callable[[HarnessSpec], RuntimeFactory]
@@ -52,6 +63,7 @@ def prepare(
     on_turn: Observer | None,
     actions: frozenset[Action] = frozenset(),
     authority: str = "",
+    fresh: bool = False,
 ) -> HarnessSpec:
     if isinstance(harness, str):
         provider = load_harness(harness).model_validate(dict(options or {}))
@@ -70,6 +82,7 @@ def prepare(
         actions,
         on_turn,
         authority,
+        fresh,
     )
 
 
@@ -92,10 +105,9 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
     env = dict(config.env)
     for key, path in {
         "HOME": home,
-        "CURSOR_CONFIG_DIR": home / ".cursor",
-        "CLAUDE_CONFIG_DIR": home / ".claude",
-        "CODEX_HOME": home / ".codex",
+        **{key: home / folder for key, folder in spec.provider.profile_dirs},
     }.items():
+        path.mkdir(mode=0o700, exist_ok=True)
         if env.setdefault(key, str(path)) != str(path):
             raise ValueError("use the dedicated harness profile")
     cls = type(spec.provider)
@@ -113,15 +125,17 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
     )
     digest = sha256(json.dumps(signature).encode()).hexdigest()
 
+    restored = asyncio.Event()
+
     @asynccontextmanager
     async def start(socket: Path) -> AsyncGenerator[StartedRuntime]:
-        shim = [str(config.shim), "--socket", str(socket), "--wake-only"]
+        shim = [str(config.shim), SOCKET_OPTION, str(socket), WAKE_OPTION]
         tools = [SEND_TOOL]
         if spec.view:
-            shim.extend(("--team-view", str(spec.view)))
+            shim.extend((VIEW_OPTION, str(spec.view)))
             tools.extend((PARTICIPANTS, DESTINATIONS))
         for action in sorted(spec.actions):
-            shim.extend(("--manage", action))
+            shim.extend((MANAGE_OPTION, action))
             tools.append(action)
         with TemporaryDirectory(dir=config.state_dir) as directory:
             launch = Launch(
@@ -135,7 +149,15 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
                 tuple(tools),
             )
             async with cls.model_validate_json(settings).bind(launch) as command:
-                runner = Runner(launch, command, config.state_dir, digest, spec.on_turn)
+                runner = Runner(
+                    launch,
+                    command,
+                    config.state_dir,
+                    digest,
+                    spec.on_turn,
+                    fresh=spec.fresh and not restored.is_set(),
+                )
+                restored.set()
                 runtime = Lifecycle(runner.turn)
                 await runtime.start()
                 try:

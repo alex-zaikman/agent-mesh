@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.trace import WAKE_DELIVERY_FIELD, DeliveryContext
 from agentmesh.logs.context import current_delivery
+from agentmesh.proc.child import drain
 from agentmesh.runtimes.harness.api import Command, Launch
 from agentmesh.runtimes.launch import Child
 from agentmesh.runtimes.lifecycle import join_shutdown
@@ -50,7 +51,7 @@ async def _output(stream: asyncio.StreamReader) -> bytes:
     return bytes(result)
 
 
-async def _invoke(child: Child, data: bytes) -> bytes:
+async def invoke(child: Child, data: bytes) -> bytes:
     process = await child.spawn(
         asyncio.subprocess.PIPE, asyncio.subprocess.PIPE, one_shot=True
     )
@@ -72,12 +73,7 @@ async def _invoke(child: Child, data: bytes) -> bytes:
                 reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
-            async def discard() -> None:
-                assert process.stdout
-                while await process.stdout.read(65536):
-                    pass
-
-            await asyncio.gather(discard(), child.stop(process))
+            await asyncio.gather(drain(process.stdout), child.stop(process))
 
         await join_shutdown(asyncio.create_task(cleanup()))
 
@@ -90,6 +86,8 @@ class Runner:
         state: Path,
         digest: str,
         observer: Observer | None,
+        *,
+        fresh: bool = False,
     ) -> None:
         self.launch = launch
         self.command = command
@@ -100,7 +98,7 @@ class Runner:
         self.context_lost = False
         if self.path.exists():
             saved = json.loads(self.path.read_bytes())
-            if saved["digest"] == digest:
+            if not fresh and saved["digest"] == digest:
                 self.sessions = saved["sessions"]
             else:
                 self.context_lost = True
@@ -127,8 +125,9 @@ class Runner:
                 self.launch.env,
                 2,
                 cwd=self.launch.workspace,
+                group=True,
             )
-            output = await _invoke(child, data)
+            output = await invoke(child, data)
             session = self.command.read_session(output)
             if (
                 not isinstance(session, str)

@@ -51,6 +51,7 @@ from agentmesh.contract.team import (
     Action,
     ListAgents,
     ManagementResult,
+    ManagementStatus,
 )
 from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
@@ -209,7 +210,7 @@ class BridgeClient:
             if request.operation_id is None:
                 raise
             return ManagementResult(
-                result="unconfirmed", operation_id=request.operation_id
+                result=ManagementStatus.UNCONFIRMED, operation_id=request.operation_id
             )
 
     async def wait(self, timeout: float | None = None) -> Received | None:
