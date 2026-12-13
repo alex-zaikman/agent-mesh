@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
-from sqlalchemy import URL, Column, Engine, Float, MetaData, Table, Text, select
+from sqlalchemy import URL, Column, Engine, Float, MetaData, Table, Text, Uuid, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -20,6 +20,7 @@ tasks = Table(
     "tasks",
     metadata,
     Column("id", Text, primary_key=True),
+    Column("correlation_id", Uuid, nullable=False, index=True),
     Column("snapshot", Text),
     Column("created", Float),
     Column("timeout", Float),
@@ -56,8 +57,10 @@ class Journal:
             row = connection.execute(query).one_or_none()
             return (row.created, row.timeout) if row else None
 
-    def write(self, key: UUID, snapshot: str) -> None:
-        query = insert(tasks).values(id=str(key), snapshot=snapshot)
+    def write(self, key: UUID, correlation_id: UUID, snapshot: str) -> None:
+        query = insert(tasks).values(
+            id=str(key), correlation_id=correlation_id, snapshot=snapshot
+        )
         with self._engine.begin() as connection:
             connection.execute(
                 query.on_conflict_do_update(

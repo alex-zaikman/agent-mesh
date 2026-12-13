@@ -115,6 +115,17 @@ class TestMutationJournal:
         accepted, persisted = race_claims(journal_url, first, second)
         assert accepted == persisted == {first.request_id, second.request_id}
 
+    def test_changed_provider_cannot_reuse_a_grant_id(self, journal_url: URL) -> None:
+        grant, _ = competing_grants()
+        changed = grant.model_copy(update={"provider": "other"})
+        attach = intent(Action.ATTACH, grant)
+        with open_journal(journal_url) as journal:
+            journal.record(attach)
+            with pytest.raises(GrantDenied):
+                journal.record(intent(Action.DETACH, changed))
+            journal.require_attachable(grant)
+            assert journal.load(attach.request_id) == (attach, None)
+
     def test_duplicate_request_rolls_back_its_revocation(
         self, journal_url: URL
     ) -> None:

@@ -182,6 +182,7 @@ class Task(BaseModel):
     bindings: dict[str, UUID] = Field(default_factory=dict)
     sealed: bool = False
     id: UUID
+    correlation_id: UUID
     created: float
     budget: Budget
     rules: Conversation
