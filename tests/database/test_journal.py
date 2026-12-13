@@ -60,6 +60,26 @@ class TestMutationJournal:
                     assert reopened.load(record.request_id) == (record, None)
                     assert reopened.requests() == {row.request_id for row in records}
 
+    def test_recovery_selects_only_the_requested_sandbox(
+        self, journal_url: URL
+    ) -> None:
+        previous, _ = competing_grants(sandbox_id="worker-10")
+        current, _ = competing_grants(sandbox_id="worker-1")
+        attach = intent(Action.ATTACH, current)
+        detach = intent(Action.DETACH, current)
+        with open_journal(journal_url) as journal:
+            journal.record(intent(Action.ATTACH, previous))
+            journal.record(attach)
+            journal.acknowledge(attach.request_id, "receipt")
+            journal.record(detach)
+
+        with open_journal(journal_url) as reopened:
+            assert reopened.requests(sandbox_id=current.binding.sandbox.id) == {
+                attach.request_id,
+                detach.request_id,
+            }
+            assert not reopened.requests(sandbox_id="unused")
+
     def test_concurrent_claims_commit_only_the_winning_grant(
         self, journal_url: URL
     ) -> None:

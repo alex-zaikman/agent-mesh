@@ -6,7 +6,7 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from uuid import UUID
 
-from sqlalchemy import Engine, select, update
+from sqlalchemy import JSON, Engine, cast, select, type_coerce, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -164,12 +164,22 @@ class MutationJournal:
             if owner is None or owner.grant_id != str(grant.id) or owner.revoking:
                 raise GrantDenied("the grant no longer owns an eligible sandbox")
 
-    def requests(self) -> frozenset[UUID]:
-        """Discover recorded intents after a supervisor restart."""
+    def requests(self, *, sandbox_id: str | None = None) -> frozenset[UUID]:
+        """Discover recorded intents, optionally scoped to one sandbox."""
         with self._sessions() as db:
-            return frozenset(
-                UUID(key) for key in db.scalars(select(MutationRecord.request_id))
-            )
+            statement = select(MutationRecord.request_id)
+            if sandbox_id is not None:
+                # SQLite reads JSON directly from text. PostgreSQL requires a cast.
+                intent = (
+                    type_coerce(MutationRecord.intent, JSON)
+                    if db.get_bind().dialect.name == "sqlite"
+                    else cast(MutationRecord.intent, JSON)
+                )
+                statement = statement.where(
+                    intent["grant", "binding", "sandbox", "id"].as_string()
+                    == sandbox_id
+                )
+            return frozenset(UUID(key) for key in db.scalars(statement))
 
 
 @contextmanager
