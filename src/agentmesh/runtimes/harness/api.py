@@ -29,6 +29,7 @@ class Launch:
     env: Mapping[str, str]
     shim: tuple[str, ...]
     tools: tuple[str, ...]
+    trust_workspace: bool = False
 
     def mcp_config(self) -> str:
         return json.dumps(

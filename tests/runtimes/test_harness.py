@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tomllib
 from pathlib import Path
@@ -15,6 +16,7 @@ from agentmesh.runtimes.harness.codex import Codex
 from agentmesh.runtimes.harness.cursor import Cursor
 from agentmesh.runtimes.launch import Child
 from agentmesh.spawner import Launch, load_harness
+from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.processes import guard_process_test, kill
 
 
@@ -112,3 +114,33 @@ async def test_codex_approves_only_granted_mesh_tools(
             tool: {"approval_mode": "approve"} for tool in tools
         }
         assert "approval_policy" not in config
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_cursor_workspace_trust(tmp_path: Path, trusted: bool) -> None:
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(workspace, target_is_directory=True)
+    launch = Launch(
+        "worker",
+        "role",
+        Harnesses(tmp_path).binary,
+        alias,
+        tmp_path,
+        {},
+        ("shim",),
+        ("send_message",),
+        trust_workspace=trusted,
+    )
+    policy = workspace / ".cursor/cli.json"
+    async with Cursor().bind(launch) as command:
+        assert json.loads(policy.read_text()) == {
+            "permissions": {"allow": ["Mcp(mesh:send_message)"], "deny": []}
+        }
+        for session in (None, "saved-session"):
+            args = command.arguments(session)
+            assert args[args.index("--workspace") + 1] == str(workspace.resolve())
+            assert ("--trust" in args) is trusted
+            assert not {"--force", "-f", "--yolo", "--approve-mcps"}.intersection(args)
+    assert not policy.exists()

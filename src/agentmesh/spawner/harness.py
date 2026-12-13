@@ -37,6 +37,7 @@ class HarnessConfig:
     workspace: Path
     state_dir: Path
     env: Mapping[str, str]
+    trust_workspace: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,7 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
         config.role,
         str(config.executable),
         str(config.workspace),
+        config.trust_workspace,
         repr(spec.contract),
         sorted(spec.actions),
         spec.authority,
@@ -147,6 +149,7 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
                 env,
                 tuple(shim),
                 tuple(tools),
+                trust_workspace=config.trust_workspace,
             )
             async with cls.model_validate_json(settings).bind(launch) as command:
                 runner = Runner(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -23,24 +24,35 @@ class Cursor(Harness):
 
     @asynccontextmanager
     async def bind(self, launch: Launch) -> AsyncGenerator[Command]:
-        directory = launch.workspace / ".cursor"
+        # MCP enable uses the physical cwd as the workspace identity.
+        workspace = launch.workspace.resolve(strict=True)
+        directory = workspace / ".cursor"
         directory.mkdir(mode=0o700, exist_ok=True)
-        args = ["-p", "--output-format", "json", "--workspace", str(launch.workspace)]
+        args = ["-p", "--output-format", "json", "--workspace", str(workspace)]
+        if launch.trust_workspace is True:
+            args.append("--trust")
         if self.model:
             args.extend(("--model", self.model))
 
         def arguments(previous: str | None) -> tuple[str, ...]:
             return tuple(args) + (("--resume", previous) if previous else ())
 
+        permissions = {
+            "deny": [],
+            "allow": [f"Mcp(mesh:{name})" for name in launch.tools],
+        }
         with (
-            private_file(launch.workspace / "AGENTS.md", launch.role),
+            private_file(
+                directory / "cli.json", json.dumps({"permissions": permissions})
+            ),
+            private_file(workspace / "AGENTS.md", launch.role),
             private_file(directory / "mcp.json", launch.mcp_config()),
         ):
             approval = Child(
                 (str(launch.executable), "mcp", "enable", "mesh"),
                 launch.env,
                 2,
-                cwd=launch.workspace,
+                cwd=workspace,
                 group=True,
             )
             await invoke(approval, b"")
