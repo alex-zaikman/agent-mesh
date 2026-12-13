@@ -122,3 +122,60 @@ async def test_durable_disk_only_restart(tmp_path: Path) -> None:
     ids = [delivery["message_id"] for delivery, _ in turns]
     assert len(set(ids)) == 4
     assert [delivery["in_reply_to"] for delivery, _ in turns] == [None, *ids[:-1]]
+
+
+@pytest.mark.parametrize(
+    "existing", ["AGENTS.md", ".cursor", ".cursor/cli.json", ".cursor/mcp.json"]
+)
+async def test_cursor_conflict_preserves_worker(
+    mesh: Mesh, tmp_path: Path, existing: str
+) -> None:
+    clients = Harnesses(tmp_path)
+    team = Team(mesh)
+    contract = SpawnContract("worker")
+    config = clients.config("worker")
+    worker = await team.spawn(
+        contract,
+        display_name="Worker",
+        purpose="Review",
+        harness="codex",
+        config=config,
+    )
+    customer_file = config.workspace / existing
+    customer_file.parent.mkdir(exist_ok=True)
+    customer_file.write_text("original")
+    with pytest.raises(ValueError, match="workspace"):
+        await team.replace(
+            worker,
+            contract,
+            display_name="New",
+            purpose="Review",
+            harness="cursor",
+            config=config,
+        )
+    assert customer_file.read_text() == "original"
+    assert team.view_for(worker).caller.display_name == "Worker"
+
+
+async def test_cursor_replacement_reuses_its_own_workspace(
+    mesh: Mesh, tmp_path: Path
+) -> None:
+    config = Harnesses(tmp_path).config("worker")
+    team = Team(mesh)
+    contract = SpawnContract("worker")
+    worker = await team.spawn(
+        contract,
+        display_name="Worker",
+        purpose="Review",
+        harness="cursor",
+        config=config,
+    )
+    successor = await team.replace(
+        worker,
+        contract,
+        display_name="New",
+        purpose="Review",
+        harness="cursor",
+        config=config,
+    )
+    assert team.view_for(successor).caller.display_name == "New"

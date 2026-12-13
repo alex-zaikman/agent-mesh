@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from itertools import combinations
 from uuid import uuid4
 
 import pytest
@@ -20,16 +19,10 @@ from agentmesh.contract.team import (
 )
 from agentmesh.sidecar.management import Authority, manage
 from tests.toolkit.messages import received
+from tests.toolkit.team import ACTION_SETS
 
 
-@pytest.mark.parametrize(
-    "actions",
-    [
-        frozenset(group)
-        for n in range(len(Action) + 1)
-        for group in combinations(Action, n)
-    ],
-)
+@pytest.mark.parametrize("actions", ACTION_SETS)
 async def test_raw_action_policy(actions: frozenset[Action]) -> None:
     wake = received()
     ref = ListAgents(

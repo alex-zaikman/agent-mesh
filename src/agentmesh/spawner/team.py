@@ -57,6 +57,7 @@ class Candidate:
     config: HarnessConfig
     policy: ManagementPolicy | None
     path: Path
+    workspace_files: frozenset[Path]
     factory: RuntimeFactory
     notice: Callable[[AgentNotice], None] | None
     parent: UUID | None = None
@@ -140,8 +141,11 @@ class Team:
             try:
                 atomic_write(spec.path, self._view(spec).model_dump_json())
             except OSError as error:
-                spec.path.unlink(missing_ok=True)
                 failures.append(error)
+                try:
+                    spec.path.unlink(missing_ok=True)
+                except OSError as cleanup:
+                    failures.append(cleanup)
         if failures:
             raise ExceptionGroup("view update failed", failures)
 
@@ -169,7 +173,7 @@ class Team:
             and len(self._members) >= self._capacity
         ):
             raise ValueError("team capacity reached")
-        self.mesh._check_paths(config, contract.name if old else None)
+        _, workspace = self.mesh._check_paths(config, contract.name if old else None)
         policy = can_manage_agents
         if policy and (
             not policy.profiles <= self._profiles.keys() or self._capacity is None
@@ -187,12 +191,19 @@ class Team:
             policy.identity() if policy else "",
             fresh,
         )
+        files = frozenset(workspace / path for path in spec.provider.workspace_files)
+        for file in files - (old.spec.workspace_files if old else frozenset()):
+            if file.exists(follow_symlinks=False) or (
+                file.parent.exists(follow_symlinks=False) and not file.parent.is_dir()
+            ):
+                raise ValueError("harness workspace conflict")
         candidate = Candidate(
             contract,
             Participant(name=contract.name, display_name=display_name, purpose=purpose),
             config,
             policy,
             path,
+            files,
             self.mesh._builder(spec),
             on_notice,
         )
@@ -343,32 +354,46 @@ class Team:
 
     async def _reconcile(self, member: Member) -> None:
         async with self._lock:
-            await self._descendants(member)
-            member.spec.path.unlink(missing_ok=True)
-            self._refresh()
+            await self._retire(member)
 
-    async def _descendants(self, member: Member) -> None:
-        for child in list(self._members.values()):
-            if child.spec.parent == member.agent.launch_id and child.authority.task_id:
-                await self._retire(child)
+    async def _retire(self, *roots: Member) -> None:
+        await join_shutdown(asyncio.create_task(self._retire_owned(roots)))
 
-    async def _retire(self, member: Member) -> None:
-        await join_shutdown(asyncio.create_task(self._retire_owned(member)))
+    async def _retire_owned(self, roots: tuple[Member, ...]) -> None:
+        # A parent always joins before its children. Persistent children stay live.
+        retiring = {m.agent.launch_id: m for m in roots}
+        for key, member in self._members.items():
+            if member.spec.parent in retiring and member.authority.task_id:
+                retiring[key] = member
+        for member in retiring.values():
+            member.authority.ready = False
 
-    async def _retire_owned(self, member: Member) -> None:
-        member.authority.ready = False
-        await self._descendants(member)
-        try:
-            await member.agent._stop()
-        finally:
-            member.spec.path.unlink(missing_ok=True)
-            if not self.mesh._closed:
+        failures: list[Exception] = []
+        for member in sorted(retiring.values(), key=lambda m: -m.spec.depth):
+            if member.agent.launch_id in self._members:
+                try:
+                    await member.agent._stop()
+                except Exception as error:  # noqa: BLE001 - finish retiring siblings before propagating
+                    failures.append(error)
+                else:
+                    logger.info(
+                        "team retired launch=%s owner=%s",
+                        member.agent.launch_id,
+                        member.spec.parent,
+                    )
+            try:
+                member.spec.path.unlink(missing_ok=True)
+            except OSError as error:
+                failures.append(error)
+        if not self.mesh._closed:
+            try:
                 self._refresh()
-        logger.info(
-            "team retired launch=%s owner=%s",
-            member.agent.launch_id,
-            member.spec.parent,
-        )
+            except ExceptionGroup as error:
+                failures.append(error)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise ExceptionGroup("team retirement failed", failures)
 
     async def release_children(self, task_id: UUID) -> None:
         _host()
@@ -381,12 +406,9 @@ class Team:
     async def _release(self, task_id: UUID) -> None:
         if timer := self._timers.pop(task_id, None):
             timer.cancel()
-        for member in list(self._members.values()):
-            if (
-                member.authority.task_id == task_id
-                and member.agent.launch_id in self._members
-            ):
-                await self._retire(member)
+        children = [m for m in self._members.values() if m.authority.task_id == task_id]
+        if children:
+            await self._retire(*children)
 
     def _expire(self, task_id: UUID) -> None:
         self._schedule(self._release_expired(task_id))
@@ -510,6 +532,7 @@ class Team:
                         launch_id=args.launch_id,
                     )
                 )
+            await reservation.check_replacement(old.agent.name)
             changes = args.model_dump(
                 exclude_none=True, include={"role", "purpose", "options", "harness"}
             )

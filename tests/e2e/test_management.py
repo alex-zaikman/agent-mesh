@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from uuid import uuid4
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
 from agentmesh.contract.team import ListAgents, ReplaceAgent, SpawnAgent, StopAgent
 from agentmesh.spawner import (
@@ -59,7 +60,7 @@ async def test_wake_identity_lifetime_and_scoping(tmp_path: Path) -> None:
             mesh, "owner", durable=False, can_talk_to=["manager", "temp", "saved"]
         )
         root = await team.spawn(
-            SpawnContract("manager", ["temp", "saved"]),
+            SpawnContract("manager", ["temp", "saved", "owner"]),
             display_name="Manager",
             purpose="Manage",
             config=clients.config("manager"),
@@ -115,16 +116,8 @@ async def test_wake_identity_lifetime_and_scoping(tmp_path: Path) -> None:
                     StopAgent(**ref, launch_id=saved.launch_id, operation_id=uuid4()),
                 )
             ).result == "denied"
-            await team.release_children(receipt.task_id)
-            assert [
-                c.launch_id
-                for c in (await client.manage(Action.LIST, ListAgents(**ref))).children
-            ] == [saved.launch_id]
-            assert (
-                await client.manage(
-                    Action.SPAWN, args.model_copy(update={"operation_id": uuid4()})
-                )
-            ).result == "denied"
+            await manager.reply(wake, Kind.QUESTION, "ready?")
+            question = await owner.messages.get()
             release.put_nowait(None)
             await owner.send("manager", "second")
             second = await manager.messages.get()
@@ -155,6 +148,30 @@ async def test_wake_identity_lifetime_and_scoping(tmp_path: Path) -> None:
                 c.launch_id
                 for c in (await client.manage(Action.LIST, ListAgents(**ref))).children
             ] == [result.launch_id]
+        release.put_nowait(None)
+        await owner.reply(question, Kind.ANSWER, "yes")
+        resumed = await manager.messages.get()
+        ref = {
+            "in_reply_to": resumed.message_id,
+            "conversation_id": resumed.conversation_id,
+            "delivery_attempt": resumed.delivery_attempt,
+        }
+        async with connect(manager.path) as client:
+            stale = ReplaceAgent(
+                **ref, launch_id=result.launch_id, operation_id=uuid4(), role="stale"
+            )
+            assert (await client.manage(Action.REPLACE, stale)).result == "denied"
+            await team.release_children(receipt.task_id)
+            assert [
+                c.launch_id
+                for c in (await client.manage(Action.LIST, ListAgents(**ref))).children
+            ] == [result.launch_id]
+            assert (
+                await client.manage(
+                    Action.SPAWN,
+                    args.model_copy(update={**ref, "operation_id": uuid4()}),
+                )
+            ).result == "denied"
         await root.stop()
         await owner.send("saved", "still live")
         assert await worker.next() == "still live"

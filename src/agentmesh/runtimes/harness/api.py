@@ -45,6 +45,7 @@ class Command:
 
 
 class Harness(BaseModel, ABC):
+    workspace_files: ClassVar[tuple[Path, ...]] = ()
     profile_dirs: ClassVar[tuple[tuple[str, str], ...]] = ()
     model_config = ConfigDict(
         frozen=True,

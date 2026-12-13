@@ -88,6 +88,15 @@ class Reservation:
             )
         return None
 
+    async def check_replacement(self, name: str) -> None:
+        async with self.tasks.mutation(self.wake.task_id) as task:
+            self._check_binding(task, name)
+
+    def _check_binding(self, task: Task, name: str) -> None:
+        target = task.mutations[self.key].target
+        if task.sealed or task.bindings.get(name, target) != target:
+            raise ValueError("stale child")
+
     async def retired(self) -> None:
         async with self.tasks.mutation(self.wake.task_id) as task:
             task.mutations[self.key] = task.mutations[self.key].model_copy(
@@ -124,12 +133,8 @@ class Reservation:
         """Publish only after the binding and the replay receipt share a commit."""
         self.check()
         async with self.tasks.mutation(self.wake.task_id, publish=publish) as task:
+            self._check_binding(task, contract.name)
             record = task.mutations[self.key]
-            if task.sealed or (
-                contract.name in task.bindings
-                and task.bindings[contract.name] != record.target
-            ):
-                raise ValueError("stale child")
             task.bindings[contract.name] = launch
             if recursive and self.name in task.delegates:
                 task.delegates.setdefault(contract.name, task.delegates[self.name])

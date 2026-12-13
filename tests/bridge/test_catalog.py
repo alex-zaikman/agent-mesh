@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from itertools import combinations
 from pathlib import Path
 
 import pytest
@@ -12,16 +11,10 @@ from mcp.types import CallToolRequestParams
 from agentmesh.bridge.mcp import Shim
 from agentmesh.contract.team import Action, Participant, TeamView
 from agentmesh.settings.wire import WireSettings
+from tests.toolkit.team import ACTION_SETS
 
 
-@pytest.mark.parametrize(
-    "actions",
-    [
-        frozenset(group)
-        for n in range(len(Action) + 1)
-        for group in combinations(Action, n)
-    ],
-)
+@pytest.mark.parametrize("actions", ACTION_SETS)
 async def test_catalog(tmp_path: Path, actions: frozenset[Action]) -> None:
     path = tmp_path / "view"
     shim = Shim(tmp_path / "absent", WireSettings(), path, True, actions)

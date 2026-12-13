@@ -21,7 +21,9 @@ from agentmesh.spawner import (
     Action,
     Budget,
     HarnessProfile,
+    HarnessSpec,
     ManagementPolicy,
+    RuntimeFactory,
     SpawnContract,
     StartedRuntime,
     Team,
@@ -43,6 +45,7 @@ class Manager:
     starting: asyncio.Event
     ready: asyncio.Event
     exited: asyncio.Event
+    view: Path
 
     def request(self, name: str = "worker") -> SpawnAgent:
         return SpawnAgent(
@@ -75,7 +78,9 @@ class Manager:
 
 
 @asynccontextmanager
-async def manager_wake(root: Path, *, timeout: float = 60) -> AsyncGenerator[Manager]:
+async def manager_wake(
+    root: Path, *, timeout: float = 60, capacity: int = 2
+) -> AsyncGenerator[Manager]:
     clients = Harnesses(root)
     release = asyncio.Event()
 
@@ -102,15 +107,21 @@ async def manager_wake(root: Path, *, timeout: float = 60) -> AsyncGenerator[Man
         harness="claude", configure=clients.config, accepts=lambda _: True
     )
     policy = ManagementPolicy(
-        actions=frozenset(Action), profiles=frozenset({"review"}), max_children=1
+        actions=frozenset(Action),
+        profiles=frozenset({"review"}),
+        max_children=capacity - 1,
     )
+    views: dict[str, Path] = {}
+
+    def build(spec: HarnessSpec) -> RuntimeFactory:
+        assert spec.view
+        views[spec.contract.name] = spec.view
+        return manager.start if spec.contract.name == "manager" else start_worker
+
     async with open_mesh(
-        pinned(jetstream=True, store_dir=root / "store"),
-        runtime_builder=lambda spec: (
-            manager.start if spec.contract.name == "manager" else start_worker
-        ),
+        pinned(jetstream=True, store_dir=root / "store"), runtime_builder=build
     ) as mesh:
-        team = Team(mesh, profiles={"review": profile}, capacity=2)
+        team = Team(mesh, profiles={"review": profile}, capacity=capacity)
         await owner.spawn(mesh, "owner", durable=False, can_talk_to=["manager"])
         await team.spawn(
             SpawnContract("manager", ["worker", "other"]),
@@ -143,6 +154,7 @@ async def manager_wake(root: Path, *, timeout: float = 60) -> AsyncGenerator[Man
                     starting,
                     ready,
                     exited,
+                    views["manager"],
                 )
             finally:
                 release.set()

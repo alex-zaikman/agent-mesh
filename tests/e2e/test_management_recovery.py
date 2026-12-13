@@ -149,3 +149,17 @@ async def test_task_deadline_retires_children_while_journal_is_offline(
                 clock.advance(6)
                 await manager.exited.wait()
                 assert await manager.roster() == []
+
+
+@guard_process_test
+async def test_release_finishes_when_view_refresh_fails(tmp_path: Path) -> None:
+    async with manager_wake(tmp_path, capacity=3) as manager:
+        for name in ("worker", "other"):
+            child = await manager.client.manage(Action.SPAWN, manager.request(name))
+            assert child.result == "ok"
+        manager.view.unlink()
+        manager.view.mkdir()
+        with pytest.raises(ExceptionGroup, match="view update failed"):
+            await manager.team.release_children(manager.task_id)
+        manager.view.rmdir()
+        assert await manager.roster() == []

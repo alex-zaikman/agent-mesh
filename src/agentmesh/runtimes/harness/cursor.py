@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from agentmesh.runtimes.harness.api import (
     Command,
@@ -17,8 +18,14 @@ from agentmesh.runtimes.harness.api import (
 from agentmesh.runtimes.harness.runner import invoke
 from agentmesh.runtimes.launch import Child
 
+_DIRECTORY = Path(".cursor")
+_ROLE = Path("AGENTS.md")
+_PERMISSIONS = _DIRECTORY / "cli.json"
+_MCP = _DIRECTORY / "mcp.json"
+
 
 class Cursor(Harness):
+    workspace_files = (_ROLE, _PERMISSIONS, _MCP)
     profile_dirs = (("CURSOR_CONFIG_DIR", ".cursor"),)
     model: ModelName | None = None
 
@@ -26,8 +33,7 @@ class Cursor(Harness):
     async def bind(self, launch: Launch) -> AsyncGenerator[Command]:
         # MCP enable uses the physical cwd as the workspace identity.
         workspace = launch.workspace.resolve(strict=True)
-        directory = workspace / ".cursor"
-        directory.mkdir(mode=0o700, exist_ok=True)
+        (workspace / _DIRECTORY).mkdir(mode=0o700, exist_ok=True)
         args = ["-p", "--output-format", "json", "--workspace", str(workspace)]
         if launch.trust_workspace is True:
             args.append("--trust")
@@ -43,10 +49,10 @@ class Cursor(Harness):
         }
         with (
             private_file(
-                directory / "cli.json", json.dumps({"permissions": permissions})
+                workspace / _PERMISSIONS, json.dumps({"permissions": permissions})
             ),
-            private_file(workspace / "AGENTS.md", launch.role),
-            private_file(directory / "mcp.json", launch.mcp_config()),
+            private_file(workspace / _ROLE, launch.role),
+            private_file(workspace / _MCP, launch.mcp_config()),
         ):
             approval = Child(
                 (str(launch.executable), "mcp", "enable", "mesh"),
