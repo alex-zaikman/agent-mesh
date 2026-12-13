@@ -6,6 +6,16 @@ together.
 """
 
 from agentmesh.broker.server import ServerConfig as ServerConfig
+from agentmesh.contract import presets as presets
+from agentmesh.contract.conversation import Budget as Budget
+from agentmesh.contract.conversation import Conversation as Conversation
+from agentmesh.contract.conversation import CustomKind as CustomKind
+from agentmesh.contract.conversation import Kind as Kind
+from agentmesh.contract.conversation import MessageKind as MessageKind
+from agentmesh.contract.conversation import Role as Role
+from agentmesh.contract.conversation import Status as Status
+from agentmesh.contract.protocol import Reason as Reason
+from agentmesh.contract.protocol import Refused as Refused
 from agentmesh.contract.spawn import SpawnContract as SpawnContract
 from agentmesh.runtimes.errors import LifecycleError as LifecycleError
 from agentmesh.sidecar.generation import RuntimeFactory as RuntimeFactory

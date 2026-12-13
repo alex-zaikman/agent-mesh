@@ -115,7 +115,7 @@ def _failure(task: asyncio.Task[None]) -> BaseException | None:
     return task.exception()
 
 
-async def join_shutdown(task: asyncio.Task[None]) -> None:
+async def join_shutdown[T](task: asyncio.Task[T]) -> T:
     """Wait until `task` finishes. A cancelled waiter stays until then."""
     captured: asyncio.CancelledError | None = None
     while not task.done():
@@ -123,9 +123,10 @@ async def join_shutdown(task: asyncio.Task[None]) -> None:
             await asyncio.shield(task)
         except asyncio.CancelledError as error:
             captured = error
-    task.result()
+    result = task.result()
     if captured is not None:
         raise captured
+    return result
 
 
 async def join_operation(task: asyncio.Task[None]) -> None:

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from typing import Annotated
+
+from pydantic import AfterValidator, StrictStr
 
 from agentmesh.contract.errors import ContractError
 
@@ -40,6 +43,15 @@ PATTERN = re.compile(
 )
 # Two or more names and no wildcard: a subject a send may name.
 CONCRETE_SUBJECT = re.compile(rf"{_NAME}(?:{_DOT}{_NAME})+")
+
+
+def _agent_name(value: str) -> str:
+    if NAME_TOKEN.fullmatch(value) is None:
+        raise ValueError("not a valid agent name")
+    return value
+
+
+type AgentName = Annotated[StrictStr, AfterValidator(_agent_name)]
 
 
 def name_token(value: object) -> str:

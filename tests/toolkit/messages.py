@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid7
 
+from agentmesh.contract.conversation import Status
 from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.protocol import (
     Delivery,
@@ -23,6 +24,7 @@ from agentmesh.contract.protocol import (
     Wait,
 )
 from agentmesh.contract.subjects import agent_subject
+from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import WireModel
 
 SENDER = "coordinator"
@@ -48,6 +50,12 @@ def an_envelope(**fields: Any) -> Envelope:
         **{
             "correlation_id": KNOWN_ID,
             "sender": SENDER,
+            "operation_id": KNOWN_ID,
+            "task_id": KNOWN_ID,
+            "conversation_id": None,
+            "kind": "request",
+            "in_reply_to": None,
+            "done": False,
             "target": agent_subject(RECEIVER),
             "payload": PAYLOAD,
             **fields,
@@ -56,17 +64,55 @@ def an_envelope(**fields: Any) -> Envelope:
 
 
 def redelivery() -> Received:
+    return Received(**received(delivery_attempt=2, in_reply_to=uuid7()).model_dump())
+
+
+REPLY = {
+    "operation_id": KNOWN_ID,
+    "conversation_id": KNOWN_ID,
+    "in_reply_to": KNOWN_ID,
+    "action": "result",
+}
+REPLY_OPTIONS = {
+    "parent": MessageRef(
+        message_id=REPLY["in_reply_to"], conversation_id=REPLY["conversation_id"]
+    ),
+    "operation_id": REPLY["operation_id"],
+}
+MCP_REPLY = {key: str(value) for key, value in REPLY.items()}
+RECEIPT = {
+    "operation_id": KNOWN_ID,
+    "task_id": KNOWN_ID,
+    "conversation_id": KNOWN_ID,
+    "status": Status.CLOSED,
+}
+
+
+def received(**fields: Any) -> Received:
     return Received(
-        **an_envelope().model_dump(), delivery_attempt=2, in_reply_to=uuid7()
+        **{
+            **an_envelope().model_dump(),
+            "conversation_id": KNOWN_ID,
+            "delivery_attempt": 1,
+            "status": Status.WAITING,
+            "actions": (),
+            **fields,
+        }
     )
 
 
-def a_send(**fields: Any) -> Send:
-    """Return a valid send request to `RECEIVER`."""
+def a_send(*, parent: Received | None = None, **fields: Any) -> Send:
+    """Build a reply to a delivered request."""
+    if parent is not None:
+        fields.update(
+            conversation_id=parent.conversation_id,
+            in_reply_to=parent.id,
+            operation_id=uuid7(),
+        )
     return Send(
         **{
             "id": 1,
-            "target": RECEIVER,
+            **REPLY,
             "payload": PAYLOAD,
             "correlation_id": KNOWN_ID,
             **fields,
@@ -80,14 +126,20 @@ def a_wait(**fields: Any) -> Wait:
 
 
 def a_sent(
-    *, message_id: UUID | None = None, correlation_id: UUID = KNOWN_ID, **fields: Any
+    *,
+    message_id: UUID | None = None,
+    correlation_id: UUID = KNOWN_ID,
+    operation_id: UUID = KNOWN_ID,
+    **fields: Any,
 ) -> Sent:
     """Return a valid sent reply."""
     return Sent(
         **{
             "id": 1,
             "receipt": SendReceipt(
-                message_id=message_id or uuid7(), correlation_id=correlation_id
+                message_id=message_id or uuid7(),
+                correlation_id=correlation_id,
+                **{**RECEIPT, "operation_id": operation_id},
             ),
             **fields,
         }
@@ -96,7 +148,7 @@ def a_sent(
 
 def a_delivery(**fields: Any) -> Delivery:
     """Return a valid delivery of an envelope."""
-    return Delivery(**{"id": 1, "message": an_envelope(), **fields})
+    return Delivery(**{"id": 1, "message": received(), **fields})
 
 
 def a_failure(**fields: Any) -> Failure:

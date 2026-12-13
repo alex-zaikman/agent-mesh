@@ -1,0 +1,170 @@
+"""Explore every bounded path through a conversation."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from uuid import UUID, uuid7
+
+from agentmesh.contract.conversation import Budget, Conversation, Role, Status
+from agentmesh.contract.envelope import Envelope, encode_envelope
+from agentmesh.contract.protocol import Reason, Received, Refused, Send, SendReceipt
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
+from agentmesh.sidecar.tasks import Tasks, open_tasks
+from agentmesh.spawner import presets
+
+SOURCE = SpawnContract("source", can_talk_to=["worker"])
+WORKER = SpawnContract("worker", can_talk_to=["source"])
+
+
+def assert_refused(outcome: SendReceipt | Refused, reason: Reason) -> None:
+    assert isinstance(outcome, Refused), outcome
+    assert outcome.code == reason
+
+
+@contextmanager
+def refuse_journal_updates(store: Path) -> Iterator[None]:
+    """Keep reads available while real SQLite transactions fail."""
+    (database,) = store.rglob("*.sqlite")
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "CREATE TRIGGER offline BEFORE UPDATE ON tasks BEGIN SELECT RAISE(FAIL,'offline'); END"
+        )
+        try:
+            yield
+        finally:
+            connection.execute("DROP TRIGGER offline")
+
+
+type PublicationAttempt = Callable[[Tasks, Opening, Envelope], Awaitable[None]]
+
+
+async def confirm_publication(owner: Tasks, root: Opening, message: Envelope) -> None:
+    await owner.confirm(message, root, SOURCE, False)
+
+
+async def observe_publication(owner: Tasks, root: Opening, message: Envelope) -> None:
+    await owner.admit(incoming(message), WORKER, lambda: True, wake=True)
+
+
+def disconnect_on_withdrawal() -> bool:
+    """Cancel the writer at the next suspension, while withdrawing the handoff."""
+    writer = asyncio.current_task()
+    assert writer
+    writer.cancel()
+    return False
+
+
+def retiring_sender() -> Callable[[], bool]:
+    """Stop the sender at the first suspension during reservation."""
+    active = asyncio.Event()
+    active.set()
+    asyncio.get_running_loop().call_soon(active.clear)
+    return active.is_set
+
+
+def paths(rules: Conversation) -> set[tuple[str, ...]]:
+    completed = set()
+    pending = [(rules.start,)]
+    while pending:
+        path = pending.pop()
+        for role in Role:
+            decision = rules.evaluate(path[-1], Counter(path), role)
+            assert decision.status != Status.EXHAUSTED, path
+            if decision.status == Status.CLOSED:
+                completed.add(path)
+            assert len(path) <= 9, path
+            pending.extend((*path, kind) for kind in decision.kinds)
+    return completed
+
+
+def opening(budget: Budget | None = None) -> Opening:
+    return Opening(
+        requester=SOURCE.name,
+        target=WORKER.name,
+        payload="confidential",
+        conversation=presets.collaboration(),
+        budget=budget or Budget(),
+        delegates={},
+        operation_id=uuid7(),
+        correlation_id=uuid7(),
+    )
+
+
+def incoming(message: Envelope, attempt: int = 1) -> Incoming:
+    return Incoming(
+        envelope=message,
+        digest=envelope_digest(encode_envelope(message)),
+        consumer="private",
+        sequence=1,
+        attempt=attempt,
+    )
+
+
+async def reserve(owner: Tasks, request: Opening | Send) -> Envelope:
+    sender = SOURCE if isinstance(request, Opening) else WORKER
+    result = await owner.reserve(request, sender, lambda: True)
+    assert isinstance(result, Reserved)
+    return result.envelope
+
+
+def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
+    return Send(
+        id=1,
+        correlation_id=uuid7(),
+        payload="reply",
+        operation_id=operation or uuid7(),
+        conversation_id=parent.conversation_id,
+        in_reply_to=parent.id,
+        action=kind,
+    )
+
+
+async def play(store: Path, commands: list[str]) -> None:
+    """Compare an update/result conversation with an independent bounded counter."""
+    request = opening()
+    async with open_tasks(store) as owner:
+        item = incoming(await reserve(owner, request))
+        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+    updates = 0
+    done = False
+    last = None
+    for action in commands:
+        async with open_tasks(store) as owner:
+            if action == "redeliver":
+                item.attempt += 1
+                retry = await owner.admit(item, WORKER, lambda: True, wake=True)
+                assert (retry.id, retry.conversation_id, retry.delivery_attempt) == (
+                    parent.id,
+                    parent.conversation_id,
+                    item.attempt,
+                )
+                assert [a.kind for a in retry.actions] == (
+                    []
+                    if done
+                    else ["question", *(["update"] if updates < 3 else []), "result"]
+                )
+                continue
+            if action == "replay" and last:
+                previous, receipt = last
+                assert await owner.reserve(previous, WORKER, lambda: True) == receipt
+                continue
+            command = reply(parent, action)
+            outcome = await owner.reserve(command, WORKER, lambda: True)
+            if (
+                done
+                or action not in ("result", "update")
+                or (updates == 3 and action == "update")
+            ):
+                assert outcome.receipt.code == (Reason.CLOSED if done else Reason.KIND)
+                continue
+            done = action == "result"
+            updates += int(not done)
+            assert outcome.envelope.hops == updates + int(done)
+            receipt = await owner.confirm(outcome.envelope, command, WORKER, False)
+            last = (command, receipt)

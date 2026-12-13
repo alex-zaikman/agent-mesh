@@ -10,12 +10,13 @@ from pathlib import Path
 import pytest
 
 from agentmesh.contract.envelope import decode_envelope
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
+from agentmesh.contract.protocol import MAX_FRAME_BYTES, Delegation, encode_frame
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import StartedRuntime
+from agentmesh.spawner import presets
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.messages import a_delivery, a_send, a_sent, a_wait, an_envelope
+from tests.toolkit.messages import a_delivery, a_send, a_wait, an_envelope
 from tests.toolkit.processes import guard_process_test
 from tests.toolkit.sidecars import (
     Sidecars,
@@ -24,7 +25,7 @@ from tests.toolkit.sidecars import (
     socket_path,
     wire_peer,
 )
-from tests.toolkit.supervision import HeldTurns, launch, publish, work
+from tests.toolkit.supervision import HeldTurns, launch, work
 
 MARKER = "events.marker"
 AGENT = SpawnContract("worker", can_talk_to=(MARKER,))
@@ -54,20 +55,37 @@ class TestSupervisedWait:
                 marker = await broker.subscribe(MARKER)
                 await broker.flush()
                 await stalled.start_wait()
+                await sidecars.tasks.start_task(
+                    "observer",
+                    AGENT.name,
+                    "permit",
+                    delegates={AGENT.name: presets.notification()},
+                )
+                parent = (await stalled.reply()).message
+                await stalled.start_wait()
                 with stalled.pause_reads() as readable:
-                    await publish(broker, large)
+                    await sidecars.publish(large)
                     await readable.wait()
                     await stalled.send(
                         a_wait(),
                         *(a_wait(id=request_id) for request_id in range(2, count + 2)),
-                        a_send(id=count + 2, target=MARKER),
+                        a_send(
+                            id=count + 2,
+                            action=Delegation(delegate_to=MARKER),
+                            conversation_id=parent.conversation_id,
+                            in_reply_to=parent.id,
+                        ),
                     )
                     sent = decode_envelope((await marker.next(None)).payload)
                     assert sent == an_envelope(
                         id=sent.id,
                         sender=AGENT.name,
                         target=MARKER,
-                        hops=large.hops + 1,
+                        hops=1,
+                        task_id=parent.task_id,
+                        kind="notice",
+                        done=True,
+                        in_reply_to=parent.id,
                     )
 
     @pytest.mark.parametrize("next_consumer", ["bridge", "runtime"])
@@ -91,31 +109,58 @@ class TestSupervisedWait:
                 marker = await broker.subscribe(MARKER)
                 await broker.flush()
                 await stalled.start_wait()
+                await sidecars.tasks.start_task(
+                    "observer",
+                    AGENT.name,
+                    "permit",
+                    delegates={AGENT.name: presets.notification()},
+                )
+                parent = (await stalled.reply()).message
+                await stalled.start_wait()
                 with stalled.pause_reads() as readable:
-                    await publish(broker, large)
+                    await sidecars.publish(large)
                     await readable.wait()
-                    await stalled.send(a_wait(), a_send(id=2, target=MARKER))
+                    await stalled.send(
+                        a_wait(),
+                        a_send(
+                            id=2,
+                            action=Delegation(delegate_to=MARKER),
+                            conversation_id=parent.conversation_id,
+                            in_reply_to=parent.id,
+                        ),
+                    )
                     sent = decode_envelope((await marker.next(None)).payload)
                     assert sent == an_envelope(
                         id=sent.id,
                         sender=AGENT.name,
                         target=MARKER,
-                        hops=large.hops + 1,
+                        hops=1,
+                        task_id=parent.task_id,
+                        kind="notice",
+                        done=True,
+                        in_reply_to=parent.id,
                     )
 
                     if next_consumer == "bridge":
                         await fresh.start_wait()
-                    await publish(broker, next_message)
+                    await sidecars.publish(next_message)
                     if next_consumer == "bridge":
-                        assert await fresh.reply() == a_delivery(message=next_message)
+                        assert await fresh.reply() == a_delivery(
+                            message=next_message.expected()
+                        )
                     else:
                         assert await runner.finish(1) == ["next"]
 
-                assert await stalled.reply() == a_delivery(message=large)
-                assert await stalled.reply() == a_sent(id=2, message_id=sent.id)
+                assert await stalled.reply() == a_delivery(message=large.expected())
+                response = await stalled.reply()
+                assert (
+                    response.id,
+                    response.receipt.message_id,
+                    response.receipt.task_id,
+                ) == (2, sent.id, parent.task_id)
                 later = work(AGENT.subject, "after drain")
-                await publish(broker, later)
-                assert await stalled.reply() == a_delivery(message=later)
+                await sidecars.publish(later)
+                assert await stalled.reply() == a_delivery(message=later.expected())
 
     @pytest.mark.parametrize("discard", ["expire", "disconnect"])
     @guard_process_test
@@ -138,7 +183,7 @@ class TestSupervisedWait:
         with socket_path() as path:
             async with (
                 AsyncExitStack() as service,
-                observer as broker,
+                observer,
                 asyncio.TaskGroup() as group,
             ):
                 starting = group.create_task(
@@ -150,7 +195,7 @@ class TestSupervisedWait:
                 with loop_clock() as clock:
                     async with wire_peer(path) as old, wire_peer(path) as poller:
                         await old.start_wait(timeout=1 if discard == "expire" else None)
-                        await publish(broker, message)
+                        await sidecars.publish(message)
                         await poller.send(a_wait(timeout=0))
                         assert await poller.reply() == a_delivery(message=None)
                         if discard == "expire":

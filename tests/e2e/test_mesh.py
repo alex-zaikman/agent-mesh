@@ -25,6 +25,7 @@ from agentmesh.spawner import (
     SpawnContract,
     StartedRuntime,
     open_mesh,
+    presets,
 )
 from agentmesh.spawner.revocation import logger as revocation_log
 from tests.toolkit.clock import loop_clock
@@ -85,14 +86,19 @@ async def test_turn_deadline_interrupts_even_when_runtime_handles_cancellation(
 
     settings = SidecarSettings(turn_timeout=2)
     async with open_mesh(pinned(), settings=settings) as mesh:
-        await mesh.spawn(
+        source = await mesh.spawn(
             SpawnContract("worker", can_talk_to=("worker",)),
             factory,
             on_notice=notices.put_nowait,
         )
-        bridge = await bridge_ready
+        await bridge_ready
         with loop_clock() as clock:
-            receipt = await bridge.send_model("worker", RootModel("block"))
+            receipt = await mesh.start_task(
+                source,
+                "worker",
+                RootModel("block"),
+                conversation=presets.notification(),
+            )
             await entered.wait()
             clock.advance(settings.turn_timeout)
             interrupted = await notices.get()
@@ -100,7 +106,12 @@ async def test_turn_deadline_interrupts_even_when_runtime_handles_cancellation(
             assert interrupted.notice.envelope_id == receipt.message_id
             assert interrupted.correlation_id == receipt.correlation_id
             assert not delivered.is_set()
-            await bridge.send_model("worker", RootModel("followup"))
+            await mesh.start_task(
+                source,
+                "worker",
+                RootModel("followup"),
+                conversation=presets.notification(),
+            )
             await delivered.wait()
 
 
@@ -139,20 +150,30 @@ async def test_stalled_factory_exit_reports_timeout_while_peer_keeps_running(
     settings = SidecarSettings(shutdown_timeout=1)
     async with open_mesh(pinned(), settings=settings) as mesh:
         blocked = await mesh.spawn(SpawnContract("blocked"), stalled)
-        await mesh.spawn(SpawnContract("peer", can_talk_to=("peer",)), peer)
-        bridge = await ready
+        source = await mesh.spawn(SpawnContract("peer", can_talk_to=("peer",)), peer)
+        await ready
         with loop_clock() as clock, first_record(revocation_log) as retired:
             stopping = asyncio.create_task(blocked.stop())
             try:
                 await exit_started.wait()
                 # The live broker can finish revocation while factory exit is held.
-                await bridge.send_model("peer", RootModel("before timeout"))
+                await mesh.start_task(
+                    source,
+                    "peer",
+                    RootModel("before timeout"),
+                    conversation=presets.notification(),
+                )
                 assert await peer_received.get() == "before timeout"
                 await retired.wait()
                 clock.advance(settings.shutdown_timeout)
                 with pytest.raises(ShutdownTimeout):
                     await stopping
-                await bridge.send_model("peer", RootModel("after timeout"))
+                await mesh.start_task(
+                    source,
+                    "peer",
+                    RootModel("after timeout"),
+                    conversation=presets.notification(),
+                )
                 assert await peer_received.get() == "after timeout"
                 with pytest.raises(AgentNameInUse):
                     await mesh.spawn(SpawnContract("blocked"), peer)

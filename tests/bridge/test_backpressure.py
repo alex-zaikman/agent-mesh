@@ -8,6 +8,7 @@ from uuid import uuid7
 
 import pytest
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.bridge.client import logger as bridge_log
 from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
@@ -16,7 +17,13 @@ from agentmesh.logs.context import ContextFilter, correlation, log_identity
 from agentmesh.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.messages import a_delivery, a_send, a_sent, sized
+from tests.toolkit.messages import (
+    REPLY_OPTIONS,
+    a_delivery,
+    a_send,
+    a_sent,
+    sized,
+)
 from tests.toolkit.processes import guard_process_test
 
 
@@ -29,7 +36,7 @@ class TestBackpressure:
             link = await peer.connection()
             payload = sized(MAX_FRAME_BYTES, a_send, encode_frame).payload
             with link.pause_reads() as readable:
-                first = peer.task(bridge.send(a_send().target, payload))
+                first = peer.task(bridge.reply(Kind.RESULT, payload, **REPLY_OPTIONS))
                 await readable.wait()
                 entered = asyncio.Event()
                 second = peer.task(_begin_wait(bridge, entered))
@@ -56,7 +63,7 @@ class TestBackpressure:
             link = await peer.connection()
             payload = sized(MAX_FRAME_BYTES, a_send, encode_frame).payload
             with link.pause_reads() as readable:
-                send = peer.task(bridge.send(a_send().target, payload))
+                send = peer.task(bridge.reply(Kind.RESULT, payload, **REPLY_OPTIONS))
                 await readable.wait()
                 link.abort()
             with pytest.raises(SendUnconfirmed) as error:
@@ -70,13 +77,9 @@ class TestBackpressure:
         request = a_send()
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            with loop_clock() as clock:
+            with loop_clock() as clock, correlation(request.correlation_id):
                 sending = peer.task(
-                    bridge.send(
-                        request.target,
-                        request.payload,
-                        correlation_id=request.correlation_id,
-                    )
+                    bridge.reply(Kind.RESULT, request.payload, **REPLY_OPTIONS)
                 )
                 dispatched = await link.request()
                 assert dispatched == request.model_copy(update={"id": dispatched.id})
@@ -113,9 +116,9 @@ async def test_wrong_correlation_releases_all_dispatched_requests(
         ):
             bridge = await stack.enter_async_context(connect(peer.path))
         link = await peer.connection()
-        first = peer.task(bridge.send("worker", "first"))
+        first = peer.task(bridge.reply(Kind.RESULT, "first", **REPLY_OPTIONS))
         first_request = await link.request()
-        second = peer.task(bridge.send("worker", "second"))
+        second = peer.task(bridge.reply(Kind.RESULT, "second", **REPLY_OPTIONS))
         second_request = await link.request()
         waiting = peer.task(bridge.wait())
         await link.request()

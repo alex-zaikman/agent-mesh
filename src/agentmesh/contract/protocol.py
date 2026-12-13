@@ -1,4 +1,4 @@
-"""The protocol between an agent's bridge and its sidecar.
+"""Define messages between an agent's bridge and its sidecar.
 
 Each frame is one JSON object on one line, ended by a newline (JSON Lines).
 The bridge sends requests; the sidecar answers each with one reply that
@@ -13,19 +13,18 @@ from uuid import UUID
 
 from pydantic import Field, TypeAdapter
 
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.conversation import Actions, MessageKind, Status
+from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
-    WIRE_VERSION,
     Count,
+    DeliveryAttempt,
     UnknownFields,
     WireModel,
     decode,
     encode,
-    exactly,
 )
 
-PROTOCOL_VERSION = WIRE_VERSION
 # Newline included. Large enough for a delivery of the largest envelope.
 MAX_FRAME_BYTES = 1024 * 1024
 # Small enough that a failure always fits in a frame.
@@ -53,34 +52,29 @@ STORAGE_REFUSED = (
 )
 
 
-class Frame(WireModel):
-    """The base of every frame: the protocol version comes first."""
+class Delegation(WireModel):
+    """Open a child conversation at the specified destination."""
 
-    v: int = exactly(PROTOCOL_VERSION)
-
-
-class Outbound[Kind: str](Frame):
-    """Ask the sidecar to send a message. The sidecar sets the sender."""
-
-    type: Kind
-    id: Count
-    # An agent name or a subject; the sidecar applies the contract's rules.
-    correlation_id: UUID
-    target: str
-    payload: str
-    done: bool = False
+    delegate_to: str
 
 
-class Send(Outbound[Literal["send"]]):
+type SendAction = MessageKind | Delegation
+
+
+class Send(WireModel):
+    """Take one action on a delivered message."""
+
     type: Literal["send"] = "send"
-
-
-class Reply(Outbound[Literal["reply"]]):
-    type: Literal["reply"] = "reply"
+    id: Count
+    correlation_id: UUID
+    operation_id: UUID
+    conversation_id: UUID
     in_reply_to: UUID
+    action: SendAction
+    payload: str
 
 
-class Wait(Frame):
+class Wait(WireModel):
     """Ask the sidecar for the next message, waiting up to `timeout` seconds."""
 
     type: Literal["wait"] = "wait"
@@ -88,49 +82,86 @@ class Wait(Frame):
     timeout: WaitTimeout
 
 
+class Reason(StrEnum):
+    PERMISSION = "permission"
+    UNKNOWN = "unknown"
+    CONFLICT = "conflict"
+    CLOSED = "closed"
+    EXHAUSTED = "exhausted"
+    WAITING = "waiting"
+    KIND = "kind"
+    HOPS = "hops"
+    TURNS = "turns"
+    EXPIRED = "expired"
+    SELF = "self"
+
+
+class Refused(WireModel):
+    code: Reason
+    used: float | None = None
+    limit: float | None = None
+    operation_id: UUID
+    correlation_id: UUID
+    conversation_id: UUID | None
+    task_id: UUID | None
+    actions: Actions = ()
+
+
 class SendReceipt(WireModel):
-    """Identify the message and the request it belongs to."""
+    """Identify an accepted message and any immediate next actions."""
 
     message_id: UUID
     correlation_id: UUID
+    operation_id: UUID
+    task_id: UUID
+    conversation_id: UUID | None
+    status: Status
+    actions: Actions = ()
 
 
-class Sent(Frame):
+class Sent(WireModel):
     """The sidecar published the message of a send."""
 
     type: Literal["sent"] = "sent"
     id: Count
-    receipt: SendReceipt
+    receipt: SendReceipt | Refused
 
 
-class Delivery(Frame):
-    """The answer to a wait: a message, or `None` when the timeout passed."""
+class Received(Message[UUID]):
+    """Project the branch and current rights for this recipient."""
+
+    delivery_attempt: DeliveryAttempt
+    actions: Actions
+    status: Status
+
+    @property
+    def message_id(self) -> UUID:
+        """Expose the same parent reference as a handler delivery."""
+        return self.id
+
+
+class Delivery(WireModel):
+    """Return the next message or a timeout."""
 
     type: Literal["delivery"] = "delivery"
     id: Count
-    message: Envelope | None
+    message: Received | None
 
 
-class Received(Envelope):
-    """Broker attempt metadata stays outside the stored envelope."""
-
-    delivery_attempt: Annotated[int, Field(ge=1)]
-    in_reply_to: UUID | None
-
-
-class DurableDelivery(Frame):
+class DurableDelivery(WireModel):
     type: Literal["durable_delivery"] = "durable_delivery"
     id: Count
     message: Received
 
 
-class StorageRefused(Frame):
+class StorageRefused(WireModel):
     type: Literal["storage_refused"] = "storage_refused"
+    operation_id: UUID
     id: Count
     message_id: UUID
 
 
-class Failure(Frame):
+class Failure(WireModel):
     """The sidecar could not complete a request."""
 
     type: Literal["failure"] = "failure"
@@ -140,11 +171,12 @@ class Failure(Frame):
     detail: Annotated[str, Field(max_length=MAX_DETAIL_CHARS)]
 
 
-type Request = Annotated[Send | Reply | Wait, Field(discriminator="type")]
+type Request = Annotated[Send | Wait, Field(discriminator="type")]
 type Response = Annotated[
     Sent | Delivery | DurableDelivery | StorageRefused | Failure,
     Field(discriminator="type"),
 ]
+type Frame = Request | Response
 
 # A union has no model config of its own, so it is given the wire config.
 _REQUEST = TypeAdapter(Request, config=WIRE_CONFIG)

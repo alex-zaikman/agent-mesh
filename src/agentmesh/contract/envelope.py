@@ -4,45 +4,43 @@ from __future__ import annotations
 
 from uuid import UUID, uuid7
 
-from pydantic import Field, TypeAdapter, field_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
-from agentmesh.contract.subjects import CONCRETE_SUBJECT, NAME_TOKEN
+from agentmesh.contract.conversation import MessageKind
+from agentmesh.contract.subjects import CONCRETE_SUBJECT, AgentName
 from agentmesh.contract.wire import (
-    WIRE_VERSION,
     Count,
     UnknownFields,
     WireModel,
     decode,
     encode,
-    exactly,
 )
 
-ENVELOPE_VERSION = WIRE_VERSION
 # A NATS server accepts 1 MiB by default, headers included.
 MAX_ENVELOPE_BYTES = 512 * 1024
 
 
-class Envelope(WireModel):
+def payload_text(payload: str | BaseModel) -> str:
+    """Preserve plain text and encode models as JSON."""
+    return payload.model_dump_json() if isinstance(payload, BaseModel) else payload
+
+
+class Message[Branch](WireModel):
     """One message: who sent it, the subject it is for, and its text."""
 
-    v: int = exactly(ENVELOPE_VERSION)
-    # Version 7 sorts by creation time.
     id: UUID = Field(default_factory=uuid7)
     correlation_id: UUID
-    sender: str
+    sender: AgentName
     target: str
     payload: str
     # How many agent turns the chain of messages has passed through.
     hops: Count = 0
-    # The sender marks the exchange as complete.
-    done: bool = False
-
-    @field_validator("sender")
-    @classmethod
-    def _sender_is_a_name(cls, sender: str) -> str:
-        if NAME_TOKEN.fullmatch(sender) is None:
-            raise ValueError("not a valid agent name")
-        return sender
+    task_id: UUID
+    operation_id: UUID
+    conversation_id: Branch
+    in_reply_to: UUID | None
+    kind: MessageKind
+    done: bool
 
     @field_validator("target")
     @classmethod
@@ -50,6 +48,10 @@ class Envelope(WireModel):
         if CONCRETE_SUBJECT.fullmatch(target) is None:
             raise ValueError("not a subject of two or more names without wildcards")
         return target
+
+
+class Envelope(Message[UUID | None]):
+    """Carry a null branch until a logical recipient accepts the opener."""
 
 
 _ENVELOPE = TypeAdapter(Envelope)

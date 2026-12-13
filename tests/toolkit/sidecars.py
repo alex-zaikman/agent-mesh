@@ -12,36 +12,89 @@ from contextlib import (
 )
 from pathlib import Path
 from socket import MSG_PEEK
+from uuid import uuid7
+
+import pytest
 
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, encode_envelope
+from agentmesh.bus.consumers import Delivery
+from agentmesh.contract import presets
+from agentmesh.contract.conversation import Budget
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     Failure,
     FailureCode,
+    Received,
     Request,
     Response,
     decode_response,
     encode_frame,
 )
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.wire import UnknownFields
+from agentmesh.logs.context import correlation
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.durable import _deliver
 from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
+from agentmesh.sidecar.state import Incoming, Opening, envelope_digest
 from agentmesh.sidecar.supervisor import Supervisor
+from agentmesh.sidecar.tasks import Tasks
 from agentmesh.spawner.paths import socket_path
-from tests.toolkit.messages import a_failure, a_wait, an_envelope, sized
+from tests.toolkit.messages import a_failure, a_wait
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
+from tests.toolkit.supervision import Work
 
 
-def large_delivery(subject: str) -> Envelope:
-    """Build a delivery large enough to stall a paused Unix reader."""
-    return sized(MAX_ENVELOPE_BYTES, an_envelope, encode_envelope).model_copy(
-        update={"target": subject}
+@asynccontextmanager
+async def pooled_attempt(
+    bus: Connection,
+    tasks: Tasks,
+    worker: SpawnContract,
+    delivery: Delivery,
+    settings: SidecarSettings,
+) -> AsyncGenerator[Received | None]:
+    """Hold an admitted worker until failure while other pulls reach the pool."""
+    assert worker.queue_group
+    link = AgentLink(
+        worker,
+        bus,
+        UnknownFields.REJECT,
+        tasks=tasks,
+        capacity=1,
+        can_dispatch=lambda: True,
+        io_timeout=HUNG_TEST_GUARD,
     )
+    link.notify()
+    link.changed.clear()
+    async with asyncio.TaskGroup() as group:
+        group.create_task(
+            _deliver(
+                worker.queue_group,
+                delivery,
+                link,
+                settings,
+                lambda notice: pytest.fail(str(notice)),
+            )
+        )
+        await link.changed.wait()
+        message = await link.claim(lambda: True, wake=True)
+        try:
+            yield message
+        finally:
+            if message:
+                link.settle(Settlement.RETRY)
+
+
+def large_delivery(subject: str) -> Work:
+    """Build a delivery large enough to stall a paused Unix reader."""
+    return Work(subject, "x" * (MAX_ENVELOPE_BYTES - 1024))
 
 
 def pending_failure(request_id: int) -> Failure:
@@ -55,7 +108,8 @@ def pending_failure(request_id: int) -> Failure:
 class Sidecars:
     """Issue contract-derived credentials on the test's real server."""
 
-    def __init__(self, server: RunningServer) -> None:
+    def __init__(self, server: RunningServer, tasks: Tasks) -> None:
+        self.tasks = tasks
         self._server = server
         self._directory = Directory(server)
 
@@ -71,6 +125,7 @@ class Sidecars:
                 contract,
                 path,
                 self._server.url,
+                tasks=self.tasks,
                 user=credential.user,
                 password=credential.password,
                 inbox_prefix=credential.inbox_prefix,
@@ -93,6 +148,7 @@ class Sidecars:
             path,
             self._server.url,
             factory,
+            tasks=self.tasks,
             on_notice=on_notice,
             user=credential.user,
             password=credential.password,
@@ -104,15 +160,40 @@ class Sidecars:
         self, *, publish: tuple[str, ...], subscribe: tuple[str, ...] = ()
     ) -> AbstractAsyncContextManager[Connection]:
         """Prepare a broker participant with only the test's needed grants."""
-        credential = await self._issue(
-            SpawnContract("observer", can_talk_to=publish, listen_to=subscribe)
-        )
-        return connect(
+        contract = SpawnContract("observer", can_talk_to=publish, listen_to=subscribe)
+        return self._observer(contract, await self._issue(contract))
+
+    @asynccontextmanager
+    async def _observer(
+        self, contract: SpawnContract, credential: Credential
+    ) -> AsyncGenerator[Connection]:
+        async with connect(
             self._server.url,
             user=credential.user,
             password=credential.password,
             inbox_prefix=credential.inbox_prefix,
-        )
+        ) as bus:
+            link = AgentLink(
+                contract,
+                bus,
+                UnknownFields.REJECT,
+                tasks=self.tasks,
+                capacity=1,
+                can_dispatch=lambda: True,
+                io_timeout=HUNG_TEST_GUARD,
+            )
+            with self.tasks.register(contract.name, link.send):
+                yield bus
+
+    async def publish(self, *messages: Work) -> None:
+        for item in messages:
+            with correlation(item.correlation_id):
+                item.receipt = await self.tasks.start_task(
+                    "observer",
+                    item.target,
+                    item.payload,
+                    conversation=presets.notification(),
+                )
 
 
 class WirePeer:
@@ -170,3 +251,23 @@ async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
         writer.transport.abort()
         with suppress(OSError):
             await writer.wait_closed()
+
+
+async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
+    """Admit a request before exercising the single-connection broker peer."""
+    sender = SpawnContract("other", can_talk_to=(worker.name,))
+    request = Opening(
+        requester=sender.name,
+        target=worker.name,
+        payload="input",
+        correlation_id=uuid7(),
+        operation_id=uuid7(),
+        budget=Budget(),
+        conversation=presets.request_reply(),
+        delegates={},
+    )
+    message = (await owner.reserve(request, sender, lambda: True)).envelope
+    item = Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
+    parent = await owner.admit(item, worker, lambda: True, wake=False)
+    assert isinstance(parent, Received)
+    return parent

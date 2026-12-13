@@ -1,5 +1,7 @@
 """Bind request correlation to the current execution context."""
 
+from __future__ import annotations
+
 import logging
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
@@ -7,7 +9,6 @@ from contextvars import Context, ContextVar, copy_context
 from copy import copy
 from uuid import UUID
 
-from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.protocol import Received
 from agentmesh.contract.trace import (
     CORRELATION_ENV,
@@ -21,22 +22,13 @@ _delivery: ContextVar[DeliveryContext | None] = ContextVar("delivery", default=N
 
 
 def current_delivery() -> DeliveryContext | None:
-    """Identify the active durable input and the request it answers."""
+    """Identify the active input and the request it answers."""
     return _delivery.get()
 
 
 @contextmanager
-def message_context(message: Envelope) -> Generator[None]:
-    delivery = (
-        DeliveryContext(
-            message_id=message.id,
-            sender=message.sender,
-            delivery_attempt=message.delivery_attempt,
-            in_reply_to=message.in_reply_to,
-        )
-        if isinstance(message, Received)
-        else None
-    )
+def message_context(message: Received) -> Generator[None]:
+    delivery = DeliveryContext.model_validate(message, from_attributes=True)
     with (
         correlation(message.correlation_id, message_id=message.id),
         _delivery.set(delivery),

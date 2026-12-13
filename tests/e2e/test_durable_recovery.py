@@ -8,27 +8,68 @@ from pathlib import Path
 import pytest
 
 from agentmesh.bridge.errors import RemoteFailure
-from agentmesh.bus.consumers import Consumer
+from agentmesh.bus.consumers import Consumer, add_consumer
 from agentmesh.bus.errors import Rejected, Timeout
-from agentmesh.bus.streams import publish
+from agentmesh.bus.streams import ensure_stream, publish
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, DurableDelivery, FailureCode
+from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import MESH_STREAM
 from agentmesh.logs.context import current_delivery
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
-from agentmesh.spawner import NoticeKind, open_mesh
+from agentmesh.sidecar.tasks import Tasks
+from agentmesh.spawner import NoticeKind, open_mesh, presets
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
+from tests.toolkit.conversations import SOURCE, opening
 from tests.toolkit.meshes import Participant
 from tests.toolkit.messages import an_envelope
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
-from tests.toolkit.sidecars import wire_peer
-from tests.toolkit.streams import issued_connection
+from tests.toolkit.sidecars import pooled_attempt, wire_peer
+from tests.toolkit.streams import OpenJetStream, issued_connection
 
 
 class TestRecovery:
+    async def test_delayed_pool_attempt_cannot_ack_a_newer_workers_retry(
+        self, jetstream: OpenJetStream, owner: Tasks
+    ) -> None:
+        route, pool = "jobs.run", "pool"
+        settings = SidecarSettings(ack_wait=0.3, retry_delays=(0.01,))
+        source = SpawnContract(SOURCE.name, can_talk_to=[route])
+        early, late = [
+            SpawnContract(name, durable=True, listen_to=[route], queue_group=pool)
+            for name in ("early", "late")
+        ]
+        async with jetstream() as bus:
+            await ensure_stream(
+                bus, ["jobs"], settings.stream_max_bytes, timeout=HUNG_TEST_GUARD
+            )
+            consumer = await add_consumer(
+                bus,
+                MESH_STREAM,
+                pool,
+                route,
+                ack_wait=settings.ack_wait,
+                max_deliver=settings.max_deliver,
+                timeout=HUNG_TEST_GUARD,
+            )
+            root = opening().model_copy(update={"target": route})
+            reserved = await owner.reserve(root, source, lambda: True)
+            await publish(bus, route, reserved.payload, timeout=HUNG_TEST_GUARD)
+            delayed = await consumer.next(HUNG_TEST_GUARD)
+            current = await consumer.next(HUNG_TEST_GUARD)
+            assert (delayed.attempt, current.attempt) == (1, 2)
+            async with pooled_attempt(bus, owner, late, current, settings) as active:
+                assert active.delivery_attempt == 2
+                async with pooled_attempt(
+                    bus, owner, early, delayed, settings
+                ) as stale:
+                    assert stale is None
+            retry = await consumer.next(HUNG_TEST_GUARD)
+            assert (retry.sequence, retry.attempt) == (current.sequence, 3)
+
     async def test_delivery_in_transit_survives_the_broker_pull_deadline(
         self, broker_relay: BrokerRelay
     ) -> None:
@@ -99,17 +140,27 @@ class TestRecovery:
         large = "x" * 400_000
 
         async def send_from_turn(text: str) -> None:
-            await worker.send("worker", large)
+            await worker.delegate(
+                current_delivery(),
+                "worker",
+                large,
+                operation_id=current_delivery().message_id,
+            )
 
         worker, source = Participant(send_from_turn), Participant()
         async with open_mesh(config, settings=settings) as mesh:
             agent = await worker.spawn(mesh, "worker")
             await agent.stop()
             await source.spawn(mesh, "sender", can_talk_to=["worker"])
-            inputs = [await source.send("worker", large) for _ in range(2)]
+            inputs = [
+                await source.send(
+                    "worker", large, delegates={"worker": presets.notification()}
+                )
+                for _ in range(2)
+            ]
             await worker.spawn(mesh, "worker", can_talk_to=["worker"])
-            notices = [(await worker.notices.get()).notice for _ in range(10)]
-            assert [event.kind for event in notices].count(NoticeKind.STORAGE_FULL) == 4
+            notices = [(await worker.notices.get()).notice for _ in range(8)]
+            assert [event.kind for event in notices].count(NoticeKind.STORAGE_FULL) == 2
             assert {
                 event.envelope_id
                 for event in notices
@@ -193,7 +244,7 @@ class TestRecovery:
             handle = await worker.spawn(mesh, "worker")
             await handle.stop()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
-            await observer.spawn(
+            watching = await observer.spawn(
                 mesh, "observer", durable=False, listen_to=["agent.worker"]
             )
             for index in ("a", "b"):
@@ -207,9 +258,22 @@ class TestRecovery:
             assert notice.kind == NoticeKind.STORAGE_FULL
             assert notice.envelope_id == error.value.message_id
             assert notice.limit == settings.stream_max_bytes
+            await watching.stop()
+            with pytest.raises(RemoteFailure) as unobserved:
+                await source.send("worker", "d" + large)
+            assert unobserved.value.code == FailureCode.STORAGE_REFUSED
         larger = SidecarSettings(stream_max_bytes=2 * MAX_FRAME_BYTES)
         async with open_mesh(config, settings=larger) as mesh:
             await source.spawn(mesh, "source", can_talk_to=["worker"])
+            for prefix, refusal in (("c", error.value), ("d", unobserved.value)):
+                with pytest.raises(RemoteFailure) as replay:
+                    await source.send(
+                        "worker", prefix + large, operation_id=refusal.operation_id
+                    )
+                assert (replay.value.code, replay.value.message_id) == (
+                    FailureCode.STORAGE_REFUSED,
+                    refusal.message_id,
+                )
             await source.send("worker", "new")
             await worker.spawn(mesh, "worker")
             assert [await worker.next() for _ in range(3)] == [

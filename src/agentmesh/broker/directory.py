@@ -121,7 +121,7 @@ class Directory:
         this call wrote the user and the server has not shown the result.
         `credential` returns it after either outcome.
         """
-        async with self._editing(wait):
+        async with self.stable(wait):
             self._refuse_reused_password(contract.name, password)
             self._refuse_duplicate(contract.name)
             issued = self._install(contract, password)
@@ -159,7 +159,7 @@ class Directory:
         A retry after the user is already retired, with that same password,
         has nothing left to publish.
         """
-        async with self._editing(wait):
+        async with self.stable(wait):
             if self._already_retired(credential):
                 return
             self._retire(self._require_same_issuance(credential))
@@ -177,7 +177,7 @@ class Directory:
 
         A pull that is already on the written file is left as it is.
         """
-        async with self._editing(wait):
+        async with self.stable(wait):
             issued = _current(self._intended, credential)
             if (stream, consumer) in issued.pulls:
                 return
@@ -193,13 +193,13 @@ class Directory:
         wait: float | None = None,
     ) -> None:
         """Remove every listed user's pull of `consumer`."""
-        async with self._editing(wait):
+        async with self.stable(wait):
             self._drop_pull(users, stream, consumer)
             await self._publish(wait)
 
     @asynccontextmanager
-    async def _editing(self, wait: float | None) -> AsyncGenerator[None]:
-        """Hold the directory while one change is decided and published."""
+    async def stable(self, wait: float | None = None) -> AsyncGenerator[None]:
+        """Exclude other reloads during one edit or verification of the current credentials."""
         async with self._lock:
             # The rejected edit belongs to the caller that published it.
             with suppress(ReloadRejected):

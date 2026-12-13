@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import ANY
+from uuid import uuid7
 
 import pytest
 
+from agentmesh.bridge import CustomKind, Kind, correlation
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bus.errors import Timeout
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
-from agentmesh.contract.protocol import FailureCode
+from agentmesh.contract.conversation import Status
+from agentmesh.contract.envelope import (
+    MAX_ENVELOPE_BYTES,
+    decode_envelope,
+    encode_envelope,
+)
+from agentmesh.contract.protocol import FailureCode, Reason, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject
-from tests.toolkit.messages import an_envelope
+from agentmesh.spawner import presets
+from tests.toolkit.messages import a_send, an_envelope
 from tests.toolkit.processes import HUNG_TEST_GUARD
-from tests.toolkit.sidecars import Sidecars
+from tests.toolkit.sidecars import Sidecars, wire_peer
+from tests.toolkit.supervision import Work
 
 ALICE = SpawnContract("alice", can_talk_to=("bob",))
 BOB = SpawnContract("bob", can_talk_to=("alice",))
@@ -33,36 +41,46 @@ class TestExchange:
             connect(bob_path) as bob,
             asyncio.TaskGroup() as tasks,
         ):
-            awaiting_reply = tasks.create_task(alice.wait())
             first, second = await asyncio.gather(
-                alice.send("bob", "first"), alice.send("bob", "second")
+                sidecars.tasks.start_task("alice", "bob", "first"),
+                sidecars.tasks.start_task("alice", "bob", "second"),
             )
-
-            assert await bob.wait() == an_envelope(
-                id=first.message_id,
-                correlation_id=first.correlation_id,
-                sender="alice",
-                target=BOB.subject,
-                payload="first",
+            one, two = await bob.wait(), await bob.wait()
+            assert [
+                (m.id, m.correlation_id, m.sender, m.target, m.payload, m.hops)
+                for m in (one, two)
+            ] == [
+                (r.message_id, r.correlation_id, "alice", BOB.subject, text, 0)
+                for r, text in ((first, "first"), (second, "second"))
+            ]
+            assert one.conversation_id != two.conversation_id
+            waiting = tasks.create_task(bob.wait())
+            replies = await asyncio.gather(
+                *(bob.reply(Kind.RESULT, "reply", parent=m) for m in (one, two))
             )
-            assert await bob.wait() == an_envelope(
-                id=second.message_id,
-                correlation_id=second.correlation_id,
-                sender="alice",
-                target=BOB.subject,
-                payload="second",
-            )
-            reply_id = await bob.send(ALICE.subject, "reply", done=True)
-
-            assert await awaiting_reply == an_envelope(
-                id=reply_id.message_id,
-                correlation_id=reply_id.correlation_id,
-                sender="bob",
-                target=ALICE.subject,
-                payload="reply",
-                hops=1,
-                done=True,
-            )
+            for request, receipt in zip((one, two), replies, strict=True):
+                answer = await alice.wait()
+                assert (
+                    answer.id,
+                    answer.in_reply_to,
+                    answer.sender,
+                    answer.target,
+                    answer.hops,
+                    answer.done,
+                    answer.status,
+                    answer.actions,
+                ) == (
+                    receipt.message_id,
+                    request.id,
+                    "bob",
+                    ALICE.subject,
+                    1,
+                    True,
+                    Status.CLOSED,
+                    (),
+                )
+            await sidecars.tasks.start_task("alice", "bob", "next")
+            assert (await waiting).payload == "next"
             assert await alice.wait(0) is None
 
     @pytest.mark.parametrize("target", ["stranger", agent_subject("stranger")])
@@ -74,11 +92,21 @@ class TestExchange:
         async with observer as broker:
             rejected = await broker.subscribe(stranger)
             await broker.flush()
-            async with sidecars.serve(ALICE) as path, connect(path) as alice:
-                with pytest.raises(RemoteFailure) as failure:
-                    await alice.send(target, "forbidden")
-                assert failure.value.code is FailureCode.SEND_REFUSED
-                assert await alice.send("bob", "allowed") == ANY
+            async with (
+                sidecars.serve(ALICE) as path,
+                sidecars.serve(BOB),
+                connect(path) as alice,
+            ):
+                await sidecars.tasks.start_task(
+                    "bob", "alice", "work", delegates={"alice": presets.notification()}
+                )
+                parent = await alice.wait()
+                failure = await alice.delegate(target, "forbidden", parent=parent)
+                assert failure.code == Reason.PERMISSION
+                assert isinstance(
+                    await sidecars.tasks.start_task("alice", "bob", "allowed"),
+                    SendReceipt,
+                )
             await broker.publish(stranger, b"marker")
             assert (await rejected.next(HUNG_TEST_GUARD)).payload == b"marker"
 
@@ -93,11 +121,13 @@ class TestExchange:
     async def test_invalid_send_has_a_correlated_recoverable_failure(
         self, sidecars: Sidecars, target: str, payload: str
     ) -> None:
-        async with sidecars.serve(ALICE) as path, connect(path) as alice:
+        async with sidecars.serve(ALICE) as path, connect(path):
             with pytest.raises(RemoteFailure) as failure:
-                await alice.send(target, payload)
+                await sidecars.tasks.start_task("alice", target, payload)
             assert failure.value.code is FailureCode.INVALID_REQUEST
-            assert await alice.send("bob", "valid") == ANY
+            assert isinstance(
+                await sidecars.tasks.start_task("alice", "bob", "valid"), SendReceipt
+            )
 
     async def test_invalid_or_unlisted_broker_messages_are_not_delivered(
         self, sidecars: Sidecars
@@ -118,16 +148,18 @@ class TestExchange:
             await broker.publish(ALICE.subject, encode_envelope(valid))
             await broker.flush()
 
-            assert await alice.wait() == valid
+            job = Work(ALICE.subject, "registered")
+            await sidecars.publish(job)
+            assert await alice.wait() == job.expected()
             assert await alice.wait(0) is None
 
-    async def test_overlapping_subscriptions_deliver_two_copies_without_publishing(
+    async def test_overlapping_subscriptions_deliver_one_copy_without_publishing(
         self, sidecars: Sidecars
     ) -> None:
         contract = SpawnContract("alice", listen_to=("events.*", "events.>"))
         subject = "events.ready"
         outgoing = "events.marker"
-        envelope = an_envelope(target=subject)
+        job = Work(subject, "one")
         observer = await sidecars.observer(
             publish=(subject, outgoing), subscribe=("events.>",)
         )
@@ -139,14 +171,62 @@ class TestExchange:
         ):
             events = await broker.subscribe("events.>")
             await broker.flush()
-            await broker.publish(subject, encode_envelope(envelope))
-            assert await alice.wait() == envelope
-            assert await alice.wait() == envelope
-            await broker.publish(outgoing, b"marker")
-
-            assert (await events.next(HUNG_TEST_GUARD)).payload == encode_envelope(
-                envelope
-            )
-            assert (await events.next(HUNG_TEST_GUARD)).payload == b"marker"
+            await sidecars.publish(job)
+            assert await alice.wait() == job.expected()
+            marker = Work(outgoing, "marker")
+            await sidecars.publish(marker)
+            assert await alice.wait() == marker.expected()
+            assert [
+                decode_envelope((await events.next(HUNG_TEST_GUARD)).payload).id
+                for _ in range(2)
+            ] == [job.id, marker.id]
             with pytest.raises(Timeout):
                 await events.next(0)
+
+    async def test_reconnect_after_partial_receipt_does_not_publish_twice(
+        self, sidecars: Sidecars
+    ) -> None:
+        observer = await sidecars.observer(
+            publish=(ALICE.subject,), subscribe=(ALICE.subject,)
+        )
+        async with (
+            sidecars.serve(ALICE),
+            sidecars.serve(BOB) as worker,
+            connect(worker) as bob,
+            observer as bus,
+        ):
+            subscription = await bus.subscribe(ALICE.subject)
+            await bus.flush()
+            await sidecars.tasks.start_task(
+                ALICE.name, BOB.name, "work", conversation=presets.request_reply()
+            )
+            message = await bob.wait()
+            request = a_send(
+                in_reply_to=message.id,
+                conversation_id=message.conversation_id,
+                operation_id=uuid7(),
+            )
+            async with wire_peer(worker) as interrupted:
+                await interrupted.send(request)
+                assert await interrupted.reader.readexactly(1) == b"{"
+            original = decode_envelope(
+                (await subscription.next(HUNG_TEST_GUARD)).payload
+            )
+            trace = uuid7()
+            with correlation(trace):
+                replay = await bob.reply(
+                    Kind.RESULT,
+                    request.payload,
+                    operation_id=request.operation_id,
+                    parent=message,
+                )
+            assert (replay.message_id, replay.correlation_id, replay.status) == (
+                original.id,
+                trace,
+                Status.CLOSED,
+            )
+            assert (
+                await bob.reply(CustomKind("thanks"), "thanks", parent=message)
+            ).code == Reason.CLOSED
+            await bus.publish(ALICE.subject, b"marker")
+            assert (await subscription.next(HUNG_TEST_GUARD)).payload == b"marker"

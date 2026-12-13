@@ -6,16 +6,19 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import ANY
+from uuid import UUID, uuid7
 
 from pydantic import RootModel
 
-from agentmesh.bus.client import Connection
-from agentmesh.contract.envelope import Envelope, encode_envelope
+from agentmesh.contract.conversation import Status
+from agentmesh.contract.protocol import Received, SendReceipt
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.runtimes.runtime import Runtime
 from agentmesh.sidecar.generation import RuntimeFactory, StartedRuntime
-from tests.toolkit.messages import an_envelope
+from tests.toolkit.messages import received
 
 
 def launch(runtime: Runtime, *, context_lost: bool = False) -> RuntimeFactory:
@@ -29,16 +32,49 @@ def launch(runtime: Runtime, *, context_lost: bool = False) -> RuntimeFactory:
     return factory
 
 
-async def publish(broker: Connection, *messages: Envelope) -> None:
-    """Put envelopes on the real broker in the supplied order."""
-    for message in messages:
-        await broker.publish(message.target, encode_envelope(message))
-    await broker.flush()
+@dataclass
+class Work:
+    target: str
+    payload: str
+    correlation_id: UUID = field(default_factory=uuid7)
+    receipt: SendReceipt = field(init=False)
+
+    @property
+    def id(self) -> UUID:
+        return self.receipt.message_id
+
+    def expected(self) -> Received:
+        return received(
+            id=self.id,
+            sender="observer",
+            target=self.target,
+            payload=self.payload,
+            correlation_id=self.correlation_id,
+            task_id=self.receipt.task_id,
+            operation_id=self.receipt.operation_id,
+            kind="notice",
+            done=True,
+            status=Status.CLOSED,
+        ).model_copy(update={"conversation_id": ANY})
+
+    def context(self) -> dict:
+        return {
+            "message_id": str(self.id),
+            "sender": "observer",
+            "task_id": str(self.receipt.task_id),
+            "operation_id": str(self.receipt.operation_id),
+            "conversation_id": ANY,
+            "kind": "notice",
+            "hops": 0,
+            "status": "closed",
+            "actions": [],
+            "delivery_attempt": 1,
+            "in_reply_to": None,
+        }
 
 
-def work(target: str, payload: str) -> Envelope:
-    """Encode a turn payload for the test's in-process handler."""
-    return an_envelope(target=target, payload=json.dumps(payload))
+def work(target: str, payload: str) -> Work:
+    return Work(target, json.dumps(payload))
 
 
 class HeldTurns:

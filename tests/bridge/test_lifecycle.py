@@ -11,11 +11,19 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
 from agentmesh.contract.protocol import FRAME_END, MAX_FRAME_BYTES, encode_frame
 from tests.toolkit.bridgepeer import SidecarLink, SidecarPeer, sidecar_peer
-from tests.toolkit.messages import a_delivery, a_sent, an_envelope, padded, wire_line
+from tests.toolkit.messages import (
+    REPLY_OPTIONS,
+    a_delivery,
+    a_sent,
+    padded,
+    received,
+    wire_line,
+)
 from tests.toolkit.processes import guard_process_test
 
 
@@ -49,7 +57,7 @@ class TestLifecycle:
             wait = peer.task(bridge.wait())
             request = await link.request()
             delivery = a_delivery(
-                id=request.id, message=an_envelope(payload="x" * (128 * 1024))
+                id=request.id, message=received(payload="x" * (128 * 1024))
             )
             frame = padded(
                 encode_frame(delivery).removesuffix(FRAME_END),
@@ -132,7 +140,7 @@ class TestLifecycle:
             link = await peer.connection()
             wait = peer.task(bridge.wait())
             await link.request()
-            sent = peer.task(bridge.send("reviewer", "draft"))
+            sent = peer.task(bridge.reply(Kind.RESULT, "draft", **REPLY_OPTIONS))
             await link.request()
             wait.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -148,7 +156,7 @@ class TestLifecycle:
     ) -> None:
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.send("reviewer", "draft"))
+            sent = peer.task(bridge.reply(Kind.RESULT, "draft", **REPLY_OPTIONS))
             request = await link.request()
             receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
             await link.reply(receipt)
@@ -173,7 +181,7 @@ class TestLifecycle:
             wait = peer.task(bridge.wait())
             request = await link.request()
             message = a_delivery(id=request.id)
-            supplied = an_envelope().model_dump(mode="json") | {"future": 1}
+            supplied = received().model_dump(mode="json") | {"future": 1}
             await link.raw(wire_line(message, message=supplied) + FRAME_END)
             with pytest.raises(BridgeProtocolError):
                 await wait
@@ -188,7 +196,7 @@ class TestLifecycle:
             monkeypatch.setenv("AGENTMESH_WIRE_UNKNOWN_FIELDS", "reject")
             wait = peer.task(bridge.wait())
             request = await link.request()
-            message = an_envelope()
+            message = received()
             supplied = message.model_dump(mode="json") | {"future": 1}
             await link.raw(
                 wire_line(a_delivery(id=request.id), message=supplied) + FRAME_END
@@ -208,11 +216,11 @@ async def _exercise(
     elif not open_session:
         with pytest.raises(BridgeClosed):
             if action is Action.SEND:
-                await bridge.send("reviewer", "draft")
+                await bridge.reply(Kind.RESULT, "draft", **REPLY_OPTIONS)
             else:
                 await bridge.wait()
     elif action is Action.SEND:
-        sent = peer.task(bridge.send("reviewer", "draft"))
+        sent = peer.task(bridge.reply(Kind.RESULT, "draft", **REPLY_OPTIONS))
         request = await link.request()
         reply = a_sent(id=request.id, correlation_id=request.correlation_id)
         await link.reply(reply)

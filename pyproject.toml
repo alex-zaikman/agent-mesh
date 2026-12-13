@@ -62,7 +62,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.pyrefly]
-project-includes = ["src"]
+project-includes = ["src", "examples"]
 
 [tool.pyrefly.errors]
 untyped-function-decorator = "error"

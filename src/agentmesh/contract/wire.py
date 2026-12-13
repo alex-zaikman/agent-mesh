@@ -26,9 +26,8 @@ from agentmesh.contract.errors import ProtocolError
 # The largest integer every JSON reader holds exactly.
 MAX_COUNT = 2**53 - 1
 
-WIRE_VERSION = 2
-
-Count = Annotated[int, Field(ge=0, le=MAX_COUNT)]
+Count = Annotated[int, Field(strict=True, ge=0, le=MAX_COUNT)]
+DeliveryAttempt = Annotated[int, Field(strict=True, ge=1)]
 
 
 class UnknownFields(StrEnum):
@@ -71,14 +70,6 @@ class WireModel(BaseModel):
             if missing:
                 raise ValueError(f"missing fields: {', '.join(missing)}")
         return data
-
-
-def exactly(number: int) -> Any:
-    """Return a field that holds the whole number `number` and nothing else."""
-    # Not `Literal[number]`: in strict mode it accepts `true` and `1.0`.
-    return Field(
-        default=number, ge=number, le=number, json_schema_extra={"const": number}
-    )
 
 
 def encode(model: WireModel, limit: int) -> bytes:

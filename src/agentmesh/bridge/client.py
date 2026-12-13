@@ -20,19 +20,23 @@ from agentmesh.bridge.errors import (
     SendUnconfirmed,
     WaitPending,
 )
-from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.conversation import MessageKind
+from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     STORAGE_REFUSED,
+    Delegation,
     Delivery,
     DurableDelivery,
     Failure,
     FailureCode,
-    Reply,
+    Received,
+    Refused,
     Response,
     Send,
+    SendAction,
     SendReceipt,
     Sent,
     StorageRefused,
@@ -40,10 +44,12 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
+from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
 from agentmesh.logs.context import (
     correlation,
     current_correlation_id,
+    current_delivery,
     message_context,
     without_request_context,
 )
@@ -59,6 +65,7 @@ class PendingRequest:
     reply_type: type[Sent | Delivery]
     outcome: asyncio.Future[Response | BridgeError]
     correlation_id: UUID | None
+    operation_id: UUID | None
 
     def validate_reply(self, reply: Response) -> None:
         """Reject a frame that belongs to a different operation or conversation."""
@@ -73,10 +80,17 @@ class PendingRequest:
             and reply.receipt.correlation_id != self.correlation_id
         ):
             raise BridgeProtocolError("sidecar returned a different correlation ID")
+        if (
+            isinstance(reply, Sent) and reply.receipt.operation_id != self.operation_id
+        ) or (
+            isinstance(reply, StorageRefused)
+            and reply.operation_id != self.operation_id
+        ):
+            raise BridgeProtocolError("sidecar returned a different operation ID")
 
 
 class BridgeClient:
-    """Send text and wait for deliveries on one sidecar connection."""
+    """Receive messages, reply and delegate over one sidecar connection."""
 
     def __init__(
         self,
@@ -114,58 +128,60 @@ class BridgeClient:
         """Report whether the connection has stopped accepting requests."""
         return self._terminal is not None
 
-    async def send(
+    async def reply(
+        self,
+        kind: MessageKind,
+        payload: str | BaseModel,
+        *,
+        parent: Received | MessageRef | None = None,
+        operation_id: UUID | None = None,
+    ) -> SendReceipt | Refused:
+        """Reply to the active delivery or an explicit parent from wait().
+
+        Use Kind for presets or CustomKind for customer-defined replies.
+        The sidecar supplies the destination. Retain operation_id for retries.
+        """
+        if not isinstance(kind, str):
+            raise TypeError("reply kind must be a string")
+        return await self._send(kind, payload, parent, operation_id)
+
+    async def delegate(
         self,
         target: str,
-        payload: str,
+        payload: str | BaseModel,
         *,
-        done: bool = False,
-        correlation_id: UUID | None = None,
-        in_reply_to: UUID | None = None,
-    ) -> SendReceipt:
-        """Send text through the sidecar and return its receipt."""
-        identifier = self._allocate_id()
-        trace = correlation_id or current_correlation_id() or uuid7()
-        request = (
-            Send(
-                id=identifier,
-                target=target,
-                payload=payload,
-                done=done,
-                correlation_id=trace,
-            )
-            if in_reply_to is None
-            else Reply(
-                id=identifier,
-                target=target,
-                payload=payload,
-                done=done,
-                correlation_id=trace,
-                in_reply_to=in_reply_to,
-            )
+        parent: Received | MessageRef | None = None,
+        operation_id: UUID | None = None,
+    ) -> SendReceipt | Refused:
+        """Open granted child work under the parent's task budget."""
+        return await self._send(
+            Delegation(delegate_to=target), payload, parent, operation_id
+        )
+
+    async def _send(
+        self,
+        action: SendAction,
+        payload: str | BaseModel,
+        parent: Received | MessageRef | None,
+        operation_id: UUID | None,
+    ) -> SendReceipt | Refused:
+        if parent is None:
+            parent = current_delivery()
+        if parent is None:
+            raise ValueError("pass parent outside an active delivery")
+        request = Send(
+            id=self._allocate_id(),
+            action=action,
+            payload=payload_text(payload),
+            correlation_id=current_correlation_id() or uuid7(),
+            operation_id=operation_id or uuid7(),
+            conversation_id=parent.conversation_id,
+            in_reply_to=parent.message_id,
         )
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
 
-    async def send_model(
-        self,
-        target: str,
-        model: BaseModel,
-        *,
-        done: bool = False,
-        correlation_id: UUID | None = None,
-        in_reply_to: UUID | None = None,
-    ) -> SendReceipt:
-        """Serialize a model as text and send it through the sidecar."""
-        return await self.send(
-            target,
-            model.model_dump_json(),
-            done=done,
-            correlation_id=correlation_id,
-            in_reply_to=in_reply_to,
-        )
-
-    async def wait(self, timeout: float | None = None) -> Envelope | None:
+    async def wait(self, timeout: float | None = None) -> Received | None:
         """Receive next while idle. Durable turns must return before receiving again.
 
         A drained handoff can be acknowledged before the client processes it.
@@ -188,7 +204,7 @@ class BridgeClient:
     @asynccontextmanager
     async def receive(
         self, timeout: float | None = None
-    ) -> AsyncGenerator[Envelope | None]:
+    ) -> AsyncGenerator[Received | None]:
         """Bind a received message for the duration of its processing."""
         message = await self.wait(timeout)
         if message is None:
@@ -216,7 +232,7 @@ class BridgeClient:
         return request_id
 
     async def _exchange[Result: (Sent, Delivery)](
-        self, request: Send | Reply | Wait, reply_type: type[Result]
+        self, request: Send | Wait, reply_type: type[Result]
     ) -> Result:
         frame = encode_frame(request)
         correlation_id = (
@@ -232,6 +248,7 @@ class BridgeClient:
                     reply_type,
                     outcome,
                     correlation_id,
+                    request.operation_id if isinstance(request, Send) else None,
                 )
                 try:
                     self._writer.write(frame)
@@ -253,7 +270,9 @@ class BridgeClient:
             raise
         if isinstance(reply, BridgeError):
             if not isinstance(request, Wait):
-                raise SendUnconfirmed(type(reply)(str(reply)), correlation_id)
+                raise SendUnconfirmed(
+                    type(reply)(str(reply)), correlation_id, request.operation_id
+                )
             raise type(reply)(str(reply))
         if isinstance(reply, StorageRefused):
             raise RemoteFailure(
@@ -261,6 +280,7 @@ class BridgeClient:
                 STORAGE_REFUSED,
                 correlation_id,
                 message_id=reply.message_id,
+                operation_id=reply.operation_id,
             )
         if isinstance(reply, DurableDelivery):
             assert reply_type is Delivery
@@ -341,7 +361,7 @@ async def connect(path: str | Path) -> AsyncGenerator[BridgeClient]:
 
 
 def parse_payload[Model: BaseModel](
-    message: Envelope, model_type: type[Model]
+    message: Envelope | Received, model_type: type[Model]
 ) -> Model:
     """Validate a delivered text payload using the caller's model."""
     return model_type.model_validate_json(message.payload)

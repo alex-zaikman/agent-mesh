@@ -271,6 +271,20 @@ class TestDirectory:
         await confirm_revoked(mesh.server, retired, survivor)
 
     @mesh_test()
+    async def test_credential_check_excludes_a_concurrent_reload(
+        self, mesh: Mesh
+    ) -> None:
+        first = await mesh.issue(SpawnContract("first"))
+        second = await mesh.issue(SpawnContract("second"))
+        await mesh.revoke(first)
+        async with asyncio.TaskGroup() as group, mesh.directory.stable():
+            pending = group.create_task(mesh.revoke(second), eager_start=True)
+            await confirm_revoked(mesh.server, first, mesh.operator)
+            assert not pending.done()
+            assert mesh.directory.credential("second") == second
+        await confirm_revoked(mesh.server, second, mesh.operator)
+
+    @mesh_test()
     async def test_open_server_accepts_an_anonymous_connection(
         self, mesh: Mesh
     ) -> None:

@@ -10,17 +10,29 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
+from agentmesh.contract.conversation import Action, Kind
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     FailureCode,
+    Reason,
+    Refused,
     Send,
+    Sent,
     StorageRefused,
     Wait,
 )
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.mcpprocess import launch_shim, shim_parameters
-from tests.toolkit.messages import KNOWN_ID, a_delivery, a_failure, a_sent, an_envelope
+from tests.toolkit.messages import (
+    KNOWN_ID,
+    MCP_REPLY,
+    REPLY,
+    a_delivery,
+    a_failure,
+    a_sent,
+    received,
+)
 from tests.toolkit.processes import guard_process_test
 
 SEND = "send_message"
@@ -29,32 +41,38 @@ WAIT = "wait_for_message"
 
 class TestMCP:
     @guard_process_test
+    async def test_stdio_client_can_discover_both_tools(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with launch_shim(peer.path) as host:
+            await host.initialize()
+            await host.send("tools/list", {}, request_id=1)
+            tools = (await host.response())["result"]["tools"]
+            assert {tool["name"] for tool in tools} == {SEND, WAIT}
+
+    @guard_process_test
     async def test_concurrent_first_calls_share_one_sidecar_socket(
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
-            first = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "one"})
-            )
-            second = peer.task(
-                client.call_tool(SEND, {"target": "author", "payload": "two"})
-            )
+            first = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "one"}))
+            second = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "two"}))
             link = await peer.connection()
             requests = [await link.request(), await link.request()]
             replies = {
-                request.target: a_sent(
+                request.payload: a_sent(
                     id=request.id, correlation_id=request.correlation_id
                 )
                 for request in requests
             }
             assert len(peer.links) == 1
-            await link.reply(replies["author"])
-            await link.reply(replies["reviewer"])
+            await link.reply(replies["two"])
+            await link.reply(replies["one"])
             assert (await first).structured_content == replies[
-                "reviewer"
+                "one"
             ].receipt.model_dump(mode="json")
             assert (await second).structured_content == replies[
-                "author"
+                "two"
             ].receipt.model_dump(mode="json")
 
     @guard_process_test
@@ -66,20 +84,15 @@ class TestMCP:
             assert [tool.name for tool in tools] == [SEND, WAIT]
             assert not peer.links
 
-            send = peer.task(
-                client.call_tool(
-                    SEND, {"target": "reviewer", "payload": "draft", "done": True}
-                )
-            )
+            send = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
             link = await peer.connection()
             request = await link.request()
             assert isinstance(request, Send)
             assert request == Send(
+                **REPLY,
                 id=request.id,
                 correlation_id=request.correlation_id,
-                target="reviewer",
                 payload="draft",
-                done=True,
             )
             sent = a_sent(id=request.id, correlation_id=request.correlation_id)
             await link.reply(sent)
@@ -104,10 +117,40 @@ class TestMCP:
             )
 
     @guard_process_test
+    async def test_refusal_is_a_structured_tool_result_with_remaining_actions(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with Client(shim_parameters(peer.path)) as client:
+            tools = (await client.list_tools()).tools
+            call = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
+            link = await peer.connection()
+            request = await link.request()
+            assert isinstance(request, Send)
+            refusal = Refused(
+                code=Reason.KIND,
+                task_id=KNOWN_ID,
+                conversation_id=request.conversation_id,
+                correlation_id=request.correlation_id,
+                operation_id=request.operation_id,
+                actions=(Action(kind=Kind.ANSWER, target="agent.worker"),),
+            )
+            await link.reply(Sent(id=request.id, receipt=refusal))
+            result = await call
+            assert not result.is_error
+            assert result.structured_content == refusal.model_dump(mode="json")
+            Draft202012Validator(tools[0].output_schema).validate(
+                result.structured_content
+            )
+
+    @guard_process_test
     async def test_invalid_and_unknown_calls_do_not_open_a_socket(
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
+            misdirected = await client.call_tool(
+                SEND, {**MCP_REPLY, "payload": "draft", "target": "other"}
+            )
+            assert misdirected.is_error
             invalid = await client.call_tool(WAIT, {"timeout": "null", "id": "secret"})
             assert invalid.is_error
             assert invalid.content[0].text == (
@@ -139,7 +182,7 @@ class TestMCP:
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
             call = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "private"})
+                client.call_tool(SEND, {**MCP_REPLY, "payload": "private"})
             )
             link = await peer.connection()
             request = await link.request()
@@ -153,12 +196,14 @@ class TestMCP:
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
-            call = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "draft"})
-            )
+            call = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
             link = await peer.connection()
             request = await link.request()
-            await link.reply(StorageRefused(id=request.id, message_id=KNOWN_ID))
+            await link.reply(
+                StorageRefused(
+                    operation_id=KNOWN_ID, id=request.id, message_id=KNOWN_ID
+                )
+            )
             result = await call
             assert result.is_error
             assert STORAGE_REFUSED in result.content[0].text
@@ -168,9 +213,7 @@ class TestMCP:
         self, peer: SidecarPeer
     ) -> None:
         async with Client(shim_parameters(peer.path)) as client:
-            call = peer.task(
-                client.call_tool(SEND, {"target": "reviewer", "payload": "draft"})
-            )
+            call = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
             link = await peer.connection()
             await link.request()
             await link.close()
@@ -178,7 +221,7 @@ class TestMCP:
             assert result.is_error
             assert result.content[0].text == (
                 "sidecar closed the connection. The send may already have been published. "
-                "Confirm whether the recipient received it before retrying."
+                "Recover with the same operation ID 01a258c6-89b3-7527-854f-558b3f537cf6."
             )
 
     @guard_process_test
@@ -234,7 +277,7 @@ class TestMCP:
                 )
                 link = await peer.connection()
                 request = await link.request()
-                envelope = an_envelope(payload="x" * (MAX_ENVELOPE_BYTES // 2))
+                envelope = received(payload="x" * (MAX_ENVELOPE_BYTES // 2))
                 await link.reply(a_delivery(id=request.id, message=envelope))
                 await readable.wait()
                 host.stdin.close()

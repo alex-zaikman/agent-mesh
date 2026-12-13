@@ -16,6 +16,11 @@ reviewer = SpawnContract("reviewer", can_talk_to=("writer", "publisher"))
 publisher = SpawnContract("publisher")
 ```
 
+[Conversation rules and task budgets](CONVERSATIONS.md) control what happens
+next. A reviewer who requests a draft can ask for changes or accept it.
+Acceptance stops the exchange before “thanks” and “you’re welcome” spend
+more agent turns.
+
 Bring your own agents as Python handlers, subprocesses, or MCP clients.
 Agents can exchange direct messages, subscribe to topics, or share a queue
 of jobs. For work that needs to survive a restart, enable durable delivery.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from tests.toolkit.messages import a_delivery, a_wait
 from tests.toolkit.peers import sidecar_broker
 from tests.toolkit.processes import guard_process_test, is_running, kill
 from tests.toolkit.sidecars import Sidecars, socket_path, wire_peer
-from tests.toolkit.supervision import HeldTurns, launch, publish, work
+from tests.toolkit.supervision import HeldTurns, launch, work
 from tests.toolkit.tasks import CompletionGate
 
 AGENT = SpawnContract("worker")
@@ -41,7 +42,7 @@ class TestSupervisedRecovery:
         with socket_path() as path:
             async with (
                 daemon_program() as daemon,
-                observer as broker,
+                observer,
                 AsyncExitStack() as stack,
             ):
                 runtime = daemon.runtime()
@@ -55,15 +56,20 @@ class TestSupervisedRecovery:
                 started = await daemon.observe("started")
                 async with wire_peer(path) as bridge:
                     await bridge.start_wait()
-                    await publish(
-                        broker, message, *([queued] * (capacity - 1)), refused
+                    await sidecars.publish(
+                        message,
+                        queued,
+                        *(replace(queued) for _ in range(capacity - 2)),
+                        refused,
                     )
                     assert await notices.get() == Notice(
                         NoticeKind.OVERFLOW, refused.id
                     )
                     await daemon.command("ready")
                     await starting
-                    assert await bridge.reply() == a_delivery(message=message)
+                    assert await bridge.reply() == a_delivery(
+                        message=message.expected()
+                    )
                     await daemon.command("read")
                     assert await daemon.observe("turn") == {
                         "id": 1,
@@ -71,6 +77,7 @@ class TestSupervisedRecovery:
                         "pid": started["pid"],
                         "payload": queued.payload,
                         "correlation_id": str(queued.correlation_id),
+                        "delivery": queued.context(),
                     }
             assert not path.exists()
             assert not is_running(int(started["pid"]))
@@ -80,7 +87,7 @@ class TestSupervisedRecovery:
     )
     @guard_process_test
     async def test_initial_failure_and_cancellation_release_broker_socket_and_child(
-        self, cancel: bool
+        self, cancel: bool, owner
     ) -> None:
         with socket_path() as path:
             async with daemon_program() as daemon, sidecar_broker() as broker:
@@ -93,6 +100,7 @@ class TestSupervisedRecovery:
                                 path,
                                 f"nats://{HOST}:{broker.port}",
                                 launch(runtime),
+                                tasks=owner,
                             )
                         )
                     )
@@ -124,7 +132,7 @@ class TestSupervisedRecovery:
             async with (
                 daemon_program() as initial,
                 daemon_program() as replacement,
-                observer as broker,
+                observer,
             ):
                 first, last = initial.runtime(), replacement.runtime()
 
@@ -156,7 +164,7 @@ class TestSupervisedRecovery:
 
                         restarted = await replacement.observe("started")
                         assert not is_running(int(started["pid"]))
-                        await publish(broker, message)
+                        await sidecars.publish(message)
                         await replacement.command("ready")
                         assert await notices.get() == Notice(NoticeKind.CONTEXT_LOST)
                         await replacement.command("read")
@@ -166,6 +174,7 @@ class TestSupervisedRecovery:
                             "pid": restarted["pid"],
                             "payload": message.payload,
                             "correlation_id": str(message.correlation_id),
+                            "delivery": message.context(),
                         }
                         await replacement.command("accepted")
                         await replacement.command("done")
@@ -186,7 +195,7 @@ class TestSupervisedRecovery:
         with socket_path() as path:
             async with (
                 daemon_program() as daemon,
-                observer as broker,
+                observer,
                 AsyncExitStack() as stack,
             ):
                 runtime = daemon.observed_runtime()
@@ -204,7 +213,7 @@ class TestSupervisedRecovery:
                 started = await daemon.observe("started")
                 await daemon.command("ready")
                 await starting
-                await publish(broker, first)
+                await sidecars.publish(first)
                 receipt = await runtime.receipts.get()
                 await daemon.command("read")
                 assert await daemon.observe("turn") == {
@@ -213,6 +222,7 @@ class TestSupervisedRecovery:
                     "pid": started["pid"],
                     "payload": first.payload,
                     "correlation_id": str(first.correlation_id),
+                    "delivery": first.context(),
                 }
                 if accepted:
                     await daemon.command("accepted")
@@ -220,7 +230,7 @@ class TestSupervisedRecovery:
                 async with wire_peer(path) as bridge:
                     await bridge.send(a_wait(timeout=0))
                     assert await bridge.reply() == a_delivery(message=None)
-                    await publish(broker, work(AGENT.subject, "retained"))
+                    await sidecars.publish(work(AGENT.subject, "retained"))
                     await daemon.command("exit")
                     assert await bridge.reader.read() == b""
                 notice = await notices.get()
@@ -244,7 +254,7 @@ class TestSupervisedRecovery:
             async with (
                 daemon_program() as initial,
                 daemon_program() as candidate,
-                observer as broker,
+                observer,
             ):
                 original, failed = initial.runtime(), candidate.runtime()
                 candidate_ready = asyncio.Event()
@@ -280,7 +290,7 @@ class TestSupervisedRecovery:
                     failed_child = await candidate.observe("started")
                     async with wire_peer(path) as waiting:
                         await waiting.start_wait()
-                        await publish(broker, work(AGENT.subject, "retained"))
+                        await sidecars.publish(work(AGENT.subject, "retained"))
                         if already_closed:
                             await candidate.command("ready")
                             await candidate_ready.wait()
@@ -316,7 +326,7 @@ class TestSupervisedRecovery:
         with socket_path() as path:
             async with (
                 daemon_program() as daemon,
-                observer as broker,
+                observer,
                 AsyncExitStack() as sockets,
             ):
                 runtime = daemon.observed_runtime()
@@ -338,7 +348,7 @@ class TestSupervisedRecovery:
                     control = await starting
                     assert await attempts.get() == path
                     peer = await sockets.enter_async_context(wire_peer(path))
-                    await publish(broker, message)
+                    await sidecars.publish(message)
                     receipt = await runtime.receipts.get()
                     await daemon.command("read")
                     assert await daemon.observe("turn") == {
@@ -347,6 +357,7 @@ class TestSupervisedRecovery:
                         "pid": started["pid"],
                         "payload": message.payload,
                         "correlation_id": str(message.correlation_id),
+                        "delivery": message.context(),
                     }
                     await daemon.command("accepted")
                     await receipt.wait()
@@ -410,7 +421,7 @@ class TestSupervisedRecovery:
         with socket_path() as path:
             async with (
                 daemon_program() as daemon,
-                observer as broker,
+                observer,
                 AsyncExitStack() as stack,
             ):
                 runtime = daemon.observed_runtime()
@@ -430,7 +441,7 @@ class TestSupervisedRecovery:
                 started = await daemon.observe("started")
                 await daemon.command("ready")
                 await starting
-                await publish(broker, first)
+                await sidecars.publish(first)
                 receipt = await runtime.receipts.get()
                 await daemon.command("read")
                 assert await daemon.observe("turn") == {
@@ -439,11 +450,12 @@ class TestSupervisedRecovery:
                     "pid": started["pid"],
                     "payload": first.payload,
                     "correlation_id": str(first.correlation_id),
+                    "delivery": first.context(),
                 }
                 try:
                     await daemon.command("accepted")
                     await receipt.wait()
-                    await publish(broker, second, *([tail] * (capacity - 1)), refused)
+                    await sidecars.publish(second, *([tail] * (capacity - 1)), refused)
                     assert await notices.get() == Notice(
                         NoticeKind.OVERFLOW, refused.id
                     )
@@ -459,6 +471,7 @@ class TestSupervisedRecovery:
                         "pid": started["pid"],
                         "payload": second.payload,
                         "correlation_id": str(second.correlation_id),
+                        "delivery": second.context(),
                     }
                     await daemon.command("accepted")
                     await receipt.wait()
@@ -486,7 +499,7 @@ class TestSupervisedRecovery:
         with socket_path() as path:
             async with (
                 daemon_program() as daemon,
-                observer as broker,
+                observer,
                 AsyncExitStack() as stack,
             ):
                 runtime = daemon.observed_runtime(
@@ -511,7 +524,7 @@ class TestSupervisedRecovery:
                 await starting
                 await daemon.command("park on stop")
                 await daemon.observe("armed")
-                await publish(broker, first, tail)
+                await sidecars.publish(first, tail)
                 await runtime.receipts.get()
                 try:
                     await daemon.command("close replies")

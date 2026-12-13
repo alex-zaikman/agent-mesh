@@ -26,22 +26,30 @@ from mcp.types import (
     TextContent,
     Tool,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
-from agentmesh.contract.envelope import Envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     WAIT_REQUIRES_IDLE,
+    Delegation,
     FailureCode,
     Received,
+    Refused,
+    SendAction,
     SendReceipt,
     WaitTimeout,
 )
-from agentmesh.logs.context import correlation, current_correlation_id, message_context
+from agentmesh.contract.trace import MessageRef
+from agentmesh.logs.context import (
+    correlation,
+    current_correlation_id,
+    current_delivery,
+    message_context,
+)
 from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
@@ -58,18 +66,24 @@ class ToolArguments(BaseModel):
 
 
 class SendArguments(ToolArguments):
-    """Address one agent or one configured subject."""
+    """Reply to a delivery or delegate a child task."""
 
-    target: str = Field(description="A permitted agent name or a concrete subject.")
+    action: SendAction = Field(
+        description='A reply kind such as "result", or {"delegate_to": "worker"} for granted child work.'
+    )
     payload: str = Field(description="The message as text.")
-    in_reply_to: UUID | None = Field(
-        default=None,
-        strict=False,
-        description="Request message ID for a reply on a durable route.",
+    in_reply_to: UUID = Field(strict=False, description="The received message ID.")
+    conversation_id: UUID = Field(
+        strict=False, description="The received conversation ID."
     )
-    done: bool = Field(
-        default=False, description="Set true to signal that the exchange is complete."
+    operation_id: UUID | None = Field(
+        default=None, strict=False, description="Reuse only for an identical retry."
     )
+
+
+class SendResult(RootModel[SendReceipt | Refused]):
+    # MCP 2025-11-25 requires an explicit object root even for a union.
+    model_config = ConfigDict(json_schema_extra={"type": "object"})
 
 
 class WaitArguments(ToolArguments):
@@ -84,7 +98,7 @@ class WaitArguments(ToolArguments):
 class WaitResult(BaseModel):
     """Return a delivery, or null after a timeout."""
 
-    message: Received | Envelope | None
+    message: Received | None
 
 
 @dataclass(frozen=True)
@@ -128,9 +142,9 @@ class Shim:
         definitions = (
             _define(
                 SEND_TOOL,
-                "Send text to an agent or a named subject and return its message and correlation IDs.",
+                "Choose a kind from the delivery actions. Closed conversations allow no replies. Delegate only with a grant.",
                 SendArguments,
-                SendReceipt,
+                SendResult,
                 self._send,
             ),
             _define(
@@ -152,14 +166,26 @@ class Shim:
             self._client = await BridgeClient.open(self._path, settings=self._settings)
             return self._client
 
-    async def _send(self, arguments: SendArguments) -> SendReceipt:
+    async def _send(self, arguments: SendArguments) -> SendResult:
         client = await self._connection()
-        return await client.send(
-            arguments.target,
-            arguments.payload,
-            done=arguments.done,
-            in_reply_to=arguments.in_reply_to,
+        parent = MessageRef(
+            message_id=arguments.in_reply_to, conversation_id=arguments.conversation_id
         )
+        if isinstance(arguments.action, Delegation):
+            result = await client.delegate(
+                arguments.action.delegate_to,
+                arguments.payload,
+                parent=parent,
+                operation_id=arguments.operation_id,
+            )
+        else:
+            result = await client.reply(
+                arguments.action,
+                arguments.payload,
+                parent=parent,
+                operation_id=arguments.operation_id,
+            )
+        return SendResult(root=result)
 
     async def _wait(self, arguments: WaitArguments) -> WaitResult:
         client = await self._connection()
@@ -205,7 +231,7 @@ class Shim:
             return _remote_error(error.code, error.correlation_id)
         except SendUnconfirmed as error:
             return _error(
-                f"{error} Confirm whether the recipient received it before retrying.",
+                f"{error} Recover with the same operation ID {error.operation_id}.",
                 error.correlation_id,
             )
         except ProtocolError:
@@ -246,13 +272,26 @@ async def call_tool(
     meta: RequestParamsMeta = {}
     if identifier is not None:
         meta[CORRELATION_META] = str(identifier)
+    parent = current_delivery()
+    # Never mix caller-supplied IDs with the active delivery.
+    if (
+        name == SEND_TOOL
+        and parent is not None
+        and arguments
+        and not {"conversation_id", "in_reply_to"}.intersection(arguments)
+    ):
+        arguments = {
+            **arguments,
+            "conversation_id": str(parent.conversation_id),
+            "in_reply_to": str(parent.message_id),
+        }
     return await client.call_tool(name, arguments, meta=meta or None)
 
 
 @asynccontextmanager
 async def receive_message(
     client: Client, timeout: float | None = None
-) -> AsyncGenerator[Envelope | None]:
+) -> AsyncGenerator[Received | None]:
     """Receive through MCP and scope subsequent host calls to the delivery."""
     result = await call_tool(client, WAIT_TOOL, {"timeout": timeout})
     if result.is_error:
