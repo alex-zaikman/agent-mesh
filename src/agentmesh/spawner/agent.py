@@ -287,6 +287,9 @@ class Launch:
                     return TimeoutError("agent startup timed out")
                 await self._join_service()
                 if self._disconnect_observed() or not self.stopped.is_set():
+                    # Socket EOF can precede the broker's process exit notification.
+                    # Let retirement establish broker health before reporting a sidecar loss.
+                    await asyncio.wait((self._retirement,))
                     return self._sidecar_exited()
                 if not self.handed_off:
                     return MeshClosed("launch stopped before handoff")
@@ -404,13 +407,19 @@ class Launch:
             )
         async with asyncio.timeout_at(deadline):
             try:
-                await self._retire_issuance(credential)
-            except ReloadRejected, Unconfirmed, ConnectionFailed, NotRevoked:
-                self._log(
-                    "reconciling credential retirement",
-                    self._stop_operation or self.operation,
-                )
-                await self._retire_issuance(credential)
+                await self._reconcile_retirement(credential)
+            except ServerStopped:
+                await self._server.wait_exited()
+
+    async def _reconcile_retirement(self, credential: Credential) -> None:
+        try:
+            await self._retire_issuance(credential)
+        except ReloadRejected, Unconfirmed, ConnectionFailed, NotRevoked:
+            self._log(
+                "reconciling credential retirement",
+                self._stop_operation or self.operation,
+            )
+            await self._retire_issuance(credential)
 
     async def _retire_issuance(self, credential: Credential) -> None:
         with suppress(ReloadRejected):

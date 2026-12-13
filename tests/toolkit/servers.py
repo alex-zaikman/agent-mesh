@@ -37,6 +37,31 @@ async def hold_open(
 
 
 @pytest.fixture
+def delayed_broker_exit(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Hold the real exit status until the launch joins retirement."""
+    visible = asyncio.Event()
+    wait = RunningServer.wait_exited
+    status = RunningServer.returncode
+
+    async def delayed(server: RunningServer) -> int:
+        code = await wait(server)
+        # Only retirement has a waiting parent while the mesh is open.
+        while not visible.is_set():
+            if asyncio.capture_call_graph(limit=0).awaited_by:
+                visible.set()
+                break
+            await asyncio.sleep(0)
+        return code
+
+    def returncode(server: RunningServer) -> int | None:
+        return status.__get__(server) if visible.is_set() else None
+
+    monkeypatch.setattr(RunningServer, "wait_exited", delayed)
+    monkeypatch.setattr(RunningServer, "returncode", property(returncode))
+    return visible
+
+
+@pytest.fixture
 async def nats_server() -> AsyncIterator[RunningServer]:
     """Return a ready server for the length of the test."""
     async with local_server(pinned()) as server:
