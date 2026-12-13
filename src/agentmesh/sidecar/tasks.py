@@ -41,6 +41,8 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import current_correlation_id
+from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.state import Incoming, Opening, Reserved, Task, operation_key
 
 logger = logging.getLogger(__name__)
@@ -218,10 +220,15 @@ class Tasks:
             raise
 
     async def _undo(self, key: UUID, prior: Task | None) -> None:
+        # A disconnect must not separate the journal rollback from the live index.
+        await join_shutdown(asyncio.create_task(self._restore_prior(key, prior)))
+
+    async def _restore_prior(self, key: UUID, prior: Task | None) -> None:
         if prior is not None:
-            for branch in self._tasks[key].branches.keys() - prior.branches.keys():
-                self._branches.pop(branch, None)
+            removed = self._tasks[key].branches.keys() - prior.branches.keys()
             await self._save(prior)
+            for branch in removed:
+                self._branches.pop(branch, None)
         else:
             await finish(partial(self._journal.remove, key))
             self._tasks.pop(key, None)
@@ -242,7 +249,9 @@ class Tasks:
                 message_id=existing.message_id,
             )
         if existing.published:
-            return Sent(id=index, receipt=task.receipt(request, contract))
+            return Sent(
+                id=index, receipt=task.receipt(request, contract, self._clock())
+            )
         raise SendUnconfirmed(
             BridgeClosed("confirmation pending"),
             request.correlation_id,
@@ -262,7 +271,7 @@ class Tasks:
         task_id = None
         used = limit = None
         if task:
-            task.refusals[code] = task.refusals.get(code, 0) + 1
+            task.record_refusal(code)
             if (
                 isinstance(request, Send)
                 and branch
@@ -443,7 +452,9 @@ class Tasks:
                 return StorageRefused(
                     id=index, message_id=message.id, operation_id=message.operation_id
                 )
-            return Sent(id=index, receipt=task.receipt(request, contract))
+            return Sent(
+                id=index, receipt=task.receipt(request, contract, self._clock())
+            )
 
     async def admit(
         self,
@@ -452,6 +463,7 @@ class Tasks:
         eligible: Callable[[], bool],
         *,
         wake: bool,
+        report: Callable[[Notice], None] | None = None,
     ) -> Received | Reason | None:
         """Commit before exposure and return the charge on proven cancellation."""
         started = perf_counter()
@@ -464,7 +476,7 @@ class Tasks:
             else:
                 decision = await self._admit(prior, item, contract, eligible)
             task = self._tasks.get(item.envelope.task_id)
-            reason, used, limit = self.admission_usage(item.envelope, decision)
+            reason, used, limit = self._admission_usage(task, decision)
             logger.info(
                 "delivery decision",
                 extra={
@@ -485,24 +497,34 @@ class Tasks:
                     "duration": perf_counter() - started,
                 },
             )
+            if reason and report:
+                report(
+                    Notice(
+                        NoticeKind.BUDGET_EXHAUSTED,
+                        item.envelope.id,
+                        reason=reason,
+                        used=used,
+                        limit=limit,
+                        task_id=item.envelope.task_id,
+                        operation_id=item.envelope.operation_id,
+                    )
+                )
             return decision
 
-    def admission_usage(
-        self, message: Envelope, decision: Received | Reason | None
+    def _admission_usage(
+        self, task: Task | None, decision: Received | Reason | None
     ) -> tuple[Reason | None, float | None, float | None]:
-        task = self._tasks.get(message.task_id)
         if not task:
             return None, None, None
         if decision == Reason.EXPIRED:
             return Reason.EXPIRED, self._clock() - task.created, task.budget.timeout
-        if isinstance(decision, Received) and decision.status != Status.CLOSED:
+        if isinstance(decision, Received) and decision.status == Status.EXHAUSTED:
             branch = task.branches[decision.conversation_id]
-            if branch.hops >= task.budget.hops:
+            if not task.allows_depth(branch.hops + 1):
                 return Reason.HOPS, branch.hops, task.budget.hops
-            if decision.status == Status.EXHAUSTED and not task.turns_exhausted:
+            if not task.turns_exhausted:
                 return Reason.EXHAUSTED, *branch.exhausted_usage()
-            if task.turns_exhausted:
-                decision = Reason.TURNS
+            decision = Reason.TURNS
         reason = Reason.TURNS if decision == Reason.TURNS else None
         return reason, len(task.deliveries), task.budget.turns
 
@@ -520,7 +542,7 @@ class Tasks:
         task = prior.proposal()
         decision = task.admit(item, step, contract)
         if decision == Reason.TURNS:
-            task.refusals[decision] = task.refusals.get(decision, 0) + 1
+            task.record_refusal(decision)
         await self._save_proposal(task, prior)
         if isinstance(decision, Received) and (
             not eligible() or task.expired(self._clock())

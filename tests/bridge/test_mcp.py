@@ -10,11 +10,15 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
+from agentmesh.contract.conversation import Action, Kind
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     FailureCode,
+    Reason,
+    Refused,
     Send,
+    Sent,
     StorageRefused,
     Wait,
 )
@@ -109,6 +113,32 @@ class TestMCP:
                 "message": delivery.message.model_dump(mode="json")
             }
             Draft202012Validator(tools[1].output_schema).validate(
+                result.structured_content
+            )
+
+    @guard_process_test
+    async def test_refusal_is_a_structured_tool_result_with_remaining_actions(
+        self, peer: SidecarPeer
+    ) -> None:
+        async with Client(shim_parameters(peer.path)) as client:
+            tools = (await client.list_tools()).tools
+            call = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "draft"}))
+            link = await peer.connection()
+            request = await link.request()
+            assert isinstance(request, Send)
+            refusal = Refused(
+                code=Reason.KIND,
+                task_id=KNOWN_ID,
+                conversation_id=request.conversation_id,
+                correlation_id=request.correlation_id,
+                operation_id=request.operation_id,
+                actions=(Action(kind=Kind.ANSWER, target="agent.worker"),),
+            )
+            await link.reply(Sent(id=request.id, receipt=refusal))
+            result = await call
+            assert not result.is_error
+            assert result.structured_content == refusal.model_dump(mode="json")
+            Draft202012Validator(tools[0].output_schema).validate(
                 result.structured_content
             )
 

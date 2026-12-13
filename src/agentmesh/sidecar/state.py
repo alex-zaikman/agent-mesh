@@ -181,6 +181,12 @@ class Task(BaseModel):
     def turns_exhausted(self) -> bool:
         return len(self.deliveries) >= self.budget.turns
 
+    def record_refusal(self, reason: Reason) -> None:
+        self.refusals[reason] = self.refusals.get(reason, 0) + 1
+
+    def allows_depth(self, depth: int) -> bool:
+        return depth <= self.budget.hops
+
     def proposal(self) -> Task:
         """Isolate reservation and admission changes from the rollback snapshot."""
         return self.model_copy(
@@ -201,10 +207,12 @@ class Task(BaseModel):
         if role is None:
             return Status.WAITING, ()
         decision = branch.rules.evaluate(branch.current, branch.counts, role)
+        if decision.status == Status.CLOSED:
+            return Status.CLOSED, ()
+        if not self.allows_depth(branch.hops + 1) or self.turns_exhausted:
+            return Status.EXHAUSTED, ()
         if not decision.kinds:
             return decision.status, ()
-        if branch.hops >= self.budget.hops or self.turns_exhausted:
-            return Status.EXHAUSTED, ()
         if branch.parents.get(role) != parent or branch.pending is not None:
             return Status.WAITING, ()
         try:
@@ -287,7 +295,7 @@ class Task(BaseModel):
                 hops = branch.hops + 1
         if subject == contract.subject and not rules.one_way:
             return Reason.SELF
-        if hops > self.budget.hops:
+        if not self.allows_depth(hops):
             return Reason.HOPS
         if self.turns_exhausted:
             return Reason.TURNS
@@ -315,11 +323,13 @@ class Task(BaseModel):
         destination = contract.subject
         if branch_id and self.branches[branch_id].group:
             destination = self.branches[branch_id].subject
-        choices = max(rules.rules.get(kind, {}).values(), key=len, default=())
-        # Reserve the extra context fields and worst case action JSON for a daemon wake.
-        overhead = WAKE_CONTEXT_ALLOWANCE + len(choices) * (
-            len(destination) + MAX_ACTION_OVERHEAD
-        )
+        # Progress can unlock a larger action list when this parent is redelivered.
+        overhead = WAKE_CONTEXT_ALLOWANCE
+        if not message.done:
+            choices = max(
+                len(options) for row in rules.rules.values() for options in row.values()
+            )
+            overhead += choices * (len(destination) + MAX_ACTION_OVERHEAD)
         if len(encoded) + overhead > MAX_ENVELOPE_BYTES:
             raise ProtocolError("message exceeds delivery limits")
         self.sends[operation_key(contract.name, request.operation_id)] = Publication(
@@ -344,7 +354,9 @@ class Task(BaseModel):
                 self.branches[step.branch].advance(step)
             step.published = True
 
-    def receipt(self, request: Opening | Send, contract: SpawnContract) -> SendReceipt:
+    def receipt(
+        self, request: Opening | Send, contract: SpawnContract, now: float
+    ) -> SendReceipt:
         step = self.sends[operation_key(contract.name, request.operation_id)]
         if step.branch:
             status, actions = self.snapshot(
@@ -357,6 +369,8 @@ class Task(BaseModel):
                 else Status.WAITING
             )
             actions = ()
+        if status != Status.CLOSED and self.expired(now):
+            status, actions = Status.EXHAUSTED, ()
         return SendReceipt(
             message_id=step.message_id,
             correlation_id=request.correlation_id,

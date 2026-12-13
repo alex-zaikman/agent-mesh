@@ -139,6 +139,7 @@ class TestBranchIsolation:
                 two.conversation_id,
                 1,
             )
+            assert (last.status, last.actions) == (Status.EXHAUSTED, ())
             refused = await right.reply(two, Kind.RESULT, "too many")
             assert_refused(refused, Reason.TURNS)
             assert (refused.used, refused.limit, refused.actions) == (

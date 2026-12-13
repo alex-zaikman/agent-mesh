@@ -26,6 +26,14 @@ def assert_refused(outcome: SendReceipt | Refused, reason: Reason) -> None:
     assert outcome.code == reason
 
 
+def disconnect_on_withdrawal() -> bool:
+    """Cancel the writer at the next suspension, while withdrawing the handoff."""
+    writer = asyncio.current_task()
+    assert writer
+    writer.cancel()
+    return False
+
+
 def retiring_sender() -> Callable[[], bool]:
     """Stop the sender at the first suspension during reservation."""
     active = asyncio.Event()

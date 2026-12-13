@@ -16,6 +16,8 @@ from hypothesis import strategies as st
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.contract import presets
 from agentmesh.contract.conversation import Budget, Conversation, Kind, Role, Status
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import Reason, Received, SendReceipt, Sent
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.tasks import open_tasks
@@ -24,6 +26,7 @@ from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
     assert_refused,
+    disconnect_on_withdrawal,
     incoming,
     opening,
     play,
@@ -164,6 +167,54 @@ class TestTasks:
                 parent.conversation_id,
             )
 
+    async def test_reserve_bounds_refreshed_actions_on_redelivery(self) -> None:
+        endings = tuple(f"finish{i:02d}" + "x" * 56 for i in range(32))
+        rules = Conversation(
+            name="progress",
+            start=Kind.REQUEST,
+            rules={
+                Kind.REQUEST: {Role.RESPONDER: (Kind.UPDATE,)},
+                Kind.UPDATE: {Role.RESPONDER: endings},
+            },
+            end=endings,
+        )
+        root = opening().model_copy(update={"conversation": rules})
+        async with open_tasks() as owner:
+            large = root.model_copy(
+                update={"payload": "x" * (MAX_ENVELOPE_BYTES - 2048)}
+            )
+            with pytest.raises(ProtocolError, match="delivery limits"):
+                await reserve(owner, large)
+            item = incoming(await reserve(owner, root))
+            parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+            progress = reply(parent, Kind.UPDATE)
+            await owner.confirm(await reserve(owner, progress), progress, WORKER, False)
+            item.attempt += 1
+            retry = await owner.admit(item, WORKER, lambda: True, wake=True)
+            assert tuple(a.kind for a in retry.actions) == endings
+
+    async def test_late_confirmation_keeps_message_id_without_expired_actions(
+        self,
+    ) -> None:
+        clock = Clock(datetime(2026, 1, 1, tzinfo=UTC))
+        async with open_tasks(clock=lambda: clock.now.timestamp()) as owner:
+            root = opening(Budget(timeout=1))
+            item = incoming(await reserve(owner, root))
+            parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+            progress = reply(parent, Kind.UPDATE)
+            message = await reserve(owner, progress)
+            clock.now += timedelta(seconds=1)
+            sent = await owner.confirm(message, progress, WORKER, False)
+            assert (
+                sent.receipt.message_id,
+                sent.receipt.status,
+                sent.receipt.actions,
+            ) == (message.id, Status.EXHAUSTED, ())
+            refused = await owner.reserve(
+                reply(parent, Kind.RESULT), WORKER, lambda: True
+            )
+            assert_refused(refused.receipt, Reason.EXPIRED)
+
     async def test_withdrawn_handoff_keeps_publication_without_spending_a_turn(
         self, tmp_path: Path
     ) -> None:
@@ -235,18 +286,22 @@ class TestTasks:
             b"confidential" not in f.read_bytes() for f in tmp_path.rglob("*.sqlite")
         )
 
+    @pytest.mark.parametrize("disconnect", [False, True])
     async def test_unexposed_last_turn_transfers_and_redelivery_is_free(
-        self, tmp_path: Path
+        self, tmp_path: Path, disconnect: bool
     ) -> None:
         async with open_tasks(tmp_path) as owner:
             item = incoming(await reserve(owner, opening(Budget(turns=1))))
             other = SpawnContract("other")
+            eligible = disconnect_on_withdrawal if disconnect else lambda: False
             withdrawn, winner = await asyncio.gather(
-                owner.admit(item, WORKER, lambda: False, wake=False),
+                owner.admit(item, WORKER, eligible, wake=False),
                 owner.admit(item, other, lambda: True, wake=True),
                 return_exceptions=True,
             )
-            assert isinstance(withdrawn, InterruptedError)
+            assert isinstance(
+                withdrawn, asyncio.CancelledError if disconnect else InterruptedError
+            )
             assert isinstance(winner, Received)
             assert (
                 await owner.admit(item, WORKER, lambda: True, wake=False)

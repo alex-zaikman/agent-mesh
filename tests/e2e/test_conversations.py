@@ -395,6 +395,48 @@ class TestConversations:
         with pytest.raises(ValueError, match="ceiling"):
             await worker.send("worker", "oversized", budget=Budget(turns=257))
 
+    async def test_committed_result_stays_closed_on_unacknowledged_retry(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = pinned(jetstream=True, store_dir=tmp_path)
+        settings = SidecarSettings(ack_wait=0.5, retry_delays=(0.01,))
+
+        async def finish_before_ack(_: str) -> None:
+            await worker.client.reply(Kind.RESULT, '"done"')
+            await asyncio.Event().wait()
+
+        owner, worker = Participant(), Participant(finish_before_ack)
+        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        async with open_mesh(config, settings=settings) as mesh:
+            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
+            await owner.send("worker", "draft", budget=Budget(turns=2))
+            first = await worker.messages.get()
+            assert (await owner.messages.get()).status == Status.CLOSED
+
+        worker = Participant()
+        async with open_mesh(config, settings=settings) as mesh:
+            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
+            retry = await worker.messages.get()
+            assert (
+                retry.message_id,
+                retry.delivery_attempt,
+                retry.status,
+                retry.actions,
+            ) == (first.message_id, 2, Status.CLOSED, ())
+            assert (
+                await worker.reply(retry, Kind.RESULT, "again")
+            ).code == Reason.CLOSED
+            await worker.send("owner", "marker", conversation=presets.notification())
+            assert [await owner.next(), await owner.next()] == ["done", "marker"]
+        summary = [
+            r
+            for r in caplog.records
+            if r.msg == "task summary" and r.task_id == str(first.task_id)
+        ][-1]
+        assert (summary.turns, summary.retries, summary.sends) == (2, 1, 2)
+
     async def test_progress_survives_restart_and_reuses_admission(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

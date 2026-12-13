@@ -202,21 +202,12 @@ class AgentLink:
 
         try:
             decision = await self._tasks.admit(
-                item, self._contract, available, wake=wake
+                item, self._contract, available, wake=wake, report=self._report
             )
             if not self._inbox or self._inbox[0] is not item:
                 return None
             self._inbox.popleft()
             self._room.set()
-            reason, used, limit = self._tasks.admission_usage(item.envelope, decision)
-            if reason:
-                self._notice(
-                    NoticeKind.BUDGET_EXHAUSTED,
-                    item.envelope,
-                    reason,
-                    used=used,
-                    limit=limit,
-                )
             if isinstance(decision, Received):
                 return decision
             if decision is None:
@@ -260,9 +251,6 @@ class AgentLink:
         kind: NoticeKind,
         message: Envelope,
         reason: str,
-        *,
-        used: float | None = None,
-        limit: float | None = None,
     ) -> None:
         if self._report:
             self._report(
@@ -270,8 +258,6 @@ class AgentLink:
                     kind,
                     message.id,
                     reason=reason,
-                    used=used,
-                    limit=limit,
                     task_id=message.task_id,
                     operation_id=message.operation_id,
                 )
