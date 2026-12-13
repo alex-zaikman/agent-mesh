@@ -57,6 +57,95 @@ class Compute(OpenShellPeer):
         self.relay = "normal"
         self.executions = 0
         self.preparing = asyncio.Event()
+        self.attached: asyncio.Queue[str] = asyncio.Queue()
+        self.detached: asyncio.Queue[str] = asyncio.Queue()
+        self.lost_attach = False
+        self.lost_detach = False
+        self.version_conflict = False
+        self.observing_detach = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.ready.set()
+        self.revoked = asyncio.Event()
+        self.revoked.set()
+        self.receipts: dict[str, pb.ProviderMutationReceipt] = {}
+
+    def mutate(
+        self,
+        request: pb.AttachSandboxProviderRequest | pb.DetachSandboxProviderRequest,
+        kind: int,
+    ) -> pb.ProviderMutationReceipt:
+        if request.request_id in self.receipts:
+            return self.receipts[request.request_id]
+        sandbox = self.resources[request.sandbox]
+        assert request.expected_resource_version == sandbox.metadata.resource_version
+        sandbox.metadata.resource_version += 1
+        sandbox.spec.provider_attachment_epoch = str(uuid4())
+        if kind == pb.PROVIDER_MUTATION_KIND_ATTACH:
+            sandbox.spec.providers.append(request.provider)
+            self.attached.put_nowait(request.sandbox)
+        else:
+            sandbox.spec.providers.remove(request.provider)
+            self.detached.put_nowait(request.sandbox)
+        receipt = pb.ProviderMutationReceipt(
+            workspace=sandbox.metadata.workspace,
+            provider=request.provider,
+            receipt_id=request.request_id,
+        )
+        receipt.kind = kind
+        receipt.desired.sandbox = request.sandbox
+        receipt.desired.sandbox_id = sandbox.metadata.id
+        receipt.desired.attachment_epoch = sandbox.spec.provider_attachment_epoch
+        self.receipts[request.request_id] = receipt
+        return receipt
+
+    async def AttachSandboxProvider(
+        self,
+        request: pb.AttachSandboxProviderRequest,
+        context: grpc.aio.ServicerContext,
+    ) -> pb.AttachSandboxProviderResponse:
+        receipt = self.mutate(request, pb.PROVIDER_MUTATION_KIND_ATTACH)
+        if self.lost_attach:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
+        return pb.AttachSandboxProviderResponse(receipt=receipt)
+
+    async def DetachSandboxProvider(
+        self,
+        request: pb.DetachSandboxProviderRequest,
+        context: grpc.aio.ServicerContext,
+    ) -> pb.DetachSandboxProviderResponse:
+        if self.version_conflict:
+            self.version_conflict = False
+            self.resources[request.sandbox].metadata.resource_version += 1
+            self.expect(
+                request, Failure(grpc.StatusCode.ABORTED, "RESOURCE_VERSION_CONFLICT")
+            )
+            return await self._respond(request, context)
+        receipt = self.mutate(request, pb.PROVIDER_MUTATION_KIND_DETACH)
+        if self.lost_detach:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
+        return pb.DetachSandboxProviderResponse(receipt=receipt)
+
+    async def GetSandboxProviderStatus(
+        self,
+        request: pb.GetSandboxProviderStatusRequest,
+        context: grpc.aio.ServicerContext,
+    ) -> pb.GetSandboxProviderStatusResponse:
+        receipt = self.receipts[request.receipt_id]
+        attach = receipt.kind == pb.PROVIDER_MUTATION_KIND_ATTACH
+        if not attach:
+            self.observing_detach.set()
+        gate = self.ready if attach else self.revoked
+        state = (
+            pb.PROVIDER_READINESS_STATE_READY
+            if attach
+            else pb.PROVIDER_READINESS_STATE_REVOKED
+        )
+        return pb.GetSandboxProviderStatusResponse(
+            status=pb.ProviderReadinessStatus(
+                receipt=receipt,
+                state=state if gate.is_set() else pb.PROVIDER_READINESS_STATE_PENDING,
+            )
+        )
 
     async def CreateSandbox(
         self, request: pb.CreateSandboxRequest, context: grpc.aio.ServicerContext
@@ -233,7 +322,9 @@ def stdout(data: bytes) -> pb.ExecSandboxEvent:
 
 
 @asynccontextmanager
-async def compute(directory: Path) -> AsyncIterator[tuple[Compute, OpenShell]]:
+async def compute(
+    directory: Path, *, profiles: dict[str, str] | None = None
+) -> AsyncIterator[tuple[Compute, OpenShell]]:
     peer = Compute()
     async with serve_openshell(peer) as (_, channel):
         yield (
@@ -241,6 +332,7 @@ async def compute(directory: Path) -> AsyncIterator[tuple[Compute, OpenShell]]:
             OpenShell(
                 channel,
                 gateway="local",
+                profiles=profiles,
                 workspace="mesh",
                 state=directory,
                 image="prepared",

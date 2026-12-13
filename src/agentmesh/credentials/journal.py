@@ -8,7 +8,24 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, PositiveInt
 
-from agentmesh.credentials.grants import Grant
+from agentmesh.credentials.grants import CredentialError, Grant
+
+
+class ReconciliationRequired(CredentialError):
+    """Keep the sandbox quarantined until its authority is reconciled."""
+
+
+class VersionConflict(CredentialError):
+    """Require the supervisor to revalidate ownership before a fresh mutation."""
+
+
+class Readiness(StrEnum):
+    """Report whether the exact mutation has taken effect in the sandbox."""
+
+    PENDING = "pending"
+    READY = "ready"
+    REVOKED = "revoked"
+    FAILED = "failed"
 
 
 class Action(StrEnum):

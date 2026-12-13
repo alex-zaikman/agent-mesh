@@ -253,10 +253,17 @@ async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
             await writer.wait_closed()
 
 
-async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
-    """Admit a request before exercising the single-connection broker peer."""
+async def unused_publisher(request: Opening) -> None:
+    raise AssertionError("no outbound publication expected")
+
+
+async def opening_delivery(
+    owner: Tasks, worker: SpawnContract, profile: str | None = None
+) -> Incoming:
+    """Reserve an opening and deliver its exact bytes."""
     sender = SpawnContract("other", can_talk_to=(worker.name,))
     request = Opening(
+        credential_profile=profile,
         requester=sender.name,
         target=worker.name,
         payload="input",
@@ -267,7 +274,12 @@ async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
         delegates={},
     )
     message = (await owner.reserve(request, sender, lambda: True)).envelope
-    item = Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
+    return Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
+
+
+async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
+    """Admit a request before exercising the single-connection broker peer."""
+    item = await opening_delivery(owner, worker)
     parent = await owner.admit(item, worker, lambda: True, wake=False)
     assert isinstance(parent, Received)
     return parent

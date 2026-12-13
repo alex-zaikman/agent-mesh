@@ -1,10 +1,11 @@
-"""Exercise actual Docker workloads through a provider-free OpenShell gateway."""
+"""Exercise actual Docker workloads through a dedicated OpenShell gateway."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -16,11 +17,13 @@ from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
 from agentmesh.contract.relay import GUEST_PYTHON
-from agentmesh.runtimes.sandbox import SandboxError
+from agentmesh.runtimes.sandbox import AllocationMode, SandboxError
 from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.spawner import SpawnContract, UnresolvedAllocation, open_mesh
 from agentmesh.spawner.openshell import OpenShell
+from tests.toolkit.access import qualify_access
 from tests.toolkit.gateway import WORKSPACE, connect, docker, images, isolated
+from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned
 
@@ -53,12 +56,15 @@ asyncio.run(main())
 """
 
 
-def factory_for(channel: grpc.aio.Channel, state: Path, image: str) -> OpenShell:
+def factory_for(
+    channel: grpc.aio.Channel, state: Path, image: str, *, approved: bool = False
+) -> OpenShell:
     return OpenShell(
         channel,
         gateway="test",
         workspace=WORKSPACE,
         state=state,
+        profiles={PROFILE: PROVIDER} if approved else None,
         image=image,
         argv=(
             "/bin/sh",
@@ -102,19 +108,51 @@ async def resources(channel: grpc.aio.Channel) -> list[pb.Sandbox]:
     return list(result.sandboxes)
 
 
-async def crash(directory: Path, image: str) -> None:
+async def hold(identity: str) -> None:
+    sys.stdout.write(identity + "\n")
+    sys.stdout.flush()
+    await asyncio.Event().wait()
+
+
+class LostReply(grpc.aio.UnaryUnaryClientInterceptor):
+    def __init__(self, stage: str) -> None:
+        self.stage = stage
+
+    async def intercept_unary_unary(self, continuation, client_call_details, request):
+        call = await continuation(client_call_details, request)
+        if type(request).__name__ == self.stage:
+            response = await call
+            await hold(response.receipt.desired.sandbox_id)
+        return call
+
+
+async def crash(directory: Path, image: str, stage: str) -> None:
     async with (
-        connect(directory) as channel,
-        factory_for(channel, directory / "state", image).open("worker") as runtime,
+        connect(directory, LostReply(stage)) as channel,
+        factory_for(channel, directory / "state", image, approved=True).managed(
+            "worker"
+        ) as (runtime, grants),
     ):
-        identity = await runtime.new(uuid4()).allocate()
-        sys.stdout.write(identity.id + "\n")
-        sys.stdout.flush()
-        await asyncio.Event().wait()
+        if stage == "allocated":
+            await hold((await runtime.new(uuid4()).allocate()).id)
+            return
+        sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+        identity = await sandbox.allocate()
+        grant = await grants.attach(
+            sandbox, uuid4(), PROFILE, datetime.now(UTC) + timedelta(minutes=2)
+        )
+        await grants.revoke(sandbox, grant)
+        await sandbox.stop()
+        assert stage == "stopped"
+        await hold(identity.id)
 
 
 async def recover_crash(
-    factory: OpenShell, channel: grpc.aio.Channel, directory: Path, image: str
+    factory: OpenShell,
+    channel: grpc.aio.Channel,
+    directory: Path,
+    image: str,
+    stage: str = "allocated",
 ) -> None:
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -123,6 +161,7 @@ async def recover_crash(
         "crash",
         str(directory),
         image,
+        stage,
         stdout=asyncio.subprocess.PIPE,
     )
     try:
@@ -137,7 +176,9 @@ async def recover_crash(
         await process.wait()
         await factory.reconcile("worker")
     assert await resources(channel) == []
-    logger.info("host killed and original resource recovered id=%s", original)
+    logger.info(
+        "host killed during %s and original resource recovered id=%s", stage, original
+    )
 
 
 async def qualify(channel: grpc.aio.Channel, state: Path, image: str) -> None:
@@ -247,8 +288,21 @@ async def missing_image(channel: grpc.aio.Channel, state: Path) -> None:
 
 async def main() -> None:
     with TemporaryDirectory() as tmp, images() as image:
-        async with isolated(Path(tmp)) as channel, asyncio.timeout(180):
+        async with isolated(Path(tmp)) as channel, asyncio.timeout(360):
             await qualify(channel, Path(tmp) / "state", image)
+            async with qualify_access(channel, Path(tmp), image):
+                for stage in (
+                    "AttachSandboxProviderRequest",
+                    "DetachSandboxProviderRequest",
+                    "stopped",
+                ):
+                    await recover_crash(
+                        factory_for(channel, Path(tmp) / "state", image),
+                        channel,
+                        Path(tmp),
+                        image,
+                        stage,
+                    )
             await missing_image(channel, Path(tmp) / "missing")
         logger.info("qualification workspace empty and removed")
 
@@ -256,6 +310,6 @@ async def main() -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     if len(sys.argv) > 1:
-        asyncio.run(crash(Path(sys.argv[2]), sys.argv[3]))
+        asyncio.run(crash(Path(sys.argv[2]), sys.argv[3], sys.argv[4]))
     else:
         asyncio.run(main())

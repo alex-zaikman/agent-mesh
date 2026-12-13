@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.contract.protocol import FailureCode, Reason
+from agentmesh.contract.protocol import FailureCode, Reason, Refused, SendReceipt
 from agentmesh.contract.relay import RelayExit
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.settings.wire import WireSettings
 from agentmesh.spawner import (
     AgentNameInUse,
+    AgentNotice,
     Mesh,
     NoticeKind,
     SpawnContract,
@@ -23,6 +24,7 @@ from agentmesh.spawner import (
 )
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
+from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant, hold_task_commit
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.sandboxes import compute
@@ -32,6 +34,131 @@ WORKER = SpawnContract("worker", can_talk_to=("source",))
 
 
 class TestDedicatedTurns:
+    async def test_profile_only_on_approved_opening(
+        self, mesh: Mesh, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+        ):
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory)
+            peer.ready.clear()
+            peer.revoked.clear()
+            receipt = await source.send(
+                "worker", "approved", credential_profile=PROFILE
+            )
+            name = await peer.attached.get()
+            assert (list(peer.resources[name].spec.providers), peer.executions) == (
+                [PROVIDER],
+                0,
+            )
+            peer.ready.set()
+            assert await source.next() == "approved"
+            assert await peer.detached.get() == name
+            await source.send("worker", "ordinary")
+            assert peer.stopped.empty()
+            peer.revoked.set()
+            assert await peer.deleted.get() == name
+            assert await source.next() == "ordinary"
+            assert await peer.deleted.get() != name
+            assert peer.attached.empty()
+            await worker.stop()
+            replay = await source.send(
+                "worker",
+                "approved",
+                credential_profile=PROFILE,
+                operation_id=receipt.operation_id,
+            )
+            assert isinstance(replay, SendReceipt) and isinstance(receipt, SendReceipt)
+            assert replay.message_id == receipt.message_id
+            changed = await source.send(
+                "worker", "approved", operation_id=receipt.operation_id
+            )
+            assert isinstance(changed, Refused) and changed.code == Reason.CONFLICT
+            refused = await source.send("worker", "new", credential_profile=PROFILE)
+            assert isinstance(refused, Refused) and refused.code == Reason.PERMISSION
+
+    async def test_removed_approval_terminates_queued_delivery(
+        self, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        contract = SpawnContract("worker", durable=True, can_talk_to=["source"])
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+            open_mesh(pinned(jetstream=True)) as mesh,
+        ):
+            peer.finish.clear()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(contract, factory)
+            await source.send("worker", "busy")
+            await peer.started.get()
+            await source.send("worker", "approved", credential_profile=PROFILE)
+            await worker.stop()
+            async with compute(tmp_path) as (replacement, plain):
+                worker = await mesh.spawn(contract, plain)
+                await broker_relay.terminated.wait()
+                assert replacement.attached.empty()
+                await source.send("worker", "next")
+                assert await source.next() == "next"
+                await worker.stop()
+
+    async def test_cancel_pending_grant_before_relay(
+        self, tmp_path: Path, mesh: Mesh
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+        ):
+            peer.ready.clear()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory)
+            denied = await source.send(
+                "worker", "unknown", credential_profile="unknown"
+            )
+            assert isinstance(denied, Refused) and denied.code == Reason.PERMISSION
+            await source.send("worker", "cancel", credential_profile=PROFILE)
+            name = await peer.attached.get()
+            assert await worker.cancel_turn(worker.active_turn_id)
+            assert (
+                await peer.detached.get(),
+                await peer.deleted.get(),
+                peer.executions,
+            ) == (name, name, 0)
+            await worker.stop()
+
+    async def test_expiry_during_profiled_commit_withdraws_charge(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        settings = SidecarSettings(turn_timeout=5)
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+            open_mesh(pinned(), settings=settings) as mesh,
+        ):
+            peer.probe.clear()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory)
+            with loop_clock() as clock:
+                await source.send("worker", "expire", credential_profile=PROFILE)
+                await peer.preparing.wait()
+                async with hold_task_commit(mesh) as writing:
+                    peer.probe.set()
+                    await writing.wait()
+                    clock.advance(settings.turn_timeout)
+                    assert await peer.detached.get() == await peer.created.get()
+                await peer.deleted.get()
+            assert peer.started.empty()
+            await worker.stop()
+        assert [
+            (r.turns, r.wakes) for r in caplog.records if r.msg == "task summary"
+        ] == [(0, 0)]
+
     async def test_one_launch_replies_twice_in_distinct_sandboxes(
         self, mesh: Mesh, tmp_path: Path
     ) -> None:
@@ -109,8 +236,10 @@ class TestDedicatedTurns:
             ("premature", "SandboxError", None, 1),
         ],
     )
+    @pytest.mark.parametrize("profile", [None, PROFILE])
     async def test_bridge_failure_is_not_success(
         self,
+        profile: str | None,
         mesh: Mesh,
         tmp_path: Path,
         fault: str,
@@ -118,13 +247,13 @@ class TestDedicatedTurns:
         status: int | None,
         starts: int,
     ) -> None:
-        async with compute(tmp_path) as (peer, factory):
+        async with compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory):
             peer.relay = fault
             notices = asyncio.Queue()
             source = Participant()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
             worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
-            await source.send("worker", "test")
+            await source.send("worker", credential_profile=profile, text="test")
             await peer.deleted.get()
             notice = (await notices.get()).notice
             assert (
@@ -135,18 +264,19 @@ class TestDedicatedTurns:
             ) == (NoticeKind.TURN_FAILED, reason, status, starts)
             await worker.stop()
 
+    @pytest.mark.parametrize("profile", [None, PROFILE])
     async def test_cancel_stops_compute_while_a_guest_send_is_draining(
-        self, mesh: Mesh, tmp_path: Path
+        self, profile: str | None, mesh: Mesh, tmp_path: Path
     ) -> None:
         async with (
-            compute(tmp_path) as (peer, factory),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
             asyncio.timeout(HUNG_TEST_GUARD),
         ):
             peer.finish.clear()
             source = Participant()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
             worker = await mesh.spawn(WORKER, factory)
-            await source.send("worker", "cancel")
+            await source.send("worker", credential_profile=profile, text="cancel")
             await peer.started.get()
             attempt = worker.active_turn_id
             async with asyncio.TaskGroup() as group, hold_task_commit(mesh) as writing:
@@ -209,11 +339,12 @@ class TestDedicatedTurns:
             await factory.reconcile(WORKER.name)
             assert peer.resources == {}
 
+    @pytest.mark.parametrize("profile", [None, PROFILE])
     async def test_durable_retry_allocates_after_cancel_and_reuses_delivery(
-        self, tmp_path: Path, broker_relay: BrokerRelay
+        self, profile: str | None, tmp_path: Path, broker_relay: BrokerRelay
     ) -> None:
         async with (
-            compute(tmp_path) as (peer, factory),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
             open_mesh(
                 pinned(jetstream=True), settings=SidecarSettings(retry_delays=(0.02,))
             ) as mesh,
@@ -224,7 +355,9 @@ class TestDedicatedTurns:
             worker = await mesh.spawn(
                 SpawnContract("worker", durable=True, can_talk_to=["source"]), factory
             )
-            receipt = await source.send("worker", "repeat")
+            receipt = await source.send(
+                "worker", credential_profile=profile, text="repeat"
+            )
             first = await peer.started.get()
             original = worker.active_turn_id
             assert await worker.cancel_turn(original)
@@ -241,6 +374,9 @@ class TestDedicatedTurns:
             ) == (receipt.message_id, receipt.message_id, 2, "repeat")
             await peer.deleted.get()
             await peer.deleted.get()
+            assert (
+                peer.attached.qsize() == peer.detached.qsize() == (2 if profile else 0)
+            )
             await worker.stop()
 
     async def test_wait_management_stale_parent_and_denied_route_preserve_reply(
@@ -265,10 +401,13 @@ class TestDedicatedTurns:
             assert denied.receipt.code == Reason.PERMISSION
             await worker.stop()
 
-    async def test_setup_timeout_withdraws_unclaimed_head(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("profile", [None, PROFILE])
+    async def test_setup_timeout_withdraws_unclaimed_head(
+        self, profile: str | None, tmp_path: Path
+    ) -> None:
         settings = SidecarSettings(turn_timeout=5)
         async with (
-            compute(tmp_path) as (peer, factory),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
             open_mesh(pinned(), settings=settings) as mesh,
         ):
             peer.probe.clear()
@@ -276,7 +415,7 @@ class TestDedicatedTurns:
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
             worker = await mesh.spawn(WORKER, factory)
             with loop_clock() as clock:
-                await source.send("worker", "expired")
+                await source.send("worker", credential_profile=profile, text="expired")
                 await peer.preparing.wait()
                 clock.advance(settings.turn_timeout)
                 await peer.deleted.get()
@@ -351,20 +490,24 @@ class TestDedicatedTurns:
                 pinned(jetstream=True), settings=SidecarSettings(retry_delays=(0.01,))
             ) as mesh,
         ):
-            notices = asyncio.Queue()
+            notices: list[AgentNotice] = []
             source = Participant()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
             worker = await mesh.spawn(
                 SpawnContract("worker", durable=True, can_talk_to=["source"]),
                 factory,
-                on_notice=notices.put_nowait,
+                on_notice=notices.append,
             )
             peer.relay = "unfinished"
             peer.delete.clear()
             try:
                 receipt = await source.send("worker", "test")
                 await peer.stopped.get()
-                assert (await notices.get()).notice.kind == NoticeKind.TURN_FAILED
+                assert [
+                    event.notice.kind
+                    for event in notices
+                    if event.notice.envelope_id == receipt.message_id
+                ] == [NoticeKind.TURN_FAILED]
                 peer.relay = "silent"
             finally:
                 peer.delete.set()

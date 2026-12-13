@@ -94,6 +94,7 @@ class Mesh:
         conversation: Conversation | None = None,
         budget: Budget | None = None,
         delegates: Mapping[str, Conversation] | None = None,
+        credential_profile: str | None = None,
         operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         """Start work from a live requester using the mesh defaults.
@@ -101,6 +102,8 @@ class Mesh:
         Override the conversation or budget for this task. Each entry in
         delegates grants that agent permission to open child work under
         the same budget. Retain operation_id to recover a lost receipt.
+        credential_profile approves a configured service only for this opening
+        delivery to a named dedicated worker.
         """
         if agent_owned.get():
             raise LifecycleError("agent code cannot start tasks")
@@ -119,6 +122,7 @@ class Mesh:
             conversation=conversation,
             budget=budget,
             delegates=delegates,
+            credential_profile=credential_profile,
             operation_id=operation_id,
         )
 

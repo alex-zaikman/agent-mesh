@@ -6,17 +6,26 @@ import asyncio
 import socket
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
+from agentmesh.credentials.grants import Grant, GrantDenied
 from agentmesh.logs.context import current_delivery, message_context
 from agentmesh.runtimes.lifecycle import join_operation
-from agentmesh.runtimes.sandbox import Sandbox, SandboxRuntime, UnresolvedAllocation
+from agentmesh.runtimes.sandbox import (
+    AllocationMode,
+    Sandbox,
+    SandboxRuntime,
+    UnresolvedAllocation,
+)
 from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.grants import Grants
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
+from agentmesh.sidecar.tasks import Handoff
 
 
 @asynccontextmanager
@@ -33,11 +42,27 @@ async def endpoint(
         await writer.wait_closed()
 
 
-async def cleanup(sandbox: Sandbox, timeout: float) -> None:
+async def cleanup(
+    sandbox: Sandbox,
+    timeout: float,
+    grants: Grants | None = None,
+    grant: Grant | None = None,
+) -> None:
     """Retain compute until interruption and provider clearance allow stop."""
     sandbox.interrupt()
     try:
         async with asyncio.timeout(timeout):
+            row = sandbox.allocation
+            if row.mode == AllocationMode.PROFILED and row.sandbox_id:
+                if grants is None:
+                    raise UnresolvedAllocation(row.name)
+                try:
+                    # Leave part of shutdown for one verified containment stop.
+                    async with asyncio.timeout(timeout * 0.8):
+                        await grants.revoke(sandbox, grant)
+                except Exception, asyncio.CancelledError:
+                    await sandbox.stop()
+                    raise
             await sandbox.stop()
             if sandbox.allocation.stopped and not sandbox.allocation.result:
                 await sandbox.release()
@@ -48,10 +73,12 @@ async def cleanup(sandbox: Sandbox, timeout: float) -> None:
         raise UnresolvedAllocation(sandbox.allocation.name) from error
 
 
-async def recover(runtime: SandboxRuntime, timeout: float) -> None:
+async def recover(
+    runtime: SandboxRuntime, timeout: float, grants: Grants | None = None
+) -> None:
     try:
         async for sandbox in runtime.pending():
-            await cleanup(sandbox, timeout)
+            await cleanup(sandbox, timeout, grants)
     except UnresolvedAllocation:
         raise
     except (Exception, asyncio.CancelledError) as error:
@@ -66,7 +93,10 @@ class DedicatedTurns:
         settings: SidecarSettings,
         dispatching: Callable[[], bool],
         report: Callable[[Notice], None],
+        grants: Grants | None = None,
     ) -> None:
+        self.grants = grants
+        self.grant: Grant | None = None
         self.runtime = runtime
         self.link = link
         self.settings = settings
@@ -85,6 +115,7 @@ class DedicatedTurns:
     def live(self) -> bool:
         return (
             not self.cancelled
+            and (self.grant is None or datetime.now(UTC) < self.grant.deadline)
             and self.active is not None
             and self.dispatching()
             and asyncio.get_running_loop().time() < self.deadline
@@ -117,17 +148,25 @@ class DedicatedTurns:
         self.link.turn_active = True
         self.link.ready.clear()
         self.cancelled = False
-        sandbox = self.runtime.new(uuid4())
+        self.grant = None
+        sandbox = self.runtime.new(
+            uuid4(),
+            AllocationMode.PROFILED if window.profile else AllocationMode.PROVIDER_FREE,
+        )
         self.active = sandbox
-        self.work = asyncio.create_task(self._execute(sandbox))
-        success = False
+        self.work = asyncio.create_task(
+            self._execute(sandbox, item.envelope.task_id, window.profile)
+        )
+        outcome = Settlement.RETRY
         try:
             await self.work
-            success = True
+            outcome = Settlement.ACK
             self.link.settle(Settlement.ACK)
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the attempt
             while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
                 error = error.exceptions[0]
+            if isinstance(error, GrantDenied):
+                outcome = Settlement.TERM
             kind = (
                 NoticeKind.TURN_INTERRUPTED
                 if isinstance(error, (TimeoutError, asyncio.CancelledError))
@@ -139,7 +178,9 @@ class DedicatedTurns:
             self.link.withdraw(item)
             self.link.wake = None
             try:
-                await cleanup(sandbox, self.settings.shutdown_timeout)
+                await cleanup(
+                    sandbox, self.settings.shutdown_timeout, self.grants, self.grant
+                )
             except UnresolvedAllocation:
                 self.link.settle(Settlement.LEAVE_PENDING)
                 raise
@@ -148,17 +189,27 @@ class DedicatedTurns:
                     await join_operation(self.draining)
                     self.draining = None
                 self.active = None
-            if not success:
-                self.link.settle(Settlement.RETRY)
+            self.link.settle(outcome)
             self.link.turn_active = False
             self.link.notify()
 
-    async def _execute(self, sandbox: Sandbox) -> None:
+    async def _execute(self, sandbox: Sandbox, task: UUID, profile: str | None) -> None:
         async with asyncio.timeout_at(self.deadline):
             if not self.live():
                 raise TimeoutError
+            deadline = datetime.now(UTC) + timedelta(
+                seconds=self.deadline - asyncio.get_running_loop().time()
+            )
             await sandbox.allocate()
+            if profile:
+                if not self.grants:
+                    raise GrantDenied("no grant policy")
+                self.grant = await self.grants.attach(sandbox, task, profile, deadline)
+                if not self.live():
+                    raise TimeoutError
             await sandbox.prepare_bridge(self.deadline)
+            if self.grant and self.grants:
+                await self.grants.ready(sandbox, self.grant)
             # A cancelled session can still be draining a task journal write.
             session = asyncio.create_task(self._handoff(sandbox))
             try:
@@ -170,12 +221,32 @@ class DedicatedTurns:
             if not self.live():
                 raise TimeoutError
 
+    def _start(self, sandbox: Sandbox, wake: Received) -> bool:
+        with message_context(wake):
+            delivery = current_delivery()
+            assert delivery is not None
+            start = Start(
+                challenge=uuid4(),
+                delivery=delivery,
+                correlation_id=wake.correlation_id,
+                payload=wake.payload,
+            )
+        if not self.live() or not sandbox.can_start():
+            return False
+        sandbox.start(start)
+        return True
+
     async def _handoff(self, sandbox: Sandbox) -> None:
         left, right = socket.socketpair()
         with left, right:
             async with endpoint(left) as local, endpoint(right) as remote:
                 wake = await self.link.claim(
-                    lambda: self.live() and sandbox.can_start(), wake=True
+                    lambda: self.live() and sandbox.can_start(),
+                    wake=True,
+                    handoff=Handoff(
+                        self.grant,
+                        lambda wake: self._start(sandbox, wake),
+                    ),
                 )
                 if wake is None:
                     raise InterruptedError("handoff refused")
@@ -199,17 +270,6 @@ class DedicatedTurns:
             queue_bytes=self.settings.socket_queue_bytes,
             turn_live=self.live,
         )
-        delivery = current_delivery()
-        assert delivery is not None
-        start = Start(
-            challenge=uuid4(),
-            delivery=delivery,
-            correlation_id=wake.correlation_id,
-            payload=wake.payload,
-        )
-        if not self.live():
-            raise TimeoutError
-        sandbox.start(start)
         self.link.observe_wake(wake)
         async with asyncio.TaskGroup() as group:
             group.create_task(session.run())

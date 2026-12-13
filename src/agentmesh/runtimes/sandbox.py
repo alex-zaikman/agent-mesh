@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from agentmesh.contract.relay import RelayExit, Start
 from agentmesh.contract.sandbox import SandboxIdentity
@@ -41,6 +41,7 @@ class Scope(BaseModel):
 
 
 class AllocationMode(StrEnum):
+    PROFILED = "profiled"
     PROVIDER_FREE = "provider-free"
 
 
@@ -57,6 +58,12 @@ class Allocation(BaseModel):
     sandbox_id: str | None = None
     instance: str | None = None
     epoch: str | None = None
+    attach_request: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    detach_request: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     stop_request: UUID | None = None
     stopped: bool = False
     released: bool = False
@@ -88,6 +95,10 @@ class Sandbox(Protocol):
     @property
     def allocation(self) -> Allocation: ...
     async def allocate(self) -> SandboxIdentity: ...
+    async def link_attach(self, request: UUID) -> None: ...
+    def expect(self, provider: str | None, epoch: str) -> None: ...
+    async def verify(self, *, detaching: str | None = None) -> None: ...
+    async def revoked(self, request: UUID, epoch: str) -> None: ...
     async def prepare_bridge(self, deadline: float) -> None: ...
     def can_start(self) -> bool: ...
     def start(self, work: Start) -> None: ...
@@ -100,7 +111,9 @@ class Sandbox(Protocol):
 
 
 class SandboxRuntime(Protocol):
-    def new(self, attempt: UUID) -> Sandbox: ...
+    def new(
+        self, attempt: UUID, mode: AllocationMode = AllocationMode.PROVIDER_FREE
+    ) -> Sandbox: ...
     def pending(self) -> AsyncIterator[Sandbox]: ...
 
 
