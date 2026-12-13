@@ -201,3 +201,36 @@ async def test_unconfirmed_revocation_never_releases(
             sandbox.allocation.released,
             peer.deleted.qsize(),
         ) == (stops, False, 0)
+
+
+async def test_recovery_contains_verified_attachment_when_detach_fails(
+    tmp_path: Path,
+) -> None:
+    async with compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory):
+        peer.reject_detach = True
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            identity = await sandbox.allocate()
+            grant = await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE)
+            with pytest.raises(AioRpcError):
+                await grants.revoke(sandbox, grant)
+        with pytest.raises(UnresolvedAllocation):
+            await factory.reconcile("worker")
+        assert (peer.stopped.qsize(), peer.deleted.qsize()) == (1, 0)
+        assert await peer.stopped.get() == identity.name
+
+
+async def test_recovery_quarantines_changed_attach_epoch(tmp_path: Path) -> None:
+    async with compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory):
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            identity = await sandbox.allocate()
+            await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE)
+        peer.resources[identity.name].spec.provider_attachment_epoch = str(uuid4())
+        with pytest.raises(UnresolvedAllocation):
+            await factory.reconcile("worker")
+        assert (peer.detached.qsize(), peer.stopped.qsize(), peer.deleted.qsize()) == (
+            0,
+            0,
+            0,
+        )

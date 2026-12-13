@@ -125,6 +125,9 @@ class OpenShellSandbox:
     async def verify(self, *, detaching: str | None = None) -> None:
         if await self._read(detaching=detaching) != pb.SANDBOX_PHASE_READY:
             raise SandboxError("sandbox unavailable")
+        # Preserve the verified epoch before a child can outlive its supervisor.
+        if self.providers and not self.allocation.attach_epoch:
+            await self._save(attach_epoch=self.expected_epoch)
 
     async def revoked(self, request: UUID, epoch: str) -> None:
         self.expect(None, epoch)

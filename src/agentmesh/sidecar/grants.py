@@ -143,6 +143,8 @@ class Grants:
             grant, detach = await run_blocking(self._recover, row)
             if not grant or row.detach_request or not row.attach_request:
                 return
+            if row.attach_epoch:
+                sandbox.expect(grant.provider, row.attach_epoch)
         else:
             if (
                 grant.binding.sandbox != row.identity

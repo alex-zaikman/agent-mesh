@@ -61,6 +61,9 @@ class Allocation(BaseModel):
     attach_request: UUID | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    attach_epoch: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     detach_request: UUID | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

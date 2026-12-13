@@ -61,6 +61,7 @@ class Compute(OpenShellPeer):
         self.detached: asyncio.Queue[str] = asyncio.Queue()
         self.lost_attach = False
         self.lost_detach = False
+        self.reject_detach = False
         self.version_conflict = False
         self.observing_detach = asyncio.Event()
         self.ready = asyncio.Event()
@@ -113,6 +114,8 @@ class Compute(OpenShellPeer):
         request: pb.DetachSandboxProviderRequest,
         context: grpc.aio.ServicerContext,
     ) -> pb.DetachSandboxProviderResponse:
+        if self.reject_detach:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "unavailable")
         if self.version_conflict:
             self.version_conflict = False
             self.resources[request.sandbox].metadata.resource_version += 1
