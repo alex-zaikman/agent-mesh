@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from pydantic import RootModel
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import Delivery
@@ -114,7 +115,7 @@ class TestSupervisedDispatch:
             async with wire_peer(path) as bridge:
                 await bridge.start_wait()
                 async with connect(path) as sender:
-                    await sender.reply("question", message.root)
+                    await sender.reply(Kind.QUESTION, message.root)
                 response = await bridge.reply()
                 assert isinstance(response, Delivery)
                 results.put_nowait(response.message)
@@ -154,7 +155,7 @@ class TestSupervisedDispatch:
                     first.correlation_id,
                     first.message_id,
                 )
-                reply_id = await teammate.reply("answer", "reply", parent=question)
+                reply_id = await teammate.reply(Kind.ANSWER, "reply", parent=question)
                 reply = await results.get()
                 assert (
                     reply.id,

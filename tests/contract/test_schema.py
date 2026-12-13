@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentmesh.contract.conversation import CustomKind
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import (
     Delegation,
@@ -67,6 +68,11 @@ class TestWireSchema:
         [
             pytest.param(encode_envelope(an_envelope()), ENVELOPE, id="envelope"),
             pytest.param(encode_frame(a_send()), REQUEST, id="send"),
+            pytest.param(
+                encode_frame(a_send(action=CustomKind("approve"))),
+                REQUEST,
+                id="custom-reply",
+            ),
             pytest.param(
                 encode_frame(a_send(action=Delegation(delegate_to="worker"))),
                 REQUEST,

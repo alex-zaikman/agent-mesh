@@ -12,6 +12,7 @@ from uuid import uuid7
 
 import pytest
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.broker.server import HOST, RunningServer
@@ -166,7 +167,7 @@ class TestLifetime:
                 async def send() -> SendUnconfirmed:
                     with pytest.raises(SendUnconfirmed) as error:
                         await bridge.reply(
-                            "result",
+                            Kind.RESULT,
                             "lost confirmation",
                             parent=parent,
                             operation_id=operation,

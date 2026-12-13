@@ -7,7 +7,7 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import correlation
+from agentmesh.bridge import CustomKind, Kind, correlation
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bus.errors import Timeout
@@ -56,7 +56,7 @@ class TestExchange:
             assert one.conversation_id != two.conversation_id
             waiting = tasks.create_task(bob.wait())
             replies = await asyncio.gather(
-                *(bob.reply("result", "reply", parent=m) for m in (one, two))
+                *(bob.reply(Kind.RESULT, "reply", parent=m) for m in (one, two))
             )
             for request, receipt in zip((one, two), replies, strict=True):
                 answer = await alice.wait()
@@ -215,7 +215,7 @@ class TestExchange:
             trace = uuid7()
             with correlation(trace):
                 replay = await bob.reply(
-                    "result",
+                    Kind.RESULT,
                     request.payload,
                     operation_id=request.operation_id,
                     parent=message,
@@ -226,7 +226,7 @@ class TestExchange:
                 Status.CLOSED,
             )
             assert (
-                await bob.reply("thanks", "thanks", parent=message)
+                await bob.reply(CustomKind("thanks"), "thanks", parent=message)
             ).code == Reason.CLOSED
             await bus.publish(ALICE.subject, b"marker")
             assert (await subscription.next(HUNG_TEST_GUARD)).payload == b"marker"

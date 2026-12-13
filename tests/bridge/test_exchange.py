@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import BridgeClient, connect, parse_payload
 from agentmesh.bridge.errors import (
     BridgeProtocolError,
@@ -52,7 +53,7 @@ class TestExchange:
         model = Memo(text="one\n雪")
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.reply("result", model, **REPLY_OPTIONS))
+            sent = peer.task(bridge.reply(Kind.RESULT, model, **REPLY_OPTIONS))
             request = await link.request()
             assert isinstance(request, Send)
             assert request == Send(
@@ -95,9 +96,9 @@ class TestExchange:
             link = await peer.connection()
             waiting = peer.task(bridge.wait())
             wait_request = await link.request()
-            first = peer.task(bridge.reply("result", "one", **REPLY_OPTIONS))
+            first = peer.task(bridge.reply(Kind.RESULT, "one", **REPLY_OPTIONS))
             first_request = await link.request()
-            second = peer.task(bridge.reply("result", "two", **REPLY_OPTIONS))
+            second = peer.task(bridge.reply(Kind.RESULT, "two", **REPLY_OPTIONS))
             second_request = await link.request()
 
             with pytest.raises(WaitPending):
@@ -141,7 +142,7 @@ class TestExchange:
     ) -> None:
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.reply("result", "work", **REPLY_OPTIONS))
+            sent = peer.task(bridge.reply(Kind.RESULT, "work", **REPLY_OPTIONS))
             request = await link.request()
             await link.reply(
                 Sent(
@@ -164,7 +165,7 @@ class TestExchange:
     ) -> None:
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            sent = peer.task(bridge.reply("result", "hello", **REPLY_OPTIONS))
+            sent = peer.task(bridge.reply(Kind.RESULT, "hello", **REPLY_OPTIONS))
             request = await link.request()
             await link.reply(
                 Failure(
@@ -195,13 +196,13 @@ class TestExchange:
                     {"delegate_to": "worker"}, "invalid", **REPLY_OPTIONS
                 )
             with pytest.raises(ValueError, match="parent"):
-                await bridge.reply("result", "without a delivery")
+                await bridge.reply(Kind.RESULT, "without a delivery")
             with pytest.raises(ValueError, match="parent"):
                 await bridge.delegate("worker", "without a delivery")
             with pytest.raises(ValidationError):
                 await bridge.wait(float("inf"))
             with pytest.raises(ProtocolError):
-                await bridge.reply("result", "x" * MAX_FRAME_BYTES, **REPLY_OPTIONS)
+                await bridge.reply(Kind.RESULT, "x" * MAX_FRAME_BYTES, **REPLY_OPTIONS)
             with pytest.raises(ValidationError):
                 parse_payload(
                     received(

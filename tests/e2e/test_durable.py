@@ -11,7 +11,7 @@ from uuid import uuid7
 import pytest
 from mcp import Client
 
-from agentmesh.bridge import MessageRef, correlation
+from agentmesh.bridge import Kind, MessageRef, correlation
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
@@ -52,10 +52,10 @@ class TestDurable:
                 await agent.stop()
                 one, two = await peer.messages.get(), await peer.messages.get()
                 for request in (two, one):
-                    assert (await peer.reply(request, "result", "reply")).message_id
+                    assert (await peer.reply(request, Kind.RESULT, "reply")).message_id
                 for parent in (first.message_id, uuid7()):
                     denied = await peer.client.reply(
-                        "result",
+                        Kind.RESULT,
                         "reply",
                         parent=MessageRef(
                             message_id=parent, conversation_id=one.conversation_id
@@ -134,7 +134,7 @@ class TestDurable:
                     requests[name] = await worker.delegate(incoming, peer, "request")
                     await barrier.wait()
                 elif text == "request":
-                    await worker.reply(incoming, "result", "reply")
+                    await worker.reply(incoming, Kind.RESULT, "reply")
                 else:
                     replies.put_nowait((name, incoming))
 

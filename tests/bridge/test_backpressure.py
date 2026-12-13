@@ -8,6 +8,7 @@ from uuid import uuid7
 
 import pytest
 
+from agentmesh.bridge import Kind
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.bridge.client import logger as bridge_log
 from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
@@ -35,7 +36,7 @@ class TestBackpressure:
             link = await peer.connection()
             payload = sized(MAX_FRAME_BYTES, a_send, encode_frame).payload
             with link.pause_reads() as readable:
-                first = peer.task(bridge.reply("result", payload, **REPLY_OPTIONS))
+                first = peer.task(bridge.reply(Kind.RESULT, payload, **REPLY_OPTIONS))
                 await readable.wait()
                 entered = asyncio.Event()
                 second = peer.task(_begin_wait(bridge, entered))
@@ -62,7 +63,7 @@ class TestBackpressure:
             link = await peer.connection()
             payload = sized(MAX_FRAME_BYTES, a_send, encode_frame).payload
             with link.pause_reads() as readable:
-                send = peer.task(bridge.reply("result", payload, **REPLY_OPTIONS))
+                send = peer.task(bridge.reply(Kind.RESULT, payload, **REPLY_OPTIONS))
                 await readable.wait()
                 link.abort()
             with pytest.raises(SendUnconfirmed) as error:
@@ -78,7 +79,7 @@ class TestBackpressure:
             link = await peer.connection()
             with loop_clock() as clock, correlation(request.correlation_id):
                 sending = peer.task(
-                    bridge.reply("result", request.payload, **REPLY_OPTIONS)
+                    bridge.reply(Kind.RESULT, request.payload, **REPLY_OPTIONS)
                 )
                 dispatched = await link.request()
                 assert dispatched == request.model_copy(update={"id": dispatched.id})
@@ -115,9 +116,9 @@ async def test_wrong_correlation_releases_all_dispatched_requests(
         ):
             bridge = await stack.enter_async_context(connect(peer.path))
         link = await peer.connection()
-        first = peer.task(bridge.reply("result", "first", **REPLY_OPTIONS))
+        first = peer.task(bridge.reply(Kind.RESULT, "first", **REPLY_OPTIONS))
         first_request = await link.request()
-        second = peer.task(bridge.reply("result", "second", **REPLY_OPTIONS))
+        second = peer.task(bridge.reply(Kind.RESULT, "second", **REPLY_OPTIONS))
         second_request = await link.request()
         waiting = peer.task(bridge.wait())
         await link.request()

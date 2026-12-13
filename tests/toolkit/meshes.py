@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from pydantic import RootModel
 
+from agentmesh.bridge import MessageKind
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.contract.trace import DeliveryContext
@@ -106,7 +107,7 @@ class Participant:
         )
 
     async def reply(
-        self, parent: DeliveryContext, kind: str, text: str, **options: Any
+        self, parent: DeliveryContext, kind: MessageKind, text: str, **options: Any
     ) -> SendReceipt | Refused:
         return await self.client.reply(kind, RootModel(text), parent=parent, **options)
 

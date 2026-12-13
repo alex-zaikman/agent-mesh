@@ -10,10 +10,9 @@ from uuid import uuid7
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.bridge import correlation
+from agentmesh.bridge import CustomKind, Kind, Reason, SendReceipt, Status, correlation
 from agentmesh.bridge.client import connect
-from agentmesh.contract.conversation import Action, Status
-from agentmesh.contract.protocol import Reason, SendReceipt
+from agentmesh.contract.conversation import Action
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import (
     Budget,
@@ -22,6 +21,7 @@ from agentmesh.spawner import (
     Mesh,
     MeshClosed,
     NoticeKind,
+    Role,
     open_mesh,
     presets,
 )
@@ -42,12 +42,12 @@ class TestConversations:
         await author.send("worker", "draft")
         parent = await worker.messages.get()
         operation = uuid7()
-        result = await worker.reply(parent, "result", "done", operation_id=operation)
+        result = await worker.reply(parent, Kind.RESULT, "done", operation_id=operation)
         assert (await author.messages.get()).message_id == result.message_id
 
         await handle.stop()
         await worker.spawn(mesh, "worker", durable=False)
-        replay = await worker.reply(parent, "result", "done", operation_id=operation)
+        replay = await worker.reply(parent, Kind.RESULT, "done", operation_id=operation)
         assert replay.code == Reason.PERMISSION
 
     async def test_requester_in_a_durable_pool_exhausts_attempts_without_self_review(
@@ -91,41 +91,47 @@ class TestConversations:
             await b.spawn(mesh, "worker", durable=durable, can_talk_to=["author"])
             await a.send("worker", "work")
             parent = await b.messages.get()
+            assert parent.kind is Kind.REQUEST
+            assert parent.actions[0].kind is Kind.QUESTION
             assert parent.actions == tuple(
                 Action(kind=k, target="agent.author")
                 for k in ("question", "update", "result")
             )
             operation = uuid7()
-            first = await b.reply(parent, "update", "checking", operation_id=operation)
+            first = await b.reply(
+                parent, Kind.UPDATE, "checking", operation_id=operation
+            )
             trace = uuid7()
             with correlation(trace):
                 replay = await b.reply(
-                    parent, "update", "checking", operation_id=operation
+                    parent, Kind.UPDATE, "checking", operation_id=operation
                 )
             assert replay == first.model_copy(update={"correlation_id": trace})
             assert (
-                await b.reply(parent, "update", "other", operation_id=operation)
+                await b.reply(parent, Kind.UPDATE, "other", operation_id=operation)
             ).code == Reason.CONFLICT
-            await b.reply(parent, "update", "working")
-            await b.reply(parent, "question", "which?")
-            assert (await b.reply(parent, "update", "more")).code == Reason.WAITING
+            await b.reply(parent, Kind.UPDATE, "working")
+            await b.reply(parent, Kind.QUESTION, "which?")
+            assert (await b.reply(parent, Kind.UPDATE, "more")).code == Reason.WAITING
             updates = [await a.messages.get() for _ in range(3)]
             assert [(m.kind, m.hops) for m in updates] == [
                 ("update", 1),
                 ("update", 2),
                 ("question", 3),
             ]
-            await a.reply(updates[-1], "answer", "second")
+            await a.reply(updates[-1], Kind.ANSWER, "second")
             answer = await b.messages.get()
-            assert (await b.reply(parent, "result", "stale")).code == Reason.UNKNOWN
-            await b.reply(answer, "result", "done")
+            assert (await b.reply(parent, Kind.RESULT, "stale")).code == Reason.UNKNOWN
+            await b.reply(answer, Kind.RESULT, "done")
             result = await a.messages.get()
             assert (result.status, result.hops, result.actions) == (
                 Status.CLOSED,
                 5,
                 (),
             )
-            assert (await a.reply(result, "thanks", "thanks")).code == Reason.CLOSED
+            assert (
+                await a.reply(result, CustomKind("thanks"), "thanks")
+            ).code is Reason.CLOSED
             await a.send("worker", "marker")
             assert [await b.next() for _ in range(3)] == ["work", "second", "marker"]
 
@@ -136,11 +142,14 @@ class TestConversations:
         await a.spawn(mesh, "owner", durable=False, can_talk_to=["worker", "owner"])
         for worker, name in ((b, "worker"), (c, "stranger")):
             await worker.spawn(mesh, name, durable=False, can_talk_to=["owner"])
+        submit = CustomKind("submit")
+        approve = CustomKind("approve")
+        reject = CustomKind("reject")
         approval = Conversation(
             name="approval",
-            start="submit",
-            rules={"submit": {"responder": ["approve", "reject"]}},
-            end=["approve", "reject"],
+            start=submit,
+            rules={submit: {Role.RESPONDER: [approve, reject]}},
+            end=[approve, reject],
         )
         trace = uuid7()
         assert (
@@ -151,29 +160,29 @@ class TestConversations:
         with correlation(trace):
             await a.send("worker", "changes", conversation=approval)
             parent = await b.messages.get()
-            attempt = await c.reply(parent, "approve", "forged")
+            attempt = await c.reply(parent, approve, "forged")
         assert (attempt.code, attempt.actions, attempt.task_id) == (
             Reason.UNKNOWN,
             (),
             None,
         )
         assert (await b.delegate(parent, "owner", "no")).code == Reason.PERMISSION
-        denied = await b.reply(parent, "result", "unknown")
+        denied = await b.reply(parent, Kind.RESULT, "unknown")
         assert denied.actions == parent.actions
-        await b.reply(parent, "approve", "ok")
-        assert (await a.messages.get()).kind == "approve"
+        await b.reply(parent, approve, "ok")
+        assert (await a.messages.get()).kind == approve
 
     async def test_conflicting_decisions_have_one_winner(self, mesh: Mesh) -> None:
         a, b = Participant(), Participant()
         await a.spawn(mesh, "author", durable=False, can_talk_to=["worker"])
         await b.spawn(mesh, "worker", durable=False, can_talk_to=["author"])
         await a.send("worker", "draft", conversation=presets.review())
-        await b.reply(await b.messages.get(), "result", "result")
+        await b.reply(await b.messages.get(), Kind.RESULT, "result")
         parent = await a.messages.get()
         async with connect(a.path) as other:
             results = await asyncio.gather(
-                a.reply(parent, "accept", "accepted"),
-                other.reply("revision", '"again"', parent=parent),
+                a.reply(parent, Kind.ACCEPT, "accepted"),
+                other.reply(Kind.REVISION, '"again"', parent=parent),
             )
         assert sorted(type(r).__name__ for r in results) == ["Refused", "SendReceipt"]
         accepted = next(r for r in results if isinstance(r, SendReceipt))
@@ -193,7 +202,7 @@ class TestConversations:
         }
         first = await b.spawn(mesh, "one", **options)
         await a.send(route, "draft", conversation=presets.review())
-        await b.reply(await b.messages.get(), "result", "initial")
+        await b.reply(await b.messages.get(), Kind.RESULT, "initial")
         draft = await a.messages.get()
         await first.stop()
         await c.spawn(mesh, "two", **options)
@@ -202,14 +211,14 @@ class TestConversations:
                 Action(kind="accept", target=route),
                 Action(kind="revision", target=route),
             )
-            await a.reply(draft, "revision", "again")
+            await a.reply(draft, Kind.REVISION, "again")
             revision = await c.messages.get()
             assert revision.conversation_id == draft.conversation_id
-            await c.reply(revision, "result", "new")
+            await c.reply(revision, Kind.RESULT, "new")
             draft = await a.messages.get()
         assert draft.actions == (Action(kind="accept", target=route),)
-        assert (await a.reply(draft, "revision", "again")).code == Reason.KIND
-        await a.reply(draft, "accept", "done")
+        assert (await a.reply(draft, Kind.REVISION, "again")).code == Reason.KIND
+        await a.reply(draft, Kind.ACCEPT, "done")
         assert (await c.messages.get()).status == Status.CLOSED
 
     async def test_invalid_delegate_is_rejected_before_opening_work(
@@ -255,7 +264,7 @@ class TestConversations:
         assert (
             await b.delegate(parent, "agent.worker", "again")
         ).code == Reason.CONFLICT
-        assert (await b.reply(parent, "result", "thanks")).code == Reason.CLOSED
+        assert (await b.reply(parent, Kind.RESULT, "thanks")).code == Reason.CLOSED
         assert (await b.delegate(child, "worker", "again")).code == Reason.HOPS
 
     async def test_fanout_competes_for_one_turn_and_other_tasks_continue(
@@ -312,7 +321,7 @@ class TestConversations:
 
         async def handle(text: str) -> None:
             receipts.put_nowait(
-                await b.client.reply("update", '"checking"', operation_id=progress)
+                await b.client.reply(Kind.UPDATE, '"checking"', operation_id=progress)
             )
             updated.set()
             await asyncio.Event().wait()
@@ -351,20 +360,22 @@ class TestConversations:
             ) == (2, first.message_id, first.conversation_id)
             assert Action(kind="result", target="agent.author") in retry.actions
             recovered = await b.reply(
-                retry, "update", "checking", operation_id=progress
+                retry, Kind.UPDATE, "checking", operation_id=progress
             )
             assert (recovered.message_id, recovered.actions) == (
                 update.message_id,
                 retry.actions,
             )
-            await b.reply(retry, "result", "ok")
+            await b.reply(retry, Kind.RESULT, "ok")
             final = await a.messages.get()
             assert (final.kind, final.hops, final.status) == (
                 "result",
                 2,
                 Status.CLOSED,
             )
-            assert (await a.reply(final, "thanks", "thanks")).code == Reason.CLOSED
+            assert (
+                await a.reply(final, CustomKind("thanks"), "thanks")
+            ).code == Reason.CLOSED
         summary = [r for r in caplog.records if r.msg == "task summary"][-1]
         assert (
             summary.turns,

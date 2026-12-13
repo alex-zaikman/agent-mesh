@@ -20,6 +20,7 @@ from agentmesh.bridge.errors import (
     SendUnconfirmed,
     WaitPending,
 )
+from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
@@ -129,7 +130,7 @@ class BridgeClient:
 
     async def reply(
         self,
-        kind: str,
+        kind: MessageKind,
         payload: str | BaseModel,
         *,
         parent: Received | MessageRef | None = None,
@@ -137,6 +138,7 @@ class BridgeClient:
     ) -> SendReceipt | Refused:
         """Reply to the active delivery or an explicit parent from wait().
 
+        Use Kind for presets or CustomKind for customer-defined replies.
         The sidecar supplies the destination. Retain operation_id for retries.
         """
         if not isinstance(kind, str):

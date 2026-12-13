@@ -10,7 +10,7 @@ from uuid import UUID, uuid7
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge import Refused, SendReceipt, correlation
+from agentmesh.bridge import Kind, Refused, SendReceipt, correlation
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.logs.context import ContextFilter, current_correlation_id
 from agentmesh.runtimes.handler import InProcessRuntime
@@ -59,7 +59,7 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
                 log.info("Handling job")
                 request_scope.put_nowait(current_correlation_id())
                 replies.put_nowait(
-                    await bridge.reply("result", RootModel(job.root.upper()))
+                    await bridge.reply(Kind.RESULT, RootModel(job.root.upper()))
                 )
 
             async with InProcessRuntime(RootModel[str], handle) as runtime:

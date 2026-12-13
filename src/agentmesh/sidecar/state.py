@@ -12,6 +12,8 @@ from agentmesh.contract.conversation import (
     Action,
     Budget,
     Conversation,
+    CustomKind,
+    MessageKind,
     Role,
     Status,
 )
@@ -25,7 +27,7 @@ from agentmesh.contract.subjects import AgentName, agent_subject
 MAX_ROUTE_LENGTH = 1024
 WAKE_CONTEXT_ALLOWANCE = 256
 MAX_ACTION_OVERHEAD = (
-    len(Action(kind="x" * MAX_KIND_LENGTH, target="").model_dump_json()) + 1
+    len(Action(kind=CustomKind("x" * MAX_KIND_LENGTH), target="").model_dump_json()) + 1
 )  # Separator between actions.
 
 
@@ -52,7 +54,7 @@ class Publication(BaseModel):
     subject: str
     digest: str
     intent: str
-    kind: str
+    kind: MessageKind
     hops: int
     parent: UUID | None
     branch: UUID | None
@@ -67,10 +69,10 @@ class Branch(BaseModel):
     group: str | None
     subject: str
     rules: Conversation
-    current: str
+    current: MessageKind
     latest: UUID
     hops: int
-    counts: dict[str, int]
+    counts: dict[MessageKind, int]
     parents: dict[Role, UUID] = Field(default_factory=dict)
     pending: UUID | None = None
 
@@ -81,19 +83,19 @@ class Branch(BaseModel):
 
     def role(self, name: str) -> Role | None:
         if name == self.responder:
-            return "responder"
+            return Role.RESPONDER
         if name == self.requester:
-            return "requester"
+            return Role.REQUESTER
         return None
 
     def target(self, role: Role) -> str:
-        if role == "responder":
+        if role == Role.RESPONDER:
             return agent_subject(self.requester)
         return self.subject if self.group else agent_subject(self.responder)
 
     def advance(self, step: Publication) -> None:
         # A pooled responder may be replaced while its publication is in flight.
-        actor: Role = "requester" if step.sender == self.requester else "responder"
+        actor = Role.REQUESTER if step.sender == self.requester else Role.RESPONDER
         self.current = step.kind
         self.hops = step.hops
         self.latest = step.message_id
@@ -408,7 +410,8 @@ class Task(BaseModel):
             return Reason.TURNS
         self.branches[branch_id] = branch
         if item.group and (
-            branch.latest == message.id or branch.parents.get("responder") == message.id
+            branch.latest == message.id
+            or branch.parents.get(Role.RESPONDER) == message.id
         ):
             branch.responder = worker
         self.deliveries[key] = Admission(

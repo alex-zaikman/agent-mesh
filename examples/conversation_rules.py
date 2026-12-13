@@ -14,7 +14,14 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from agentmesh.bridge import Refused, SendReceipt, current_delivery
+from agentmesh.bridge import (
+    CustomKind,
+    Kind,
+    MessageKind,
+    Refused,
+    SendReceipt,
+    current_delivery,
+)
 from agentmesh.bridge.client import connect
 from agentmesh.runtimes.handler import in_process
 from agentmesh.spawner import (
@@ -25,32 +32,37 @@ from agentmesh.spawner import (
     presets,
 )
 
+# This courtesy reply is deliberately outside the preset.
+THANKS = CustomKind("thanks")
+WORKER = "worker"
+
 
 class Message(BaseModel):
     text: str
 
 
-def scripted_reply(kind: str, message: Message) -> tuple[str, Message]:
+def scripted_reply(kind: MessageKind, message: Message) -> tuple[MessageKind, Message]:
     """Choose the mock agent's next message independently of the mesh rules."""
     match kind:
-        case "request":
-            return "question", Message(text="Who is it for?")
-        case "question":
-            return "answer", Message(text="Ada")
-        case "answer":
-            return "result", Message(text=f"Hello, {message.text}!")
-        case "result":
-            # Deliberately try to reply after the conversation has closed.
-            return "thanks", Message(text="Thanks!")
+        case Kind.REQUEST:
+            return Kind.QUESTION, Message(text="Who is it for?")
+        case Kind.QUESTION:
+            return Kind.ANSWER, Message(text="Ada")
+        case Kind.ANSWER:
+            return Kind.RESULT, Message(text=f"Hello, {message.text}!")
+        case Kind.RESULT:
+            return THANKS, Message(text="Thanks!")
         case _:
             raise ValueError(f"Unexpected message kind {kind}")
 
 
 async def collaborate(executable: Path) -> None:
-    requester_contract = SpawnContract("requester", can_talk_to=("worker",))
-    worker_contract = SpawnContract("worker", can_talk_to=(requester_contract.name,))
+    requester_contract = SpawnContract("requester", can_talk_to=(WORKER,))
+    worker_contract = SpawnContract(WORKER, can_talk_to=(requester_contract.name,))
     loop = asyncio.get_running_loop()
-    finished: asyncio.Future[tuple[str, SendReceipt | Refused]] = loop.create_future()
+    finished: asyncio.Future[tuple[MessageKind, SendReceipt | Refused]] = (
+        loop.create_future()
+    )
 
     @asynccontextmanager
     async def start_mock_agent(path: Path) -> AsyncGenerator[StartedRuntime]:
@@ -67,7 +79,7 @@ async def collaborate(executable: Path) -> None:
 
                 kind, reply = scripted_reply(delivery.kind, message)
                 outcome = await bridge.reply(kind, reply)
-                if kind == "thanks" or isinstance(outcome, Refused):
+                if kind == THANKS or isinstance(outcome, Refused):
                     finished.set_result((kind, outcome))
 
             async with handle:
@@ -85,11 +97,11 @@ async def collaborate(executable: Path) -> None:
                 conversation=presets.collaboration(max_questions=1),
             )
             if isinstance(opened, Refused):
-                finished.set_result(("request", opened))
+                finished.set_result((Kind.REQUEST, opened))
 
             match await finished:
-                case "thanks", Refused(code=reason):
-                    print(f"{requester.name} [thanks] blocked ({reason})")
+                case kind, Refused(code=reason) if kind == THANKS:
+                    print(f"{requester.name} [{kind}] blocked ({reason})")
                 case kind, Refused(code=reason):
                     raise RuntimeError(f"{kind} blocked ({reason})")
                 case _:

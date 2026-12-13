@@ -6,7 +6,7 @@ from uuid import UUID, uuid7
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
-from agentmesh.contract.conversation import Kind
+from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.subjects import CONCRETE_SUBJECT, AgentName
 from agentmesh.contract.wire import (
     Count,
@@ -39,7 +39,7 @@ class Message[Branch](WireModel):
     operation_id: UUID
     conversation_id: Branch
     in_reply_to: UUID | None
-    kind: Kind
+    kind: MessageKind
     done: bool
 
     @field_validator("target")

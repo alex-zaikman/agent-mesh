@@ -7,8 +7,15 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.conversation import Status
-from agentmesh.spawner import Budget, Conversation, presets
+from agentmesh.spawner import (
+    Budget,
+    Conversation,
+    CustomKind,
+    Kind,
+    Role,
+    Status,
+    presets,
+)
 from tests.toolkit.conversations import paths
 
 
@@ -25,36 +32,61 @@ class TestConversations:
     def test_every_path_closes(self, definition: Conversation, length: int) -> None:
         assert max(map(len, paths(definition))) == length
 
+    def test_preset_kinds_and_roles_survive_json_round_trip(self) -> None:
+        rules = presets.collaboration(max_questions=1)
+        restored = Conversation.model_validate_json(rules.model_dump_json())
+        assert restored.start is Kind.REQUEST
+        assert next(iter(restored.rules[Kind.REQUEST])) is Role.RESPONDER
+        choices = restored.evaluate(Kind.ANSWER, {Kind.QUESTION: 1}, Role.RESPONDER)
+        assert choices.kinds == (Kind.UPDATE, Kind.RESULT)
+        assert all(isinstance(kind, Kind) for kind in choices.kinds)
+
     def test_revision_reserves_room_for_another_result(self) -> None:
         assert paths(presets.review()) == {
             ("request", "result", *(("revision", "result") * n), "accept")
             for n in range(3)
         }
 
+    def test_misspelled_choice_names_the_rule_and_role(self) -> None:
+        with pytest.raises(
+            ValidationError, match=r"unknown choice reslut in rules\.request\.responder"
+        ):
+            Conversation.model_validate(
+                {
+                    "name": "example",
+                    "start": "request",
+                    "rules": {"request": {"responder": ["reslut"]}},
+                    "end": ["result"],
+                }
+            )
+
     def test_custom_limit_can_exhaust_both_roles(self) -> None:
         review = presets.review()
-        limited = Conversation(**{**review.model_dump(), "limits": {"result": 1}})
-        for role in ("requester", "responder"):
+        limited = Conversation(**{**review.model_dump(), "limits": {Kind.RESULT: 1}})
+        for role in Role:
             assert (
-                limited.evaluate("revision", {"result": 1}, role).status
+                limited.evaluate(Kind.REVISION, {Kind.RESULT: 1}, role).status
                 == Status.EXHAUSTED
             )
 
     def test_approval_retains_order_and_freezes_customer_input(self) -> None:
-        choices = ["approve", "reject"]
+        submit = CustomKind("submit")
+        approve = CustomKind("approve")
+        reject = CustomKind("reject")
+        choices = [approve, reject]
         rules = Conversation(
             name="approval",
-            start="submit",
-            rules={"submit": {"responder": choices}},
+            start=submit,
+            rules={submit: {Role.RESPONDER: choices}},
             end=choices,
         )
         choices.clear()
-        assert rules.evaluate("submit", {}, "responder").kinds == ("approve", "reject")
-        assert rules.evaluate("submit", {}, "requester").status == Status.WAITING
+        assert rules.evaluate(submit, {}, Role.RESPONDER).kinds == (approve, reject)
+        assert rules.evaluate(submit, {}, Role.REQUESTER).status == Status.WAITING
         with pytest.raises(TypeError):
-            rules.rules["submit"]["responder"] = ()
+            rules.rules[submit][Role.RESPONDER] = ()
         with pytest.raises(TypeError):
-            rules.limits["approve"] = 1
+            rules.limits[approve] = 1
         assert Conversation.model_validate_json(rules.model_dump_json()) == rules
 
     @pytest.mark.parametrize(
@@ -87,7 +119,6 @@ class TestConversations:
             {"limits": {"request": True}},
             {"rules": {"request": {"requester": ["result"]}}},
             {"rules": {"request": {"responder": []}}},
-            {"rules": {"request": {"responder": ["result", "unknown"]}}},
             {
                 "rules": {
                     "request": {"responder": ["result"]},

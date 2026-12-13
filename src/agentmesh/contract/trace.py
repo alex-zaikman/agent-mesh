@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from agentmesh.contract.conversation import Actions, Kind, Status
+from agentmesh.contract.conversation import Actions, MessageKind, Status
 from agentmesh.contract.subjects import AgentName
 from agentmesh.contract.wire import Count, DeliveryAttempt
 
@@ -27,7 +27,7 @@ class DeliveryContext(MessageRef):
 
     task_id: UUID
     operation_id: UUID
-    kind: Kind
+    kind: MessageKind
     hops: Count
     status: Status
     actions: Actions

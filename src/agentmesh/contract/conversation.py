@@ -6,13 +6,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, Literal, Self
+from typing import Annotated, NewType, Self
 
 from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
+    ValidateAs,
     WrapSerializer,
     model_validator,
 )
@@ -20,7 +21,30 @@ from pydantic import (
 from agentmesh.contract.subjects import NAME_TOKEN
 from agentmesh.contract.wire import Count, WireModel
 
-type Role = Literal["requester", "responder"]
+
+class Role(StrEnum):
+    REQUESTER = "requester"
+    RESPONDER = "responder"
+
+
+class Kind(StrEnum):
+    """Message kinds used by the built-in conversations."""
+
+    NOTICE = "notice"
+    REQUEST = "request"
+    QUESTION = "question"
+    ANSWER = "answer"
+    UPDATE = "update"
+    RESULT = "result"
+    REVISION = "revision"
+    ACCEPT = "accept"
+
+
+CustomKind = NewType("CustomKind", str)
+
+
+def _kind(value: str) -> Kind | CustomKind:
+    return Kind(value) if value in Kind else CustomKind(value)
 
 
 def _name(value: str) -> str:
@@ -29,7 +53,7 @@ def _name(value: str) -> str:
     return value
 
 
-def _distinct(choices: Sequence[str]) -> tuple[str, ...]:
+def _distinct(choices: Sequence[MessageKind]) -> tuple[MessageKind, ...]:
     if len(set(choices)) != len(choices):
         raise ValueError("duplicate choice")
     return tuple(choices)
@@ -37,11 +61,12 @@ def _distinct(choices: Sequence[str]) -> tuple[str, ...]:
 
 MAX_KIND_LENGTH = 64
 
-type Kind = Annotated[
+type Name = Annotated[
     str, Field(strict=True, max_length=MAX_KIND_LENGTH), AfterValidator(_name)
 ]
+type MessageKind = Annotated[Kind | CustomKind, ValidateAs(Name, _kind)]
 type Choices = Annotated[
-    Sequence[Kind], Field(min_length=1, max_length=32), AfterValidator(_distinct)
+    Sequence[MessageKind], Field(min_length=1, max_length=32), AfterValidator(_distinct)
 ]
 type FrozenMap[K, V] = Annotated[
     Mapping[K, V],
@@ -59,7 +84,7 @@ class Status(StrEnum):
 
 
 class Action(WireModel):
-    kind: Kind
+    kind: MessageKind
     target: str
 
 
@@ -69,7 +94,7 @@ Actions = Annotated[tuple[Action, ...], Field(strict=False)]
 @dataclass(frozen=True)
 class Decision:
     status: Status
-    kinds: tuple[str, ...] = ()
+    kinds: tuple[MessageKind, ...] = ()
 
 
 class Budget(BaseModel):
@@ -99,11 +124,13 @@ class Conversation(BaseModel):
     """Describe who may send which kinds after the last accepted kind."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    name: Kind
-    start: Kind
-    rules: FrozenMap[Kind, FrozenMap[Role, Choices]]
+    name: Name
+    start: MessageKind
+    rules: FrozenMap[MessageKind, FrozenMap[Role, Choices]]
     end: Choices
-    limits: FrozenMap[Kind, Limit] = Field(default_factory=dict, validate_default=True)
+    limits: FrozenMap[MessageKind, Limit] = Field(
+        default_factory=dict, validate_default=True
+    )
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
@@ -113,7 +140,7 @@ class Conversation(BaseModel):
             raise ValueError("endings cannot have outgoing rules")
         if self.start not in known or self.limits.keys() - known:
             raise ValueError("unknown start or limit")
-        if "requester" in self.rules.get(self.start, {}):
+        if Role.REQUESTER in self.rules.get(self.start, {}):
             raise ValueError("only the responder can answer the opener")
         forward = {key: set() for key in known}
         backward = {key: set() for key in known}
@@ -135,7 +162,9 @@ class Conversation(BaseModel):
             raise ValueError("every kind must be reachable and lead to an ending")
         return self
 
-    def evaluate(self, current: str, counts: Mapping[str, int], role: Role) -> Decision:
+    def evaluate(
+        self, current: MessageKind, counts: Mapping[MessageKind, int], role: Role
+    ) -> Decision:
         if current in self.end:
             return Decision(Status.CLOSED)
         available = {
@@ -151,7 +180,9 @@ class Conversation(BaseModel):
         return Decision(Status.WAITING if any(available.values()) else Status.EXHAUSTED)
 
 
-def _reachable(graph: dict[str, set[str]], start: set[str]) -> set[str]:
+def _reachable(
+    graph: dict[MessageKind, set[MessageKind]], start: set[MessageKind]
+) -> set[MessageKind]:
     seen = set(start)
     pending = list(start)
     while pending:

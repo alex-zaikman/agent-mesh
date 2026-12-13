@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid7
 
-from agentmesh.contract.conversation import Budget, Conversation, Status
+from agentmesh.contract.conversation import Budget, Conversation, Role, Status
 from agentmesh.contract.envelope import Envelope, encode_envelope
 from agentmesh.contract.protocol import Reason, Received, Send
 from agentmesh.contract.spawn import SpawnContract
@@ -34,7 +34,7 @@ def paths(rules: Conversation) -> set[tuple[str, ...]]:
     pending = [(rules.start,)]
     while pending:
         path = pending.pop()
-        for role in ("requester", "responder"):
+        for role in Role:
             decision = rules.evaluate(path[-1], Counter(path), role)
             assert decision.status != Status.EXHAUSTED, path
             if decision.status == Status.CLOSED:

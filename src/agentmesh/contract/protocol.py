@@ -13,7 +13,7 @@ from uuid import UUID
 
 from pydantic import Field, TypeAdapter
 
-from agentmesh.contract.conversation import Actions, Kind, Status
+from agentmesh.contract.conversation import Actions, MessageKind, Status
 from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
@@ -58,7 +58,7 @@ class Delegation(WireModel):
     delegate_to: str
 
 
-type SendAction = Kind | Delegation
+type SendAction = MessageKind | Delegation
 
 
 class Send(WireModel):
