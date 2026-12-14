@@ -32,8 +32,11 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
+from agentmesh.bridge.storage import StateClient, StateError
 from agentmesh.contract.approval import APPROVAL_TOOL, Consent, Proposal
 from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.files import ARGUMENTS as STATE_ARGUMENTS
+from agentmesh.contract.files import Put, Result
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     WAIT_REQUIRES_IDLE,
@@ -45,6 +48,7 @@ from agentmesh.contract.protocol import (
     SendReceipt,
     WaitTimeout,
 )
+from agentmesh.contract.storage import Op, Status
 from agentmesh.contract.team import (
     ARGUMENTS,
     DESTINATIONS,
@@ -154,6 +158,7 @@ class Shim:
         wake_only: bool = False,
         actions: frozenset[Action] = frozenset(),
         approvals: bool = False,
+        state: dict[Op, list[str]] | None = None,
     ) -> None:
         self._path = path
         self._settings = settings
@@ -178,6 +183,10 @@ class Shim:
         )
         self._tools = {definition.schema.name: definition for definition in definitions}
 
+        self._state = StateClient(path, settings)
+        self._state_calls = asyncio.BoundedSemaphore(CALLS_PER_SECOND)
+        for op, buckets in (state or {}).items():
+            self._tools[op] = self._state_tool(op, buckets)
         if wake_only:
             del self._tools[WAIT_TOOL]
         self._view = view
@@ -212,6 +221,32 @@ class Shim:
                 ManagementResult,
                 partial(self._manage, action),
             )
+
+    def _state_tool(self, op: Op, buckets: list[str]) -> ToolDefinition:
+        model = STATE_ARGUMENTS[op]
+        schema = model.model_json_schema()
+        if "bucket" in schema["properties"]:
+            schema["properties"]["bucket"]["enum"] = buckets
+
+        async def invoke(raw: dict[str, object]) -> Result:
+            values = dict(raw)
+            if model is Put:
+                values.setdefault("expected", None)
+            args = model.model_validate_json(json.dumps(values))
+            if self._state_calls.locked():
+                raise StateError(Status.FULL)
+            async with self._state_calls:
+                return await self._state.invoke(op, args)
+
+        return ToolDefinition(
+            Tool(
+                name=op.value,
+                description="Shared state on this launch. Bytes use base64, revisions use decimal strings. Do not retry an unknown mutation.",
+                input_schema=schema,
+                output_schema=Result.model_json_schema(mode="serialization"),
+            ),
+            invoke,
+        )
 
     async def _approve(self, args: Proposal) -> Consent:
         return await (await self._connection()).request_approval(args)
@@ -289,6 +324,7 @@ class Shim:
                 "Tool call rate limit reached. Wait briefly before trying again."
             )
         await self._budget.acquire()
+        identifier = None
         try:
             try:
                 identifier = _call_correlation(params.meta)
@@ -298,6 +334,8 @@ class Shim:
                 result = await definition.invoke(params.arguments or {})
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
+        except StateError as error:
+            return _error(error.status.value, identifier)
         except RemoteFailure as error:
             if (
                 error.code == FailureCode.INVALID_REQUEST
@@ -327,6 +365,7 @@ class Shim:
 
     async def close(self) -> None:
         """Release the owned socket once the MCP server has stopped."""
+        await self._state.close()
         if self._client is not None:
             await self._client.close()
 
@@ -432,9 +471,10 @@ async def serve(
     wake_only: bool = False,
     actions: frozenset[Action] = frozenset(),
     approvals: bool = False,
+    state: dict[Op, list[str]] | None = None,
 ) -> None:
     """Serve stdio until the harness closes its input."""
-    shim = Shim(path, settings, view, wake_only, actions, approvals)
+    shim = Shim(path, settings, view, wake_only, actions, approvals, state)
     server = Server(
         "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
     )

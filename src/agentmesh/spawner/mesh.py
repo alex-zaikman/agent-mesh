@@ -13,12 +13,14 @@ from pydantic import BaseModel
 
 from agentmesh.broker.directory import Directory
 from agentmesh.broker.errors import ReloadRejected, ServerStopped, Unconfirmed
-from agentmesh.broker.server import RunningServer, ServerConfig, local_server
+from agentmesh.broker.server import RunningServer, ServerConfig
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
+from agentmesh.bus.storage import Backend
 from agentmesh.contract.conversation import DEFAULT_CEILING, Budget, Conversation
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.storage import RIGHTS, Bucket, tools
 from agentmesh.contract.subjects import covered, matches
 from agentmesh.contract.team import TeamView
 from agentmesh.logs.context import without_request_context
@@ -26,8 +28,11 @@ from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.harness.api import Harness
 from agentmesh.runtimes.harness.runner import Observer, atomic_write
 from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.runtimes.sandbox import SandboxFactory
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.storage import Authority as StateAuthority
+from agentmesh.sidecar.storage import Budget as StateBudget
 from agentmesh.sidecar.tasks import Tasks, open_tasks
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
 from agentmesh.spawner.durables import Durables
@@ -45,6 +50,7 @@ from agentmesh.spawner.harness import (
     prepare,
 )
 from agentmesh.spawner.operations import Operation, agent_owned
+from agentmesh.spawner.storage import provision
 
 
 class Mesh:
@@ -56,6 +62,8 @@ class Mesh:
         operation: Operation,
         tasks: Tasks,
         settings: SidecarSettings,
+        directory: Directory,
+        backends: dict[str, Backend],
         runtime_builder: RuntimeBuilder = local_builder,
     ) -> None:
         self._builder = runtime_builder
@@ -64,7 +72,11 @@ class Mesh:
         self._paths: dict[str, tuple[Path, Path]] = {}
         self._server = server
         self._operation = operation
-        self._directory = Directory(server)
+        self._directory = directory
+        self._backends = backends
+        self._storage_budget = StateBudget(
+            settings.state_mesh_handles, settings.state_mesh_spool_bytes
+        )
         self._settings = settings
         self._tasks = tasks
         self._durables = (
@@ -196,6 +208,8 @@ class Mesh:
         operation = Operation.start()
         try:
             self._require_admission(contract)
+            if contract.state and isinstance(factory, SandboxFactory):
+                raise ContractError("dedicated turns do not support shared state")
         except (LifecycleError, MeshClosed, AgentNameInUse, ContractError) as error:
             operation.annotate(error)
             operation.log(
@@ -216,6 +230,15 @@ class Mesh:
             self._retired,
             self._uncertain,
             self._failures.discard,
+            StateAuthority(
+                operation.id,
+                {g.bucket: self._backends[g.bucket] for g in contract.state},
+                tools(contract.state),
+                self._storage_budget,
+                self._settings,
+            )
+            if contract.state
+            else None,
         )
         self._launches[contract.name] = launch
         try:
@@ -267,6 +290,10 @@ class Mesh:
         if self._closed or self._server.returncode is not None:
             raise MeshClosed("mesh is closed")
         self._check_private(contract)
+        for grant in contract.state:
+            backend = self._backends.get(grant.bucket)
+            if backend is None or not grant.rights <= RIGHTS[backend.bucket.kind]:
+                raise ContractError("undeclared or incompatible state grant")
         if self._durables is None:
             contract.require_core()
         elif contract.durable and any(
@@ -386,6 +413,7 @@ async def open_mesh(
     config: ServerConfig,
     *,
     settings: SidecarSettings | None = None,
+    state: tuple[Bucket, ...] = (),
     runtime_builder: RuntimeBuilder = local_builder,
     default_conversation: Conversation | None = None,
     budget: Budget | None = None,
@@ -408,9 +436,10 @@ async def open_mesh(
 
     watcher: asyncio.Task[None] | None = None
     mesh: Mesh | None = None
+    options = settings or SidecarSettings()
     try:
         async with (
-            local_server(config) as server,
+            provision(config, state, options) as (server, directory, backends),
             open_tasks(
                 server.store_dir,
                 default_conversation=default_conversation,
@@ -423,7 +452,9 @@ async def open_mesh(
                 server,
                 operation,
                 tasks,
-                settings if settings is not None else SidecarSettings(),
+                options,
+                directory,
+                backends,
                 runtime_builder,
             )
             watcher = asyncio.create_task(

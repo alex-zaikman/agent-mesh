@@ -1,0 +1,255 @@
+"""Launch-scoped authority, resource accounting and session-owned state handles."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import logging
+import tempfile
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from threading import Lock
+from uuid import UUID, uuid4
+
+from agentmesh.bus.storage import STORAGE_ERRORS, Backend, Refusal, Watch, translate
+from agentmesh.contract.files import (
+    Chunk,
+    Handle,
+    Key,
+    Offset,
+    Put,
+    Reference,
+    Result,
+    StateReply,
+    StateRequest,
+    Upload,
+    pack,
+    unpack,
+)
+from agentmesh.contract.storage import BLOCK_BYTES, MUTATIONS, STATE_TIMEOUT, Op, Status
+from agentmesh.settings.sidecar import SidecarSettings
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Budget:
+    handles: int
+    space: int
+
+    def take(self, size: int) -> None:
+        if not self.handles or size > self.space:
+            raise Refusal(Status.FULL)
+        self.handles -= 1
+        self.space -= size
+
+    def give(self, size: int) -> None:
+        self.handles += 1
+        self.space += size
+
+
+@dataclass
+class Authority:
+    launch: UUID
+    backends: dict[str, Backend]
+    allowed: dict[Op, list[str]]
+    mesh: Budget
+    settings: SidecarSettings
+    local: Budget = field(init=False)
+    stopped: bool = False
+
+    def __post_init__(self) -> None:
+        self.local = Budget(
+            self.settings.state_handles, self.settings.state_spool_bytes
+        )
+
+    def check(self, op: Op, name: str) -> Backend:
+        if self.stopped or name not in self.allowed.get(op, ()):
+            raise Refusal(Status.DENIED)
+        return self.backends[name]
+
+
+class Spool(io.BufferedIOBase):
+    """Serialize executor I/O and closure on a private, size-limited file."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.lock = Lock()
+        self.file = tempfile.TemporaryFile()  # noqa: SIM115 - owned by this stream
+        self.limit = limit
+        self.digest = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:  # pyrefly: ignore [bad-override]
+        with self.lock:
+            return self._write(data)
+
+    def _write(self, data: bytes) -> int:
+        if self.file.tell() + len(data) > self.limit:
+            raise Refusal(Status.INTEGRITY)
+        n = self.file.write(data)
+        self.digest.update(data[:n])
+        return n
+
+    def readinto(self, buffer: bytearray) -> int:  # pyrefly: ignore [bad-override]
+        with self.lock:
+            return self.file.readinto(buffer)
+
+    def block(self) -> bytes:
+        with self.lock:
+            return self.file.read(BLOCK_BYTES)
+
+    def verify(self, ref: Reference) -> None:
+        if self.file.tell() != ref.size or self.digest.hexdigest() != ref.digest:
+            raise Refusal(Status.INTEGRITY)
+        self.file.seek(0)
+
+    def close(self) -> None:
+        with self.lock:
+            self.file.close()
+        super().close()
+
+
+@dataclass
+class Transfer:
+    ref: Reference
+    spool: Spool
+    uploading: bool
+
+    async def step(self, backend: Backend, op: Op, args: Offset) -> Result:
+        file = self.spool.file
+        if args.offset != file.tell():
+            raise Refusal(Status.INVALID)
+        if self.uploading:
+            if op == Op.WRITE and isinstance(args, Chunk):
+                data = unpack(args.data)
+                if not data:
+                    raise Refusal(Status.INVALID)
+                await asyncio.to_thread(self.spool.write, data)
+                return Result(offset=file.tell())
+            if op == Op.COMMIT:
+                self.spool.verify(self.ref)
+                async with backend.open() as storage:
+                    await storage.upload(self.ref, self.spool)
+                return Result(reference=self.ref, offset=self.ref.size)
+        else:
+            if op == Op.READ:
+                data = await asyncio.to_thread(self.spool.block)
+                return Result(data=pack(data), offset=file.tell())
+            if op == Op.FINISH and file.tell() == self.ref.size:
+                return Result(offset=file.tell())
+        raise Refusal(Status.INVALID)
+
+
+@dataclass
+class Active:
+    bucket: str
+    handle: UUID
+    resource: Watch | Transfer
+
+
+class StateSession:
+    """At most one watch or transfer per dedicated bridge socket."""
+
+    def __init__(self, authority: Authority) -> None:
+        self.auth = authority
+        self.stack = AsyncExitStack()
+        self.active: Active | None = None
+
+    async def close(self) -> None:
+        self.active = None
+        await self.stack.aclose()
+
+    def reserve(self, stack: AsyncExitStack, size: int) -> None:
+        for budget in (self.auth.local, self.auth.mesh):
+            budget.take(size)
+            stack.callback(budget.give, size)
+
+    async def execute(self, request: StateRequest) -> Result:
+        try:
+            async with asyncio.timeout(STATE_TIMEOUT):
+                result = await self._dispatch(request)
+        except STORAGE_ERRORS as exc:
+            result = Result(status=translate(exc, request.op in MUTATIONS))
+        except Exception as exc:  # noqa: BLE001 - contain adapter failures on the requesting socket
+            logger.warning("State operation failed (%s)", type(exc).__name__)
+            result = Result(
+                status=Status.UNKNOWN if request.op in MUTATIONS else Status.UNAVAILABLE
+            )
+        if result.status not in (
+            Status.OK,
+            Status.IDLE,
+            Status.MISSING,
+        ) or request.op in (Op.COMMIT, Op.FINISH, Op.CLOSE, Op.ABORT):
+            await self.close()
+        return result
+
+    async def _dispatch(self, request: StateRequest) -> Result:
+        op, args = request.op, request.arguments
+        if isinstance(args, Handle):
+            return await self._continue(op, args)
+        if self.active:
+            raise Refusal(Status.INVALID)
+        backend = self.auth.check(op, args.bucket)
+        if isinstance(args, Put) and args.expected is not None:
+            self.auth.check(Op.GET, args.bucket)
+        async with AsyncExitStack() as stack:
+            size = args.size if isinstance(args, Upload) else 0
+            if size > backend.bucket.limit:
+                raise Refusal(Status.FULL)
+            self.reserve(stack, size)
+            if isinstance(args, Key) and op != Op.OPEN:
+                async with backend.open() as storage:
+                    return await storage.key(op, args, self.auth.launch)
+            handle = uuid4()
+            if isinstance(args, Key):
+                storage = await stack.enter_async_context(backend.open())
+                watch = await stack.enter_async_context(storage.watch(args.key))
+                self.active = Active(args.bucket, handle, watch)
+                result = watch.current
+            else:
+                spool = stack.enter_context(Spool(size))
+                if isinstance(args, Reference):
+                    ref = args
+                    async with backend.open() as storage:
+                        await storage.download(ref, spool)
+                    spool.verify(ref)
+                else:
+                    ref = Reference(**args.model_dump(), object_id=uuid4())
+                self.active = Active(
+                    args.bucket, handle, Transfer(ref, spool, op == Op.UPLOAD)
+                )
+                result = Result(offset=0)
+            self.stack = stack.pop_all()
+            return result.model_copy(update={"handle": handle})
+
+    async def _continue(self, op: Op, args: Handle) -> Result:
+        current = self.active
+        if current is None or current.handle != args.handle:
+            raise Refusal(Status.DENIED)
+        backend = self.auth.check(op, current.bucket)
+        resource = current.resource
+        if isinstance(resource, Watch):
+            if op == Op.NEXT:
+                result = await resource.next()
+            elif op == Op.CLOSE:
+                result = Result()
+            else:
+                raise Refusal(Status.INVALID)
+        elif op == Op.ABORT:
+            result = Result()
+        elif isinstance(args, Offset):
+            result = await resource.step(backend, op, args)
+        else:
+            raise Refusal(Status.INVALID)
+        return result.model_copy(update={"handle": args.handle})
+
+
+def reply(request: StateRequest, result: Result) -> StateReply:
+    return StateReply(
+        id=request.id,
+        correlation_id=request.correlation_id,
+        operation_id=request.operation_id,
+        op=request.op,
+        result=result,
+    )

@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 
-from agentmesh.broker.server import HOST, RunningServer, ServerConfig, local_server
+from agentmesh.broker.server import HOST, RunningServer, ServerConfig, mesh_server
 from tests.toolkit.ports import ANY_FREE_PORT
 
 RELAY_CHUNK_BYTES = 64 * 1024
@@ -17,6 +17,8 @@ class BrokerRelay:
     """Observe progress and control delivery of real broker traffic."""
 
     def __init__(self) -> None:
+        self.hold_request: bytes | None = None
+        self.drop_publish: bytes | None = None
         self.on_accept: Callable[[], None] | None = None
         self.accepted: asyncio.Queue[float] = asyncio.Queue()
         self.terminated = asyncio.Event()
@@ -34,6 +36,13 @@ class BrokerRelay:
         return self._lost
 
     async def _outbound(self, data: bytes) -> bool:
+        if self.hold_request and self.hold_request in data:
+            self.hold_request = None
+            self.held.set()
+            await self.release.wait()
+        if self.drop_publish and self.drop_publish in data:
+            self.drop_publish = None
+            self.lose_next_response()
         if b"+TERM" in data:
             self.terminated.set()
         if b"-NAK" in data:
@@ -58,9 +67,18 @@ class BrokerRelay:
         writer.transport.abort()
 
     @asynccontextmanager
-    async def open(self, config: ServerConfig) -> AsyncIterator[RunningServer]:
+    async def open(
+        self,
+        config: ServerConfig,
+        extra: tuple[str, ...] = (),
+        *,
+        managed: bool = False,
+    ) -> AsyncIterator[RunningServer]:
         """Keep the real broker and relay alive for the mesh lifetime."""
-        async with local_server(config) as broker, self.forward(broker.port) as port:
+        async with (
+            mesh_server(config, extra, managed=managed) as broker,
+            self.forward(broker.port) as port,
+        ):
             yield replace(broker, url=f"nats://{HOST}:{port}")
 
     @asynccontextmanager

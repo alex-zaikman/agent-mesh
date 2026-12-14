@@ -10,6 +10,7 @@ from agentmesh.bridge.errors import BridgeError
 from agentmesh.bus.errors import BusError
 from agentmesh.contract.approval import APPROVAL_TIMEOUT, MAX_PENDING
 from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.files import Result, StateReply, StateRequest
 from agentmesh.contract.protocol import (
     FRAME_END,
     WAIT_REQUIRES_IDLE,
@@ -28,10 +29,13 @@ from agentmesh.contract.protocol import (
     decode_request,
     encode_frame,
 )
+from agentmesh.contract.storage import Status
 from agentmesh.contract.team import MANAGEMENT_TIMEOUT
 from agentmesh.logs.context import correlation
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.management import ask, manage
+from agentmesh.sidecar.storage import Authority as StateAuthority
+from agentmesh.sidecar.storage import StateSession, reply
 
 INVALID_FRAME = Failure(
     id=None, code=FailureCode.INVALID_REQUEST, detail="invalid request frame"
@@ -48,8 +52,12 @@ class Session:
         link: AgentLink,
         *,
         queue_bytes: int,
+        state: StateAuthority | None = None,
         turn_live: Callable[[], bool] | None = None,
     ) -> None:
+        self._state = StateSession(state) if state else None
+        self._state_work: asyncio.Task[None] | None = None
+        self._idle: asyncio.TimerHandle | None = None
         self._turn_live = turn_live
         self._reader = reader
         self._writer = writer
@@ -76,6 +84,10 @@ class Session:
                 await self._serve_requests()
         finally:
             self._clear_wait()
+            if self._idle:
+                self._idle.cancel()
+            if self._state:
+                await self._state.close()
             with suppress(OSError):
                 await self._writer.wait_closed()
 
@@ -87,6 +99,8 @@ class Session:
                 await self._read(group)
             finally:
                 self.close()
+                if self._state_work:
+                    self._state_work.cancel()
                 sends.cancel()
                 writes.cancel()
                 for waiting in self._approvals:
@@ -117,6 +131,15 @@ class Session:
                         )
                         continue
                 match request:
+                    case StateRequest():
+                        if not self._state:
+                            self._reply(reply(request, Result(status=Status.DENIED)))
+                        elif self._state_work and not self._state_work.done():
+                            self._reply(reply(request, Result(status=Status.FULL)))
+                        else:
+                            if self._idle:
+                                self._idle.cancel()
+                            self._state_work = group.create_task(self._operate(request))
                     case Send() | Manage():
                         self._send_queue.put(request, len(data))
                     case Ask():
@@ -149,6 +172,18 @@ class Session:
             if self._turn_live is not None:
                 raise
             return
+
+    async def _operate(self, request: StateRequest) -> None:
+        assert self._state
+        try:
+            with correlation(request.correlation_id):
+                result = await self._state.execute(request)
+            self._reply(reply(request, result))
+            if self._state.active:
+                timeout = self._state.auth.settings.state_idle_timeout
+                self._idle = asyncio.get_running_loop().call_later(timeout, self.close)
+        except OSError, BusError, ProtocolError, asyncio.QueueFull:
+            self.close()
 
     def _invalid_frame(self) -> None:
         # Do not append to a stalled reply or drain an unresponsive peer.
@@ -230,7 +265,7 @@ class Session:
             self.close()
 
     def _reply(
-        self, response: Decided | Managed | Sent | Failure | StorageRefused
+        self, response: StateReply | Decided | Managed | Sent | Failure | StorageRefused
     ) -> None:
         assert response.id is not None
         frame = encode_frame(response)

@@ -26,6 +26,7 @@ from agentmesh.broker.errors import (
 )
 from agentmesh.broker.server import RunningServer, quoted, write_config
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.storage import Bucket
 from agentmesh.contract.subjects import MESH_STREAM
 from agentmesh.proc.tasks import retrieve_failure
 
@@ -68,10 +69,17 @@ class _Issued:
 
 
 @dataclass(frozen=True)
+class Adapter:
+    bucket: Bucket
+    credential: Credential
+
+
+@dataclass(frozen=True)
 class _State:
     operator_password: str | None
     users: tuple[_Issued, ...]
     retired: tuple[tuple[str, tuple[str, ...]], ...]
+    adapters: tuple[Adapter, ...] = ()
 
 
 @dataclass
@@ -87,11 +95,11 @@ class _Flight:
 class Directory:
     """The users of one running server, and the reloads that publish them."""
 
-    def __init__(self, server: RunningServer) -> None:
+    def __init__(self, server: RunningServer, initial: _State | None = None) -> None:
         self._server = server
         self._lock = asyncio.Lock()
-        self._intended = _State(None, (), ())
-        self._known = _State(None, (), ())
+        self._intended = initial or _State(None, (), ())
+        self._known = self._intended
         self._flight: _Flight | None = None
         self._generation = 0
 
@@ -435,24 +443,53 @@ def _render(server: RunningServer, state: _State) -> None:
     )
 
 
+def initial_users(buckets: tuple[Bucket, ...]) -> _State:
+    users = []
+    for bucket in buckets:
+        name = "_" + bucket.physical
+        users.append(
+            Adapter(
+                bucket, Credential(name, secrets.token_urlsafe(32), _inbox(name), 0)
+            )
+        )
+    return _State(secrets.token_urlsafe(32), (), (), tuple(users))
+
+
+def authorization(state: _State) -> tuple[str, ...]:
+    return tuple(_authorization(state))
+
+
 def _authorization(state: _State) -> Iterator[str]:
     if state.operator_password is None and not state.users:
         return
     yield "authorization {"
     yield "  users: ["
     if state.operator_password is not None:
-        yield from _operator(state.operator_password)
+        yield from _operator(state.operator_password, state.adapters)
+    for adapter in state.adapters:
+        c = adapter.credential
+        yield from _user(
+            c.user,
+            c.password,
+            adapter.bucket.permissions(),
+            (),
+            (f"{c.inbox_prefix}.>",),
+            (),
+        )
     for user in state.users:
         yield from _agent(user)
     yield "  ]"
     yield "}"
 
 
-def _operator(password: str) -> Iterator[str]:
+def _operator(password: str, adapters: tuple[Adapter, ...]) -> Iterator[str]:
     yield from _user(
         _OPERATOR,
         password,
-        _OPERATOR_PUBLISH,
+        (
+            *_OPERATOR_PUBLISH,
+            *(f"$JS.API.STREAM.INFO.{a.bucket.stream}" for a in adapters),
+        ),
         (),
         (f"{_inbox(_OPERATOR)}.>",),
         (),

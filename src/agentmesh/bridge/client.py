@@ -24,6 +24,7 @@ from agentmesh.contract.approval import APPROVAL_TIMEOUT, Consent, Proposal
 from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.files import Arguments, Handle, Result, StateReply, StateRequest
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
@@ -49,6 +50,7 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
+from agentmesh.contract.storage import STATE_TIMEOUT, Op, Status
 from agentmesh.contract.team import (
     MANAGEMENT_TIMEOUT,
     Action,
@@ -74,14 +76,21 @@ logger = logging.getLogger(__name__)
 class PendingRequest:
     """A dispatched request awaiting a matching reply."""
 
-    reply_type: type[Sent | Delivery | Managed | Decided]
+    reply_type: type[Sent | Delivery | Managed | Decided | StateReply]
     outcome: asyncio.Future[Response | BridgeError]
     correlation_id: UUID | None
     operation_id: UUID | None
 
     def validate_reply(self, reply: Response) -> None:
         """Reject a frame that belongs to a different operation or conversation."""
-        if self.reply_type is Delivery:
+        if self.reply_type is StateReply:
+            accepted = (StateReply, Failure)
+            if isinstance(reply, StateReply) and (
+                reply.operation_id != self.operation_id
+                or reply.correlation_id != self.correlation_id
+            ):
+                raise BridgeProtocolError("wrong state receipt")
+        elif self.reply_type is Delivery:
             accepted = (Failure, Delivery, DurableDelivery)
         elif self.reply_type is Decided:
             accepted = (Failure, Decided)
@@ -207,6 +216,23 @@ class BridgeClient:
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
 
+    async def state_request(self, op: Op, args: Arguments) -> Result:
+        request = StateRequest(
+            id=self._allocate_id(),
+            correlation_id=current_correlation_id() or uuid7(),
+            operation_id=uuid7(),
+            op=op,
+            arguments=args,
+        )
+        reply = await self._exchange(request, StateReply)
+        if reply.op != op or (
+            isinstance(args, Handle)
+            and reply.result.status in (Status.OK, Status.IDLE)
+            and reply.result.handle != args.handle
+        ):
+            raise BridgeProtocolError("wrong state operation")
+        return reply.result
+
     async def request_approval(self, arguments: Proposal) -> Consent:
         request = Ask(
             id=self._allocate_id(),
@@ -281,8 +307,10 @@ class BridgeClient:
         self._next_id += 1
         return request_id
 
-    async def _exchange[Result: (Sent, Delivery, Managed, Decided)](
-        self, request: Send | Wait | Manage | Ask, reply_type: type[Result]
+    async def _exchange[Result: (Sent, Delivery, Managed, Decided, StateReply)](
+        self,
+        request: Send | Wait | Manage | Ask | StateRequest,
+        reply_type: type[Result],
     ) -> Result:
         frame = encode_frame(request)
         correlation_id = (
@@ -306,6 +334,8 @@ class BridgeClient:
                 except OSError:
                     self._retire(BridgeClosed("sidecar connection lost while writing"))
             delay = request.timeout if isinstance(request, Wait) else 0
+            if isinstance(request, StateRequest):
+                delay = STATE_TIMEOUT
             if isinstance(request, Manage):
                 delay = MANAGEMENT_TIMEOUT
             if isinstance(request, Ask):

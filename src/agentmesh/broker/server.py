@@ -29,6 +29,7 @@ from pydantic import (
 )
 
 from agentmesh.broker.errors import ServerStartError
+from agentmesh.broker.ownership import Ownership, ownership
 from agentmesh.logs.context import without_request_context
 from agentmesh.proc.child import spawn, stop
 
@@ -210,12 +211,41 @@ async def configured_server(
     config: ServerConfig, extra: tuple[str, ...]
 ) -> AsyncGenerator[RunningServer]:
     """Run a server for the length of the block, then stop it and clean up."""
+    with ownership(config.store_dir, mesh=False, managed=False) as owner:
+        async with _run_server(config, extra, owner) as server:
+            yield server
+
+
+@asynccontextmanager
+async def mesh_server(
+    config: ServerConfig, extra: tuple[str, ...], *, managed: bool
+) -> AsyncGenerator[RunningServer]:
+    if config.jetstream and not extra:
+        raise ServerStartError("missing mesh authorization")
+    with ownership(config.store_dir, mesh=True, managed=managed) as owner:
+        async with _run_server(config, extra, owner) as server:
+            yield server
+
+
+@asynccontextmanager
+async def _run_server(
+    config: ServerConfig, extra: tuple[str, ...], owner: Ownership | None
+) -> AsyncGenerator[RunningServer]:
     work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
     try:
         store = _store_dir(config, work)
-        process = await _spawn(config, work, store, extra)
+        try:
+            process = await _spawn(
+                config, work, store, extra, () if owner is None else (owner.fd,)
+            )
+        except BaseException:
+            if owner:
+                owner.owner.unlink()
+            raise
         output = ServerOutput(process)
         try:
+            if owner:
+                owner.record(process.pid)
             port = await _ready_port(process, output, config.ready_timeout)
             yield RunningServer(
                 url=f"nats://{HOST}:{port}",
@@ -231,6 +261,8 @@ async def configured_server(
             try:
                 await _stop(process, config.stop_timeout)
             finally:
+                if owner and process.returncode is not None:
+                    owner.owner.unlink()
                 await output.close()
     finally:
         shutil.rmtree(work)
@@ -318,7 +350,11 @@ def _command(
 
 
 async def _spawn(
-    config: ServerConfig, work: Path, store: Path | None, extra: tuple[str, ...]
+    config: ServerConfig,
+    work: Path,
+    store: Path | None,
+    extra: tuple[str, ...],
+    pass_fds: tuple[int, ...],
 ) -> asyncio.subprocess.Process:
     try:
         # Inherit the caller's environment. The broker does not build a private one.
@@ -327,6 +363,7 @@ async def _spawn(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            pass_fds=pass_fds,
         )
     except OSError as error:
         raise ServerStartError(

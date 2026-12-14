@@ -13,6 +13,11 @@ class TestSidecarSettings:
     def test_defaults_match_the_sidecar_queue_budgets(self) -> None:
         assert SidecarSettings().model_dump() == {
             "inbox_capacity": 32,
+            "state_handles": 8,
+            "state_mesh_handles": 64,
+            "state_spool_bytes": 256 << 20,
+            "state_mesh_spool_bytes": 1 << 30,
+            "state_idle_timeout": 60,
             "socket_queue_bytes": MAX_FRAME_BYTES,
             "startup_timeout": 60,
             "turn_timeout": 300,

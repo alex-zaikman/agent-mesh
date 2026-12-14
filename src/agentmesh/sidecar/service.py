@@ -16,6 +16,7 @@ from agentmesh.bus.client import (
     connect,
 )
 from agentmesh.bus.errors import ConnectionClosed
+from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.context import correlation, without_request_context
@@ -30,6 +31,7 @@ from agentmesh.sidecar.grants import ProfiledFactory
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
+from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.supervisor import Supervisor
 from agentmesh.sidecar.tasks import Tasks
 
@@ -76,6 +78,7 @@ async def serve_supervised(
     on_notice: Callable[[Notice], None] | None = None,
     transport_closed: asyncio.Event | None = None,
     consumers: tuple[str, ...] | None = None,
+    state: StateAuthority | None = None,
     on_replacement: Callable[[], None] | None = None,
     user: str | None = None,
     password: str | None = None,
@@ -84,7 +87,7 @@ async def serve_supervised(
 ) -> AsyncGenerator[Supervisor]:
     """Start one supervised runtime after opening the broker and bridge socket."""
     lifetime = Lifetime(
-        tasks, factory, on_notice, transport_closed, on_replacement, consumers
+        tasks, factory, on_notice, transport_closed, on_replacement, consumers, state
     )
     async with lifetime.open(
         contract,
@@ -115,6 +118,7 @@ class Lifetime:
         transport_closed: asyncio.Event | None = None,
         on_replacement: Callable[[], None] | None = None,
         consumers: tuple[str, ...] | None = None,
+        state: StateAuthority | None = None,
     ) -> None:
         self._tasks = tasks
         self._profiles = (
@@ -129,6 +133,7 @@ class Lifetime:
             else None
         )
         self._transport_closed = transport_closed
+        self._state = state
         self._consumers = consumers
         self._link: AgentLink | None = None
         self._runtime_owner: asyncio.Task[None] | None = None
@@ -147,6 +152,8 @@ class Lifetime:
         inbox_prefix: str | None,
     ) -> AsyncGenerator[None]:
         """Hand over the ready service and join its owner on exit."""
+        if contract.state and (not self._state or self._dedicated):
+            raise ContractError("state backend required")
         if not self._consumers:
             contract.require_core()
         if settings is None:
@@ -307,7 +314,11 @@ class Lifetime:
                 writer.transport.abort()
                 return
             session = Session(
-                reader, writer, link, queue_bytes=settings.socket_queue_bytes
+                reader,
+                writer,
+                link,
+                queue_bytes=settings.socket_queue_bytes,
+                state=self._state,
             )
             task = group.create_task(session.run())
             sessions[task] = session

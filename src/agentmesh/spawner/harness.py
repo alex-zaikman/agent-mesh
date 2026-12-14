@@ -14,6 +14,8 @@ from tempfile import TemporaryDirectory
 
 from agentmesh.contract.approval import APPROVAL_OPTION, APPROVAL_TOOL
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.storage import STATE_OPTION
+from agentmesh.contract.storage import tools as state_tools
 from agentmesh.contract.team import (
     DESTINATIONS,
     MANAGE_OPTION,
@@ -136,6 +138,9 @@ def local_builder(spec: HarnessSpec) -> LocalFactory:
         sorted(spec.actions),
         spec.authority,
     )
+    catalog = state_tools(spec.contract.state)
+    if catalog:
+        signature += (catalog,)
     if spec.approvals:
         signature += (APPROVAL_TOOL, config.native_approvals)
     digest = sha256(json.dumps(signature).encode()).hexdigest()
@@ -146,6 +151,9 @@ def local_builder(spec: HarnessSpec) -> LocalFactory:
     async def start(socket: Path) -> AsyncGenerator[StartedRuntime]:
         shim = [str(config.shim), SOCKET_OPTION, str(socket), WAKE_OPTION]
         tools = [SEND_TOOL]
+        if catalog:
+            tools.extend(catalog)
+            shim.extend((STATE_OPTION, json.dumps(catalog)))
         if spec.approvals:
             shim.append(APPROVAL_OPTION)
             tools.append(APPROVAL_TOOL)
