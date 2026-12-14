@@ -6,25 +6,22 @@ from uuid import uuid4
 from agentmesh.contract.relay import (
     CHUNK_SIZE,
     VM_HEADER,
-    Exchanges,
     Setup,
-    Start,
     header,
     record,
 )
+from agentmesh.runtimes.relay import RelaySession
 from agentmesh.runtimes.sandbox import RelayFailure, SandboxError
 
 
-class GuestStream:
+class GuestStream(RelaySession):
     def __init__(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        super().__init__()
         self.reader = reader
         self.writer = writer
         self.ready = False
-        self.work: Start | None = None
-        self.started = False
-        self.exchanges = Exchanges()
 
     async def receive(self) -> bytes:
         try:
@@ -47,18 +44,8 @@ class GuestStream:
             raise SandboxError("guest probe failed")
         self.ready = True
 
-    def can_start(self) -> bool:
-        return (
-            self.ready
-            and self.work is None
-            and not self.writer.is_closing()
-            and not self.reader.at_eof()
-        )
-
-    def start(self, work: Start) -> None:
-        if not self.can_start():
-            raise SandboxError("guest unavailable")
-        self.work = work
+    def _available(self) -> bool:
+        return self.ready and not self.writer.is_closing() and not self.reader.at_eof()
 
     async def replies(self, reader: asyncio.StreamReader) -> None:
         while data := await reader.read(CHUNK_SIZE):
@@ -71,19 +58,15 @@ class GuestStream:
     async def exchange(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        if self.work is None or self.started:
-            raise SandboxError("missing or reused admission")
-        self.started = True
-        self.writer.write(record(self.work))
+        work = self._begin()
+        self.writer.write(record(work))
         await self.writer.drain()
-        if await self.receive() != self.work.admitted:
+        if await self.receive() != work.admitted:
             raise SandboxError("missing admission prefix")
         async with asyncio.TaskGroup() as group:
             sender = group.create_task(self.replies(reader))
             while data := await self.receive():
-                self.exchanges.received(data)
-                writer.write(data)
-                await writer.drain()
+                await self._forward(data, writer)
             sender.cancel()
         if not self.exchanges.complete:
             raise SandboxError("incomplete guest exchange")

@@ -45,6 +45,9 @@ only to the optional VM workflow.
 1. Use the [microvm-image recipe](justfile) with no arguments to build the
    [sample agent](tests/toolkit/vm/sample.py). The first build needs network
    access for vfkit, the Linux kernel, the builder image and Python packages.
+   The [builder](docker/microvm/build) runs Debian’s `dracut-install` inside
+   Docker to collect the guest drivers and private Python libraries. It checks
+   the interpreter in the staged root before copying the application.
 2. Run the [qualify-microvm recipe](justfile) with that image. It starts real
    guests, checks message routing and interrupts test processes to verify
    cleanup. It uses local NATS and requires no provider credentials.

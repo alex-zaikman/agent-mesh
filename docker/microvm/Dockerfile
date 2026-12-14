@@ -8,9 +8,9 @@ RUN --mount=type=bind,from=assets,source=ca.pem,target=/ca.pem \
     && apt-get -o Acquire::https::CaInfo=/ca.pem install -y --no-install-recommends \
         busybox-static \
         cpio \
+        dracut-install \
         e2fsprogs \
         kmod \
-        xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=bind,from=assets,source=kernel.deb,target=/kernel.deb \

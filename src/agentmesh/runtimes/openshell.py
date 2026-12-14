@@ -21,7 +21,6 @@ from agentmesh.contract.sandbox import (
     SandboxIdentity,
 )
 from agentmesh.runtimes.interactive import Interactive
-from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.runtimes.sandbox import (
     Allocation,
     AllocationMode,
@@ -29,6 +28,7 @@ from agentmesh.runtimes.sandbox import (
     Allocations,
     SandboxError,
     Scope,
+    StoredSandbox,
     UnresolvedAllocation,
 )
 from agentmesh.settings.credentials import OpenShellSettings
@@ -89,7 +89,7 @@ class OpenShellRuntime[Store: Allocations]:
             yield OpenShellSandbox(self, row, recovering=True)
 
 
-class OpenShellSandbox:
+class OpenShellSandbox(StoredSandbox):
     def __init__(
         self,
         runtime: OpenShellRuntime,
@@ -97,9 +97,8 @@ class OpenShellSandbox:
         *,
         recovering: bool = False,
     ) -> None:
+        super().__init__(runtime.store, allocation, recovering)
         self.runtime = runtime
-        self.allocation = allocation
-        self.reserved = recovering
         self.submitted = recovering
         self.recovering = recovering
         self.stream: Interactive | None = None
@@ -133,14 +132,6 @@ class OpenShellSandbox:
         self.expect(None, epoch)
         await self._save(detach_request=request, epoch=epoch)
 
-    async def _save(self, **fields: object) -> None:
-        async def commit() -> None:
-            updated = self.allocation.model_copy(update=fields)
-            await self.runtime.store.replace(self.allocation, updated)
-            self.allocation = updated
-
-        await join_shutdown(asyncio.create_task(commit()))
-
     async def unresolved(self, reason: str) -> None:
         if (
             self.reserved
@@ -148,10 +139,6 @@ class OpenShellSandbox:
             and not self.allocation.unresolved
         ):
             await self._save(unresolved=reason)
-
-    async def _reserve(self) -> None:
-        await self.runtime.store.reserve(self.allocation)
-        self.reserved = True
 
     async def allocate(self) -> SandboxIdentity:
         if self.reserved:
@@ -169,7 +156,7 @@ class OpenShellSandbox:
                 restart_policy=pb.SANDBOX_RESTART_POLICY_NEVER,
             ),
         )
-        await join_shutdown(asyncio.create_task(self._reserve()))
+        await self._reserve()
         self.submitted = True
         try:
             response = await runtime.stub.CreateSandbox(

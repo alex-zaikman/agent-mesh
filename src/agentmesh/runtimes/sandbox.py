@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from asyncio import StreamReader, StreamWriter
 from base64 import b32encode
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from agentmesh.contract.relay import RelayExit, Start
 from agentmesh.contract.sandbox import SandboxIdentity
+from agentmesh.proc.tasks import join_shutdown
 
 
 class UnresolvedAllocation(RuntimeError):
@@ -86,6 +88,32 @@ class Allocations(Protocol):
     async def reserve(self, allocation: Allocation) -> None: ...
     async def replace(self, previous: Allocation, updated: Allocation) -> None: ...
     async def pending(self) -> list[Allocation]: ...
+
+
+class StoredSandbox:
+    """Finish each durable transition and its local update before cancellation."""
+
+    def __init__(
+        self, store: Allocations, allocation: Allocation, recovering: bool
+    ) -> None:
+        self._store = store
+        self.allocation = allocation
+        self.reserved = recovering
+
+    async def _reserve(self) -> None:
+        async def commit() -> None:
+            await self._store.reserve(self.allocation)
+            self.reserved = True
+
+        await join_shutdown(asyncio.create_task(commit()))
+
+    async def _save(self, **fields: object) -> None:
+        async def commit() -> None:
+            updated = self.allocation.model_copy(update=fields)
+            await self._store.replace(self.allocation, updated)
+            self.allocation = updated
+
+        await join_shutdown(asyncio.create_task(commit()))
 
 
 class Sandbox(Protocol):

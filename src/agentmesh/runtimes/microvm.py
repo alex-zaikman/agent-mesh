@@ -12,7 +12,7 @@ from uuid import UUID
 
 from agentmesh.contract.relay import Start
 from agentmesh.contract.sandbox import POLL_SECONDS, SandboxIdentity
-from agentmesh.proc.tasks import join_shutdown, run_blocking
+from agentmesh.proc.tasks import run_blocking
 from agentmesh.runtimes.sandbox import (
     Allocation,
     AllocationMode,
@@ -20,6 +20,7 @@ from agentmesh.runtimes.sandbox import (
     Allocations,
     SandboxError,
     Scope,
+    StoredSandbox,
     UnresolvedAllocation,
 )
 from agentmesh.runtimes.vfkit import Assets, Job, listen
@@ -56,36 +57,23 @@ class MicroVMRuntime:
             yield VM(self, row, recovering=True)
 
 
-class VM:
+class VM(StoredSandbox):
     def __init__(
         self, runtime: MicroVMRuntime, row: Allocation, recovering: bool = False
     ) -> None:
+        super().__init__(runtime.store, row, recovering)
         self.runtime = runtime
-        self.allocation = row
         self.job = Job(runtime.state, row.attempt.hex)
-        self.reserved = recovering
         self.interrupted = recovering
         self.control: socket.socket | None = None
         self.listener: socket.socket | None = None
         self.stream: GuestStream | None = None
         self.monitor: asyncio.Task[None] | None = None
 
-    async def _save(self, **fields: object) -> None:
-        async def commit() -> None:
-            updated = self.allocation.model_copy(update=fields)
-            await self.runtime.store.replace(self.allocation, updated)
-            self.allocation = updated
-
-        await join_shutdown(asyncio.create_task(commit()))
-
-    async def _reserve(self) -> None:
-        await self.runtime.store.reserve(self.allocation)
-        self.reserved = True
-
     async def allocate(self) -> SandboxIdentity:
         if self.reserved or self.interrupted:
             raise SandboxError("allocation unavailable")
-        await join_shutdown(asyncio.create_task(self._reserve()))
+        await self._reserve()
         await run_blocking(self.runtime.assets.stage, self.job.disk)
         self.job.sockets.mkdir(mode=0o700)
         self.listener = listen(self.job.guest)

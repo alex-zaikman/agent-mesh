@@ -1,5 +1,6 @@
 """Recovery must never confuse launch intent with proof of exit."""
 
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -26,6 +27,22 @@ def runtime(tmp_path):
         yield MicroVMRuntime(
             SCOPE, store, tmp_path, Assets(*[tmp_path] * 4), ("/bin/app",)
         )
+
+
+async def test_cancelled_allocation_can_be_cleaned_up_without_restart(runtime):
+    vm = runtime.new(uuid4())
+    # Cancel at the first suspension of each write to the real allocation store.
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await vm.allocate()
+    assert await runtime.store.pending() == [vm.allocation]
+
+    await vm.stop()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await vm.release()
+    await vm.destroy()
+    assert not await runtime.store.pending()
 
 
 async def test_profile_rejected_without_allocation(runtime):
