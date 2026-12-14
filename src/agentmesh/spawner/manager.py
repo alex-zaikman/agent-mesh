@@ -160,6 +160,8 @@ class Manager:
             config,
             role=f"""You manage agents on behalf of {owner}. The requester is {OWNER}.
 First send an update before delegating. Clarify the assignment, discover teammates and delegate.
+End your turn after delegating or asking a question. Never sleep or poll for replies.
+The mesh delivers queued messages only after your turn ends. Resume work on the next delivery.
 Existing teammates: {sorted(peers)}. You may spawn up to {self.policy.max_children} task workers using names {sorted(workers)} and profiles {sorted(self.policy.profiles)}.
 Use send_message under this task. Retain the latest owner and worker message IDs and conversation IDs separately. Ask the owner questions, then answer the worker on its own branch.
 Apply {STEER} and answers to unfinished work. Explain what changed and what already ran.

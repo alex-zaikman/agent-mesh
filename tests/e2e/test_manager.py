@@ -65,6 +65,28 @@ class TestManager:
             assert [s.contract.name for s in team.launches] == ["peer", "manager"]
             assert "on behalf of owner" in team.launches[-1].config.role
 
+    async def test_worker_result_queued_during_delegation(self, tmp_path: Path) -> None:
+        team = Workforce(tmp_path)
+        manager = team.manager
+        manager.release.clear()
+        async with team.run():
+            thread, opening = await team.start()
+            role = team.launches[-1].config.role
+            assert "End your turn after delegating or asking a question" in role
+            assert "Never sleep or poll for replies" in role
+            assert await manager.turns.get() == "run"
+            assert await hire(manager, opening, "worker") == ManagementStatus.OK
+            await manager.client.delegate("worker", "17 + 25", parent=opening)
+            worker = team.staff["worker"]
+            await worker.reply(await worker.messages.get(), Kind.RESULT, "42")
+            assert manager.messages.empty()
+            manager.release.set()
+            result = await manager.messages.get()
+            assert (result.task_id, result.kind) == (opening.task_id, Kind.RESULT)
+            answer = await manager.turns.get()
+            await manager.reply(opening, Kind.RESULT, f"Verified {answer}")
+            await team.post(thread, Update("Verified 42"))
+
     async def test_mixed_team_and_ten_turn_path(self, tmp_path: Path) -> None:
         team = Workforce(tmp_path, turns=10)
         manager = team.manager
