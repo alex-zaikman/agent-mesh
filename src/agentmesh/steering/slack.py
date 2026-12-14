@@ -28,6 +28,7 @@ from agentmesh.steering.chat import (
     Reply,
     Request,
     Update,
+    now,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ class Slack:
         self.next_post = 0.0
 
     async def __aenter__(self) -> Self:
+        self.started_at = now()
         self.socket = SocketModeClient(app_token=self.app_token, web_client=self.web)
         self.socket.socket_mode_request_listeners.append(self._receive)
         try:

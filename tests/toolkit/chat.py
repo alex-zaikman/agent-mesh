@@ -7,7 +7,6 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from time import time_ns
 from uuid import uuid4
 
 from mcp import Client
@@ -31,6 +30,7 @@ from agentmesh.spawner import (
 )
 from agentmesh.steering.chat import (
     Approval,
+    Chat,
     Decision,
     Input,
     Output,
@@ -38,6 +38,7 @@ from agentmesh.steering.chat import (
     Reply,
     Request,
     Update,
+    now,
 )
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.mcpprocess import shim_parameters
@@ -48,12 +49,13 @@ class LocalChat:
     def __init__(self) -> None:
         self.incoming: asyncio.Queue[Input | None] = asyncio.Queue()
         self.posts: asyncio.Queue[tuple[str, Output, Post]] = asyncio.Queue()
-        self.clock = Decimal(time_ns()) / 10**9
+        self.started_at = now()
+        self.clock = self.started_at
         self.confirm = asyncio.Event()
         self.confirm.set()
 
     def tick(self) -> Decimal:
-        self.clock = max(self.clock + Decimal("0.000001"), Decimal(time_ns()) / 10**9)
+        self.clock = max(self.clock + Decimal("0.000001"), now())
         return self.clock
 
     def send(
@@ -133,12 +135,12 @@ class Workforce:
         return self.staff[spec.contract.name].start
 
     @asynccontextmanager
-    async def run(self) -> AsyncGenerator[None]:
+    async def configured(self, chat: Chat, owner: str) -> AsyncGenerator[Manager]:
         async with open_mesh(pinned(), runtime_builder=self.build) as mesh:
             self.host = Manager(
                 mesh,
-                self.chat,
-                "owner",
+                chat,
+                owner,
                 self.configs.config("lead"),
                 peers=frozenset({"peer"}),
                 workers=frozenset({"worker", "other"}),
@@ -158,13 +160,20 @@ class Workforce:
                 config=self.configs.config("peer"),
                 harness="codex",
             )
-            async with asyncio.TaskGroup() as group:
-                group.create_task(self.host.run())
-                try:
-                    async with asyncio.timeout(15):
-                        yield
-                finally:
-                    self.chat.incoming.put_nowait(None)
+            yield self.host
+
+    @asynccontextmanager
+    async def run(self) -> AsyncGenerator[None]:
+        async with (
+            self.configured(self.chat, "owner") as host,
+            asyncio.TaskGroup() as group,
+        ):
+            group.create_task(host.run())
+            try:
+                async with asyncio.timeout(15):
+                    yield
+            finally:
+                self.chat.incoming.put_nowait(None)
 
     async def post(self, thread: str, message: Output) -> None:
         root, actual, _ = await self.chat.posts.get()

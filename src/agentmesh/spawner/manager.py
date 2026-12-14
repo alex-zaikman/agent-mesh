@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
-from time import time_ns
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agentmesh.bridge.client import BridgeClient, connect
@@ -46,6 +45,7 @@ from agentmesh.steering.chat import (
     Reply,
     Request,
     Update,
+    now,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,10 +78,6 @@ def owner_conversation() -> Conversation:
 
 def operation(event: Request) -> UUID:
     return uuid5(NAMESPACE_URL, f"agentmesh/{event.actor}/{event.event}")
-
-
-def now() -> Decimal:
-    return Decimal(time_ns()) / 10**9
 
 
 @dataclass(frozen=True)
@@ -179,7 +175,6 @@ Check the team's work and return a result or blockers to the owner.
             Request | Delivery | AgentNotice | Notice | Retired | None
         ] = asyncio.Queue(2 * INTAKE_LIMIT)
         self.seen: dict[str, Decimal] = {}
-        self.started = now()
 
     @asynccontextmanager
     async def _inbox(self, socket: Path) -> AsyncGenerator[StartedRuntime]:
@@ -245,6 +240,7 @@ Check the team's work and return a result or blockers to the owner.
                         await self.requester.stop()
 
     async def _intake(self) -> None:
+        started = self.chat.started_at
         async for event in self.chat.inputs():
             if event.actor != self.owner:
                 continue
@@ -263,7 +259,7 @@ Check the team's work and return a result or blockers to the owner.
             }
             if (
                 event.event in self.seen
-                or event.order < max(self.started, stamp - FRESHNESS)
+                or event.order < max(started, stamp - FRESHNESS)
                 or event.order > stamp + 5
                 or not event.text.strip()
             ):
