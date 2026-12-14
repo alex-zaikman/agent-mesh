@@ -14,6 +14,8 @@ from tempfile import TemporaryDirectory
 
 from agentmesh.contract.approval import APPROVAL_OPTION, APPROVAL_TOOL
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.storage import STATE_OPTION, Op
+from agentmesh.contract.storage import tools as state_tools
 from agentmesh.contract.team import (
     DESTINATIONS,
     MANAGE_OPTION,
@@ -94,7 +96,7 @@ def prepare(
     )
 
 
-def local_builder(spec: HarnessSpec) -> LocalFactory:
+def _validate_executables(spec: HarnessSpec) -> None:
     config = spec.config
     if config.native_approvals and (
         not spec.gate or not spec.report or not isinstance(spec.provider, Codex)
@@ -107,6 +109,10 @@ def local_builder(spec: HarnessSpec) -> LocalFactory:
             or not os.access(binary, os.X_OK)
         ):
             raise ValueError("absolute executable required")
+
+
+def _environment(spec: HarnessSpec) -> dict[str, str]:
+    config = spec.config
     home = config.state_dir / "home"
     for directory in (config.workspace, config.state_dir, home):
         if not directory.is_absolute():
@@ -122,8 +128,12 @@ def local_builder(spec: HarnessSpec) -> LocalFactory:
         path.mkdir(mode=0o700, exist_ok=True)
         if env.setdefault(key, str(path)) != str(path):
             raise ValueError("use the dedicated harness profile")
+    return env
+
+
+def _signature(spec: HarnessSpec, settings: str, catalog: dict[Op, list[str]]) -> str:
     cls = type(spec.provider)
-    settings = spec.provider.model_dump_json()
+    config = spec.config
     signature = (
         cls.__module__,
         cls.__qualname__,
@@ -136,37 +146,62 @@ def local_builder(spec: HarnessSpec) -> LocalFactory:
         sorted(spec.actions),
         spec.authority,
     )
+    if catalog:
+        signature += (catalog,)
     if spec.approvals:
         signature += (APPROVAL_TOOL, config.native_approvals)
-    digest = sha256(json.dumps(signature).encode()).hexdigest()
+    return sha256(json.dumps(signature).encode()).hexdigest()
 
+
+def _launch(
+    spec: HarnessSpec,
+    socket: Path,
+    directory: Path,
+    env: dict[str, str],
+    catalog: dict[Op, list[str]],
+) -> Launch:
+    config = spec.config
+    shim = [str(config.shim), SOCKET_OPTION, str(socket), WAKE_OPTION]
+    tools = [SEND_TOOL]
+    if catalog:
+        tools.extend(catalog)
+        shim.extend((STATE_OPTION, json.dumps(catalog)))
+    if spec.approvals:
+        shim.append(APPROVAL_OPTION)
+        tools.append(APPROVAL_TOOL)
+    if spec.view:
+        shim.extend((VIEW_OPTION, str(spec.view)))
+        tools.extend((PARTICIPANTS, DESTINATIONS))
+    for action in sorted(spec.actions):
+        shim.extend((MANAGE_OPTION, action))
+        tools.append(action)
+    return Launch(
+        spec.contract.name,
+        config.role,
+        config.executable,
+        config.workspace,
+        directory,
+        env,
+        tuple(shim),
+        tuple(tools),
+        trust_workspace=config.trust_workspace,
+    )
+
+
+def local_builder(spec: HarnessSpec) -> LocalFactory:
+    _validate_executables(spec)
+    config = spec.config
+    env = _environment(spec)
+    cls = type(spec.provider)
+    settings = spec.provider.model_dump_json()
+    catalog = state_tools(spec.contract.state)
+    digest = _signature(spec, settings, catalog)
     restored = asyncio.Event()
 
     @asynccontextmanager
     async def start(socket: Path) -> AsyncGenerator[StartedRuntime]:
-        shim = [str(config.shim), SOCKET_OPTION, str(socket), WAKE_OPTION]
-        tools = [SEND_TOOL]
-        if spec.approvals:
-            shim.append(APPROVAL_OPTION)
-            tools.append(APPROVAL_TOOL)
-        if spec.view:
-            shim.extend((VIEW_OPTION, str(spec.view)))
-            tools.extend((PARTICIPANTS, DESTINATIONS))
-        for action in sorted(spec.actions):
-            shim.extend((MANAGE_OPTION, action))
-            tools.append(action)
         with TemporaryDirectory(dir=config.state_dir) as directory:
-            launch = Launch(
-                spec.contract.name,
-                config.role,
-                config.executable,
-                config.workspace,
-                Path(directory),
-                env,
-                tuple(shim),
-                tuple(tools),
-                trust_workspace=config.trust_workspace,
-            )
+            launch = _launch(spec, socket, Path(directory), env, catalog)
             async with cls.model_validate_json(settings).bind(launch) as command:
                 runner = Runner(
                     launch,
@@ -179,11 +214,17 @@ def local_builder(spec: HarnessSpec) -> LocalFactory:
                     fresh=spec.fresh and not restored.is_set(),
                 )
                 restored.set()
-                runtime = Lifecycle(runner.turn)
-                await runtime.start()
-                try:
-                    yield StartedRuntime(runtime, context_lost=runner.context_lost)
-                finally:
-                    await runtime.stop()
+                async with _running(runner) as runtime:
+                    yield runtime
 
     return start
+
+
+@asynccontextmanager
+async def _running(runner: Runner) -> AsyncGenerator[StartedRuntime]:
+    runtime = Lifecycle(runner.turn)
+    await runtime.start()
+    try:
+        yield StartedRuntime(runtime, context_lost=runner.context_lost)
+    finally:
+        await runtime.stop()

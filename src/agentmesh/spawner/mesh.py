@@ -13,12 +13,14 @@ from pydantic import BaseModel
 
 from agentmesh.broker.directory import Directory
 from agentmesh.broker.errors import ReloadRejected, ServerStopped, Unconfirmed
-from agentmesh.broker.server import RunningServer, ServerConfig, local_server
+from agentmesh.broker.server import RunningServer, ServerConfig
 from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
+from agentmesh.bus.storage import Backend
 from agentmesh.contract.conversation import DEFAULT_CEILING, Budget, Conversation
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.storage import RIGHTS, Bucket, tools
 from agentmesh.contract.subjects import covered, matches
 from agentmesh.contract.team import TeamView
 from agentmesh.logs.context import without_request_context
@@ -26,8 +28,11 @@ from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.harness.api import Harness
 from agentmesh.runtimes.harness.runner import Observer, atomic_write
 from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.runtimes.sandbox import SandboxFactory
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
+from agentmesh.sidecar.storage import Authority as StateAuthority
+from agentmesh.sidecar.storage import Budget as StateBudget
 from agentmesh.sidecar.tasks import Tasks, open_tasks
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
 from agentmesh.spawner.durables import Durables
@@ -45,6 +50,7 @@ from agentmesh.spawner.harness import (
     prepare,
 )
 from agentmesh.spawner.operations import Operation, agent_owned
+from agentmesh.spawner.storage import provision
 
 
 class Mesh:
@@ -56,6 +62,8 @@ class Mesh:
         operation: Operation,
         tasks: Tasks,
         settings: SidecarSettings,
+        directory: Directory,
+        backends: dict[str, Backend],
         runtime_builder: RuntimeBuilder = local_builder,
     ) -> None:
         self._builder = runtime_builder
@@ -64,7 +72,11 @@ class Mesh:
         self._paths: dict[str, tuple[Path, Path]] = {}
         self._server = server
         self._operation = operation
-        self._directory = Directory(server)
+        self._directory = directory
+        self._backends = backends
+        self._storage_budget = StateBudget(
+            settings.state_mesh_handles, settings.state_mesh_spool_bytes
+        )
         self._settings = settings
         self._tasks = tasks
         self._durables = (
@@ -196,13 +208,37 @@ class Mesh:
         operation = Operation.start()
         try:
             self._require_admission(contract)
+            self._check_factory(contract, factory)
         except (LifecycleError, MeshClosed, AgentNameInUse, ContractError) as error:
             operation.annotate(error)
             operation.log(
                 "launch refused", mesh_id=str(self.mesh_id), agent_name=contract.name
             )
             raise
-        launch = Launch(
+        launch = self._new_launch(operation, contract, factory, on_notice)
+        self._launches[contract.name] = launch
+        try:
+            return await self._handoff(launch)
+        except asyncio.CancelledError as cancelled:
+            await self._cancel_launch(launch, cancelled)
+            raise
+        except Exception:
+            launch.mark_observed()
+            raise
+
+    @staticmethod
+    def _check_factory(contract: SpawnContract, factory: RuntimeFactory) -> None:
+        if contract.state and isinstance(factory, SandboxFactory):
+            raise ContractError("dedicated turns do not support shared state")
+
+    def _new_launch(
+        self,
+        operation: Operation,
+        contract: SpawnContract,
+        factory: RuntimeFactory,
+        on_notice: Callable[[AgentNotice], None] | None,
+    ) -> Launch:
+        return Launch(
             self.mesh_id,
             operation,
             self._server,
@@ -216,40 +252,52 @@ class Mesh:
             self._retired,
             self._uncertain,
             self._failures.discard,
+            self._state_authority(operation, contract),
         )
-        self._launches[contract.name] = launch
+
+    def _state_authority(
+        self, operation: Operation, contract: SpawnContract
+    ) -> StateAuthority | None:
+        if not contract.state:
+            return None
+        return StateAuthority(
+            operation.id,
+            {g.bucket: self._backends[g.bucket] for g in contract.state},
+            tools(contract.state),
+            self._storage_budget,
+            self._settings,
+        )
+
+    async def _handoff(self, launch: Launch) -> Agent:
+        await asyncio.wait(
+            (launch.task, launch.ready), return_when=asyncio.FIRST_COMPLETED
+        )
+        if (
+            launch.task.done()
+            or not launch.ready.done()
+            or launch.ready.result().stopping
+            or self._closed
+            or self._server.returncode is not None
+            or launch.stopped.is_set()
+        ):
+            await asyncio.shield(launch.task)
+            raise MeshClosed("launch ended before handoff")
+        launch.handed_off = True
+        return Agent(launch)
+
+    @staticmethod
+    async def _cancel_launch(launch: Launch, cancelled: asyncio.CancelledError) -> None:
+        launch.request_stop(launch.operation)
         try:
-            await asyncio.wait(
-                (launch.task, launch.ready), return_when=asyncio.FIRST_COMPLETED
-            )
-            if (
-                launch.task.done()
-                or not launch.ready.done()
-                or launch.ready.result().stopping
-                or self._closed
-                or self._server.returncode is not None
-                or launch.stopped.is_set()
-            ):
-                await asyncio.shield(launch.task)
-                raise MeshClosed("launch ended before handoff")
-            launch.handed_off = True
-            return Agent(launch)
-        except asyncio.CancelledError as cancelled:
-            launch.request_stop(operation)
-            try:
-                await join_shutdown(launch.task)
-            except MeshClosed:
-                pass
-            except Exception as error:  # noqa: BLE001 - preserve both causes
-                raise BaseExceptionGroup(
-                    "spawn cancellation and cleanup failure", [cancelled, error]
-                ) from None
-            finally:
-                launch.mark_observed()
-            raise
-        except Exception:
+            await join_shutdown(launch.task)
+        except MeshClosed:
+            pass
+        except Exception as error:  # noqa: BLE001 - preserve both causes
+            raise BaseExceptionGroup(
+                "spawn cancellation and cleanup failure", [cancelled, error]
+            ) from None
+        finally:
             launch.mark_observed()
-            raise
 
     def _check_private(self, contract: SpawnContract) -> None:
         if any(
@@ -267,6 +315,10 @@ class Mesh:
         if self._closed or self._server.returncode is not None:
             raise MeshClosed("mesh is closed")
         self._check_private(contract)
+        for grant in contract.state:
+            backend = self._backends.get(grant.bucket)
+            if backend is None or not grant.rights <= RIGHTS[backend.bucket.kind]:
+                raise ContractError("undeclared or incompatible state grant")
         if self._durables is None:
             contract.require_core()
         elif contract.durable and any(
@@ -274,18 +326,15 @@ class Mesh:
             for subject in contract.subscribe_subjects
         ):
             raise ContractError("durable subscription outside durable_roots")
-        if (
-            (
-                contract.name in self._tasks.remotes
-                and not (
-                    contract.name in self._tasks.authorities
-                    and self._tasks.authorities[contract.name].connected
-                )
-            )
-            or contract.name in self._launches
-            and self._launches[contract.name] is not replacing
-        ):
-            raise AgentNameInUse(contract.name)
+        self._check_name(contract.name, replacing)
+
+    def _check_name(self, name: str, replacing: Launch | None) -> None:
+        if name in self._tasks.remotes:
+            authority = self._tasks.authorities.get(name)
+            if authority is None or not authority.connected:
+                raise AgentNameInUse(name)
+        if name in self._launches and self._launches[name] is not replacing:
+            raise AgentNameInUse(name)
 
     def _retired(self, launch: Launch, failure: Exception | None) -> None:
         del self._launches[launch.contract.name]
@@ -386,6 +435,7 @@ async def open_mesh(
     config: ServerConfig,
     *,
     settings: SidecarSettings | None = None,
+    state: tuple[Bucket, ...] = (),
     runtime_builder: RuntimeBuilder = local_builder,
     default_conversation: Conversation | None = None,
     budget: Budget | None = None,
@@ -408,9 +458,10 @@ async def open_mesh(
 
     watcher: asyncio.Task[None] | None = None
     mesh: Mesh | None = None
+    options = settings or SidecarSettings()
     try:
         async with (
-            local_server(config) as server,
+            provision(config, state, options) as (server, directory, backends),
             open_tasks(
                 server.store_dir,
                 default_conversation=default_conversation,
@@ -423,7 +474,9 @@ async def open_mesh(
                 server,
                 operation,
                 tasks,
-                settings if settings is not None else SidecarSettings(),
+                options,
+                directory,
+                backends,
                 runtime_builder,
             )
             watcher = asyncio.create_task(

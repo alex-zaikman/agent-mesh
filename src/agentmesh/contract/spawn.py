@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from agentmesh.contract.errors import ContractError, SendRefused
+from agentmesh.contract.storage import StateGrant
 from agentmesh.contract.subjects import (
     agent_subject,
     matches,
@@ -35,12 +36,19 @@ class SpawnContract:
     listen_to: Sequence[str] = ()
     durable: bool = field(default=False, kw_only=True)
     queue_group: str | None = field(default=None, kw_only=True)
+    state: tuple[StateGrant, ...] = field(default=(), kw_only=True, repr=False)
     subject: str = field(init=False, repr=False)
     publish_subjects: tuple[str, ...] = field(init=False, repr=False)
     subscribe_subjects: tuple[str, ...] = field(init=False, repr=False)
     subscriptions: tuple[Subscription, ...] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        grants = tuple(self.state)
+        if not all(isinstance(g, StateGrant) for g in grants) or len(
+            {g.bucket for g in grants}
+        ) != len(grants):
+            raise ContractError("invalid or duplicate bucket grant")
+        object.__setattr__(self, "state", tuple(sorted(grants, key=lambda g: g.bucket)))
         with _in_field("durable"):
             durable = _require_bool(self.durable)
         with _in_field("name"):

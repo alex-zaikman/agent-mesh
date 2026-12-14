@@ -17,6 +17,10 @@ from agentmesh.contract.conversation import Status as Status
 from agentmesh.contract.protocol import Reason as Reason
 from agentmesh.contract.protocol import Refused as Refused
 from agentmesh.contract.spawn import SpawnContract as SpawnContract
+from agentmesh.contract.storage import Access as Access
+from agentmesh.contract.storage import Bucket as Bucket
+from agentmesh.contract.storage import StateGrant as StateGrant
+from agentmesh.contract.storage import Store as Store
 from agentmesh.contract.team import Action as Action
 from agentmesh.contract.team import Destination as Destination
 from agentmesh.contract.team import Participant as Participant

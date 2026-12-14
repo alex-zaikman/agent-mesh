@@ -94,6 +94,9 @@ async def main() -> None:
                 "replace_agent",
                 "stop_agent",
             }
+        if role == "storage":
+            assert set(tools) == {"send_message", "kv_put"}
+            await call("kv_put", bucket="data", key="job", data="b2s=")
         if role == "checker":
             assert set(tools) == {
                 "list_participants",

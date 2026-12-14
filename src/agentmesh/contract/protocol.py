@@ -16,6 +16,7 @@ from pydantic import Field, TypeAdapter, model_validator
 from agentmesh.contract.approval import Consent, Proposal
 from agentmesh.contract.conversation import Actions, MessageKind, Status
 from agentmesh.contract.envelope import Envelope, Message
+from agentmesh.contract.files import StateReply, StateRequest
 from agentmesh.contract.team import (
     ARGUMENTS,
     Action,
@@ -232,9 +233,18 @@ class Managed(WireModel):
     receipt: ManagementResult
 
 
-type Request = Annotated[Send | Wait | Manage | Ask, Field(discriminator="type")]
+type Request = Annotated[
+    Send | Wait | Manage | Ask | StateRequest, Field(discriminator="type")
+]
 type Response = Annotated[
-    Sent | Managed | Decided | Delivery | DurableDelivery | StorageRefused | Failure,
+    StateReply
+    | Sent
+    | Managed
+    | Decided
+    | Delivery
+    | DurableDelivery
+    | StorageRefused
+    | Failure,
     Field(discriminator="type"),
 ]
 type Frame = Request | Response

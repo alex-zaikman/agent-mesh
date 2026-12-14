@@ -241,6 +241,7 @@ class Team:
             on_notice,
             auth,
         )
+        self.mesh._check_factory(contract, candidate.factory)
         self._view(candidate)
         return candidate
 

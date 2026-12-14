@@ -36,6 +36,7 @@ from agentmesh.sidecar.service import (
     ServiceShutdownTimeout,
     serve_supervised,
 )
+from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.supervisor import Supervisor
 from agentmesh.sidecar.tasks import Tasks
 from agentmesh.spawner.durables import Durables
@@ -139,7 +140,9 @@ class Launch:
         retired: Callable[[Launch, Exception | None], None],
         uncertain: Callable[[CleanupUnconfirmed], None],
         forget: Callable[[Launch], None],
+        state: StateAuthority | None = None,
     ) -> None:
+        self._state = state
         self.mesh_id = mesh_id
         self.operation = operation
         self.managed_stop: Callable[[Agent], Awaitable[None]] | None = None
@@ -194,6 +197,8 @@ class Launch:
         """Close admission and interrupt blocked service entry once."""
         if self.stopped.is_set() or self.task.done():
             return
+        if self._state:
+            self._state.stopped = True
         self._stop_operation = operation
         self.deadline = (
             asyncio.get_running_loop().time() + self._settings.shutdown_timeout
@@ -368,6 +373,7 @@ class Launch:
                     tasks=self._tasks,
                     settings=self._settings,
                     consumers=self._consumers,
+                    state=self._state,
                     on_notice=self._notice,
                     on_replacement=self._reserve_replacement,
                     transport_closed=self._transport_closed,

@@ -283,3 +283,29 @@ class TestMCP:
                 host.stdin.close()
                 assert await link.reader.read() == b""
                 assert await host.process.wait() == 0
+
+
+@guard_process_test
+async def test_json_escaped_payload_fits_decoded_bridge_frame(
+    peer: SidecarPeer,
+) -> None:
+    payload = "é" * (MAX_ENVELOPE_BYTES // 2 - 1024)
+    async with launch_shim(peer.path) as host:
+        await host.initialize()
+        await host.send(
+            "tools/call",
+            {"name": SEND, "arguments": {**MCP_REPLY, "payload": payload}},
+            request_id=1,
+        )
+        link = await peer.connection()
+        request = await link.request()
+        assert isinstance(request, Send)
+        assert request.payload == payload
+        await link.reply(
+            a_sent(
+                id=request.id,
+                correlation_id=request.correlation_id,
+                operation_id=request.operation_id,
+            )
+        )
+        assert (await host.response())["id"] == 1

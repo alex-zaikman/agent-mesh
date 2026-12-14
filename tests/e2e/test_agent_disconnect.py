@@ -22,7 +22,7 @@ from agentmesh.spawner import (
     StartedRuntime,
     open_mesh,
 )
-from agentmesh.spawner import mesh as mesh_module
+from agentmesh.spawner import storage as storage_module
 from agentmesh.spawner.agent import logger as launch_logger
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.executables import StandIn
@@ -39,7 +39,7 @@ class TestAgentDisconnect:
     ) -> None:
         relay = BrokerRelay()
         # The mesh owns its endpoint. Route it through a real, controllable TCP peer.
-        monkeypatch.setattr(mesh_module, "local_server", relay.open)
+        monkeypatch.setattr(storage_module, "mesh_server", relay.open)
         exiting = asyncio.Event()
         release = asyncio.Event()
         notices: list[AgentNotice] = []
@@ -83,7 +83,7 @@ class TestAgentDisconnect:
         reporting_broker: StandIn,
     ) -> None:
         relay = BrokerRelay()
-        monkeypatch.setattr(mesh_module, "local_server", relay.open)
+        monkeypatch.setattr(storage_module, "mesh_server", relay.open)
         caplog.set_level(logging.WARNING, logger=launch_logger.name)
         config = pinned(executable=reporting_broker.executable)
         messages: asyncio.Queue[RootModel[str]] = asyncio.Queue()

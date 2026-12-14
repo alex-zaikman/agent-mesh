@@ -7,9 +7,10 @@ import asyncio
 import os
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from agentmesh.contract.approval import APPROVAL_OPTION
+from agentmesh.contract.storage import STATE_OPTION, Name, Op
 from agentmesh.contract.team import (
     MANAGE_OPTION,
     SOCKET_OPTION,
@@ -31,6 +32,9 @@ def main() -> None:
     parser.add_argument(WAKE_OPTION, action="store_true")
     parser.add_argument(MANAGE_OPTION, action="append", type=Action, default=[])
     parser.add_argument(APPROVAL_OPTION, action="store_true")
+    parser.add_argument(
+        STATE_OPTION, type=TypeAdapter(dict[Op, list[Name]]).validate_json
+    )
     args = parser.parse_args()
 
     try:
@@ -54,5 +58,6 @@ def main() -> None:
                 args.wake_only,
                 frozenset(args.manage),
                 args.approvals,
+                args.state,
             )
         )

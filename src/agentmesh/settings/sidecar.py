@@ -15,6 +15,11 @@ class SidecarSettings(EnvSettings):
 
     model_config = SettingsConfigDict(env_prefix="agentmesh_sidecar_")
 
+    state_handles: PositiveInt = 8
+    state_mesh_handles: PositiveInt = 64
+    state_spool_bytes: PositiveInt = 256 << 20
+    state_mesh_spool_bytes: PositiveInt = 1 << 30
+    state_idle_timeout: Seconds = 60
     inbox_capacity: PositiveInt = 32
     socket_queue_bytes: int = Field(default=MAX_FRAME_BYTES, ge=MAX_FRAME_BYTES)
     startup_timeout: Seconds = 60

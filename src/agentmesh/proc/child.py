@@ -23,6 +23,7 @@ async def spawn(
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
     group: bool = False,
+    pass_fds: tuple[int, ...] = (),
     handoff: Callable[[], Awaitable[None]] | None = None,
 ) -> asyncio.subprocess.Process:
     """Start `argv` and return the child.
@@ -44,6 +45,7 @@ async def spawn(
             env=child_env,
             cwd=cwd,
             group=group,
+            pass_fds=pass_fds,
         )
     )
     process: asyncio.subprocess.Process | None = None
@@ -119,6 +121,7 @@ async def _launch(
     env: dict[str, str] | None,
     cwd: Path | None,
     group: bool,
+    pass_fds: tuple[int, ...],
 ) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
         *argv,
@@ -128,6 +131,7 @@ async def _launch(
         env=env,
         cwd=cwd,
         start_new_session=group,
+        pass_fds=pass_fds,
     )
 
 

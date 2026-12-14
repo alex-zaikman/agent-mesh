@@ -24,6 +24,7 @@ from agentmesh.contract.approval import APPROVAL_TIMEOUT, Consent, Proposal
 from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.files import Arguments, Handle, Result, StateReply, StateRequest
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
@@ -39,6 +40,7 @@ from agentmesh.contract.protocol import (
     Managed,
     Received,
     Refused,
+    Request,
     Response,
     Send,
     SendAction,
@@ -49,6 +51,7 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
+from agentmesh.contract.storage import STATE_TIMEOUT, Op, Status
 from agentmesh.contract.team import (
     MANAGEMENT_TIMEOUT,
     Action,
@@ -70,37 +73,46 @@ from agentmesh.settings.wire import WireSettings
 logger = logging.getLogger(__name__)
 
 
+type ReplyType = type[Sent | Delivery | Managed | Decided | StateReply]
+
+
 @dataclass
 class PendingRequest:
     """A dispatched request awaiting a matching reply."""
 
-    reply_type: type[Sent | Delivery | Managed | Decided]
+    reply_type: ReplyType
     outcome: asyncio.Future[Response | BridgeError]
     correlation_id: UUID | None
     operation_id: UUID | None
 
     def validate_reply(self, reply: Response) -> None:
         """Reject a frame that belongs to a different operation or conversation."""
-        if self.reply_type is Delivery:
-            accepted = (Failure, Delivery, DurableDelivery)
-        elif self.reply_type is Decided:
-            accepted = (Failure, Decided)
-            if isinstance(reply, Decided) and (
-                reply.correlation_id != self.correlation_id
-                or reply.receipt.operation_id != self.operation_id
-            ):
-                raise BridgeProtocolError("wrong approval receipt")
-        elif self.reply_type is Managed:
-            accepted = (Failure, Managed)
-            if isinstance(reply, Managed) and (
-                reply.correlation_id != self.correlation_id
-                or reply.receipt.operation_id != self.operation_id
-            ):
-                raise BridgeProtocolError("wrong management receipt")
-        else:
-            accepted = (Failure, Sent, StorageRefused)
-        if not isinstance(reply, accepted):
+        if isinstance(reply, Failure):
+            return
+        if isinstance(reply, DurableDelivery) and self.reply_type is Delivery:
+            return
+        refused_send = isinstance(reply, StorageRefused) and self.reply_type is Sent
+        if not refused_send and not isinstance(reply, self.reply_type):
             raise BridgeProtocolError("sidecar replied with the wrong frame type")
+        if isinstance(reply, (StateReply, Decided, Managed)):
+            self._validate_receipt(reply)
+        if isinstance(reply, (Sent, StorageRefused)):
+            self._validate_send(reply)
+
+    def _validate_receipt(self, reply: StateReply | Decided | Managed) -> None:
+        if isinstance(reply, StateReply):
+            operation_id = reply.operation_id
+            kind = "state"
+        else:
+            operation_id = reply.receipt.operation_id
+            kind = "approval" if isinstance(reply, Decided) else "management"
+        if (
+            reply.correlation_id != self.correlation_id
+            or operation_id != self.operation_id
+        ):
+            raise BridgeProtocolError(f"wrong {kind} receipt")
+
+    def _validate_send(self, reply: Sent | StorageRefused) -> None:
         if (
             isinstance(reply, Sent)
             and reply.receipt.correlation_id != self.correlation_id
@@ -113,6 +125,20 @@ class PendingRequest:
             and reply.operation_id != self.operation_id
         ):
             raise BridgeProtocolError("sidecar returned a different operation ID")
+
+
+def _reply_delay(request: Request) -> float:
+    match request:
+        case Wait():
+            return request.timeout
+        case StateRequest():
+            return STATE_TIMEOUT
+        case Manage():
+            return MANAGEMENT_TIMEOUT
+        case Ask():
+            return APPROVAL_TIMEOUT
+        case Send():
+            return 0
 
 
 class BridgeClient:
@@ -207,6 +233,23 @@ class BridgeClient:
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
 
+    async def state_request(self, op: Op, args: Arguments) -> Result:
+        request = StateRequest(
+            id=self._allocate_id(),
+            correlation_id=current_correlation_id() or uuid7(),
+            operation_id=uuid7(),
+            op=op,
+            arguments=args,
+        )
+        reply = await self._exchange(request, StateReply)
+        if reply.op != op or (
+            isinstance(args, Handle)
+            and reply.result.status in (Status.OK, Status.IDLE)
+            and reply.result.handle != args.handle
+        ):
+            raise BridgeProtocolError("wrong state operation")
+        return reply.result
+
     async def request_approval(self, arguments: Proposal) -> Consent:
         request = Ask(
             id=self._allocate_id(),
@@ -281,13 +324,43 @@ class BridgeClient:
         self._next_id += 1
         return request_id
 
-    async def _exchange[Result: (Sent, Delivery, Managed, Decided)](
-        self, request: Send | Wait | Manage | Ask, reply_type: type[Result]
+    async def _exchange[Result: (Sent, Delivery, Managed, Decided, StateReply)](
+        self,
+        request: Request,
+        reply_type: type[Result],
     ) -> Result:
         frame = encode_frame(request)
-        correlation_id = (
-            request.correlation_id if not isinstance(request, Wait) else None
-        )
+        correlation_id = None if isinstance(request, Wait) else request.correlation_id
+        reply = await self._round_trip(request, frame, reply_type, correlation_id)
+        if isinstance(reply, BridgeError) and isinstance(request, Send):
+            raise SendUnconfirmed(
+                type(reply)(str(reply)), correlation_id, request.operation_id
+            )
+        if isinstance(reply, BridgeError):
+            raise type(reply)(str(reply))
+        if isinstance(reply, Failure):
+            raise RemoteFailure(reply.code, reply.detail, correlation_id)
+        if isinstance(reply, StorageRefused):
+            raise RemoteFailure(
+                FailureCode.STORAGE_REFUSED,
+                STORAGE_REFUSED,
+                correlation_id,
+                message_id=reply.message_id,
+                operation_id=reply.operation_id,
+            )
+        if isinstance(reply, DurableDelivery):
+            assert reply_type is Delivery
+            reply = Delivery(id=reply.id, message=reply.message)
+        assert isinstance(reply, reply_type)
+        return reply
+
+    async def _round_trip(
+        self,
+        request: Request,
+        frame: bytes,
+        reply_type: ReplyType,
+        correlation_id: UUID | None,
+    ) -> Response | BridgeError:
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
             deadline = asyncio.get_running_loop().time() + self._settings.io_timeout
@@ -300,53 +373,26 @@ class BridgeClient:
                     correlation_id,
                     request.operation_id if not isinstance(request, Wait) else None,
                 )
-                try:
-                    self._writer.write(frame)
-                    await self._writer.drain()
-                except OSError:
-                    self._retire(BridgeClosed("sidecar connection lost while writing"))
-            delay = request.timeout if isinstance(request, Wait) else 0
-            if isinstance(request, Manage):
-                delay = MANAGEMENT_TIMEOUT
-            if isinstance(request, Ask):
-                delay = APPROVAL_TIMEOUT
-            async with asyncio.timeout_at(deadline + delay):
-                reply = await asyncio.shield(outcome)
+                await self._write_frame(frame)
+            async with asyncio.timeout_at(deadline + _reply_delay(request)):
+                return await asyncio.shield(outcome)
         except TimeoutError:
             if outcome is None:
                 raise BridgeClosed("sidecar write admission timed out") from None
             if not outcome.done():
                 self._retire(BridgeClosed("sidecar request timed out after dispatch"))
-            reply = outcome.result()
+            return outcome.result()
         except asyncio.CancelledError:
             if outcome is not None and not outcome.done():
                 self._retire(BridgeClosed("sidecar request cancelled after dispatch"))
             raise
-        if isinstance(reply, BridgeError):
-            if isinstance(request, Send):
-                raise SendUnconfirmed(
-                    type(reply)(str(reply)), correlation_id, request.operation_id
-                )
-            raise type(reply)(str(reply))
-        if isinstance(reply, StorageRefused):
-            raise RemoteFailure(
-                FailureCode.STORAGE_REFUSED,
-                STORAGE_REFUSED,
-                correlation_id,
-                message_id=reply.message_id,
-                operation_id=reply.operation_id,
-            )
-        if isinstance(reply, DurableDelivery):
-            assert reply_type is Delivery
-            reply = Delivery(id=reply.id, message=reply.message)
-        if isinstance(reply, Failure):
-            raise RemoteFailure(
-                reply.code,
-                reply.detail,
-                correlation_id,
-            )
-        assert isinstance(reply, reply_type)
-        return reply
+
+    async def _write_frame(self, frame: bytes) -> None:
+        try:
+            self._writer.write(frame)
+            await self._writer.drain()
+        except OSError:
+            self._retire(BridgeClosed("sidecar connection lost while writing"))
 
     async def _receive_replies(self) -> None:
         try:

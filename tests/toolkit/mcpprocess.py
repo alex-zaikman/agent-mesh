@@ -43,6 +43,9 @@ class MCPProcess:
         self._transport = transport
         self._output_fd = output_fd
 
+    def close_stdout(self) -> None:
+        self._transport.close()
+
     def pause_stdout(self) -> AbstractContextManager[asyncio.Event]:
         """Stop draining stdout and signal when the child begins its reply."""
         return pause_stream_reads(self._transport, self._output_fd)
@@ -80,9 +83,11 @@ class MCPProcess:
 
 
 @asynccontextmanager
-async def launch_shim(path: Path) -> AsyncGenerator[MCPProcess]:
+async def launch_shim(
+    path: Path, *, parameters: StdioServerParameters | None = None
+) -> AsyncGenerator[MCPProcess]:
     """Launch the installed command with real pipes, always reaping it."""
-    parameters = shim_parameters(path)
+    parameters = parameters or shim_parameters(path)
     read_fd, write_fd = os.pipe()
     with (
         os.fdopen(read_fd, "rb", buffering=0) as output,
@@ -91,6 +96,7 @@ async def launch_shim(path: Path) -> AsyncGenerator[MCPProcess]:
         process = await asyncio.create_subprocess_exec(
             parameters.command,
             *parameters.args,
+            env={**os.environ, **(parameters.env or {})},
             stdin=asyncio.subprocess.PIPE,
             stdout=child_stdout,
         )

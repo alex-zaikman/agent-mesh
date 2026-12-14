@@ -37,7 +37,8 @@ from agentmesh.spawner.transport import RemoteLink, RemoteUnavailable, Session, 
 def binding(owner: str, contract: SpawnContract) -> Binding:
     contract.require_core()
     if (
-        not owner.strip()
+        contract.state
+        or not owner.strip()
         or contract.listen_to
         or contract.queue_group
         or len(contract.can_talk_to) != 1

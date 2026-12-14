@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from agentmesh.contract.storage import Op
 from agentmesh.contract.team import DESTINATIONS, PARTICIPANTS, WAIT_TOOL, Action
 from agentmesh.runtimes.harness.api import (
     Command,
@@ -46,7 +47,7 @@ class ClaudeCode(Harness):
         ]
         for key, value in self.model_dump(exclude_none=True).items():
             args.extend(("--" + key.replace("_", "-"), str(value)))
-        denied = {WAIT_TOOL, PARTICIPANTS, DESTINATIONS, *Action}.difference(
+        denied = {WAIT_TOOL, PARTICIPANTS, DESTINATIONS, *Action, *Op}.difference(
             launch.tools
         )
         for flag, tools in (
