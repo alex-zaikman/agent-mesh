@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from uuid import uuid4
 
-from agentmesh.contract.relay import Setup, record
 from agentmesh.database.allocations import open_allocations
 from agentmesh.proc.tasks import run_blocking
 from agentmesh.runtimes.microvm import MicroVMRuntime
+from agentmesh.runtimes.relay import checked_argv
 from agentmesh.runtimes.sandbox import SandboxFactory, Scope
 from agentmesh.runtimes.vfkit import Assets, host_id
 from agentmesh.settings.sidecar import SidecarSettings
@@ -34,8 +33,7 @@ class MicroVM(SandboxFactory):
         )
         if isinstance(argv, str):
             raise TypeError("expected a command vector")
-        self.argv = tuple(argv)
-        record(Setup(argv=self.argv, challenge=uuid4()))
+        self.argv = checked_argv(argv)
 
     @asynccontextmanager
     async def open(self, agent: str) -> AsyncGenerator[MicroVMRuntime]:

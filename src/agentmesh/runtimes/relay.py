@@ -2,9 +2,18 @@
 
 from abc import ABC, abstractmethod
 from asyncio import StreamWriter
+from collections.abc import Sequence
+from uuid import uuid4
 
-from agentmesh.contract.relay import Exchanges, Start
+from agentmesh.contract.relay import Exchanges, Setup, Start, record
 from agentmesh.runtimes.sandbox import SandboxError
+
+
+def checked_argv(argv: Sequence[str]) -> tuple[str, ...]:
+    """Validate the complete setup frame before allocating a sandbox."""
+    setup = Setup(argv=tuple(argv), challenge=uuid4())
+    record(setup)
+    return setup.argv
 
 
 class RelaySession(ABC):

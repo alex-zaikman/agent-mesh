@@ -130,3 +130,25 @@ async def test_recovery_preserves_launch_outcome_after_release(
     await resumed.destroy()
     assert resumed.allocation.result == result
     assert not resumed.job.receipt.exists()
+
+
+@pytest.mark.parametrize(
+    "incompatible",
+    [{"sandbox_id": "different-attempt"}, {"mode": AllocationMode.PROFILED}],
+)
+async def test_recovery_preserves_incompatible_allocation(runtime, incompatible):
+    vm = runtime.new(uuid4())
+    row = vm.allocation.model_copy(
+        update={"sandbox_id": vm.job.attempt, **incompatible}
+    )
+    await runtime.store.reserve(row)
+    vm.job.directory.mkdir()
+    evidence = Outcome.EXITED.receipt(vm.job.attempt)
+    vm.job.receipt.write_text(evidence)
+
+    with pytest.raises(UnresolvedAllocation):
+        await recover(runtime, 2)
+
+    assert await runtime.store.pending() == [row]
+    assert vm.job.directory.exists()
+    assert vm.job.receipt.read_text() == evidence

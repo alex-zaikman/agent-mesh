@@ -25,6 +25,8 @@ from agentmesh.contract.relay import (
 )
 from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
 
+GUEST_WORKSPACE = "/work"
+
 TRANSPORT_ERRORS = (
     OSError,
     ValueError,
@@ -101,7 +103,7 @@ async def command(
         **(
             os.environ
             if uid is None
-            else {"HOME": "/work", "PATH": "/bin", "TMPDIR": "/work"}
+            else {"HOME": GUEST_WORKSPACE, "PATH": "/bin", "TMPDIR": GUEST_WORKSPACE}
         ),
         SOCKET_ENV: path,
         DELIVERY_ENV: work.delivery.model_dump_json(),
@@ -114,7 +116,7 @@ async def command(
             user=uid,
             group=uid,
             extra_groups=[] if uid is not None else None,
-            cwd="/work" if uid is not None else None,
+            cwd=GUEST_WORKSPACE if uid is not None else None,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,

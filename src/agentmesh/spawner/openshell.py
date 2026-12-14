@@ -5,16 +5,15 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from uuid import uuid4
 
 from grpc.aio import Channel
 
-from agentmesh.contract.relay import Setup, record
 from agentmesh.credentials.grants import GrantPolicy
 from agentmesh.credentials.openshell import OpenShellCredentials
 from agentmesh.database.allocations import AllocationStore, open_allocations
 from agentmesh.database.journal import open_journal
 from agentmesh.runtimes.openshell import OpenShellRuntime
+from agentmesh.runtimes.relay import checked_argv
 from agentmesh.runtimes.sandbox import Scope
 from agentmesh.settings.credentials import OpenShellSettings
 from agentmesh.settings.sidecar import SidecarSettings
@@ -52,8 +51,7 @@ class OpenShell(ProfiledFactory):
             for key, value in self._profiles.items()
         ):
             raise ValueError("expected nonempty profile and provider names")
-        self.argv = tuple(argv)
-        record(Setup(argv=self.argv, challenge=uuid4()))
+        self.argv = checked_argv(argv)
         self.gateway = gateway
         self.workspace = workspace
         self.channel = channel
