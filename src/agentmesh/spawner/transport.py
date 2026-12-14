@@ -99,6 +99,8 @@ class Session:
         self.ready = asyncio.Event()
         self.mutual = asyncio.Event()
         self.deadline = 0.0
+        self.expiry: asyncio.TimerHandle | None = None
+        self.worker = False
         self.challenge = uuid4()
         self.issued = 0.0
         self.last = 0
@@ -114,6 +116,8 @@ class Session:
     def stop(self) -> None:
         if self.closed.is_set():
             return
+        if self.expiry:
+            self.expiry.cancel()
         self.closed.set()
         self.mutual.set()
         self.ready.set()
@@ -130,6 +134,7 @@ class Session:
         self, body: Body, index: int = 0, *, peer: UUID | None = None
     ) -> None:
         frame = Packet(
+            worker=self.worker,
             lease=self.link.lease,
             source=self.link.host,
             destination=self.link.peer,
@@ -193,6 +198,7 @@ class Session:
         if (
             (frame.source, frame.destination, frame.binding)
             != (self.link.peer, self.link.host, self.binding)
+            or frame.worker == self.worker
             or frame.lease != self.link.lease
             or frame.peer not in (None, self.generation)
             or self.peer not in (None, frame.generation)
@@ -227,6 +233,11 @@ class Session:
             ):
                 self.peer = frame.generation
                 self.deadline = self.issued + self.link.lease
+                if self.expiry:
+                    self.expiry.cancel()
+                self.expiry = asyncio.get_running_loop().call_at(
+                    self.deadline, self.stop
+                )
                 self.issued = 0
                 self.ready.set()
             return
@@ -277,6 +288,7 @@ class Session:
 
     @asynccontextmanager
     async def open(self, *, worker: bool = False) -> AsyncGenerator[Session]:
+        self.worker = worker
         self.echoes: asyncio.Queue[tuple[UUID, UUID]] = asyncio.Queue(MAX_CALLS)
         async with (
             self.link.endpoint() as (url, password, tls),
@@ -296,10 +308,13 @@ class Session:
             await connection.flush()
             pump = asyncio.create_task(self.pump())
             try:
-                async with asyncio.timeout(30):
-                    await self.ready.wait()
-                    if not worker:
-                        await self.mutual.wait()
+                try:
+                    async with asyncio.timeout(30):
+                        await self.ready.wait()
+                        if not worker:
+                            await self.mutual.wait()
+                except TimeoutError:
+                    raise RemoteUnavailable from None
                 if not self.live():
                     raise RemoteUnavailable
                 yield self

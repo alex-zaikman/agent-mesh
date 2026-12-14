@@ -8,6 +8,7 @@ from pathlib import Path
 from secrets import token_hex
 from urllib.parse import quote
 
+from agentmesh.broker.errors import ServerStartError
 from agentmesh.broker.server import ServerConfig, configured_server, quoted
 from agentmesh.contract.subjects import relay_subject
 
@@ -30,7 +31,11 @@ async def leaf(
         f"authorization {{ users:[{principal(host, peer, local)}] }}",
         f'leafnodes {{reconnect: "{int(MAX_LEASE * 2)}s", remotes:[{{url:{remote}, tls:{{ca_file:{quoted(str(ca.resolve()))}}}}}]}}',
     )
-    async with configured_server(
-        ServerConfig(executable=executable), extra=extra
-    ) as server:
-        yield server.url, local
+    try:
+        async with configured_server(
+            ServerConfig(executable=executable), extra=extra
+        ) as server:
+            yield server.url, local
+    except ServerStartError:
+        # Parser diagnostics can include the remote URL.
+        raise ServerStartError("relay broker failed to start") from None

@@ -575,7 +575,9 @@ class Tasks:
                 )
             result = task.reserve(request, contract, subject, intent, max_payload)
             if isinstance(result, Reason):
-                return await self._refuse(request, contract, result, task, started)
+                return await self._refuse(
+                    request, contract, result, prior or task, started
+                )
             await self._save_proposal(task, prior)
             if not self._route(task, subject, contract.name) or not self._allows(
                 contract.name, task.id, task

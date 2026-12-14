@@ -17,6 +17,7 @@ from agentmesh.contract.remote import (
     Grant,
     Outcome,
     Reply,
+    ReplyReceipt,
     Request,
     Result,
     Wake,
@@ -76,6 +77,7 @@ class Proxy:
         self.auth.connected = self.session.live
         self.turn: asyncio.Task[Result] | None = None
         self.path: Path
+        self.replies: dict[UUID, asyncio.Event] = {}
         self.completed: UUID | None = None
         self.finished = asyncio.Event()
         self.granted = False
@@ -103,7 +105,7 @@ class Proxy:
             or not launch
             or not self.turn
             or self.turn.done()
-            or not isinstance(request, (Grant, Reply, ConsentRequest))
+            or not isinstance(request, (Grant, Reply, ReplyReceipt, ConsentRequest))
             or request.assignment != Assignment.for_wake(launch, wake)
             or not (remaining := self.remaining(wake))
         ):
@@ -112,7 +114,14 @@ class Proxy:
             self.granted = True
             if self.grant_timer:
                 self.grant_timer.cancel()
-            return Result(ok=True, seconds=remaining)
+            return Result(
+                ok=True, seconds=remaining, retention=self.tasks.remaining(wake.task_id)
+            )
+        if isinstance(request, ReplyReceipt):
+            if event := self.replies.get(request.operation):
+                event.set()
+                return Result(ok=True)
+            return Result(ok=False)
         if isinstance(request, ConsentRequest) and self.granted and self.consent:
             return await self.consent.decide(
                 request,
@@ -130,6 +139,7 @@ class Proxy:
             with correlation(send.correlation_id, message_id=wake.id):
                 async with connect(self.path) as client:
                     if self.remaining(wake):
+                        self.replies.setdefault(send.operation_id, asyncio.Event())
                         receipt = await client.reply(
                             send.action,
                             send.payload,
@@ -171,6 +181,9 @@ class Proxy:
         finally:
             if self.grant_timer:
                 self.grant_timer.cancel()
+            for event in self.replies.values():
+                event.set()
+            self.replies.clear()
             self.finished.set()
             self.turn = None
             if self.consent:

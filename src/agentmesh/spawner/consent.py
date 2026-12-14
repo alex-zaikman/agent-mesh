@@ -160,14 +160,16 @@ class OwnerConsent:
                     await self.notify(record)
         return Result(ok=True)
 
+    def original_thread(self, address: Address) -> bool:
+        return bool(
+            address.owner == self.approvals.owner
+            and address.workspace == self.workspace
+            and address.thread
+        )
+
     async def notify(self, row: Record) -> None:
         address = row.address
-        if (
-            not self.store
-            or address.owner != self.approvals.owner
-            or address.workspace != self.workspace
-            or not address.thread
-        ):
+        if not self.store or not self.original_thread(address):
             return
         outcome = row.outcome
         receipt = "confirmed" if outcome.received else "unknown"
@@ -197,7 +199,9 @@ class OwnerConsent:
             return
         async with self.lock:
             await self.store.purge()
-            for row in await self.store.read(task=task):
+            async for row in self.store.entries(task):
+                if not self.original_thread(row.address):
+                    continue
                 identity = row.outcome.evidence
                 if (
                     task is None
@@ -225,11 +229,18 @@ class OwnerConsent:
 
 class WorkerConsent:
     def __init__(
-        self, session: Session, store: Ledger | None, assignment: Assignment
+        self,
+        session: Session,
+        store: Ledger | None,
+        assignment: Assignment,
+        deadline: float,
+        retain_until: float,
     ) -> None:
         self.session = session
         self.store = store
         self.assignment = assignment
+        self.deadline = deadline
+        self.retain_until = retain_until
         self.claims: dict[UUID, Evidence] = {}
 
     async def request(
@@ -242,8 +253,8 @@ class WorkerConsent:
             assignment=self.assignment, proposal=proposal, native=native
         )
         try:
-            async with asyncio.timeout(APPROVAL_TIMEOUT):
-                start = now()
+            deadline = min(self.deadline, now() + APPROVAL_TIMEOUT)
+            async with asyncio.timeout_at(deadline):
                 result = await session.call(request, APPROVAL_TIMEOUT)
                 verdict = result.decision
                 if verdict not in (Verdict.APPROVED, Verdict.DENIED) or not current():
@@ -256,7 +267,7 @@ class WorkerConsent:
                 )
                 await self.store.claim(
                     evidence,
-                    time() + result.retention,
+                    time() + min(result.retention, self.retain_until - now()),
                     verdict,
                     native,
                     digest(request),
@@ -271,8 +282,7 @@ class WorkerConsent:
                     confirmed.decision == verdict
                     and current()
                     and session.live()
-                    and now()
-                    < min(issued + confirmed.seconds, start + APPROVAL_TIMEOUT)
+                    and now() < min(issued + confirmed.seconds, deadline)
                 ):
                     self.claims[proposal.operation_id] = evidence
                     return verdict

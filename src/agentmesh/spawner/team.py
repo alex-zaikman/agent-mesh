@@ -291,6 +291,27 @@ class Team:
             watcher.add_done_callback(self._watchers.discard)
             return member.agent
 
+    async def _finish_reply(self, task: UUID, operation: UUID) -> None:
+        # The final admission can reach Manager before its sender receives the receipt.
+        for proxy in tuple(self._proxies.values()):
+            wake = proxy.auth.wake
+            if (
+                wake
+                and wake.task_id == task
+                and (receipt := proxy.replies.get(operation))
+            ):
+                try:
+                    async with asyncio.timeout(
+                        min(proxy.session.link.lease, self.tasks.remaining(task))
+                    ):
+                        await receipt.wait()
+                except TimeoutError:
+                    logger.warning(
+                        "remote receipt unconfirmed task=%s operation=%s",
+                        task,
+                        operation,
+                    )
+
     async def wait_remote(self, agent: Agent, message_id: UUID) -> None:
         """Confirm the current or most recently finished turn before shutdown."""
         _host()

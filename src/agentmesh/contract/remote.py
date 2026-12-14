@@ -68,6 +68,11 @@ class Reply(WireModel):
     send: Send
 
 
+class ReplyReceipt(WireModel):
+    assignment: Assignment
+    operation: UUID
+
+
 class ConsentRequest(WireModel):
     assignment: Assignment
     proposal: Proposal
@@ -108,13 +113,14 @@ class Goodbye(WireModel):
     close: Literal[True] = True
 
 
-type Request = Wake | Grant | Reply | ConsentRequest | Evidence | Outcome
+type Request = Wake | Grant | Reply | ReplyReceipt | ConsentRequest | Evidence | Outcome
 type Body = Challenge | Echo | Request | Result | Cancel | Goodbye
 
 
 class Packet(WireModel):
     version: Literal[1] = 1
     lease: float = Field(gt=0)
+    worker: bool
     source: AgentName
     destination: AgentName
     binding: Binding

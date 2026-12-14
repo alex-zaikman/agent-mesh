@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -19,12 +20,15 @@ from sqlalchemy import (
     Text,
     Uuid,
     select,
+    tuple_,
 )
 
 from agentmesh.contract.approval import Verdict
 from agentmesh.contract.remote import Assignment, Binding, Evidence, Outcome
 from agentmesh.database.connection import open_engine
 from agentmesh.database.tasks import finish
+
+PAGE_SIZE = 128
 
 metadata = MetaData()
 records = Table(
@@ -156,8 +160,21 @@ class Ledger:
 
         await finish(update)
 
+    async def entries(self, task: UUID | None = None) -> AsyncIterator[Record]:
+        after = None
+        while page := await self.read(task=task, after=after):
+            for record in page:
+                yield record
+            if len(page) < PAGE_SIZE:
+                return
+            after = page[-1].outcome.evidence
+
     async def read(
-        self, identity: Evidence | None = None, task: UUID | None = None
+        self,
+        identity: Evidence | None = None,
+        task: UUID | None = None,
+        *,
+        after: Evidence | None = None,
     ) -> list[Record]:
         def query() -> list[Record]:
             statement = (
@@ -169,9 +186,15 @@ class Ledger:
                 statement = statement.filter_by(**key(identity))
             if task:
                 statement = statement.filter_by(task=task)
+            columns = tuple(records.primary_key.columns)
+            if after:
+                values = {"scope": self.scope, **key(after)}
+                statement = statement.where(
+                    tuple_(*columns) > tuple(values[c.name] for c in columns)
+                )
             with open_engine(self.url) as engine, engine.connect() as db:
                 entries = []
-                for row in db.execute(statement.order_by(records.c.expires).limit(128)):
+                for row in db.execute(statement.order_by(*columns).limit(PAGE_SIZE)):
                     assignment = Assignment(
                         proxy=row.proxy,
                         task=row.task,

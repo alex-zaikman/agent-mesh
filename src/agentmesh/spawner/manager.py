@@ -503,6 +503,10 @@ Check the team's work and return a result or blockers to the owner.
             and notice.kind == NoticeKind.BUDGET_EXHAUSTED
             and notice.reason in {Reason.TURNS, Reason.EXPIRED}
         ):
+            if notice.reason == Reason.TURNS and notice.operation_id:
+                await self.team._finish_reply(
+                    self.job.opening.task_id, notice.operation_id
+                )
             await self._finish(f"Work stopped ({notice.reason}).")
             return
         if (

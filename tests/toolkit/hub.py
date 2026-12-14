@@ -10,7 +10,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from secrets import token_hex
 from time import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -146,3 +146,16 @@ async def interrupted(a: RemoteLink, b: RemoteLink) -> tuple[Ledger, Ledger, Evi
     )
     await worker.claim(identity, expires, Verdict.APPROVED, True, "digest")
     return owner, worker, identity
+
+
+async def previous_workspace(owner: Ledger, original: Evidence, count: int) -> None:
+    expires = time() + 120
+    for index in range(count):
+        await owner.claim(
+            original.model_copy(update={"session": UUID(int=index)}),
+            expires,
+            Verdict.APPROVED,
+            True,
+            "digest",
+            Address("owner", "previous", "unrelated", "card"),
+        )

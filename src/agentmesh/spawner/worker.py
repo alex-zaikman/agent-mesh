@@ -14,21 +14,26 @@ from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     Ask,
+    Decided,
     Failure,
     FailureCode,
     Manage,
     Received,
     Send,
+    SendReceipt,
+    Sent,
     decode_request,
     encode_frame,
 )
 from agentmesh.contract.remote import (
+    MAX_CALLS,
     Assignment,
     Binding,
     Effect,
     Evidence,
     Grant,
     Reply,
+    ReplyReceipt,
     Request,
     Result,
     Wake,
@@ -64,6 +69,7 @@ class Socket:
         self.deadline = deadline
         self.clients: set[asyncio.Task[None]] = set()
         self.pending = 0
+        self.calls = 0
         self.closed = False
 
     async def refuse(
@@ -123,8 +129,10 @@ class Socket:
                     not isinstance(request, (Ask, Send))
                     or request.id in calls
                     or self.pending >= MAX_PENDING
+                    or self.calls >= MAX_CALLS
                 ):
                     break
+                self.calls += 1
                 self.pending += 1
                 task = calls[request.id] = asyncio.create_task(
                     self.exchange(
@@ -191,7 +199,18 @@ class Socket:
         if current():
             writer.write(encode_frame(response))
             await writer.drain()
-            if isinstance(request, Ask):
+            if isinstance(response, Sent) and isinstance(response.receipt, SendReceipt):
+                await self.session.call(
+                    ReplyReceipt(
+                        assignment=self.request.assignment,
+                        operation=request.operation_id,
+                    ),
+                    self.session.link.lease,
+                )
+            elif isinstance(response, Decided) and response.receipt.result in (
+                Verdict.APPROVED,
+                Verdict.DENIED,
+            ):
                 await self.consent.report(request.operation_id)
 
 
@@ -225,7 +244,13 @@ class Worker:
                 Grant(assignment=request.assignment), self.session.link.lease
             )
             deadline = start + grant.seconds
-            consent = WorkerConsent(self.session, self.store, request.assignment)
+            consent = WorkerConsent(
+                self.session,
+                self.store,
+                request.assignment,
+                deadline,
+                start + grant.retention,
+            )
             socket = Socket(self.session, request, deadline, consent)
             factory = self.factory
             if isinstance(factory, HarnessSpec):
