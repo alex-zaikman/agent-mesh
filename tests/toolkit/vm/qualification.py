@@ -1,0 +1,85 @@
+"""Live, offline M19 qualification with local NATS and Linux ARM64 guests."""
+
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from agentmesh.contract.protocol import Reason, Refused
+from agentmesh.runtimes.vfkit import Job, digest
+from agentmesh.spawner import SpawnContract, open_mesh
+from tests.toolkit.meshes import Participant
+from tests.toolkit.servers import pinned
+from tests.toolkit.vm.assets import ASSETS
+from tests.toolkit.vm.check import crash_owner, crash_worker, factory
+
+
+async def qualify(state: Path) -> None:
+    async with open_mesh(pinned()) as mesh:
+        source = Participant()
+        await source.spawn(mesh, "requester", durable=False, can_talk_to=["a", "b"])
+        workers = [
+            await mesh.spawn(
+                SpawnContract(name, can_talk_to=["requester"]),
+                factory(state, name, sample=True),
+            )
+            for name in "ab"
+        ]
+        refused = await source.send("a", "blocked", credential_profile="private")
+        assert isinstance(refused, Refused) and refused.code == Reason.PERMISSION
+        print("profile denied", flush=True)
+        for number in range(2):
+            payloads = [f"{name}-{number}" for name in "ab"]
+            sent = [
+                await source.send(name, value) for name, value in zip("ab", payloads)
+            ]
+            assert sorted([await source.next(), await source.next()]) == payloads
+            assert {(await source.messages.get()).in_reply_to for _ in workers} == {
+                s.message_id for s in sent
+            }
+            while any(worker.active_turn_id for worker in workers):
+                await asyncio.sleep(0.1)
+            print("correlated", payloads, flush=True)
+        for worker in workers:
+            await worker.stop()
+
+
+async def redelivery(state: Path):
+    async with open_mesh(pinned(jetstream=True)) as mesh:
+        source = Participant()
+        await source.spawn(mesh, "requester", can_talk_to=["a"])
+        worker = await mesh.spawn(
+            SpawnContract("a", durable=True, can_talk_to=["requester"]),
+            factory(state, "a", sample=True),
+        )
+        receipt = await source.send("a", "retry")
+        while not (attempt := worker.active_turn_id):
+            await asyncio.sleep(0.01)
+        job = Job(state / "a", attempt.hex)
+        while not (job.directory / "owner.plist").exists():
+            await asyncio.sleep(0.01)
+        assert await worker.cancel_turn(attempt)
+        assert not job.directory.exists()
+        assert await source.next() == "retry"
+        assert (await source.messages.get()).in_reply_to == receipt.message_id
+        assert not await worker.cancel_turn(attempt)
+        while worker.active_turn_id:
+            await asyncio.sleep(0.1)
+        await worker.stop()
+        print("boot cancelled, JetStream redelivered", flush=True)
+
+
+async def main():
+    with TemporaryDirectory() as directory:
+        print(directory, flush=True)
+        images = [ASSETS / f"{name}.img" for name in "ab"]
+        before = list(map(digest, images))
+        async with asyncio.timeout(150):
+            await qualify(Path(directory))
+            await redelivery(Path(directory) / "retry")
+            await crash_worker(Path(directory) / "worker")
+            await crash_owner(Path(directory) / "owner")
+        assert before == list(map(digest, images))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

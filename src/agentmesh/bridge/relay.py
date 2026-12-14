@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 from asyncio import StreamReader, StreamWriter
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ from tempfile import TemporaryDirectory
 from agentmesh.contract.protocol import FRAME_END, MAX_FRAME_BYTES
 from agentmesh.contract.relay import (
     CHUNK_SIZE,
+    GUEST_PYTHON,
     IDLE_ARGUMENT,
     SOCKET_ENV,
     Exchanges,
@@ -23,13 +25,17 @@ from agentmesh.contract.relay import (
 )
 from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
 
-
-def output(data: bytes) -> None:
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
+type Output = Callable[[bytes], Awaitable[None]]
 
 
-async def probe(listener: socket.socket, path: str, challenge: bytes) -> None:
+async def output(data: bytes) -> None:
+    await asyncio.to_thread(sys.stdout.buffer.write, data)
+    await asyncio.to_thread(sys.stdout.buffer.flush)
+
+
+async def probe(
+    listener: socket.socket, path: str, challenge: bytes, emit: Output = output
+) -> None:
     loop = asyncio.get_running_loop()
 
     async def transfer(sender: socket.socket, receiver: socket.socket) -> None:
@@ -48,7 +54,7 @@ async def probe(listener: socket.socket, path: str, challenge: bytes) -> None:
         with endpoint:
             await transfer(client, endpoint)
             await transfer(endpoint, client)
-    output(challenge)
+    await emit(challenge)
 
 
 async def replies(
@@ -61,7 +67,7 @@ async def replies(
     raise EOFError("relay input ended")
 
 
-async def bridge(listener: socket.socket, source: StreamReader) -> None:
+async def bridge(listener: socket.socket, source: StreamReader, emit: Output) -> None:
     endpoint, _ = await asyncio.get_running_loop().sock_accept(listener)
     listener.close()
     reader, writer = await asyncio.open_unix_connection(sock=endpoint)
@@ -71,7 +77,7 @@ async def bridge(listener: socket.socket, source: StreamReader) -> None:
             pump = group.create_task(replies(source, writer, exchanges))
             while data := await reader.read(CHUNK_SIZE):
                 exchanges.received(data)
-                await asyncio.to_thread(output, data)
+                await emit(data)
             if exchanges.pending:
                 raise EOFError("client closed before reply")
             pump.cancel()
@@ -80,9 +86,15 @@ async def bridge(listener: socket.socket, source: StreamReader) -> None:
         await writer.wait_closed()
 
 
-async def command(argv: tuple[str, ...], work: Start, path: str) -> int:
+async def command(
+    argv: tuple[str, ...], work: Start, path: str, uid: int | None
+) -> int:
     env = {
-        **os.environ,
+        **(
+            os.environ
+            if uid is None
+            else {"HOME": "/work", "PATH": "/bin", "TMPDIR": "/work"}
+        ),
         SOCKET_ENV: path,
         DELIVERY_ENV: work.delivery.model_dump_json(),
         CORRELATION_ENV: str(work.correlation_id),
@@ -91,6 +103,10 @@ async def command(argv: tuple[str, ...], work: Start, path: str) -> int:
         process = await asyncio.create_subprocess_exec(
             *argv,
             env=env,
+            user=uid,
+            group=uid,
+            extra_groups=[] if uid is not None else None,
+            cwd="/work" if uid is not None else None,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
@@ -121,20 +137,45 @@ async def serve(listener: socket.socket, path: str) -> int:
         lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer
     )
     with closing(pipe):
-        setup = Setup.model_validate_json(await source.readuntil(FRAME_END))
-        executable = Path(setup.argv[0])
-        if not executable.is_file() or not os.access(executable, os.X_OK):
+        return await run(listener, path, source, output)
+
+
+async def run(
+    listener: socket.socket,
+    path: str,
+    source: StreamReader,
+    emit: Output,
+    uid: int | None = None,
+) -> int:
+    setup = Setup.model_validate_json(await source.readuntil(FRAME_END))
+    executable = Path(setup.argv[0])
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        return RelayExit.LAUNCH
+    if uid is not None:
+        # Check both the shim imports and the command under the actual work UID.
+        check = await asyncio.create_subprocess_exec(
+            GUEST_PYTHON,
+            "-I",
+            "-c",
+            "import os,sys,agentmesh.bridge.mcp; sys.exit(not os.access(sys.argv[1],os.X_OK))",
+            str(executable),
+            user=uid,
+            group=uid,
+            extra_groups=[],
+            env={},
+        )
+        if await check.wait():
             return RelayExit.LAUNCH
-        await probe(listener, path, setup.probe)
-        work = Start.model_validate_json(await source.readuntil(FRAME_END))
-        output(work.admitted)
-        async with asyncio.TaskGroup() as group:
-            pump = group.create_task(bridge(listener, source))
-            status = await command(setup.argv, work, path)
-            # Once accepted, drain the client's last bytes before reporting exit.
-            if listener.fileno() != -1 or status:
-                pump.cancel()
-        return status
+    await probe(listener, path, setup.probe, emit)
+    work = Start.model_validate_json(await source.readuntil(FRAME_END))
+    await emit(work.admitted)
+    async with asyncio.TaskGroup() as group:
+        pump = group.create_task(bridge(listener, source, emit))
+        status = await command(setup.argv, work, path, uid)
+        # Once accepted, drain the client's last bytes before reporting exit.
+        if listener.fileno() != -1 or status:
+            pump.cancel()
+    return status
 
 
 async def main() -> int:

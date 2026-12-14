@@ -1,0 +1,17 @@
+#!/bin/busybox sh
+set -eu
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+for module in $(cat /drivers); do modprobe "$module"; done
+until test -b /dev/sda; do sleep 0.1; done
+mount -t ext4 -o ro,noload /dev/sda /input
+test "$(cat /sys/block/sda/ro)" = 1
+if touch /input/write; then exit 1; fi
+mount -t tmpfs -o size=64m,nosuid,nodev tmpfs /work
+cp -R /input/. /work/
+chown -R 1000:1000 /work
+chmod -R u+rwX /work
+env -i PATH=/bin /usr/local/agentmesh/bin/python3 -I -m agentmesh.bridge.vsock
+poweroff -f

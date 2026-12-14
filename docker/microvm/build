@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+cp /boot/vmlinuz-* /out/kernel
+mkdir -p /rootfs/bin /rootfs/dev /rootfs/proc /rootfs/sys /rootfs/input /rootfs/usr/local
+cp /bin/busybox /rootfs/bin
+mkdir /rootfs/run /rootfs/work /rootfs/tmp
+cp -a /bundle/python /rootfs/usr/local/agentmesh
+cp /src/init /src/drivers /rootfs/
+site=$(echo /rootfs/usr/local/agentmesh/lib/python*/site-packages)
+cp -R /bundle/wheels/. "$site/"
+cp -R /bundle/agentmesh "$site/"
+cp /src/shim /rootfs/bin/agent-mesh-mcp
+chmod +x /rootfs/bin/agent-mesh-mcp
+cp -R /bundle/app /rootfs/app
+chmod +x /rootfs/init
+cd /rootfs
+for lib in $(ldd usr/local/agentmesh/bin/python3 usr/local/agentmesh/lib/python*/lib-dynload/*.so | awk '/=> \//{print $3} /^\s*\//{print $1}' | sort -u); do
+    case "$lib" in /lib/*) cp -L --parents "$lib" . ;; esac
+done
+cp -L --parents /lib/ld-linux-aarch64.so.1 .
+version=$(ls /lib/modules)
+depmod "$version"
+for driver in $(cat /src/drivers); do
+    modprobe -S "$version" --show-depends "$driver" | awk '/^insmod/{print $2}' | while read -r path; do
+        cp --parents "$path" .
+    done
+done
+cp /lib/modules/"$version"/modules.builtin* lib/modules/"$version"/
+depmod -b /rootfs "$version"
+find . -exec touch -h -d @0 {} +
+find . | LC_ALL=C sort | cpio --reproducible --quiet -o -H newc > /out/initrd

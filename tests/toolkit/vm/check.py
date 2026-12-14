@@ -1,0 +1,175 @@
+"""Observe vfkit and its separate Virtualization.framework process across crashes."""
+
+import asyncio
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from agentmesh.contract.relay import SOCKET_ENV
+from agentmesh.proc.tasks import run_blocking
+from agentmesh.runtimes.sandbox import UnresolvedAllocation
+from agentmesh.runtimes.vfkit import Job
+from agentmesh.sidecar.sandbox import cleanup, recover
+from agentmesh.spawner.microvm import MicroVM
+from tests.toolkit.guest import admitted_work
+from tests.toolkit.vm.assets import ASSETS
+from tests.toolkit.vm.streams import pair
+
+WAIT = f"""
+import os, socket, sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(os.environ[{SOCKET_ENV!r}])
+    client.sendall(sys.stdin.buffer.read() + b'\\n')
+    assert client.recv(3)==b'ok\\n'
+"""
+
+
+def factory(state: Path, name: str, *, sample=False) -> MicroVM:
+    return MicroVM(
+        state=state / name,
+        workspace=ASSETS / f"{name}.img",
+        vfkit=ASSETS / "vfkit",
+        kernel=ASSETS / "kernel",
+        initrd=ASSETS / "initrd",
+        argv=("/app/python/bin/python3", "/app/sample.py", name)
+        if sample
+        else ("/app/python/bin/python3", "-c", WAIT),
+    )
+
+
+def watch(job, events):
+    target = f"{job.domain}/{job.label}"
+    detail = subprocess.check_output(["launchctl", "print", target], text=True)
+    [owner] = [
+        int(line.split()[-1])
+        for line in detail.splitlines()
+        if line.strip().startswith("pid = ")
+    ]
+    child = int(subprocess.check_output(["pgrep", "-P", str(owner), "-x", "vfkit"]))
+    assert os.getpgid(child) == owner
+    rows = subprocess.check_output(
+        ["lsof", "-n", str(job.directory / "input.img")], text=True
+    )
+    [vm] = [
+        int(row.split()[1])
+        for row in rows.splitlines()[1:]
+        if row.split()[3].endswith("r")
+    ]
+    events.control(
+        [
+            select.kevent(
+                pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            for pid in (child, vm)
+        ],
+        0,
+    )
+    return child
+
+
+async def stopped(events):
+    start = time.monotonic()
+    for _ in range(2):
+        assert await run_blocking(events.control, [], 1, 15), "orphaned compute"
+    print("both processes exited", round(time.monotonic() - start, 3), flush=True)
+
+
+@asynccontextmanager
+async def running(state, name):
+    async with (
+        factory(state, name).open(name) as runtime,
+        pair() as (host, (source, sink)),
+    ):
+        vm = runtime.new(uuid4())
+        before = time.monotonic()
+        await vm.allocate()
+        await vm.prepare_bridge(asyncio.get_running_loop().time() + 30)
+        vm.start(await admitted_work(name))
+        exchange = asyncio.create_task(vm.exchange(*host))
+        try:
+            assert await source.readline() == name.encode() + b"\n"
+            print("active", name, round(time.monotonic() - before, 3), flush=True)
+            yield vm, exchange, sink
+        finally:
+            exchange.cancel()
+            await asyncio.gather(exchange, return_exceptions=True)
+            vm.interrupt()
+
+
+async def worker(state):
+    async with running(state, "a") as (vm, _, _):
+        print(vm.job.attempt, flush=True)
+        await asyncio.Event().wait()
+
+
+async def crash_worker(state):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "tests.toolkit.vm.check",
+        str(state),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert (await process.stdout.readline()).startswith(b"active")
+        job = Job(state / "a", (await process.stdout.readline()).decode().strip())
+        with closing(select.kqueue()) as events:
+            await run_blocking(watch, job, events)
+            process.kill()
+            await process.wait()
+            await stopped(events)
+        backend = factory(state, "a")
+        await backend.reconcile("a")
+        await backend.reconcile("a")
+        assert not job.directory.exists()
+        print("worker death recovered", flush=True)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def crash_owner(state):
+    async with running(state, "b") as (peer, reply, output):
+        async with running(state, "a") as (vm, exchange, _):
+            job = vm.job
+            with closing(select.kqueue()) as events:
+                child = await run_blocking(watch, job, events)
+                os.kill(child, signal.SIGSTOP)
+                await run_blocking(
+                    subprocess.run,
+                    ["launchctl", "kill", "SIGKILL", f"{job.domain}/{job.label}"],
+                    check=True,
+                )
+                await stopped(events)
+            with pytest.raises((ExceptionGroup, ConnectionError)):
+                await exchange
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(vm, 0.5)
+            assert not vm.allocation.released and not job.receipt.exists()
+        async with factory(state, "a").open("a") as runtime:
+            with pytest.raises(UnresolvedAllocation):
+                await recover(runtime, 0.5)
+        output.write(b"ok\n")
+        await reply
+        await cleanup(peer, 10)
+        # Only the external observer has verified both exit events. Never
+        # fabricate a receipt or mark this allocation released.
+        await run_blocking(job.unload)
+        await run_blocking(job.remove)
+        print("supervisor death quarantined, peer survived", flush=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(worker(Path(sys.argv[1])))
