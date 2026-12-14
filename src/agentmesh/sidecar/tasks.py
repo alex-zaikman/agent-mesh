@@ -40,6 +40,7 @@ from agentmesh.contract.protocol import (
     StorageRefused,
 )
 from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.subjects import agent_subject
 from agentmesh.credentials.grants import Grant
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import current_correlation_id
@@ -152,6 +153,7 @@ class Tasks:
         budget: Budget,
         ceiling: Budget,
     ) -> None:
+        self.remotes: dict[str, tuple[str, str, str, str]] = {}
         self.authorities: dict[str, Authority] = {}
         self._journal = journal
         self._clock = clock
@@ -215,8 +217,65 @@ class Tasks:
                 return 0
         return self.remaining(key)
 
+    def bound(self, key: UUID, name: str, launch: UUID) -> bool:
+        task = self._tasks.get(key)
+        return bool(task and task.bindings.get(name) == launch)
+
+    def live_remote(self, name: str, wake: Received, *, consent: bool = False) -> bool:
+        task = self._tasks.get(wake.task_id)
+        if (
+            not task
+            or not self._allows(name, task.id, task)
+            or not self.remaining(task.id)
+        ):
+            return False
+        branch = task.branches.get(wake.conversation_id)
+        return bool(
+            branch
+            and branch.responder == name
+            and branch.requester == wake.sender
+            and (
+                not consent
+                or (
+                    branch.current not in branch.rules.end
+                    and not branch.pending
+                    and self.approval_window(task.id) > 0
+                )
+            )
+        )
+
+    async def confirm_remote(self, name: str, wake: Received) -> bool:
+        async with self._lock:
+            return self.live_remote(name, wake, consent=True)
+
+    def _route(self, task: Task, subject: str, sender: str) -> bool:
+        destination = next(
+            (name for name in self.remotes if agent_subject(name) == subject), None
+        )
+        if not destination:
+            return True
+        auth = self.authorities.get(destination)
+        if (
+            not auth
+            or not auth.launch_id
+            or not auth.connected
+            or not auth.allows(task.id)
+            or task.sealed
+            or self.remotes[destination][0] != sender
+        ):
+            return False
+        return task.bindings.setdefault(destination, auth.launch_id) == auth.launch_id
+
     def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
         authority = self.authorities.get(name)
+        if name in self.remotes and (
+            not task
+            or task.sealed
+            or name not in task.bindings
+            or not authority
+            or not authority.connected
+        ):
+            return False
         if authority and not authority.allows(key):
             return False
         if task and name in task.bindings:
@@ -510,10 +569,21 @@ class Tasks:
                     delegates=request.delegates,
                 )
 
+            if not self._route(task, subject, contract.name):
+                return await self._refuse(
+                    request, contract, Reason.PERMISSION, prior, started
+                )
             result = task.reserve(request, contract, subject, intent, max_payload)
             if isinstance(result, Reason):
                 return await self._refuse(request, contract, result, task, started)
             await self._save_proposal(task, prior)
+            if not self._route(task, subject, contract.name) or not self._allows(
+                contract.name, task.id, task
+            ):
+                await self._undo(task.id, prior)
+                return await self._refuse(
+                    request, contract, Reason.PERMISSION, prior, started
+                )
             if not active() or task.expired(self._clock()):
                 await self._undo(task.id, prior)
                 if not active():
@@ -677,18 +747,22 @@ class Tasks:
                 },
             )
             if reason and report:
-                report(
-                    Notice(
-                        NoticeKind.BUDGET_EXHAUSTED,
-                        item.envelope.id,
-                        reason=reason,
-                        used=used,
-                        limit=limit,
-                        task_id=item.envelope.task_id,
-                        conversation_id=item.envelope.conversation_id,
-                        operation_id=item.envelope.operation_id,
-                    )
+                notice = Notice(
+                    NoticeKind.BUDGET_EXHAUSTED,
+                    item.envelope.id,
+                    reason=reason,
+                    used=used,
+                    limit=limit,
+                    task_id=item.envelope.task_id,
+                    conversation_id=item.envelope.conversation_id,
+                    operation_id=item.envelope.operation_id,
                 )
+                authority = self.authorities.get(contract.name)
+                # A terminal budget notice closes the manager job. Finish the admitted turn first.
+                if authority and authority.connected and isinstance(decision, Received):
+                    authority.after_wake = notice
+                else:
+                    report(notice)
             return decision
 
     def _elapsed(self, timing: tuple[float, float]) -> tuple[float, float]:
@@ -759,7 +833,8 @@ class Tasks:
             task.record_refusal(Reason.TURNS)
         await self._save_proposal(task, prior)
         if isinstance(decision, Received) and (
-            not eligible()
+            not self._allows(contract.name, task.id, task)
+            or not eligible()
             or task.expired(self._clock())
             or (handoff is not None and not handoff.start(decision))
         ):

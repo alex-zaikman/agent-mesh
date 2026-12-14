@@ -1,0 +1,185 @@
+"""Bind a provisioned remote worker to one owner-side sidecar."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from uuid import UUID
+
+from agentmesh.bridge.client import connect
+from agentmesh.contract.protocol import Received, Send, Sent
+from agentmesh.contract.remote import (
+    Assignment,
+    Binding,
+    ConsentRequest,
+    Grant,
+    Outcome,
+    Reply,
+    Request,
+    Result,
+    Wake,
+)
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.subjects import name_token
+from agentmesh.logs.context import correlation
+from agentmesh.runtimes.lifecycle import Lifecycle
+from agentmesh.sidecar.generation import StartedRuntime
+from agentmesh.sidecar.management import Authority
+from agentmesh.sidecar.tasks import Tasks
+from agentmesh.spawner.approvals import Approvals
+from agentmesh.spawner.consent import OwnerConsent
+from agentmesh.spawner.transport import RemoteLink, RemoteUnavailable, Session, now
+
+
+def binding(owner: str, contract: SpawnContract) -> Binding:
+    contract.require_core()
+    if (
+        not owner.strip()
+        or contract.listen_to
+        or contract.queue_group
+        or len(contract.can_talk_to) != 1
+    ):
+        raise ValueError("remote worker requires one named requester")
+    requester = name_token(contract.can_talk_to[0])
+    if requester == contract.name:
+        raise ValueError("remote worker cannot be its own requester")
+    return Binding(owner=owner, name=contract.name, requester=requester)
+
+
+def matches(send: Send, wake: Received) -> bool:
+    return (
+        isinstance(send.action, str)
+        and send.conversation_id == wake.conversation_id
+        and send.in_reply_to == wake.id
+    )
+
+
+class Proxy:
+    def __init__(
+        self,
+        link: RemoteLink,
+        route: Binding,
+        tasks: Tasks,
+        auth: Authority,
+        approvals: Approvals | None,
+    ) -> None:
+        self.route = route
+        self.tasks = tasks
+        self.auth = auth
+        self.approvals = approvals
+        self.session = Session(link, route, self.handle)
+        self.consent = (
+            OwnerConsent(self.session, tasks, auth, approvals) if approvals else None
+        )
+        self.auth.connected = self.session.live
+        self.turn: asyncio.Task[Result] | None = None
+        self.path: Path
+        self.completed: UUID | None = None
+        self.finished = asyncio.Event()
+        self.granted = False
+        self.grant_timer: asyncio.TimerHandle | None = None
+
+    def remaining(self, wake: Received, *, consent: bool = False) -> float:
+        if (
+            not self.session.live()
+            or self.auth.wake is not wake
+            or not self.auth.deadline
+            or not self.tasks.live_remote(self.route.name, wake, consent=consent)
+        ):
+            return 0
+        return max(
+            0, min(self.tasks.remaining(wake.task_id), self.auth.deadline - now())
+        )
+
+    async def handle(self, request: Request) -> Result:
+        if isinstance(request, Outcome) and self.consent:
+            return await self.consent.observe(request)
+        wake = self.auth.wake
+        launch = self.auth.launch_id
+        if (
+            not wake
+            or not launch
+            or not self.turn
+            or self.turn.done()
+            or not isinstance(request, (Grant, Reply, ConsentRequest))
+            or request.assignment != Assignment.for_wake(launch, wake)
+            or not (remaining := self.remaining(wake))
+        ):
+            return Result(ok=False)
+        if isinstance(request, Grant) and not self.granted:
+            self.granted = True
+            if self.grant_timer:
+                self.grant_timer.cancel()
+            return Result(ok=True, seconds=remaining)
+        if isinstance(request, ConsentRequest) and self.granted and self.consent:
+            return await self.consent.decide(
+                request,
+                wake,
+                lambda: bool(
+                    self.turn
+                    and not self.turn.done()
+                    and not self.turn.cancelling()
+                    and self.remaining(wake, consent=True)
+                ),
+            )
+        if isinstance(request, Reply) and self.granted and matches(request.send, wake):
+            send = request.send
+            assert isinstance(send.action, str)
+            with correlation(send.correlation_id, message_id=wake.id):
+                async with connect(self.path) as client:
+                    if self.remaining(wake):
+                        receipt = await client.reply(
+                            send.action,
+                            send.payload,
+                            parent=wake,
+                            operation_id=send.operation_id,
+                        )
+                        if self.approvals:
+                            self.approvals.expire_invalid()
+                        return Result(ok=True, sent=Sent(id=send.id, receipt=receipt))
+        return Result(ok=False)
+
+    def cancel(self, key: UUID) -> None:
+        if self.auth.wake and self.auth.wake.task_id == key and self.turn:
+            self.turn.cancel()
+
+    async def dispatch(self, payload: str) -> None:
+        wake = self.auth.wake
+        launch = self.auth.launch_id
+        if (
+            not wake
+            or not launch
+            or wake.payload != payload
+            or not (remaining := self.remaining(wake))
+        ):
+            raise RemoteUnavailable
+        request = Wake(assignment=Assignment.for_wake(launch, wake), wake=wake)
+        self.granted = False
+        self.finished.clear()
+        self.completed = None
+        self.turn = asyncio.create_task(self.session.call(request, remaining))
+        try:
+            self.grant_timer = asyncio.get_running_loop().call_later(
+                self.session.link.lease, self.turn.cancel
+            )
+            await self.turn
+            if not self.granted:
+                raise RemoteUnavailable
+            self.completed = wake.id
+        finally:
+            if self.grant_timer:
+                self.grant_timer.cancel()
+            self.finished.set()
+            self.turn = None
+            if self.consent:
+                self.consent.decisions.clear()
+
+    @asynccontextmanager
+    async def start(self, path: Path) -> AsyncGenerator[StartedRuntime]:
+        self.path = path
+        async with self.session.open(), Lifecycle(self.dispatch) as runtime:
+            if self.consent:
+                await self.consent.reconcile()
+            yield StartedRuntime(runtime)

@@ -275,7 +275,14 @@ class Mesh:
         ):
             raise ContractError("durable subscription outside durable_roots")
         if (
-            contract.name in self._launches
+            (
+                contract.name in self._tasks.remotes
+                and not (
+                    contract.name in self._tasks.authorities
+                    and self._tasks.authorities[contract.name].connected
+                )
+            )
+            or contract.name in self._launches
             and self._launches[contract.name] is not replacing
         ):
             raise AgentNameInUse(contract.name)

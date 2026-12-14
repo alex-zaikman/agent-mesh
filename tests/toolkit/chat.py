@@ -135,7 +135,9 @@ class Workforce:
         return self.staff[spec.contract.name].start
 
     @asynccontextmanager
-    async def configured(self, chat: Chat, owner: str) -> AsyncGenerator[Manager]:
+    async def configured(
+        self, chat: Chat, owner: str, *, local: bool = True
+    ) -> AsyncGenerator[Manager]:
         async with open_mesh(pinned(), runtime_builder=self.build) as mesh:
             self.host = Manager(
                 mesh,
@@ -153,13 +155,14 @@ class Workforce:
                     )
                 },
             )
-            await self.host.team.spawn(
-                SpawnContract("peer", ["manager"]),
-                display_name="Peer",
-                purpose="Review",
-                config=self.configs.config("peer"),
-                harness="codex",
-            )
+            if local:
+                await self.host.team.spawn(
+                    SpawnContract("peer", ["manager"]),
+                    display_name="Peer",
+                    purpose="Review",
+                    config=self.configs.config("peer"),
+                    harness="codex",
+                )
             yield self.host
 
     @asynccontextmanager

@@ -34,14 +34,18 @@ from agentmesh.runtimes.harness.runner import Observer, atomic_write
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.management import Authority
+from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.spawner.agent import Agent, AgentNotice
 from agentmesh.spawner.approvals import Approvals
+from agentmesh.spawner.consent import ReportingFailed
 from agentmesh.spawner.errors import AgentNameInUse
 from agentmesh.spawner.harness import HarnessConfig, prepare
 from agentmesh.spawner.mesh import Mesh
 from agentmesh.spawner.mutations import Reservation
 from agentmesh.spawner.operations import agent_owned
 from agentmesh.spawner.policy import HarnessProfile, ManagementPolicy
+from agentmesh.spawner.remote import Proxy, binding
+from agentmesh.spawner.transport import RemoteLink, RemoteUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +59,14 @@ def _host() -> None:
 class Candidate:
     contract: SpawnContract
     metadata: Participant
-    config: HarnessConfig
+    config: HarnessConfig | None
     policy: ManagementPolicy | None
-    path: Path
+    path: Path | None
     workspace_files: frozenset[Path]
     factory: RuntimeFactory
     notice: Callable[[AgentNotice], None] | None
     authority: Authority
+    proxy: Proxy | None = None
     parent: UUID | None = None
     origin: UUID | None = None
     request: SpawnAgent | None = None
@@ -108,6 +113,8 @@ class Team:
         self.tasks = mesh._tasks
         self._context = without_request_context()
         self._members: dict[UUID, Member] = {}
+        self._proxies: dict[str, Proxy] = {}
+        self._watchers: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
         self._topics = tuple(topics)
         self._profiles = dict(profiles or {})
@@ -150,6 +157,8 @@ class Team:
         failures = []
         for member in self._members.values():
             spec = member.spec
+            if not spec.path:
+                continue
             try:
                 atomic_write(spec.path, self._view(spec).model_dump_json())
             except OSError as error:
@@ -235,6 +244,83 @@ class Team:
         self._view(candidate)
         return candidate
 
+    async def attach_remote(
+        self,
+        link: RemoteLink,
+        owner: str,
+        participant: Participant,
+        contract: SpawnContract,
+        *,
+        on_notice: Callable[[AgentNotice], None] | None = None,
+    ) -> Agent:
+        _host()
+        route = binding(owner, contract)
+        name = contract.name
+        if participant.name != name or (
+            self.approvals and owner != self.approvals.owner
+        ):
+            raise ValueError("remote identity mismatch")
+        async with self._lock:
+            if name in self.mesh._launches:
+                raise AgentNameInUse(name)
+            if self._capacity is not None and len(self._members) >= self._capacity:
+                raise ValueError("team capacity reached")
+            identity = route.requester, link.host, link.peer, owner
+            if self.tasks.remotes.setdefault(name, identity) != identity:
+                raise ValueError("reserved remote route")
+            auth = Authority(frozenset(), partial(self._dispatch, name))
+            proxy = Proxy(link, route, self.tasks, auth, self.approvals)
+            spec = Candidate(
+                contract,
+                participant,
+                None,
+                None,
+                None,
+                frozenset(),
+                proxy.start,
+                on_notice,
+                auth,
+                proxy,
+            )
+            member = await self._join(spec)
+            self._proxies[name] = proxy
+            watcher = asyncio.create_task(
+                self._watch_remote(member, proxy), context=self._context.copy()
+            )
+            self._watchers.add(watcher)
+            watcher.add_done_callback(self._watchers.discard)
+            return member.agent
+
+    async def wait_remote(self, agent: Agent, message_id: UUID) -> None:
+        """Confirm the current or most recently finished turn before shutdown."""
+        _host()
+        proxy = self._current(agent).spec.proxy
+        if not proxy:
+            raise ValueError("expected remote worker")
+        if proxy.completed == message_id:
+            return
+        if not proxy.auth.wake or proxy.auth.wake.id != message_id:
+            raise RemoteUnavailable
+        await proxy.finished.wait()
+        if proxy.completed != message_id:
+            raise RemoteUnavailable
+
+    async def _watch_remote(self, member: Member, proxy: Proxy) -> None:
+        await proxy.session.closed.wait()
+        if member.authority.ready and not self.mesh._closed:
+            if self._on_notice:
+                self._on_notice(
+                    AgentNotice(
+                        self.mesh.mesh_id,
+                        member.agent.name,
+                        member.agent.launch_id,
+                        Notice(NoticeKind.SIDECAR_EXITED),
+                        uuid7(),
+                        uuid7(),
+                    )
+                )
+            await self._stop_handle(member.agent)
+
     async def spawn(
         self,
         contract: SpawnContract,
@@ -280,6 +366,8 @@ class Team:
         _host()
         async with self._lock:
             old = self._current(agent)
+            if old.spec.proxy:
+                raise ValueError("cannot replace a provisioned worker")
             spec = self._prepare(
                 contract,
                 display_name=display_name,
@@ -302,17 +390,20 @@ class Team:
         self, spec: Candidate, reservation: Reservation | None = None
     ) -> Member:
         contract = spec.contract
-        self.mesh._require_admission(contract)
-        paths = self.mesh._check_paths(spec.config)
-        atomic_write(spec.path, self._view(spec).model_dump_json())
+        paths = None
+        if spec.config and spec.path:
+            self.mesh._require_admission(contract)
+            paths = self.mesh._check_paths(spec.config)
+            atomic_write(spec.path, self._view(spec).model_dump_json())
         scope = (
             spec.origin if spec.request and spec.request.lifetime == "task" else None
         )
         auth = spec.authority
         auth.task_id = scope
-        auth.ready = reservation is None
+        auth.ready = reservation is None and not spec.proxy
         self.tasks.authorities[contract.name] = auth
-        self.mesh._paths[contract.name] = paths
+        if paths:
+            self.mesh._paths[contract.name] = paths
 
         def notify(event: AgentNotice) -> None:
             if self._on_notice:
@@ -329,8 +420,10 @@ class Team:
         except BaseException:
             if self.tasks.authorities.get(contract.name) is auth:
                 del self.tasks.authorities[contract.name]
-            self.mesh._release_paths(contract.name, paths)
-            spec.path.unlink(missing_ok=True)
+            if paths:
+                self.mesh._release_paths(contract.name, paths)
+            if spec.path:
+                spec.path.unlink(missing_ok=True)
             raise
         member = Member(agent, spec, auth)
         auth.launch_id = agent.launch_id
@@ -338,6 +431,10 @@ class Team:
         agent._launch.on_retired = partial(self._removed, member)
         agent._launch.managed_stop = self._stop_handle
         try:
+            if spec.proxy:
+                if not spec.proxy.session.live():
+                    raise RemoteUnavailable
+                auth.ready = True
             if reservation:
                 assert spec.request
                 await reservation.commit(
@@ -417,7 +514,8 @@ class Team:
                         member.spec.parent,
                     )
             try:
-                member.spec.path.unlink(missing_ok=True)
+                if member.spec.path:
+                    member.spec.path.unlink(missing_ok=True)
             except OSError as error:
                 failures.append(error)
         if not self.mesh._closed:
@@ -430,9 +528,28 @@ class Team:
         if failures:
             raise ExceptionGroup("team retirement failed", failures)
 
+    @property
+    def reporting_failures(self) -> tuple[ReportingFailed, ...]:
+        _host()
+        return tuple(
+            failure
+            for proxy in self._proxies.values()
+            if proxy.consent
+            for failure in proxy.consent.failures
+        )
+
+    async def reconcile_remote(self, task: UUID | None = None) -> None:
+        _host()
+        for proxy in tuple(self._proxies.values()):
+            if proxy.consent:
+                await proxy.consent.reconcile(task)
+
     async def release_children(self, task_id: UUID) -> None:
         _host()
         async with self._lock:
+            for member in self._members.values():
+                if member.spec.proxy:
+                    member.spec.proxy.cancel(task_id)
             try:
                 await self.tasks.seal(task_id)
             finally:
@@ -464,6 +581,9 @@ class Team:
             self._cleanup.discard(task)
 
     async def _close(self) -> None:
+        for watcher in self._watchers:
+            watcher.cancel()
+        await asyncio.gather(*self._watchers, return_exceptions=True)
         for timer in self._timers.values():
             timer.cancel()
         for pending in self._pending:

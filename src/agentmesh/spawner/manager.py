@@ -505,6 +505,23 @@ Check the team's work and return a result or blockers to the owner.
         ):
             await self._finish(f"Work stopped ({notice.reason}).")
             return
+        if (
+            event.name in self.team.tasks.remotes
+            and self.team.tasks.bound(
+                self.job.opening.task_id, event.name, event.launch_id
+            )
+            and notice.task_id in (None, self.job.opening.task_id)
+            and notice.kind
+            in {
+                NoticeKind.TURN_FAILED,
+                NoticeKind.TURN_INTERRUPTED,
+                NoticeKind.UNCONFIRMED,
+                NoticeKind.SIDECAR_EXITED,
+                NoticeKind.OVERFLOW,
+            }
+        ):
+            await self._finish("Remote work unconfirmed. Check outstanding work.")
+            return
         if event.launch_id not in {
             self.agent.launch_id,
             self.requester.launch_id if self.requester else None,
@@ -535,8 +552,11 @@ Check the team's work and return a result or blockers to the owner.
         if not self.job:
             return
         job = self.job
-        self.approvals.close()
-        await self.team.release_children(job.opening.task_id)
+        try:
+            await self.team.release_children(job.opening.task_id)
+            await self.team.reconcile_remote(job.opening.task_id)
+        finally:
+            self.approvals.close()
         self.job = None
         self.busy = None
         if text:

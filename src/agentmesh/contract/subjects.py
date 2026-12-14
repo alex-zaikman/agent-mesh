@@ -63,6 +63,10 @@ def name_token(value: object) -> str:
     )
 
 
+def relay_subject(source: str, destination: str) -> str:
+    return SEPARATOR.join(("relay", "v1", name_token(source), name_token(destination)))
+
+
 def agent_subject(name: str) -> str:
     """Return the subject an agent named `name` receives on."""
     return _in_agent_space(name_token(name))
