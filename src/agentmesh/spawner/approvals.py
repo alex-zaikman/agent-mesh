@@ -13,6 +13,7 @@ from uuid import UUID
 
 from agentmesh.contract.approval import APPROVAL_TIMEOUT, MAX_PENDING, Proposal, Verdict
 from agentmesh.contract.protocol import Received
+from agentmesh.contract.remote import Effect
 from agentmesh.contract.trace import DeliveryContext
 from agentmesh.sidecar.management import Authority
 from agentmesh.steering.chat import Approval, Chat, Decision, Update
@@ -30,6 +31,7 @@ class Pending:
     future: asyncio.Future[Verdict]
     live: Callable[[], bool]
     card: str | None = None
+    deadline: float = 0
 
 
 class Approvals:
@@ -55,6 +57,11 @@ class Approvals:
         self.pending.clear()
         self.operations.clear()
 
+    def expire_invalid(self) -> None:
+        for pending in self.pending.values():
+            if not pending.future.done() and not pending.live():
+                pending.future.set_result(Verdict.UNAVAILABLE)
+
     def decide(self, event: Decision) -> bool:
         request = self.pending.get(event.token)
         if (
@@ -68,6 +75,29 @@ class Approvals:
             return False
         request.future.set_result(Verdict.APPROVED if event.approve else Verdict.DENIED)
         return True
+
+    async def remote_request(
+        self,
+        name: str,
+        auth: Authority,
+        proposal: Proposal,
+        wake: Received,
+        current: Callable[[], bool],
+        *,
+        native: bool,
+    ) -> tuple[Verdict, Pending] | None:
+        launch = auth.launch_id
+        if not launch:
+            return None
+        key = launch, wake.message_id, wake.delivery_attempt, proposal.operation_id
+        # A remote decision belongs to a single durable claimant.
+        if key in self.operations:
+            return None
+        verdict = await self.request(name, auth, proposal, wake, current, native=native)
+        pending = self.operations.get(key)
+        if pending and verdict in (Verdict.APPROVED, Verdict.DENIED):
+            return verdict, pending
+        return None
 
     async def request(
         self,
@@ -124,7 +154,12 @@ class Approvals:
             f"Reason: {proposal.reason}\nExpires {expires:%H:%M:%S} UTC. Only buttons decide this request."
         )
         token = token_urlsafe()
-        request = Pending(proposal, asyncio.get_running_loop().create_future(), live)
+        request = Pending(
+            proposal,
+            asyncio.get_running_loop().create_future(),
+            live,
+            deadline=deadline,
+        )
         self.operations[key] = self.pending[token] = request
         try:
             async with asyncio.timeout_at(deadline):
@@ -151,8 +186,14 @@ class Approvals:
             if not request.future.done():
                 request.future.set_result(Verdict.UNAVAILABLE)
 
-    async def report(self, task: UUID, message: str) -> None:
-        if self.task == task:
+    async def report(
+        self,
+        task: UUID,
+        message: str,
+        operation: UUID | None = None,
+        effect: Effect | None = None,
+    ) -> None:
+        if self.task == task and message:
             try:
                 async with asyncio.timeout(APPROVAL_TIMEOUT):
                     await self.chat.post(self.thread, Update(message))

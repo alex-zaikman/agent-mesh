@@ -29,7 +29,7 @@ from agentmesh.runtimes.harness.codex import Codex
 from agentmesh.runtimes.harness.native import Gate, Report
 from agentmesh.runtimes.harness.runner import Observer, Runner
 from agentmesh.runtimes.lifecycle import Lifecycle
-from agentmesh.sidecar.generation import RuntimeFactory, StartedRuntime
+from agentmesh.sidecar.generation import LocalFactory, RuntimeFactory, StartedRuntime
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -94,7 +94,7 @@ def prepare(
     )
 
 
-def local_builder(spec: HarnessSpec) -> RuntimeFactory:
+def local_builder(spec: HarnessSpec) -> LocalFactory:
     config = spec.config
     if config.native_approvals and (
         not spec.gate or not spec.report or not isinstance(spec.provider, Codex)

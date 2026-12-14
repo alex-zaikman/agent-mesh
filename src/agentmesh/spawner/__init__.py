@@ -35,6 +35,7 @@ from agentmesh.sidecar.notices import NoticeKind as NoticeKind
 from agentmesh.sidecar.tasks import ProfileRefused as ProfileRefused
 from agentmesh.spawner.agent import Agent as Agent
 from agentmesh.spawner.agent import AgentNotice as AgentNotice
+from agentmesh.spawner.consent import ReportingFailed as ReportingFailed
 from agentmesh.spawner.errors import AgentNameInUse as AgentNameInUse
 from agentmesh.spawner.errors import CleanupUnconfirmed as CleanupUnconfirmed
 from agentmesh.spawner.errors import MeshClosed as MeshClosed
@@ -51,3 +52,10 @@ from agentmesh.spawner.mesh import open_mesh as open_mesh
 from agentmesh.spawner.policy import HarnessProfile as HarnessProfile
 from agentmesh.spawner.policy import ManagementPolicy as ManagementPolicy
 from agentmesh.spawner.team import Team as Team
+from agentmesh.spawner.transport import (
+    RemoteLink as RemoteLink,
+)
+from agentmesh.spawner.transport import (
+    RemoteUnavailable as RemoteUnavailable,
+)
+from agentmesh.spawner.worker import serve_worker as serve_worker

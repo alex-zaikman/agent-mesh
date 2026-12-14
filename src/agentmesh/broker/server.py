@@ -201,11 +201,19 @@ async def server_info(port: int) -> ServerInfo:
 
 @asynccontextmanager
 async def local_server(config: ServerConfig) -> AsyncGenerator[RunningServer]:
+    async with configured_server(config, ()) as server:
+        yield server
+
+
+@asynccontextmanager
+async def configured_server(
+    config: ServerConfig, extra: tuple[str, ...]
+) -> AsyncGenerator[RunningServer]:
     """Run a server for the length of the block, then stop it and clean up."""
     work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
     try:
         store = _store_dir(config, work)
-        process = await _spawn(config, work, store)
+        process = await _spawn(config, work, store, extra)
         output = ServerOutput(process)
         try:
             port = await _ready_port(process, output, config.ready_timeout)
@@ -301,19 +309,21 @@ def quoted(value: str) -> str:
     return f'"{escaped}"'
 
 
-def _command(config: ServerConfig, work: Path, store: Path | None) -> list[str]:
+def _command(
+    config: ServerConfig, work: Path, store: Path | None, extra: tuple[str, ...]
+) -> list[str]:
     port = ANY_PORT if config.port is None else config.port
-    write_config(work / CONFIG_NAME, port, store)
+    write_config(work / CONFIG_NAME, port, store, extra)
     return [str(config.executable), "-c", str(work / CONFIG_NAME)]
 
 
 async def _spawn(
-    config: ServerConfig, work: Path, store: Path | None
+    config: ServerConfig, work: Path, store: Path | None, extra: tuple[str, ...]
 ) -> asyncio.subprocess.Process:
     try:
         # Inherit the caller's environment. The broker does not build a private one.
         return await spawn(
-            _command(config, work, store),
+            _command(config, work, store, extra),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -200,6 +201,7 @@ async def connect(
     user: str | None = None,
     password: str | None = None,
     token: str | None = None,
+    tls: ssl.SSLContext | None = None,
     inbox_prefix: str | None = None,
     on_disconnect: Callable[[ConnectionState], Awaitable[None]] | None = None,
     reconnect: bool = True,
@@ -226,6 +228,7 @@ async def connect(
             user=user,
             password=password,
             token=token,
+            tls=tls,
             error_cb=callbacks.error,
             disconnected_cb=callbacks.disconnected
             if on_disconnect is not None and not early_terminal

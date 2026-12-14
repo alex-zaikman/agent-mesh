@@ -17,6 +17,8 @@ class BrokerRelay:
     """Observe progress and control delivery of real broker traffic."""
 
     def __init__(self) -> None:
+        self.on_accept: Callable[[], None] | None = None
+        self.accepted: asyncio.Queue[float] = asyncio.Queue()
         self.terminated = asyncio.Event()
         self.retries = 0
         self.progress: asyncio.Queue[None] = asyncio.Queue()
@@ -58,19 +60,27 @@ class BrokerRelay:
     @asynccontextmanager
     async def open(self, config: ServerConfig) -> AsyncIterator[RunningServer]:
         """Keep the real broker and relay alive for the mesh lifetime."""
-        async with local_server(config) as broker, asyncio.TaskGroup() as sessions:
+        async with local_server(config) as broker, self.forward(broker.port) as port:
+            yield replace(broker, url=f"nats://{HOST}:{port}")
+
+    @asynccontextmanager
+    async def forward(self, target: int) -> AsyncIterator[int]:
+        async with asyncio.TaskGroup() as sessions:
 
             def accept(
                 reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             ) -> None:
+                if self.on_accept:
+                    self.on_accept()
+                self.accepted.put_nowait(asyncio.get_running_loop().time())
                 self._connections.put_nowait(writer)
-                sessions.create_task(_relay(reader, writer, broker.port, self))
+                sessions.create_task(_relay(reader, writer, target, self))
 
             listener = await asyncio.start_server(accept, HOST, ANY_FREE_PORT)
             port = listener.sockets[0].getsockname()[1]
             async with listener:
                 try:
-                    yield replace(broker, url=f"nats://{HOST}:{port}")
+                    yield port
                 finally:
                     self.release.set()
                     listener.close()

@@ -344,6 +344,7 @@ class AgentLink:
                 isinstance(result, Sent)
                 and isinstance(result.receipt, Refused)
                 and self._report
+                and not (self.authority and self.authority.after_wake)
                 and result.receipt.code
                 in (Reason.TURNS, Reason.HOPS, Reason.EXPIRED, Reason.EXHAUSTED)
             ):

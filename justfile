@@ -108,3 +108,13 @@ qualify-microvm:
         just microvm-workspace "$stage" "{{vm_assets}}/$name.img"
     done
     uv run --locked python -m tests.toolkit.vm.qualification
+
+# Exercise a provisioned TLS hub. Start worker and owner on their respective hosts.
+[positional-arguments]
+qualify-remote role config:
+    uv run --locked python -m tests.toolkit.remote "$1" "$2"
+
+
+# Repeat the installed Codex file consent flow over both loopback TLS routes.
+qualify-remote-manager:
+    uv run --locked python -c 'import asyncio, logging; from tests.toolkit.manager import run, logger; logging.basicConfig(); logger.setLevel(logging.INFO); asyncio.run(run((False,False))); asyncio.run(run((True,True)))'

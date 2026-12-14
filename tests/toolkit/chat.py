@@ -46,11 +46,14 @@ from tests.toolkit.servers import pinned
 
 
 class LocalChat:
+    workspace = "local"
+
     def __init__(self) -> None:
         self.incoming: asyncio.Queue[Input | None] = asyncio.Queue()
         self.posts: asyncio.Queue[tuple[str, Output, Post]] = asyncio.Queue()
         self.started_at = now()
         self.clock = self.started_at
+        self.unreachable: set[str] = set()
         self.confirm = asyncio.Event()
         self.confirm.set()
 
@@ -74,6 +77,8 @@ class LocalChat:
 
     async def post(self, thread: str, message: Output) -> Post:
         stamp = self.tick()
+        if thread in self.unreachable:
+            raise ConnectionError
         post = Post(str(stamp), stamp)
         self.posts.put_nowait((thread, message, post))
         await self.confirm.wait()
@@ -135,7 +140,9 @@ class Workforce:
         return self.staff[spec.contract.name].start
 
     @asynccontextmanager
-    async def configured(self, chat: Chat, owner: str) -> AsyncGenerator[Manager]:
+    async def configured(
+        self, chat: Chat, owner: str, *, local: bool = True
+    ) -> AsyncGenerator[Manager]:
         async with open_mesh(pinned(), runtime_builder=self.build) as mesh:
             self.host = Manager(
                 mesh,
@@ -153,13 +160,14 @@ class Workforce:
                     )
                 },
             )
-            await self.host.team.spawn(
-                SpawnContract("peer", ["manager"]),
-                display_name="Peer",
-                purpose="Review",
-                config=self.configs.config("peer"),
-                harness="codex",
-            )
+            if local:
+                await self.host.team.spawn(
+                    SpawnContract("peer", ["manager"]),
+                    display_name="Peer",
+                    purpose="Review",
+                    config=self.configs.config("peer"),
+                    harness="codex",
+                )
             yield self.host
 
     @asynccontextmanager

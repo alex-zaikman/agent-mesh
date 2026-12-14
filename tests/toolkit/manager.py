@@ -15,9 +15,19 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from agentmesh.contract.team import SEND_TOOL
-from agentmesh.spawner import HarnessConfig, HarnessProfile, Manager, open_mesh
+from agentmesh.spawner import (
+    HarnessConfig,
+    HarnessProfile,
+    Kind,
+    Manager,
+    open_mesh,
+    serve_worker,
+)
+from agentmesh.spawner.harness import prepare
 from agentmesh.steering.chat import Approval, Decision, Update
-from tests.toolkit.chat import LocalChat
+from tests.toolkit.chat import LocalChat, Workforce
+from tests.toolkit.faults import entry, file_card
+from tests.toolkit.hub import PEER, ROUTE, hub
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.ports import ANY_FREE_PORT
 from tests.toolkit.servers import pinned
@@ -120,7 +130,73 @@ async def exercise(chat: LocalChat, target: Path) -> None:
     chat.incoming.put_nowait(None)
 
 
-async def run() -> None:
+async def remote_exercise(
+    root: Path, config: HarnessConfig, modes: tuple[bool, bool]
+) -> None:
+    team = Workforce(root)
+    target = config.workspace / "sample.txt"
+    spec = prepare(ROUTE, "codex", config, None, None, None)
+    async with (
+        asyncio.timeout(50),
+        hub(root, modes) as (a, b),
+        asyncio.TaskGroup() as services,
+        team.configured(team.chat, "owner", local=False) as host,
+    ):
+        services.create_task(serve_worker(b, "owner", ROUTE, spec))
+        await host.team.attach_remote(a, "owner", PEER, ROUTE)
+        async with asyncio.TaskGroup() as jobs:
+            jobs.create_task(host.run())
+            thread, opening = await team.start()
+            await team.manager.client.delegate("peer", "file", parent=opening)
+            operations = set()
+            for approve, decision, effect in (
+                (False, "denied", "declined"),
+                (True, "approved", "created"),
+                (False, "denied", "declined"),
+            ):
+                choice = await file_card(team, thread, approve)
+                assert not target.exists()
+                team.chat.incoming.put_nowait(choice)
+                status = "Approval" if approve else "Denial"
+                await team.post(
+                    thread, Update(f"{status} recorded. Awaiting the caller's outcome.")
+                )
+                original, report, _ = await team.chat.posts.get()
+                row = await entry(a, choice)
+                evidence = row.outcome.evidence
+                assert evidence.assignment.task == opening.task_id
+                assert evidence.operation not in operations
+                operations.add(evidence.operation)
+                assert (row.decision, row.outcome.received, row.outcome.effect) == (
+                    decision,
+                    True,
+                    effect,
+                )
+                assert (original, report) == (
+                    thread,
+                    Update(
+                        f"{evidence.operation} · Decision {decision}. Worker receipt confirmed. File effect {effect}."
+                    ),
+                )
+                if approve:
+                    assert target.read_bytes() == b"hello\n"
+                    target.unlink()
+                else:
+                    assert not target.exists()
+                logger.info(
+                    "remote %s verified modes=%s operation=%s",
+                    effect,
+                    modes,
+                    evidence.operation,
+                )
+            result = await team.manager.messages.get()
+            assert result.kind == Kind.RESULT and result.task_id == opening.task_id
+            await team.manager.reply(opening, Kind.RESULT, "checked")
+            await team.post(thread, Update("checked"))
+            team.chat.incoming.put_nowait(None)
+
+
+async def run(modes: tuple[bool, bool] | None = None) -> None:
     binary = shutil.which("codex")
     if not binary:
         raise ValueError("Install Codex to qualify native approvals")
@@ -134,6 +210,8 @@ async def run() -> None:
         send("result"),
         None,
     )
+    if modes:
+        script = Provider(file_change, file_change, file_change, send("result"), None)
     app.router.add_post("/responses", script.responses)
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -155,6 +233,9 @@ async def run() -> None:
             (home / "config.toml").write_text(
                 f'model_provider="localtest"\nmodel="gpt-5.4"\n[model_providers.localtest]\nname="test"\nbase_url="{str(provider.make_url("/")).rstrip("/")}"\nwire_api="responses"\n'
             )
+            if modes:
+                await remote_exercise(root, config, modes)
+                return
             profile = HarnessProfile(
                 harness="codex", configure=lambda _: config, accepts=lambda _: False
             )

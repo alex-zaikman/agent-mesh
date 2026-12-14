@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID, uuid7
 
 from agentmesh.contract.approval import Proposal, Verdict
+from agentmesh.contract.remote import Effect
 from agentmesh.contract.trace import DeliveryContext
 from agentmesh.runtimes.harness.server import Frame, Server, connect
 from agentmesh.runtimes.launch import Child
@@ -17,7 +18,7 @@ from agentmesh.runtimes.launch import Child
 type Gate = Callable[
     [Proposal, DeliveryContext, Callable[[], bool]], Awaitable[Verdict]
 ]
-type Report = Callable[[UUID, str], Awaitable[None]]
+type Report = Callable[[UUID, str, UUID | None, Effect | None], Awaitable[None]]
 
 MAX_FILE_BYTES = 256
 UNCONFIRMED = "Edit unconfirmed. Check the file before retrying."
@@ -41,6 +42,7 @@ class FileTurn:
         self.report = report
         self.previews: dict[str, Frame] = {}
         self.accepted: dict[str, Frame] = {}
+        self.operations: dict[str, UUID] = {}
         self.used: set[str] = set()
 
     def eligible(self, change: Frame) -> bool:
@@ -76,6 +78,7 @@ class FileTurn:
                 target=Path(preview["path"]).name,
                 reason=json.dumps(preview["diff"]),
             )
+            self.operations[item] = proposal.operation_id
             verdict = await self.gate(proposal, self.delivery, current)
             approved = verdict == Verdict.APPROVED and current()
             if approved:
@@ -83,10 +86,13 @@ class FileTurn:
         await self.server.send(
             id=request["id"], result={"decision": "accept" if approved else "decline"}
         )
+        if operation := self.operations.get(item):
+            await self.report(self.delivery.task_id, "", operation, None)
 
     async def completed(self, item: Frame) -> None:
         key = item["id"]
         self.previews.pop(key, None)
+        operation = self.operations.pop(key, None)
         if preview := self.accepted.pop(key, None):
             path = Path(preview["path"])
             confirmed = (
@@ -100,9 +106,16 @@ class FileTurn:
             await self.report(
                 self.delivery.task_id,
                 f"Confirmed creation of {path.name}." if confirmed else UNCONFIRMED,
+                operation,
+                Effect.CREATED if confirmed else Effect.UNKNOWN,
             )
         elif item["status"] == "declined":
-            await self.report(self.delivery.task_id, "Codex declined the file change.")
+            await self.report(
+                self.delivery.task_id,
+                "Codex declined the file change.",
+                operation,
+                Effect.DECLINED,
+            )
 
     async def handle_item(
         self,
@@ -157,8 +170,13 @@ class FileTurn:
                         case _:
                             await self.handle_item(event, group, pending)
         finally:
-            if self.accepted:
-                await self.report(self.delivery.task_id, UNCONFIRMED)
+            for item in self.accepted:
+                await self.report(
+                    self.delivery.task_id,
+                    UNCONFIRMED,
+                    self.operations.get(item),
+                    Effect.UNKNOWN,
+                )
 
 
 async def app_server(

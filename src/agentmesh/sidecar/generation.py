@@ -264,6 +264,7 @@ class Generation:
         link.turn_active = True
         loop = asyncio.get_running_loop()
         if link.authority:
+            link.authority.wake = envelope
             link.authority.deadline = loop.time() + settings.turn_timeout
         stall = loop.call_later(
             settings.turn_timeout + settings.shutdown_timeout, self._stop_stalled, link
@@ -277,6 +278,10 @@ class Generation:
                 link.settle(Settlement.ACK if success else Settlement.RETRY)
         finally:
             if link.authority:
+                if link.authority.after_wake:
+                    self._report(link.authority.after_wake)
+                    link.authority.after_wake = None
+                link.authority.wake = None
                 link.authority.deadline = None
             link.wake = None
             link.turn_active = False

@@ -15,6 +15,10 @@ ANY_FREE_PORT = 0
 
 @pytest.fixture
 def free_port() -> int:
+    return available_port()
+
+
+def available_port() -> int:
     """Return a port nothing listens on."""
     with socket.socket() as probe:
         probe.bind((HOST, ANY_FREE_PORT))

@@ -56,6 +56,7 @@ FRESHNESS = 300
 MAX_EVENTS = 4096
 MAX_EARLY = 8
 INTAKE_LIMIT = 64
+REMOTE_UNCONFIRMED = "Remote work unconfirmed. Check outstanding work."
 
 
 def owner_conversation() -> Conversation:
@@ -360,6 +361,9 @@ Check the team's work and return a result or blockers to the owner.
         return self.agent
 
     async def _start(self, event: Request) -> None:
+        # A private channel may only become available on first owner input.
+        if self.team.reporting_failures:
+            await self.team.reconcile_remote()
         if self.team.tasks.unfinished(OWNER):
             self.busy = None
             await self._post(
@@ -414,7 +418,8 @@ Check the team's work and return a result or blockers to the owner.
         ):
             return
         if context.kind == Kind.RESULT:
-            await self._finish(delivery.text)
+            confirmed = await self.team._finish_replies(context.task_id)
+            await self._finish(delivery.text if confirmed else REMOTE_UNCONFIRMED)
             return
         if context.status == Status.EXHAUSTED:
             await self._finish("Task budget exhausted.")
@@ -503,7 +508,29 @@ Check the team's work and return a result or blockers to the owner.
             and notice.kind == NoticeKind.BUDGET_EXHAUSTED
             and notice.reason in {Reason.TURNS, Reason.EXPIRED}
         ):
-            await self._finish(f"Work stopped ({notice.reason}).")
+            if notice.reason == Reason.TURNS and not await self.team._finish_replies(
+                self.job.opening.task_id
+            ):
+                await self._finish(REMOTE_UNCONFIRMED)
+            else:
+                await self._finish(f"Work stopped ({notice.reason}).")
+            return
+        if (
+            event.name in self.team.tasks.remotes
+            and self.team.tasks.bound(
+                self.job.opening.task_id, event.name, event.launch_id
+            )
+            and notice.task_id in (None, self.job.opening.task_id)
+            and notice.kind
+            in {
+                NoticeKind.TURN_FAILED,
+                NoticeKind.TURN_INTERRUPTED,
+                NoticeKind.UNCONFIRMED,
+                NoticeKind.SIDECAR_EXITED,
+                NoticeKind.OVERFLOW,
+            }
+        ):
+            await self._finish(REMOTE_UNCONFIRMED)
             return
         if event.launch_id not in {
             self.agent.launch_id,
@@ -535,8 +562,11 @@ Check the team's work and return a result or blockers to the owner.
         if not self.job:
             return
         job = self.job
-        self.approvals.close()
-        await self.team.release_children(job.opening.task_id)
+        try:
+            await self.team.release_children(job.opening.task_id)
+            await self.team.reconcile_remote(job.opening.task_id)
+        finally:
+            self.approvals.close()
         self.job = None
         self.busy = None
         if text:

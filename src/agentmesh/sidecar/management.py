@@ -15,6 +15,7 @@ from agentmesh.contract.team import (
     ManagementResult,
     ManagementStatus,
 )
+from agentmesh.sidecar.notices import Notice
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,9 @@ class Authority:
     launch_id: UUID | None = None
     ready: bool = False
     deadline: float | None = None
+    wake: Received | None = None
+    after_wake: Notice | None = None
+    connected: Callable[[], bool] | None = None
     approve: (
         Callable[[Proposal, Received, Callable[[], bool]], Awaitable[Verdict]] | None
     ) = None
@@ -44,7 +48,11 @@ class Authority:
         )
 
     def allows(self, task_id: UUID) -> bool:
-        return self.ready and (self.task_id is None or self.task_id == task_id)
+        return (
+            self.ready
+            and (not self.connected or self.connected())
+            and (self.task_id is None or self.task_id == task_id)
+        )
 
 
 async def ask(
