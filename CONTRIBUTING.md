@@ -35,6 +35,40 @@ version into `.tools/` and checks it against a checksum pinned in the
 repository, so you do not install the server yourself. It needs network
 access once per clone or worktree.
 
+### MicroVM Setup
+
+The optional [MicroVM runtime](src/agentmesh/spawner/microvm.py) requires an
+Apple silicon Mac, a logged-in desktop session for launchd, and Docker with
+BuildKit and Linux ARM64 support for image preparation. These requirements apply
+only to the optional VM workflow.
+
+1. Use the [microvm-image recipe](justfile) with no arguments to build the
+   [sample agent](tests/toolkit/vm/sample.py). The first build needs network
+   access for vfkit, the Linux kernel, the builder image and Python packages.
+2. Run the [qualify-microvm recipe](justfile) with that image. It starts real
+   guests, checks message routing and interrupts test processes to verify
+   cleanup. It uses local NATS and requires no provider credentials.
+3. For your own command, pass a curated Linux ARM64 application directory
+   to the image recipe. Its contents appear under `/app`. Include the command
+   and its dependencies. Use the `microvm-workspace` recipe with a separate
+   input directory and output image path for each agent.
+
+The [live example](tests/toolkit/vm/check.py) shows how to configure
+`MicroVM` for `Mesh.spawn`. Supply the workspace image and the `vfkit`,
+`kernel` and `initrd` files from `.tools/m19/`. Start `argv` with the absolute
+path to the executable inside the guest. Give each logical agent its own
+private state directory and reuse it on restart.
+
+Only package non-secret inputs. The preparation step rejects links, hidden
+entries and special files, but cannot detect secrets in file contents.
+The guest reads the wake from stdin and runs in `/work`, a disposable copy of
+the read-only `/input` disk. Return results through the wake-only MCP shim
+at `/bin/agent-mesh-mcp`. The VM has no network adapter or credential profiles.
+
+If cleanup is interrupted, reopen the same state or call `reconcile(agent)`.
+Missing proof of shutdown blocks replacement. Preserve the state until a
+trusted operator verifies that the original VM has stopped.
+
 ### Code Layout
 
 The code lives in `src/agentmesh/`, one package per concern. AGENTS.md

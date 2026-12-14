@@ -1,31 +1,59 @@
-#!/bin/sh
-set -eu
-cp /boot/vmlinuz-* /out/kernel
-mkdir -p /rootfs/bin /rootfs/dev /rootfs/proc /rootfs/sys /rootfs/input /rootfs/usr/local
-cp /bin/busybox /rootfs/bin
-mkdir /rootfs/run /rootfs/work /rootfs/tmp
-cp -a /bundle/python /rootfs/usr/local/agentmesh
-cp /src/init /src/drivers /rootfs/
-site=$(echo /rootfs/usr/local/agentmesh/lib/python*/site-packages)
-cp -R /bundle/wheels/. "$site/"
-cp -R /bundle/agentmesh "$site/"
-cp /src/shim /rootfs/bin/agent-mesh-mcp
-chmod +x /rootfs/bin/agent-mesh-mcp
-cp -R /bundle/app /rootfs/app
-chmod +x /rootfs/init
-cd /rootfs
-for lib in $(ldd usr/local/agentmesh/bin/python3 usr/local/agentmesh/lib/python*/lib-dynload/*.so | awk '/=> \//{print $3} /^\s*\//{print $1}' | sort -u); do
-    case "$lib" in /lib/*) cp -L --parents "$lib" . ;; esac
-done
-cp -L --parents /lib/ld-linux-aarch64.so.1 .
-version=$(ls /lib/modules)
-depmod "$version"
-for driver in $(cat /src/drivers); do
-    modprobe -S "$version" --show-depends "$driver" | awk '/^insmod/{print $2}' | while read -r path; do
-        cp --parents "$path" .
-    done
-done
-cp /lib/modules/"$version"/modules.builtin* lib/modules/"$version"/
-depmod -b /rootfs "$version"
-find . -exec touch -h -d @0 {} +
-find . | LC_ALL=C sort | cpio --reproducible --quiet -o -H newc > /out/initrd
+#!/bin/bash
+# Assemble the guest under /rootfs. Only the kernel and initramfs leave the builder.
+set -euo pipefail
+
+install_runtime() {
+    mkdir -p dev input proc run sys tmp usr/local work
+    cp /bin/busybox bin/
+    cp -R /bundle/python usr/local/agentmesh
+    cp -R /bundle/app app
+}
+
+copy_python_libraries() {
+    local python=usr/local/agentmesh
+    local library
+
+    # Include the loader and system libraries used by Python's native modules.
+    ldd "$python"/bin/python3 "$python"/lib/python*/lib-dynload/*.so |
+        awk '
+            /=> not found/ { print > "/dev/stderr"; exit 1 }
+            $2 == "=>" && $3 ~ /^\/lib\// { print $3 }
+            $1 ~ /^\/lib\// { print $1 }
+        ' |
+        sort -u |
+        while IFS= read -r library; do
+            cp -L --parents "$library" .
+        done
+}
+
+install_kernel() {
+    local kernel=(/boot/vmlinuz-*)
+    local version=${kernel[0]##*/vmlinuz-}
+    local driver path
+
+    cp "${kernel[@]}" /out/kernel
+    depmod "$version"
+    while IFS= read -r driver; do
+        modprobe --set-version "$version" --show-depends "$driver"
+    done < drivers |
+        awk '$1 == "insmod" { print $2 }' |
+        sort -u |
+        while IFS= read -r path; do
+            cp --parents "$path" .
+        done
+
+    cp /lib/modules/"$version"/modules.{builtin,builtin.modinfo,order} "lib/modules/$version/"
+    depmod --basedir "$PWD" "$version"
+}
+
+pack_initramfs() {
+    # Normalize timestamps and ordering, including names containing newlines.
+    find . -exec touch -h -d @0 {} +
+    find . -print0 | LC_ALL=C sort -z |
+        cpio --null --reproducible --owner=0:0 --quiet --create --format=newc > /out/initrd
+}
+
+install_runtime
+copy_python_libraries
+install_kernel
+pack_initramfs

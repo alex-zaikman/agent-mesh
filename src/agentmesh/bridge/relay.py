@@ -148,6 +148,28 @@ async def serve(listener: socket.socket, path: str) -> int:
         return await run(listener, path, source, output)
 
 
+async def command_ready(executable: Path, uid: int | None) -> bool:
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        return False
+    if uid is None:
+        return True
+
+    # Probe the shim and executable under the same UID as the guest command.
+    check = await asyncio.create_subprocess_exec(
+        GUEST_PYTHON,
+        "-I",
+        "-c",
+        "import os, sys, agentmesh.bridge.mcp\n"
+        "sys.exit(not os.access(sys.argv[1], os.X_OK))",
+        str(executable),
+        user=uid,
+        group=uid,
+        extra_groups=[],
+        env={},
+    )
+    return await check.wait() == 0
+
+
 async def run(
     listener: socket.socket,
     path: str,
@@ -156,24 +178,8 @@ async def run(
     uid: int | None = None,
 ) -> int:
     setup = Setup.model_validate_json(await source.readuntil(FRAME_END))
-    executable = Path(setup.argv[0])
-    if not executable.is_file() or not os.access(executable, os.X_OK):
+    if not await command_ready(Path(setup.argv[0]), uid):
         return RelayExit.LAUNCH
-    if uid is not None:
-        # Check both the shim imports and the command under the actual work UID.
-        check = await asyncio.create_subprocess_exec(
-            GUEST_PYTHON,
-            "-I",
-            "-c",
-            "import os,sys,agentmesh.bridge.mcp; sys.exit(not os.access(sys.argv[1],os.X_OK))",
-            str(executable),
-            user=uid,
-            group=uid,
-            extra_groups=[],
-            env={},
-        )
-        if await check.wait():
-            return RelayExit.LAUNCH
     await probe(listener, path, setup.probe, emit)
     work = Start.model_validate_json(await source.readuntil(FRAME_END))
     await emit(work.admitted)

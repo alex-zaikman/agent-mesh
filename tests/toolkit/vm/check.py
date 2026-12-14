@@ -47,8 +47,7 @@ def factory(state: Path, name: str, *, sample=False) -> MicroVM:
 
 
 def watch(job, events):
-    target = f"{job.domain}/{job.label}"
-    detail = subprocess.check_output(["launchctl", "print", target], text=True)
+    detail = subprocess.check_output(["launchctl", "print", job.target], text=True)
     [owner] = [
         int(line.split()[-1])
         for line in detail.splitlines()
@@ -56,9 +55,7 @@ def watch(job, events):
     ]
     child = int(subprocess.check_output(["pgrep", "-P", str(owner), "-x", "vfkit"]))
     assert os.getpgid(child) == owner
-    rows = subprocess.check_output(
-        ["lsof", "-n", str(job.directory / "input.img")], text=True
-    )
+    rows = subprocess.check_output(["lsof", "-n", str(job.disk)], text=True)
     [vm] = [
         int(row.split()[1])
         for row in rows.splitlines()[1:]
@@ -170,7 +167,7 @@ async def crash_owner(state):
                 os.kill(child, signal.SIGSTOP)
                 await run_blocking(
                     subprocess.run,
-                    ["launchctl", "kill", "SIGKILL", f"{job.domain}/{job.label}"],
+                    ["launchctl", "kill", "SIGKILL", job.target],
                     check=True,
                 )
                 await stopped(events)

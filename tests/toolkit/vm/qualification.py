@@ -60,7 +60,7 @@ async def redelivery(state: Path):
         while not (attempt := worker.active_turn_id):
             await asyncio.sleep(0.01)
         job = Job(state / "a", attempt.hex)
-        while not (job.directory / "owner.plist").exists():
+        while not job.plist.exists():
             await asyncio.sleep(0.01)
         assert await worker.cancel_turn(attempt)
         assert not job.directory.exists()

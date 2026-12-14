@@ -1,6 +1,7 @@
 """Opt into one local Apple silicon VM per provider-free turn."""
 
-import subprocess
+from __future__ import annotations
+
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,8 +11,8 @@ from agentmesh.contract.relay import Setup, record
 from agentmesh.database.allocations import open_allocations
 from agentmesh.proc.tasks import run_blocking
 from agentmesh.runtimes.microvm import MicroVMRuntime
-from agentmesh.runtimes.sandbox import SandboxFactory, Scope, UnresolvedAllocation
-from agentmesh.runtimes.vfkit import Assets, check_host
+from agentmesh.runtimes.sandbox import SandboxFactory, Scope
+from agentmesh.runtimes.vfkit import Assets, host_id
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.sandbox import recover
 
@@ -38,22 +39,10 @@ class MicroVM(SandboxFactory):
 
     @asynccontextmanager
     async def open(self, agent: str) -> AsyncGenerator[MicroVMRuntime]:
-        check_host()
-        host = await run_blocking(
-            subprocess.check_output,
-            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
-            text=True,
-            timeout=5,
-        )
-        ids = [
-            line.split('"')[-2]
-            for line in host.splitlines()
-            if '"IOPlatformUUID"' in line
-        ]
-        if len(ids) != 1 or not ids[0]:
-            raise UnresolvedAllocation("unknown VM host")
         scope = Scope(
-            gateway=f"vfkit:{ids[0]}", workspace=str(self.assets.image), agent=agent
+            gateway=await run_blocking(host_id),
+            workspace=str(self.assets.image),
+            agent=agent,
         )
         with open_allocations(self.state, scope) as store:
             yield MicroVMRuntime(scope, store, self.state, self.assets, self.argv)

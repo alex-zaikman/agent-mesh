@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Prepare the private Linux interpreter shared by the two sandbox backends.
+set -euo pipefail
+
+bundle=$1
+arch=$2
+backend=$3
+version=$(uv run --locked python -c 'import platform; print(platform.python_version())')
+distribution="cpython-$version-linux-$arch-gnu"
+site="$bundle/python/lib/python${version%.*}/site-packages"
+
+install_wheels() {
+    local requirements=$1 target=$2
+    uv pip install --only-binary :all: --require-hashes \
+        --python-platform "$arch-unknown-linux-gnu" \
+        --python-version "$version" \
+        --target "$target" -r "$requirements"
+}
+
+install_bridge() {
+    local module
+    local modules=(__init__ client errors relay)
+    local dependencies=(--locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy)
+    if [[ $backend == microvm ]]; then
+        modules+=(cli mcp stdio vsock)
+        dependencies+=(--extra mcp)
+    fi
+
+    uv export "${dependencies[@]}" -o "$bundle/requirements.txt" >/dev/null
+    install_wheels "$bundle/requirements.txt" "$site"
+
+    mkdir -p "$site/agentmesh/bridge"
+    cp -R src/agentmesh/{__init__.py,contract,logs,settings} "$site/agentmesh/"
+    for module in "${modules[@]}"; do
+        cp "src/agentmesh/bridge/$module.py" "$site/agentmesh/bridge/"
+    done
+    find "$site/agentmesh" -name __pycache__ -prune -exec rm -rf {} +
+}
+
+install_app() {
+    local source=$1
+    if [[ -n $source ]]; then
+        uv run --locked python -m tests.toolkit.vm.assets "$source" "$bundle/app"
+        return
+    fi
+
+    # The sample deliberately uses its own interpreter and Pydantic version.
+    install_wheels tests/toolkit/vm/sample.lock "$bundle/app"
+    cp -R ".tools/guest/$distribution" "$bundle/app/python"
+    cp tests/toolkit/vm/sample.py "$bundle/app/"
+}
+
+uv python install --no-bin --install-dir .tools/guest "$distribution"
+cp -R ".tools/guest/$distribution" "$bundle/python"
+install_bridge
+if [[ $backend == microvm ]]; then
+    install_app "$4"
+fi

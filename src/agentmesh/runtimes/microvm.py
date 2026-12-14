@@ -23,6 +23,7 @@ from agentmesh.runtimes.sandbox import (
     UnresolvedAllocation,
 )
 from agentmesh.runtimes.vfkit import Assets, Job, listen
+from agentmesh.runtimes.vm_owner import LAUNCH, Outcome
 from agentmesh.runtimes.vsock import GuestStream
 
 logger = logging.getLogger(__name__)
@@ -85,16 +86,16 @@ class VM:
         if self.reserved or self.interrupted:
             raise SandboxError("allocation unavailable")
         await join_shutdown(asyncio.create_task(self._reserve()))
-        await run_blocking(self.runtime.assets.stage, self.job.directory)
+        await run_blocking(self.runtime.assets.stage, self.job.disk)
         self.job.sockets.mkdir(mode=0o700)
-        self.listener = listen(self.job.sockets / "guest")
-        with listen(self.job.sockets / "control") as control:
+        self.listener = listen(self.job.guest)
+        with listen(self.job.control) as control:
             await run_blocking(self.job.bootstrap, self.runtime.assets)
             self.control, _ = await asyncio.get_running_loop().sock_accept(control)
         await self._save(sandbox_id=self.job.attempt)
         if self.interrupted:
             raise SandboxError("interrupted before launch")
-        await asyncio.get_running_loop().sock_sendall(self.control, b"1")
+        await asyncio.get_running_loop().sock_sendall(self.control, LAUNCH)
         self.monitor = asyncio.create_task(self._watch(self.control))
         return self.allocation.identity
 
@@ -174,11 +175,8 @@ class VM:
         if sandbox_id:
             while not self.job.receipt.is_file():
                 await asyncio.sleep(POLL_SECONDS)
-            evidence = self.job.receipt.read_text()
-            if evidence == f"{self.job.attempt} absent":
+            if self.job.outcome() == Outcome.ABSENT:
                 sandbox_id = None
-            elif evidence != f"{self.job.attempt} exited":
-                raise UnresolvedAllocation(self.job.attempt)
         await run_blocking(self.job.unload)
         await self._save(stopped=True, sandbox_id=sandbox_id)
 

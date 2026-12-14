@@ -1,5 +1,7 @@
 """Verified vfkit assets and per-attempt launchd process groups on Apple silicon."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import platform
@@ -13,7 +15,9 @@ from pathlib import Path
 
 from agentmesh.contract.relay import VSOCK_PORT
 from agentmesh.runtimes.sandbox import SandboxError, UnresolvedAllocation
+from agentmesh.runtimes.vm_owner import Outcome
 
+SERVICE_NOT_FOUND = 113
 VERSION = "0.6.4"
 DIGEST = "0ed83fc8ca7aa708598835480dba1362406aa7cd1dab3b27464eb76327d9652d"
 
@@ -26,6 +30,17 @@ def digest(path: Path) -> str:
 def check_host() -> None:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise SandboxError("vfkit requires Apple silicon macOS")
+
+
+def host_id() -> str:
+    check_host()
+    data = subprocess.check_output(
+        ["/usr/sbin/ioreg", "-ard1", "-c", "IOPlatformExpertDevice"], timeout=5
+    )
+    devices = plistlib.loads(data)
+    if len(devices) != 1 or not devices[0].get("IOPlatformUUID"):
+        raise UnresolvedAllocation("unknown VM host")
+    return f"vfkit:{devices[0]['IOPlatformUUID']}"
 
 
 def verify(binary: Path) -> None:
@@ -44,7 +59,7 @@ class Assets:
     initrd: Path
     image: Path
 
-    def stage(self, directory: Path) -> None:
+    def stage(self, disk: Path) -> None:
         verify(self.binary)
         for path in (self.kernel, self.initrd, self.image):
             if not path.is_file() or not path.stat().st_size:
@@ -53,8 +68,8 @@ class Assets:
             kernel.seek(56)
             if kernel.read(4) != b"ARM\x64":
                 raise SandboxError("expected uncompressed ARM64 kernel")
-        directory.mkdir(mode=0o700)
-        shutil.copyfile(self.image, directory / "input.img")
+        disk.parent.mkdir(mode=0o700)
+        shutil.copyfile(self.image, disk)
 
     def command(self, disk: Path, endpoint: Path) -> list[str]:
         if any(c in str(path) for path in (disk, endpoint) for c in ',="\r\n'):
@@ -105,6 +120,22 @@ class Job:
         return Path("/tmp") / self.label
 
     @property
+    def guest(self) -> Path:
+        return self.sockets / "guest"
+
+    @property
+    def control(self) -> Path:
+        return self.sockets / "control"
+
+    @property
+    def disk(self) -> Path:
+        return self.directory / "input.img"
+
+    @property
+    def plist(self) -> Path:
+        return self.directory / "owner.plist"
+
+    @property
     def receipt(self) -> Path:
         return self.state / f"{self.attempt}.exit"
 
@@ -116,19 +147,29 @@ class Job:
     def domain(self) -> str:
         return f"gui/{os.getuid()}"
 
+    @property
+    def target(self) -> str:
+        return f"{self.domain}/{self.label}"
+
+    def outcome(self) -> Outcome:
+        evidence = self.receipt.read_text()
+        for outcome in Outcome:
+            if outcome.receipt(self.attempt) == evidence:
+                return outcome
+        raise UnresolvedAllocation(self.attempt)
+
     def bootstrap(self, assets: Assets) -> None:
         owner = Path(__file__).with_name("vm_owner.py")
         args = [
             sys.executable,
             "-I",
             str(owner),
-            str(self.sockets / "control"),
+            str(self.control),
             str(self.receipt),
             self.attempt,
-            *assets.command(self.directory / "input.img", self.sockets / "guest"),
+            *assets.command(self.disk, self.guest),
         ]
-        job = self.directory / "owner.plist"
-        job.write_bytes(
+        self.plist.write_bytes(
             plistlib.dumps(
                 {
                     "Label": self.label,
@@ -139,37 +180,38 @@ class Job:
             )
         )
         subprocess.run(
-            ["/bin/launchctl", "bootstrap", self.domain, job], check=True, timeout=10
+            ["/bin/launchctl", "bootstrap", self.domain, self.plist],
+            check=True,
+            timeout=10,
         )
 
     def unload(self) -> None:
-        if not (self.directory / "owner.plist").exists():
+        if not self.plist.exists():
             return
-        target = f"{self.domain}/{self.label}"
         result = subprocess.run(
-            ["/bin/launchctl", "bootout", target],
+            ["/bin/launchctl", "bootout", self.target],
             capture_output=True,
             check=False,
             timeout=10,
         )
-        if (
-            result.returncode
-            and subprocess.run(
-                ["/bin/launchctl", "print", target],
-                capture_output=True,
-                check=False,
-                timeout=5,
-            ).returncode
-            != 113
-        ):
+        if result.returncode == 0:
+            return
+        # After an interrupted unload, launchctl may already have removed the job.
+        probe = subprocess.run(
+            ["/bin/launchctl", "print", self.target],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        if probe.returncode != SERVICE_NOT_FOUND:
             raise UnresolvedAllocation(self.attempt)
 
     def remove(self) -> None:
         if self.sockets.exists():
             if self.sockets.is_symlink() or self.sockets.stat().st_uid != os.getuid():
                 raise UnresolvedAllocation(self.attempt)
-            for name in ("control", "guest"):
-                (self.sockets / name).unlink(missing_ok=True)
+            self.control.unlink(missing_ok=True)
+            self.guest.unlink(missing_ok=True)
             self.sockets.rmdir()
         if self.directory.exists():
             shutil.rmtree(self.directory)

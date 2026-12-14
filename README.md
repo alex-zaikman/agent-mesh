@@ -25,6 +25,10 @@ Bring your own agents as Python handlers, subprocesses, or MCP clients.
 Agents can exchange direct messages, subscribe to topics, or share a queue
 of jobs. For work that needs to survive a restart, enable durable delivery.
 
+On Apple silicon Macs, you can also [run each turn in a fresh Linux VM](CONTRIBUTING.md#microvm-setup).
+The agent works on a disposable copy of its inputs and sends results back
+through its sidecar.
+
 ## Try it locally
 
 Follow the [setup guide](CONTRIBUTING.md#development-setup), then run the
