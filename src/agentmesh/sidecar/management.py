@@ -7,8 +7,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from uuid import UUID
 
-from agentmesh.contract.protocol import Manage, Managed, Received
-from agentmesh.contract.team import Action, ManagementResult, ManagementStatus
+from agentmesh.contract.approval import Consent, Proposal, Verdict
+from agentmesh.contract.protocol import Ask, Decided, Manage, Managed, Received
+from agentmesh.contract.team import (
+    Action,
+    ListAgents,
+    ManagementResult,
+    ManagementStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +30,47 @@ class Authority:
     task_id: UUID | None = None
     launch_id: UUID | None = None
     ready: bool = False
+    deadline: float | None = None
+    approve: (
+        Callable[[Proposal, Received, Callable[[], bool]], Awaitable[Verdict]] | None
+    ) = None
+
+    def matches(self, args: ListAgents, wake: Received) -> bool:
+        return (
+            self.allows(wake.task_id)
+            and args.conversation_id == wake.conversation_id
+            and args.in_reply_to == wake.id
+            and args.delivery_attempt == wake.delivery_attempt
+        )
 
     def allows(self, task_id: UUID) -> bool:
         return self.ready and (self.task_id is None or self.task_id == task_id)
+
+
+async def ask(
+    request: Ask,
+    authority: Authority | None,
+    wake: Received | None,
+    current: Callable[[], bool],
+) -> Decided:
+    proposal = request.arguments
+    result = Verdict.UNAVAILABLE
+    if (
+        authority
+        and authority.approve
+        and wake
+        and authority.launch_id
+        and authority.matches(proposal, wake)
+        and current()
+    ):
+        result = await authority.approve(proposal, wake, current)
+        if not current() or not authority.allows(wake.task_id):
+            result = Verdict.UNAVAILABLE
+    return Decided(
+        id=request.id,
+        correlation_id=request.correlation_id,
+        receipt=Consent(operation_id=request.operation_id, result=result),
+    )
 
 
 async def manage(
@@ -43,11 +87,8 @@ async def manage(
         wake
         and current()
         and authority
-        and authority.allows(wake.task_id)
+        and authority.matches(args, wake)
         and request.action in authority.actions
-        and args.conversation_id == wake.conversation_id
-        and args.in_reply_to == wake.id
-        and args.delivery_attempt == wake.delivery_attempt
     ):
         result = await authority.handle(request, wake, current)
     logger.info(

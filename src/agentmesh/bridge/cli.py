@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from agentmesh.contract.approval import APPROVAL_OPTION
 from agentmesh.contract.team import (
     MANAGE_OPTION,
     SOCKET_OPTION,
@@ -29,6 +30,7 @@ def main() -> None:
     parser.add_argument(VIEW_OPTION, type=Path)
     parser.add_argument(WAKE_OPTION, action="store_true")
     parser.add_argument(MANAGE_OPTION, action="append", type=Action, default=[])
+    parser.add_argument(APPROVAL_OPTION, action="store_true")
     args = parser.parse_args()
 
     try:
@@ -51,5 +53,6 @@ def main() -> None:
                 args.team_view,
                 args.wake_only,
                 frozenset(args.manage),
+                args.approvals,
             )
         )

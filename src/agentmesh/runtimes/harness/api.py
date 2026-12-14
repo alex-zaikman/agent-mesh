@@ -42,6 +42,7 @@ class Command:
     arguments: Callable[[str | None], tuple[str, ...]]
     read_session: Callable[[bytes], str]
     encode_input: Callable[[DeliveryContext, str], bytes] | None = None
+    server_args: tuple[str, ...] | None = None
 
 
 class Harness(BaseModel, ABC):

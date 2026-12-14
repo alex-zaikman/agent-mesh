@@ -15,6 +15,7 @@ from agentmesh.contract.trace import WAKE_DELIVERY_FIELD, DeliveryContext
 from agentmesh.logs.context import current_delivery
 from agentmesh.proc.child import drain
 from agentmesh.runtimes.harness.api import Command, Launch
+from agentmesh.runtimes.harness.native import Gate, Report, app_server
 from agentmesh.runtimes.launch import Child
 from agentmesh.runtimes.lifecycle import join_shutdown
 
@@ -88,8 +89,12 @@ class Runner:
         observer: Observer | None,
         *,
         fresh: bool = False,
+        gate: Gate | None = None,
+        report: Report | None = None,
     ) -> None:
         self.launch = launch
+        self.gate = gate
+        self.report = report
         self.command = command
         self.observer = observer
         self.path = state / "sessions.json"
@@ -119,15 +124,34 @@ class Runner:
             raise ValueError("CLI input limit exceeded")
         data.decode()
         try:
+            args = (
+                self.command.server_args
+                if self.gate
+                else self.command.arguments(previous)
+            )
+            if not args:
+                raise ValueError("missing harness driver")
             child = Child(
-                (str(self.launch.executable), *self.command.arguments(previous)),
+                (str(self.launch.executable), *args),
                 self.launch.env,
                 2,
                 cwd=self.launch.workspace,
                 group=True,
             )
-            output = await invoke(child, data)
-            session = self.command.read_session(output)
+            if self.gate:
+                assert self.report
+                session = await app_server(
+                    child,
+                    self.launch.workspace,
+                    data,
+                    previous,
+                    delivery,
+                    self.gate,
+                    self.report,
+                )
+            else:
+                output = await invoke(child, data)
+                session = self.command.read_session(output)
             if (
                 not isinstance(session, str)
                 or not session.strip()

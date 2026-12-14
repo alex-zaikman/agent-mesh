@@ -63,7 +63,7 @@ class TestSupervisedRecovery:
                         refused,
                     )
                     assert await notices.get() == Notice(
-                        NoticeKind.OVERFLOW, refused.id
+                        NoticeKind.OVERFLOW, refused.id, task_id=refused.receipt.task_id
                     )
                     await daemon.command("ready")
                     await starting
@@ -235,7 +235,12 @@ class TestSupervisedRecovery:
                     assert await bridge.reader.read() == b""
                 notice = await notices.get()
                 assert notice == Notice(
-                    NoticeKind.TURN_INTERRUPTED, first.id, accepted, notice.reason, 17
+                    NoticeKind.TURN_INTERRUPTED,
+                    first.id,
+                    accepted,
+                    notice.reason,
+                    17,
+                    task_id=first.receipt.task_id,
                 )
                 assert notice.reason in {"child exited", "control channel closed"}
                 assert await fallback.finish(1) == ["retained"]
@@ -457,7 +462,7 @@ class TestSupervisedRecovery:
                     await receipt.wait()
                     await sidecars.publish(second, *([tail] * (capacity - 1)), refused)
                     assert await notices.get() == Notice(
-                        NoticeKind.OVERFLOW, refused.id
+                        NoticeKind.OVERFLOW, refused.id, task_id=refused.receipt.task_id
                     )
                     assert runtime.receipts.empty()
 
@@ -531,7 +536,11 @@ class TestSupervisedRecovery:
                     await daemon.observe("stopping")
                     release.set()
                     assert await notices.get() == Notice(
-                        NoticeKind.TURN_FAILED, first.id, False, "LifecycleError"
+                        NoticeKind.TURN_FAILED,
+                        first.id,
+                        False,
+                        "LifecycleError",
+                        task_id=first.receipt.task_id,
                     )
                     assert is_running(pid)
                     assert notices.empty()

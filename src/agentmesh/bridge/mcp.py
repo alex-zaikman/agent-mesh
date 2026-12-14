@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_output
+from agentmesh.contract.approval import APPROVAL_TOOL, Consent, Proposal
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
@@ -152,6 +153,7 @@ class Shim:
         view: Path | None = None,
         wake_only: bool = False,
         actions: frozenset[Action] = frozenset(),
+        approvals: bool = False,
     ) -> None:
         self._path = path
         self._settings = settings
@@ -194,6 +196,14 @@ class Shim:
                 Destinations,
                 self._destinations,
             )
+        if approvals:
+            self._tools[APPROVAL_TOOL] = _define(
+                APPROVAL_TOOL,
+                "Request consent for one action using this wake's conversation, message ID and attempt. Use a new operation UUID per proposal. Never include secrets. Only approved means consent.",
+                Proposal,
+                Consent,
+                self._approve,
+            )
         for action in sorted(actions):
             self._tools[action] = _define(
                 action,
@@ -202,6 +212,9 @@ class Shim:
                 ManagementResult,
                 partial(self._manage, action),
             )
+
+    async def _approve(self, args: Proposal) -> Consent:
+        return await (await self._connection()).request_approval(args)
 
     async def _manage(self, action: Action, args: ListAgents) -> ManagementResult:
         return await (await self._connection()).manage(action, args)
@@ -418,9 +431,10 @@ async def serve(
     view: Path | None = None,
     wake_only: bool = False,
     actions: frozenset[Action] = frozenset(),
+    approvals: bool = False,
 ) -> None:
     """Serve stdio until the harness closes its input."""
-    shim = Shim(path, settings, view, wake_only, actions)
+    shim = Shim(path, settings, view, wake_only, actions, approvals)
     server = Server(
         "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
     )

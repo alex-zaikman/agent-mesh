@@ -44,6 +44,7 @@ class Notice:
     task_id: UUID | None = None
     operation_id: UUID | None = None
     used: float | None = None
+    conversation_id: UUID | None = None
 
     @classmethod
     def from_failure(

@@ -8,10 +8,13 @@ from contextlib import suppress
 
 from agentmesh.bridge.errors import BridgeError
 from agentmesh.bus.errors import BusError
+from agentmesh.contract.approval import APPROVAL_TIMEOUT, MAX_PENDING
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import (
     FRAME_END,
     WAIT_REQUIRES_IDLE,
+    Ask,
+    Decided,
     Delivery,
     DurableDelivery,
     Failure,
@@ -28,7 +31,7 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.team import MANAGEMENT_TIMEOUT
 from agentmesh.logs.context import correlation
 from agentmesh.sidecar.link import AgentLink, Settlement
-from agentmesh.sidecar.management import manage
+from agentmesh.sidecar.management import ask, manage
 
 INVALID_FRAME = Failure(
     id=None, code=FailureCode.INVALID_REQUEST, detail="invalid request frame"
@@ -54,6 +57,7 @@ class Session:
         self._opening_wake = link.wake
         self._send_queue: FrameQueue[Send | Manage] = FrameQueue(queue_bytes)
         self._replies: FrameQueue[tuple[int, bytes]] = FrameQueue(queue_bytes)
+        self._approvals: set[asyncio.Task[None]] = set()
         self._active: set[int] = set()
         self._wake = asyncio.Event()
         self._wait: PendingWait | None = None
@@ -80,13 +84,15 @@ class Session:
             sends = group.create_task(self._send())
             writes = group.create_task(self._write())
             try:
-                await self._read()
+                await self._read(group)
             finally:
                 self.close()
                 sends.cancel()
                 writes.cancel()
+                for waiting in self._approvals:
+                    waiting.cancel()
 
-    async def _read(self) -> None:
+    async def _read(self, group: asyncio.TaskGroup) -> None:
         try:
             while not self._writer.is_closing():
                 data = await self._reader.readuntil(FRAME_END)
@@ -113,6 +119,19 @@ class Session:
                 match request:
                     case Send() | Manage():
                         self._send_queue.put(request, len(data))
+                    case Ask():
+                        if len(self._approvals) >= MAX_PENDING:
+                            self._reply(
+                                Failure(
+                                    id=request.id,
+                                    code=FailureCode.INVALID_REQUEST,
+                                    detail="too many pending approvals",
+                                )
+                            )
+                            continue
+                        task = group.create_task(self._ask(request))
+                        self._approvals.add(task)
+                        task.add_done_callback(self._approvals.discard)
                     case Wait():
                         self._register_wait(request)
         except asyncio.IncompleteReadError as error:
@@ -195,7 +214,24 @@ class Session:
             # Losing the flush after publication leaves the send unconfirmed.
             self.close()
 
-    def _reply(self, response: Managed | Sent | Failure | StorageRefused) -> None:
+    async def _ask(self, request: Ask) -> None:
+        def current() -> bool:
+            return self._link.wake is self._opening_wake and self._connected()
+
+        try:
+            with correlation(request.correlation_id):
+                async with asyncio.timeout(APPROVAL_TIMEOUT + self._link.io_timeout):
+                    self._reply(
+                        await ask(
+                            request, self._link.authority, self._opening_wake, current
+                        )
+                    )
+        except TimeoutError, asyncio.QueueFull:
+            self.close()
+
+    def _reply(
+        self, response: Decided | Managed | Sent | Failure | StorageRefused
+    ) -> None:
         assert response.id is not None
         frame = encode_frame(response)
         self._replies.put((response.id, frame), len(frame))

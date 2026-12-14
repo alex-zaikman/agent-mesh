@@ -20,6 +20,7 @@ from agentmesh.bridge.errors import (
     SendUnconfirmed,
     WaitPending,
 )
+from agentmesh.contract.approval import APPROVAL_TIMEOUT, Consent, Proposal
 from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
@@ -27,6 +28,8 @@ from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     STORAGE_REFUSED,
+    Ask,
+    Decided,
     Delegation,
     Delivery,
     DurableDelivery,
@@ -71,7 +74,7 @@ logger = logging.getLogger(__name__)
 class PendingRequest:
     """A dispatched request awaiting a matching reply."""
 
-    reply_type: type[Sent | Delivery | Managed]
+    reply_type: type[Sent | Delivery | Managed | Decided]
     outcome: asyncio.Future[Response | BridgeError]
     correlation_id: UUID | None
     operation_id: UUID | None
@@ -80,6 +83,13 @@ class PendingRequest:
         """Reject a frame that belongs to a different operation or conversation."""
         if self.reply_type is Delivery:
             accepted = (Failure, Delivery, DurableDelivery)
+        elif self.reply_type is Decided:
+            accepted = (Failure, Decided)
+            if isinstance(reply, Decided) and (
+                reply.correlation_id != self.correlation_id
+                or reply.receipt.operation_id != self.operation_id
+            ):
+                raise BridgeProtocolError("wrong approval receipt")
         elif self.reply_type is Managed:
             accepted = (Failure, Managed)
             if isinstance(reply, Managed) and (
@@ -197,6 +207,14 @@ class BridgeClient:
         with correlation(request.correlation_id):
             return (await self._exchange(request, Sent)).receipt
 
+    async def request_approval(self, arguments: Proposal) -> Consent:
+        request = Ask(
+            id=self._allocate_id(),
+            correlation_id=current_correlation_id() or uuid7(),
+            arguments=arguments,
+        )
+        return (await self._exchange(request, Decided)).receipt
+
     async def manage(self, action: Action, arguments: ListAgents) -> ManagementResult:
         request = Manage(
             id=self._allocate_id(),
@@ -263,8 +281,8 @@ class BridgeClient:
         self._next_id += 1
         return request_id
 
-    async def _exchange[Result: (Sent, Delivery, Managed)](
-        self, request: Send | Wait | Manage, reply_type: type[Result]
+    async def _exchange[Result: (Sent, Delivery, Managed, Decided)](
+        self, request: Send | Wait | Manage | Ask, reply_type: type[Result]
     ) -> Result:
         frame = encode_frame(request)
         correlation_id = (
@@ -290,6 +308,8 @@ class BridgeClient:
             delay = request.timeout if isinstance(request, Wait) else 0
             if isinstance(request, Manage):
                 delay = MANAGEMENT_TIMEOUT
+            if isinstance(request, Ask):
+                delay = APPROVAL_TIMEOUT
             async with asyncio.timeout_at(deadline + delay):
                 reply = await asyncio.shield(outcome)
         except TimeoutError:

@@ -60,3 +60,7 @@ sandbox-image image tag arch=`uname -m | sed 's/^arm64$/aarch64/'`:
 # Exercise the packaged guest on an isolated Docker gateway and local NATS.
 qualify-openshell:
     uv run --locked python -m tests.toolkit.qualification
+
+# Exercise native file approvals with installed Codex and a local model peer.
+qualify-manager:
+    uv run --locked python -m tests.toolkit.manager

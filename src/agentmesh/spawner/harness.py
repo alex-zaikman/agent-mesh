@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agentmesh.contract.approval import APPROVAL_OPTION, APPROVAL_TOOL
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.team import (
     DESTINATIONS,
@@ -24,6 +25,8 @@ from agentmesh.contract.team import (
     Action,
 )
 from agentmesh.runtimes.harness.api import Harness, Launch, load_harness
+from agentmesh.runtimes.harness.codex import Codex
+from agentmesh.runtimes.harness.native import Gate, Report
 from agentmesh.runtimes.harness.runner import Observer, Runner
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import RuntimeFactory, StartedRuntime
@@ -38,6 +41,7 @@ class HarnessConfig:
     state_dir: Path
     env: Mapping[str, str]
     trust_workspace: bool = False
+    native_approvals: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,9 @@ class HarnessSpec:
     on_turn: Observer | None
     authority: str
     fresh: bool
+    approvals: bool = False
+    gate: Gate | None = None
+    report: Report | None = None
 
 
 type RuntimeBuilder = Callable[[HarnessSpec], RuntimeFactory]
@@ -89,6 +96,10 @@ def prepare(
 
 def local_builder(spec: HarnessSpec) -> RuntimeFactory:
     config = spec.config
+    if config.native_approvals and (
+        not spec.gate or not spec.report or not isinstance(spec.provider, Codex)
+    ):
+        raise ValueError("native approvals require a Codex team with an owner relay")
     for binary in (config.executable, config.shim):
         if (
             not binary.is_absolute()
@@ -125,6 +136,8 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
         sorted(spec.actions),
         spec.authority,
     )
+    if spec.approvals:
+        signature += (APPROVAL_TOOL, config.native_approvals)
     digest = sha256(json.dumps(signature).encode()).hexdigest()
 
     restored = asyncio.Event()
@@ -133,6 +146,9 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
     async def start(socket: Path) -> AsyncGenerator[StartedRuntime]:
         shim = [str(config.shim), SOCKET_OPTION, str(socket), WAKE_OPTION]
         tools = [SEND_TOOL]
+        if spec.approvals:
+            shim.append(APPROVAL_OPTION)
+            tools.append(APPROVAL_TOOL)
         if spec.view:
             shim.extend((VIEW_OPTION, str(spec.view)))
             tools.extend((PARTICIPANTS, DESTINATIONS))
@@ -158,6 +174,8 @@ def local_builder(spec: HarnessSpec) -> RuntimeFactory:
                     config.state_dir,
                     digest,
                     spec.on_turn,
+                    gate=spec.gate,
+                    report=spec.report,
                     fresh=spec.fresh and not restored.is_set(),
                 )
                 restored.set()
