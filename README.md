@@ -32,14 +32,16 @@ Follow the [setup guide](CONTRIBUTING.md#development-setup), then run the
 `nats-server` as its first argument. One agent sends `hello` and the other
 replies `HELLO`. You can try it without a model or API key.
 
-## Meet Ryan the Temp
+## Meet Chip Middleman
 
-<img src="assets/ryan-the-temp.png" alt="Ryan the Temp, a nervous computer in a crooked tie" width="88" align="left">
+<img src="assets/chip-middleman.png" alt="Chip Middleman, a nervous computer in a crooked tie" width="88" align="left">
 
-First day on the job and already managing a team. **Ryan the Temp** is the
-suggested name for the [Slack manager](examples/manager.py). Give your app
-[Ryan’s avatar](assets/ryan-the-temp.png), then DM it a task. Ryan delegates
-the work and brings questions, approvals, and results back to the same thread.
+**Regional Manager of Agent Relations**. His region is localhost.
+
+Name your [Slack manager](examples/manager.py) **Chip Middleman**, give him
+[his avatar](assets/chip-middleman.png), and DM him a task. Chip delegates
+the work and brings questions, approval requests, and results back to the
+same thread.
 
 <br clear="left">
 
