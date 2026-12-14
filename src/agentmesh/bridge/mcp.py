@@ -165,6 +165,17 @@ class Shim:
         self._lifecycle = asyncio.Lock()
         self._client: BridgeClient | None = None
         self._budget = AsyncLimiter(CALLS_PER_SECOND, 1)
+        self._view = view
+        self._state = StateClient(path, settings)
+        self._state_calls = asyncio.BoundedSemaphore(CALLS_PER_SECOND)
+        self._tools = self._message_tools(wake_only)
+        for op, buckets in (state or {}).items():
+            self._tools[op] = self._state_tool(op, buckets)
+        if view is not None:
+            self._add_team_tools()
+        self._add_management_tools(approvals, actions)
+
+    def _message_tools(self, wake_only: bool) -> dict[str, ToolDefinition]:
         definitions = (
             _define(
                 SEND_TOOL,
@@ -181,30 +192,31 @@ class Shim:
                 self._wait,
             ),
         )
-        self._tools = {definition.schema.name: definition for definition in definitions}
+        return {
+            d.schema.name: d
+            for d in definitions
+            if not wake_only or d.schema.name != WAIT_TOOL
+        }
 
-        self._state = StateClient(path, settings)
-        self._state_calls = asyncio.BoundedSemaphore(CALLS_PER_SECOND)
-        for op, buckets in (state or {}).items():
-            self._tools[op] = self._state_tool(op, buckets)
-        if wake_only:
-            del self._tools[WAIT_TOOL]
-        self._view = view
-        if view is not None:
-            self._tools[PARTICIPANTS] = _define(
-                PARTICIPANTS,
-                "List visible teammates.",
-                ToolArguments,
-                Participants,
-                self._participants,
-            )
-            self._tools[DESTINATIONS] = _define(
-                DESTINATIONS,
-                "List permitted routes.",
-                ToolArguments,
-                Destinations,
-                self._destinations,
-            )
+    def _add_team_tools(self) -> None:
+        self._tools[PARTICIPANTS] = _define(
+            PARTICIPANTS,
+            "List visible teammates.",
+            ToolArguments,
+            Participants,
+            self._participants,
+        )
+        self._tools[DESTINATIONS] = _define(
+            DESTINATIONS,
+            "List permitted routes.",
+            ToolArguments,
+            Destinations,
+            self._destinations,
+        )
+
+    def _add_management_tools(
+        self, approvals: bool, actions: frozenset[Action]
+    ) -> None:
         if approvals:
             self._tools[APPROVAL_TOOL] = _define(
                 APPROVAL_TOOL,
@@ -324,25 +336,27 @@ class Shim:
                 "Tool call rate limit reached. Wait briefly before trying again."
             )
         await self._budget.acquire()
-        identifier = None
         try:
-            try:
-                identifier = _call_correlation(params.meta)
-            except TypeError, ValueError:
-                return _error("Invalid mesh correlation metadata.")
+            identifier = _call_correlation(params.meta)
+        except TypeError, ValueError:
+            return _error("Invalid mesh correlation metadata.")
+        return await self._invoke(definition, params.arguments or {}, identifier)
+
+    async def _invoke(
+        self,
+        definition: ToolDefinition,
+        arguments: dict[str, object],
+        identifier: UUID | None,
+    ) -> CallToolResult:
+        try:
             with correlation(identifier):
-                result = await definition.invoke(params.arguments or {})
+                result = await definition.invoke(arguments)
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except StateError as error:
             return _error(error.status.value, identifier)
         except RemoteFailure as error:
-            if (
-                error.code == FailureCode.INVALID_REQUEST
-                and error.detail == WAIT_REQUIRES_IDLE
-            ):
-                return _error(WAIT_REQUIRES_IDLE, error.correlation_id)
-            return _remote_error(error.code, error.correlation_id)
+            return _remote_error(error)
         except SendUnconfirmed as error:
             return _error(
                 f"{error} Recover with the same operation ID {error.operation_id}.",
@@ -355,13 +369,7 @@ class Shim:
         except BridgeError as error:
             return _error(str(error))
 
-        data = result.model_dump(mode="json")
-        return CallToolResult(
-            content=[
-                TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
-            ],
-            structured_content=data,
-        )
+        return _success(result)
 
     async def close(self) -> None:
         """Release the owned socket once the MCP server has stopped."""
@@ -421,6 +429,14 @@ async def receive_message(
         yield message
 
 
+def _success(result: BaseModel) -> CallToolResult:
+    data = result.model_dump(mode="json")
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
+        structured_content=data,
+    )
+
+
 def _error(message: str, correlation_id: UUID | None = None) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
@@ -451,7 +467,10 @@ def _invalid_arguments(tool: Tool, error: ValidationError) -> CallToolResult:
     return _error(" ".join(("Invalid tool arguments.", *hints.values())))
 
 
-def _remote_error(code: FailureCode, correlation_id: UUID | None) -> CallToolResult:
+def _remote_error(error: RemoteFailure) -> CallToolResult:
+    code, correlation_id = error.code, error.correlation_id
+    if code == FailureCode.INVALID_REQUEST and error.detail == WAIT_REQUIRES_IDLE:
+        return _error(WAIT_REQUIRES_IDLE, correlation_id)
     match code:
         case FailureCode.SEND_REFUSED:
             hint = "Choose a permitted target."

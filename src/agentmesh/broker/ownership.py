@@ -50,14 +50,18 @@ def ownership(
             raise ServerStartError("JetStream directory busy") from None
         owner = Ownership(lock.fileno(), directory / ".mesh.owner")
         owner.check()
-        marker = directory / ".mesh.state"
-        if marker.exists():
-            if not mesh or marker.read_bytes() != b"1":
-                raise ServerStartError("state store requires authenticated mesh")
-        elif managed:
-            with marker.open("xb") as out:
-                out.write(b"1")
-                out.flush()
-                os.fsync(out.fileno())
+        _check_marker(directory / ".mesh.state", mesh=mesh, managed=managed)
         owner.record(0)
         yield owner
+
+
+def _check_marker(marker: Path, *, mesh: bool, managed: bool) -> None:
+    if marker.exists():
+        if not mesh or marker.read_bytes() != b"1":
+            raise ServerStartError("state store requires authenticated mesh")
+        return
+    if managed:
+        with marker.open("xb") as out:
+            out.write(b"1")
+            out.flush()
+            os.fsync(out.fileno())

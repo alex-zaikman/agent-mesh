@@ -6,10 +6,10 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from agentmesh.broker.directory import Directory, authorization, initial_users
+from agentmesh.broker.directory import Adapter, Directory, authorization, initial_users
 from agentmesh.broker.server import RunningServer, ServerConfig, mesh_server
 from agentmesh.bus.buckets import create, exists, reconcile
-from agentmesh.bus.client import connect
+from agentmesh.bus.client import Connection, connect
 from agentmesh.bus.storage import Backend
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.storage import Bucket, Store
@@ -34,11 +34,7 @@ async def provision(
         directory = Directory(server, users)
         backends = {}
         if users and definitions:
-            for adapter in users.adapters:
-                c = adapter.credential
-                backends[adapter.bucket.name] = Backend(
-                    adapter.bucket, server.url, c.user, c.password, c.inbox_prefix
-                )
+            backends = {a.bucket.name: _backend(server, a) for a in users.adapters}
             async with asyncio.timeout(settings.startup_timeout):
                 await _prepare(server, directory, definitions, backends)
         yield server, directory, backends
@@ -62,30 +58,51 @@ async def _prepare(
     ) as conn:
         with open_engine(catalog_url(server.store_dir)) as engine:
             catalog = Catalog(engine, definitions)
-            missing = []
-            for b in definitions:
-                found = await exists(conn, b)
-                if found and b.name not in catalog.saved:
-                    raise ContractError("unowned storage stream")
-                if not found:
-                    if catalog.saved.get(b.name):
-                        raise ContractError("missing retained stream")
-                    missing.append(b)
-            for b in missing:
-                if b.name not in catalog.saved:
-                    catalog.reserve(b)
-                await create(conn, b)
-            for b in definitions:
-                if not catalog.saved.get(b.name):
-                    catalog.confirm(b)
-                if b.kind == Store.OBJECT:
-                    backend = backends[b.name]
-                    async with connect(
-                        server.url,
-                        user=backend.user,
-                        password=backend.password,
-                        inbox_prefix=backend.inbox,
-                        reconnect=False,
-                        bounded_close=True,
-                    ) as adapter:
-                        await reconcile(adapter, b)
+            await _prepare_buckets(conn, catalog, definitions, backends)
+
+
+def _backend(server: RunningServer, adapter: Adapter) -> Backend:
+    credential = adapter.credential
+    return Backend(
+        adapter.bucket,
+        server.url,
+        credential.user,
+        credential.password,
+        credential.inbox_prefix,
+    )
+
+
+async def _prepare_buckets(
+    conn: Connection,
+    catalog: Catalog,
+    definitions: tuple[Bucket, ...],
+    backends: dict[str, Backend],
+) -> None:
+    missing = await _missing(conn, catalog, definitions)
+    for bucket in missing:
+        if bucket.name not in catalog.saved:
+            catalog.reserve(bucket)
+        await create(conn, bucket)
+    for bucket in definitions:
+        if not catalog.saved.get(bucket.name):
+            catalog.confirm(bucket)
+        if bucket.kind == Store.OBJECT:
+            async with backends[bucket.name].connection() as adapter:
+                await reconcile(adapter, bucket)
+
+
+async def _missing(
+    conn: Connection, catalog: Catalog, definitions: tuple[Bucket, ...]
+) -> list[Bucket]:
+    """Validate the entire catalog before creating any streams."""
+    missing = []
+    for bucket in definitions:
+        found = await exists(conn, bucket)
+        if found and bucket.name not in catalog.saved:
+            raise ContractError("unowned storage stream")
+        if found:
+            continue
+        if catalog.saved.get(bucket.name):
+            raise ContractError("missing retained stream")
+        missing.append(bucket)
+    return missing

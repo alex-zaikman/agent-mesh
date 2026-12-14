@@ -61,6 +61,19 @@ def _measure(source: BinaryIO) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+async def _request(client: BridgeClient, op: Op, args: Arguments) -> Result:
+    try:
+        result = await client.state_request(op, args)
+    except BridgeError as exc:
+        status = Status.UNKNOWN if op in MUTATIONS else Status.UNAVAILABLE
+        raise StateError(status) from exc
+    if result.status == Status.MISSING and op in (Op.GET, Op.OPEN):
+        return result
+    if result.status not in (Status.OK, Status.IDLE):
+        raise StateError(result.status)
+    return result
+
+
 class StateClient:
     """Use with a launch's private socket. Streams are scoped to this client."""
 
@@ -78,54 +91,44 @@ class StateClient:
         await asyncio.gather(*(c.close() for c in clients))
 
     async def invoke(self, op: Op, args: Arguments) -> Result:
-        if self._closed:
-            raise StateError(Status.UNAVAILABLE)
-        for expired in [
-            h for h, c in self.sessions.items() if c.closed and h not in self.busy
-        ]:
-            self.sessions.pop(expired)
-        if isinstance(args, Handle):
-            if args.handle in self.busy:
-                raise StateError(Status.FULL)
-            client = self.sessions.get(args.handle)
-            if client is None:
-                raise StateError(Status.DENIED)
-            self.busy.add(args.handle)
-        else:
-            client = await BridgeClient.open(self.path, settings=self.settings)
+        client = await self._checkout(args)
         keep = False
         try:
-            try:
-                result = await client.state_request(op, args)
-            except BridgeError as exc:
-                raise StateError(
-                    Status.UNKNOWN if op in MUTATIONS else Status.UNAVAILABLE
-                ) from exc
-            if (
-                result.status not in (Status.OK, Status.IDLE, Status.MISSING)
-                or result.status == Status.MISSING
-                and op not in (Op.GET, Op.OPEN)
-            ):
-                raise StateError(result.status)
-            if op in (Op.OPEN, Op.DOWNLOAD, Op.UPLOAD):
-                if (
-                    self._closed
-                    or result.handle is None
-                    or result.handle in self.sessions
-                ):
-                    raise BridgeProtocolError("invalid state handle")
-                self.sessions[result.handle] = client
-                keep = True
-            elif op in (Op.NEXT, Op.WRITE, Op.READ):
-                keep = True
+            result = await _request(client, op, args)
+            keep = self._retain(client, op, result)
             return result
         finally:
             if isinstance(args, Handle):
                 self.busy.discard(args.handle)
-                if not keep:
-                    self.sessions.pop(args.handle, None)
             if not keep:
+                if isinstance(args, Handle):
+                    self.sessions.pop(args.handle, None)
                 await client.close()
+
+    async def _checkout(self, args: Arguments) -> BridgeClient:
+        if self._closed:
+            raise StateError(Status.UNAVAILABLE)
+        for handle, client in list(self.sessions.items()):
+            if client.closed and handle not in self.busy:
+                del self.sessions[handle]
+        if not isinstance(args, Handle):
+            return await BridgeClient.open(self.path, settings=self.settings)
+        if args.handle in self.busy:
+            raise StateError(Status.FULL)
+        client = self.sessions.get(args.handle)
+        if client is None:
+            raise StateError(Status.DENIED)
+        self.busy.add(args.handle)
+        return client
+
+    def _retain(self, client: BridgeClient, op: Op, result: Result) -> bool:
+        if op not in (Op.OPEN, Op.DOWNLOAD, Op.UPLOAD):
+            return op in (Op.NEXT, Op.WRITE, Op.READ)
+        handle = result.handle
+        if self._closed or handle is None or handle in self.sessions:
+            raise BridgeProtocolError("invalid state handle")
+        self.sessions[handle] = client
+        return True
 
     async def get(self, bucket: str, key: str) -> Entry | None:
         return _entry(await self.invoke(Op.GET, Key(bucket=bucket, key=key)))

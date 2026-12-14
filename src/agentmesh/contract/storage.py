@@ -151,11 +151,11 @@ TOOLS = {
 def tools(grants: tuple[StateGrant, ...]) -> dict[Op, list[str]]:
     result: dict[Op, list[str]] = {}
     for grant in grants:
-        for right in sorted(grant.rights):
-            for op in TOOLS[right]:
-                names = result.setdefault(op, [])
-                if grant.bucket not in names:
-                    names.append(grant.bucket)
+        operations = (op for right in sorted(grant.rights) for op in TOOLS[right])
+        for op in operations:
+            names = result.setdefault(op, [])
+            if grant.bucket not in names:
+                names.append(grant.bucket)
     return result
 
 

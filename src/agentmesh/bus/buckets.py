@@ -7,6 +7,7 @@ import json
 import logging
 from base64 import urlsafe_b64encode
 from collections import Counter
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from nats.errors import Error
@@ -16,6 +17,7 @@ from nats.js.api import (
     ObjectInfo,
     RetentionPolicy,
     StorageType,
+    StreamConfig,
     StreamState,
 )
 
@@ -33,31 +35,38 @@ async def exists(connection: Connection, b: Bucket) -> bool:
     if await _absent(js.stream_info(b.stream)):
         return False
     cfg = (await js.stream_info(b.stream)).config
-    obj = b.kind == Store.OBJECT
-    subjects = (
-        {f"$O.{b.physical}.C.>", f"$O.{b.physical}.M.>"}
-        if obj
-        else {f"$KV.{b.physical}.>"}
+    if not _compatible(cfg, b) or not _isolated(cfg):
+        raise ContractError("incompatible retained stream")
+    return True
+
+
+def _compatible(cfg: StreamConfig, bucket: Bucket) -> bool:
+    obj = bucket.kind == Store.OBJECT
+    name = bucket.physical
+    subjects = {f"$O.{name}.C.>", f"$O.{name}.M.>"} if obj else {f"$KV.{name}.>"}
+    if not obj and (cfg.allow_direct or cfg.max_msg_size != _max_message(bucket)):
+        return False
+    return (
+        set(cfg.subjects or ()) == subjects
+        and cfg.storage == StorageType.FILE
+        and cfg.retention == RetentionPolicy.LIMITS
+        and cfg.discard == DiscardPolicy.NEW
+        and cfg.max_bytes == bucket.quota
+        and cfg.max_msgs == -1
+        and cfg.max_msgs_per_subject == (-1 if obj else 1)
+        and (cfg.max_age or 0) == bucket.ttl
+        and not cfg.subject_delete_marker_ttl
     )
-    if (
-        set(cfg.subjects or ()) != subjects
-        or cfg.storage != StorageType.FILE
-        or cfg.retention != RetentionPolicy.LIMITS
-        or cfg.discard != DiscardPolicy.NEW
-        or cfg.max_bytes != b.quota
-        or cfg.max_msgs != -1
-        or cfg.max_msgs_per_subject != (-1 if obj else 1)
-        or (cfg.max_age or 0) != b.ttl
-        or cfg.subject_delete_marker_ttl
-        or cfg.sources
+
+
+def _isolated(cfg: StreamConfig) -> bool:
+    return not (
+        cfg.sources
         or cfg.mirror
         or cfg.republish
         or cfg.sealed
         or cfg.subject_transform
-        or (not obj and (cfg.allow_direct or cfg.max_msg_size != _max_message(b)))
-    ):
-        raise ContractError("incompatible retained stream")
-    return True
+    )
 
 
 def _max_message(b: Bucket) -> int:
@@ -89,57 +98,81 @@ def _snapshot(state: StreamState) -> tuple[int, int, int]:
     return state.first_seq, state.last_seq, state.messages
 
 
-async def _orphans(js: JetStreamContext, b: Bucket) -> set[str]:
-    before = (await js.stream_info(b.stream)).state
-    if before.lost or not 0 < before.messages <= MAX_INVENTORY:
-        return set()
-    chunks: Counter[str] = Counter()
-    referenced: dict[str, int] = {}
+@dataclass
+class _Inventory:
+    chunks: Counter[str] = field(default_factory=Counter)
+    referenced: dict[str, int] = field(default_factory=dict)
+    last: int = 0
+
+    async def record(self, js: JetStreamContext, bucket: Bucket, subject: str) -> None:
+        _, name, kind, identifier = subject.split(".")
+        if name != bucket.physical:
+            raise ValueError("unexpected bucket")
+        if kind == "C":
+            self.chunks[name_token(identifier)] += 1
+            return
+        if kind != "M":
+            raise ValueError("unexpected metadata")
+        record = await js.get_msg(bucket.stream, seq=self.last)
+        info = ObjectInfo.from_response(json.loads(record.data or b""))
+        self._reference(bucket, identifier, info)
+
+    def _reference(self, bucket: Bucket, identifier: str, info: ObjectInfo) -> None:
+        encoded = urlsafe_b64encode(str(UUID(info.name)).encode()).decode()
+        if (
+            info.bucket != bucket.physical
+            or identifier != encoded
+            or info.is_link()
+            or info.deleted
+            or info.chunks is None
+            or info.nuid in self.referenced
+        ):
+            raise ValueError("unexpected metadata")
+        self.referenced[name_token(info.nuid)] = info.chunks
+
+    def orphans(self) -> set[str]:
+        damaged = sum(self.chunks[k] != n for k, n in self.referenced.items())
+        if damaged:
+            logger.warning("Incomplete stored objects: %d", damaged)
+            return set()
+        return set(self.chunks).difference(self.referenced)
+
+
+async def _scan(js: JetStreamContext, bucket: Bucket, count: int) -> _Inventory:
+    inventory = _Inventory()
     sub = await js.subscribe(
-        f"$O.{b.physical}.>",
-        stream=b.stream,
+        f"$O.{bucket.physical}.>",
+        stream=bucket.stream,
         headers_only=True,
         ordered_consumer=True,
         inactive_threshold=STATE_TIMEOUT,
     )
     try:
-        last = 0
-        for number in range(1, before.messages + 1):
+        for number in range(1, count + 1):
             msg = await sub.next_msg(timeout=STATE_TIMEOUT)
             seq = msg.metadata.sequence
-            if seq.consumer != number or seq.stream <= last:
+            if seq.consumer != number or seq.stream <= inventory.last:
                 raise ValueError("incomplete inventory")
-            last = seq.stream
-            _, bucket, kind, identifier = msg.subject.split(".")
-            if bucket != b.physical:
-                raise ValueError("unexpected bucket")
-            if kind == "C":
-                chunks[name_token(identifier)] += 1
-                continue
-            record = await js.get_msg(b.stream, seq=last)
-            info = ObjectInfo.from_response(json.loads(record.data or b""))
-            encoded = urlsafe_b64encode(str(UUID(info.name)).encode()).decode()
-            if (
-                kind != "M"
-                or info.bucket != b.physical
-                or identifier != encoded
-                or info.is_link()
-                or info.deleted
-                or info.chunks is None
-                or info.nuid in referenced
-            ):
-                raise ValueError("unexpected metadata")
-            referenced[name_token(info.nuid)] = info.chunks
+            inventory.last = seq.stream
+            await inventory.record(js, bucket, msg.subject)
     finally:
         await sub.unsubscribe()
-    after = (await js.stream_info(b.stream)).state
-    if after.lost or _snapshot(before) != _snapshot(after) or last != before.last_seq:
+    return inventory
+
+
+async def _orphans(js: JetStreamContext, bucket: Bucket) -> set[str]:
+    before = (await js.stream_info(bucket.stream)).state
+    if before.lost or not 0 < before.messages <= MAX_INVENTORY:
         return set()
-    damaged = sum(chunks[k] != n for k, n in referenced.items())
-    if damaged:
-        logger.warning("Incomplete stored objects: %d", damaged)
+    inventory = await _scan(js, bucket, before.messages)
+    after = (await js.stream_info(bucket.stream)).state
+    if (
+        after.lost
+        or _snapshot(before) != _snapshot(after)
+        or inventory.last != before.last_seq
+    ):
         return set()
-    return set(chunks).difference(referenced)
+    return inventory.orphans()
 
 
 async def reconcile(connection: Connection, b: Bucket) -> None:

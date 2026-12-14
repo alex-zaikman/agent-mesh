@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from io import BufferedIOBase
 from uuid import UUID, uuid4
@@ -23,7 +23,7 @@ from nats.js.errors import (
 )
 from nats.js.kv import KeyValue
 
-from agentmesh.bus.client import _jetstream, connect
+from agentmesh.bus.client import Connection, _jetstream, connect
 from agentmesh.bus.errors import BusError, StreamFull, failure
 from agentmesh.contract.files import Key, Lease, Put, Reference, Result, pack, unpack
 from agentmesh.contract.storage import STATE_TIMEOUT, Bucket, Op, Status
@@ -46,16 +46,19 @@ class Backend:
     password: str = field(repr=False)
     inbox: str
 
-    @asynccontextmanager
-    async def open(self) -> AsyncGenerator[Storage]:
-        async with connect(
+    def connection(self) -> AbstractAsyncContextManager[Connection]:
+        return connect(
             self.url,
             user=self.user,
             password=self.password,
             inbox_prefix=self.inbox,
             reconnect=False,
             bounded_close=True,
-        ) as connection:
+        )
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[Storage]:
+        async with self.connection() as connection:
             yield Storage(_jetstream(connection, REQUEST_TIMEOUT), self.bucket)
 
 
@@ -83,6 +86,22 @@ async def _get(kv: KeyValue, key: str) -> Result:
         return _value(await kv.get(key))
     except KeyNotFoundError:
         return Result(status=Status.MISSING)
+
+
+async def _update_lease(kv: KeyValue, op: Op, lease: Lease, owner: UUID) -> Result:
+    entry = await kv.get(lease.key)
+    identity = owner.bytes + lease.acquisition.bytes
+    if (
+        not entry.revision
+        or entry.revision != int(lease.revision)
+        or entry.value != identity
+    ):
+        raise Refusal(Status.LOST)
+    if op == Op.RELEASE:
+        await kv.delete(lease.key, last=entry.revision)
+        return Result()
+    rev = await kv.update(lease.key, identity, last=entry.revision)
+    return Result(acquisition=lease.acquisition, revision=str(rev))
 
 
 class Watch:
@@ -129,51 +148,39 @@ class Storage:
 
     async def key(self, op: Op, args: Key, owner: UUID) -> Result:
         kv = await self.js.key_value(self.bucket.physical)
-        key = args.key
         try:
             if op == Op.GET:
-                return await _get(kv, key)
+                return await _get(kv, args.key)
             if isinstance(args, Put):
-                data = unpack(args.data)
-                if len(data) > self.bucket.limit:
-                    raise Refusal(Status.FULL)
-                if args.expected is None:
-                    rev = await kv.put(key, data)
-                elif args.expected == "0":
-                    rev = await kv.create(key, data)
-                else:
-                    rev = await kv.update(key, data, last=int(args.expected))
-                return Result(revision=str(rev))
+                return await self._put(kv, args)
             if op == Op.ACQUIRE:
                 uid = uuid4()
-                rev = await kv.create(key, owner.bytes + uid.bytes)
+                rev = await kv.create(args.key, owner.bytes + uid.bytes)
                 return Result(acquisition=uid, revision=str(rev))
             assert isinstance(args, Lease)
-            entry = await kv.get(key)
-            identity = owner.bytes + args.acquisition.bytes
-            if (
-                not entry.revision
-                or entry.revision != int(args.revision)
-                or entry.value != identity
-            ):
-                raise Refusal(Status.LOST)
-            if op == Op.RELEASE:
-                await kv.delete(key, last=entry.revision)
-                return Result()
-            rev = await kv.update(key, identity, last=entry.revision)
-            return Result(acquisition=args.acquisition, revision=str(rev))
+            return await _update_lease(kv, op, args, owner)
         except APIError as exc:
             # A failed create can race expiry during nats-py's tombstone lookup.
-            if isinstance(
+            if not isinstance(
                 exc, (KeyNotFoundError, KeyWrongLastSequenceError)
-            ) or exc.err_code in (
-                10071,
-                10164,
-            ):
-                return Result(
-                    status=Status.LOST if isinstance(args, Lease) else Status.CONFLICT
-                )
-            raise
+            ) and exc.err_code not in (10071, 10164):
+                raise
+            return Result(
+                status=Status.LOST if isinstance(args, Lease) else Status.CONFLICT
+            )
+
+    async def _put(self, kv: KeyValue, args: Put) -> Result:
+        data = unpack(args.data)
+        if len(data) > self.bucket.limit:
+            raise Refusal(Status.FULL)
+        match args.expected:
+            case None:
+                rev = await kv.put(args.key, data)
+            case "0":
+                rev = await kv.create(args.key, data)
+            case expected:
+                rev = await kv.update(args.key, data, last=int(expected))
+        return Result(revision=str(rev))
 
     @asynccontextmanager
     async def watch(self, key: str) -> AsyncGenerator[Watch]:

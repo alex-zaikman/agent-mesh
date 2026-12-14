@@ -22,6 +22,7 @@ from agentmesh.contract.protocol import (
     FailureCode,
     Manage,
     Managed,
+    Request,
     Send,
     Sent,
     StorageRefused,
@@ -111,52 +112,7 @@ class Session:
             while not self._writer.is_closing():
                 data = await self._reader.readuntil(FRAME_END)
                 request = decode_request(data, self._link.unknown_fields)
-                if request.id in self._active:
-                    raise ProtocolError("active request ID reused")
-                self._active.add(request.id)
-                if self._turn_live is not None:
-                    parent = self._opening_wake
-                    if (
-                        not isinstance(request, Send)
-                        or parent is None
-                        or request.conversation_id != parent.conversation_id
-                        or request.in_reply_to != parent.id
-                    ):
-                        self._reply(
-                            Failure(
-                                id=request.id,
-                                code=FailureCode.INVALID_REQUEST,
-                                detail="expected a send for the active delivery",
-                            )
-                        )
-                        continue
-                match request:
-                    case StateRequest():
-                        if not self._state:
-                            self._reply(reply(request, Result(status=Status.DENIED)))
-                        elif self._state_work and not self._state_work.done():
-                            self._reply(reply(request, Result(status=Status.FULL)))
-                        else:
-                            if self._idle:
-                                self._idle.cancel()
-                            self._state_work = group.create_task(self._operate(request))
-                    case Send() | Manage():
-                        self._send_queue.put(request, len(data))
-                    case Ask():
-                        if len(self._approvals) >= MAX_PENDING:
-                            self._reply(
-                                Failure(
-                                    id=request.id,
-                                    code=FailureCode.INVALID_REQUEST,
-                                    detail="too many pending approvals",
-                                )
-                            )
-                            continue
-                        task = group.create_task(self._ask(request))
-                        self._approvals.add(task)
-                        task.add_done_callback(self._approvals.discard)
-                    case Wait():
-                        self._register_wait(request)
+                self._dispatch(request, len(data), group)
         except asyncio.IncompleteReadError as error:
             if self._turn_live is not None and (
                 error.partial or self._active or self._draining
@@ -172,6 +128,51 @@ class Session:
             if self._turn_live is not None:
                 raise
             return
+
+    def _dispatch(self, request: Request, size: int, group: asyncio.TaskGroup) -> None:
+        if request.id in self._active:
+            raise ProtocolError("active request ID reused")
+        self._active.add(request.id)
+        if self._turn_live is not None and not self._matches_delivery(request):
+            self._reject_request(request, "expected a send for the active delivery")
+            return
+        match request:
+            case StateRequest():
+                self._start_state(request, group)
+            case Send() | Manage():
+                self._send_queue.put(request, size)
+            case Ask():
+                self._start_approval(request, group)
+            case Wait():
+                self._register_wait(request)
+
+    def _matches_delivery(self, request: Request) -> bool:
+        parent = self._opening_wake
+        return (
+            isinstance(request, Send)
+            and parent is not None
+            and request.conversation_id == parent.conversation_id
+            and request.in_reply_to == parent.id
+        )
+
+    def _start_approval(self, request: Ask, group: asyncio.TaskGroup) -> None:
+        if len(self._approvals) >= MAX_PENDING:
+            self._reject_request(request, "too many pending approvals")
+            return
+        task = group.create_task(self._ask(request))
+        self._approvals.add(task)
+        task.add_done_callback(self._approvals.discard)
+
+    def _start_state(self, request: StateRequest, group: asyncio.TaskGroup) -> None:
+        if not self._state:
+            self._reply(reply(request, Result(status=Status.DENIED)))
+            return
+        if self._state_work and not self._state_work.done():
+            self._reply(reply(request, Result(status=Status.FULL)))
+            return
+        if self._idle:
+            self._idle.cancel()
+        self._state_work = group.create_task(self._operate(request))
 
     async def _operate(self, request: StateRequest) -> None:
         assert self._state
@@ -196,17 +197,17 @@ class Session:
 
     def _register_wait(self, request: Wait) -> None:
         if not self._link.wait_allowed:
-            self._reject_wait(request, WAIT_REQUIRES_IDLE)
+            self._reject_request(request, WAIT_REQUIRES_IDLE)
             return
         if self._wait is not None:
-            self._reject_wait(request, "a wait is already pending")
+            self._reject_request(request, "a wait is already pending")
             return
         self._wait = PendingWait(
             request, self._wait_changed, empty=self._link.inbox is None
         )
         self._wait_changed()
 
-    def _reject_wait(self, request: Wait, detail: str) -> None:
+    def _reject_request(self, request: Request, detail: str) -> None:
         self._reply(
             Failure(id=request.id, code=FailureCode.INVALID_REQUEST, detail=detail)
         )
@@ -322,7 +323,7 @@ class Session:
             return False
         if not self._link.wait_allowed:
             self._clear_wait()
-            self._reject_wait(pending.request, WAIT_REQUIRES_IDLE)
+            self._reject_request(pending.request, WAIT_REQUIRES_IDLE)
             return False
         message = None
         if self._eligible() and self._link.inbox is not None:

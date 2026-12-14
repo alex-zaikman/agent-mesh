@@ -117,27 +117,32 @@ class Transfer:
     uploading: bool
 
     async def step(self, backend: Backend, op: Op, args: Offset) -> Result:
-        file = self.spool.file
-        if args.offset != file.tell():
+        if args.offset != self.spool.file.tell():
             raise Refusal(Status.INVALID)
         if self.uploading:
-            if op == Op.WRITE and isinstance(args, Chunk):
-                data = unpack(args.data)
-                if not data:
-                    raise Refusal(Status.INVALID)
-                await asyncio.to_thread(self.spool.write, data)
-                return Result(offset=file.tell())
-            if op == Op.COMMIT:
-                self.spool.verify(self.ref)
-                async with backend.open() as storage:
-                    await storage.upload(self.ref, self.spool)
-                return Result(reference=self.ref, offset=self.ref.size)
-        else:
-            if op == Op.READ:
-                data = await asyncio.to_thread(self.spool.block)
-                return Result(data=pack(data), offset=file.tell())
-            if op == Op.FINISH and file.tell() == self.ref.size:
-                return Result(offset=file.tell())
+            return await self._upload(backend, op, args)
+        return await self._download(op)
+
+    async def _upload(self, backend: Backend, op: Op, args: Offset) -> Result:
+        if op == Op.COMMIT:
+            self.spool.verify(self.ref)
+            async with backend.open() as storage:
+                await storage.upload(self.ref, self.spool)
+            return Result(reference=self.ref, offset=self.ref.size)
+        if op != Op.WRITE or not isinstance(args, Chunk):
+            raise Refusal(Status.INVALID)
+        data = unpack(args.data)
+        if not data:
+            raise Refusal(Status.INVALID)
+        await asyncio.to_thread(self.spool.write, data)
+        return Result(offset=self.spool.file.tell())
+
+    async def _download(self, op: Op) -> Result:
+        if op == Op.READ:
+            data = await asyncio.to_thread(self.spool.block)
+            return Result(data=pack(data), offset=self.spool.file.tell())
+        if op == Op.FINISH and self.spool.file.tell() == self.ref.size:
+            return Result(offset=self.ref.size)
         raise Refusal(Status.INVALID)
 
 
@@ -146,6 +151,18 @@ class Active:
     bucket: str
     handle: UUID
     resource: Watch | Transfer
+
+    async def step(self, backend: Backend, op: Op, args: Handle) -> Result:
+        match self.resource, op:
+            case Watch() as watch, Op.NEXT:
+                return await watch.next()
+            case Watch(), Op.CLOSE:
+                return Result()
+            case Transfer(), Op.ABORT:
+                return Result()
+            case Transfer() as transfer, _ if isinstance(args, Offset):
+                return await transfer.step(backend, op, args)
+        raise Refusal(Status.INVALID)
 
 
 class StateSession:
@@ -193,33 +210,17 @@ class StateSession:
         backend = self.auth.check(op, args.bucket)
         if isinstance(args, Put) and args.expected is not None:
             self.auth.check(Op.GET, args.bucket)
+        size = args.size if isinstance(args, Upload) else 0
+        if size > backend.bucket.limit:
+            raise Refusal(Status.FULL)
         async with AsyncExitStack() as stack:
-            size = args.size if isinstance(args, Upload) else 0
-            if size > backend.bucket.limit:
-                raise Refusal(Status.FULL)
             self.reserve(stack, size)
             if isinstance(args, Key) and op != Op.OPEN:
                 async with backend.open() as storage:
                     return await storage.key(op, args, self.auth.launch)
             handle = uuid4()
-            if isinstance(args, Key):
-                storage = await stack.enter_async_context(backend.open())
-                watch = await stack.enter_async_context(storage.watch(args.key))
-                self.active = Active(args.bucket, handle, watch)
-                result = watch.current
-            else:
-                spool = stack.enter_context(Spool(size))
-                if isinstance(args, Reference):
-                    ref = args
-                    async with backend.open() as storage:
-                        await storage.download(ref, spool)
-                    spool.verify(ref)
-                else:
-                    ref = Reference(**args.model_dump(), object_id=uuid4())
-                self.active = Active(
-                    args.bucket, handle, Transfer(ref, spool, op == Op.UPLOAD)
-                )
-                result = Result(offset=0)
+            resource, result = await _open_resource(stack, backend, op, args)
+            self.active = Active(args.bucket, handle, resource)
             self.stack = stack.pop_all()
             return result.model_copy(update={"handle": handle})
 
@@ -228,21 +229,27 @@ class StateSession:
         if current is None or current.handle != args.handle:
             raise Refusal(Status.DENIED)
         backend = self.auth.check(op, current.bucket)
-        resource = current.resource
-        if isinstance(resource, Watch):
-            if op == Op.NEXT:
-                result = await resource.next()
-            elif op == Op.CLOSE:
-                result = Result()
-            else:
-                raise Refusal(Status.INVALID)
-        elif op == Op.ABORT:
-            result = Result()
-        elif isinstance(args, Offset):
-            result = await resource.step(backend, op, args)
-        else:
-            raise Refusal(Status.INVALID)
+        result = await current.step(backend, op, args)
         return result.model_copy(update={"handle": args.handle})
+
+
+async def _open_resource(
+    stack: AsyncExitStack, backend: Backend, op: Op, args: Key | Upload
+) -> tuple[Watch | Transfer, Result]:
+    if isinstance(args, Key):
+        storage = await stack.enter_async_context(backend.open())
+        watch = await stack.enter_async_context(storage.watch(args.key))
+        return watch, watch.current
+
+    spool = stack.enter_context(Spool(args.size))
+    if isinstance(args, Reference):
+        ref = args
+        async with backend.open() as storage:
+            await storage.download(ref, spool)
+        spool.verify(ref)
+    else:
+        ref = Reference(**args.model_dump(), object_id=uuid4())
+    return Transfer(ref, spool, op == Op.UPLOAD), Result(offset=0)
 
 
 def reply(request: StateRequest, result: Result) -> StateReply:

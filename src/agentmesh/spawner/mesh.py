@@ -216,7 +216,25 @@ class Mesh:
                 "launch refused", mesh_id=str(self.mesh_id), agent_name=contract.name
             )
             raise
-        launch = Launch(
+        launch = self._new_launch(operation, contract, factory, on_notice)
+        self._launches[contract.name] = launch
+        try:
+            return await self._handoff(launch)
+        except asyncio.CancelledError as cancelled:
+            await self._cancel_launch(launch, cancelled)
+            raise
+        except Exception:
+            launch.mark_observed()
+            raise
+
+    def _new_launch(
+        self,
+        operation: Operation,
+        contract: SpawnContract,
+        factory: RuntimeFactory,
+        on_notice: Callable[[AgentNotice], None] | None,
+    ) -> Launch:
+        return Launch(
             self.mesh_id,
             operation,
             self._server,
@@ -230,49 +248,52 @@ class Mesh:
             self._retired,
             self._uncertain,
             self._failures.discard,
-            StateAuthority(
-                operation.id,
-                {g.bucket: self._backends[g.bucket] for g in contract.state},
-                tools(contract.state),
-                self._storage_budget,
-                self._settings,
-            )
-            if contract.state
-            else None,
+            self._state_authority(operation, contract),
         )
-        self._launches[contract.name] = launch
+
+    def _state_authority(
+        self, operation: Operation, contract: SpawnContract
+    ) -> StateAuthority | None:
+        if not contract.state:
+            return None
+        return StateAuthority(
+            operation.id,
+            {g.bucket: self._backends[g.bucket] for g in contract.state},
+            tools(contract.state),
+            self._storage_budget,
+            self._settings,
+        )
+
+    async def _handoff(self, launch: Launch) -> Agent:
+        await asyncio.wait(
+            (launch.task, launch.ready), return_when=asyncio.FIRST_COMPLETED
+        )
+        if (
+            launch.task.done()
+            or not launch.ready.done()
+            or launch.ready.result().stopping
+            or self._closed
+            or self._server.returncode is not None
+            or launch.stopped.is_set()
+        ):
+            await asyncio.shield(launch.task)
+            raise MeshClosed("launch ended before handoff")
+        launch.handed_off = True
+        return Agent(launch)
+
+    @staticmethod
+    async def _cancel_launch(launch: Launch, cancelled: asyncio.CancelledError) -> None:
+        launch.request_stop(launch.operation)
         try:
-            await asyncio.wait(
-                (launch.task, launch.ready), return_when=asyncio.FIRST_COMPLETED
-            )
-            if (
-                launch.task.done()
-                or not launch.ready.done()
-                or launch.ready.result().stopping
-                or self._closed
-                or self._server.returncode is not None
-                or launch.stopped.is_set()
-            ):
-                await asyncio.shield(launch.task)
-                raise MeshClosed("launch ended before handoff")
-            launch.handed_off = True
-            return Agent(launch)
-        except asyncio.CancelledError as cancelled:
-            launch.request_stop(operation)
-            try:
-                await join_shutdown(launch.task)
-            except MeshClosed:
-                pass
-            except Exception as error:  # noqa: BLE001 - preserve both causes
-                raise BaseExceptionGroup(
-                    "spawn cancellation and cleanup failure", [cancelled, error]
-                ) from None
-            finally:
-                launch.mark_observed()
-            raise
-        except Exception:
+            await join_shutdown(launch.task)
+        except MeshClosed:
+            pass
+        except Exception as error:  # noqa: BLE001 - preserve both causes
+            raise BaseExceptionGroup(
+                "spawn cancellation and cleanup failure", [cancelled, error]
+            ) from None
+        finally:
             launch.mark_observed()
-            raise
 
     def _check_private(self, contract: SpawnContract) -> None:
         if any(
@@ -301,18 +322,15 @@ class Mesh:
             for subject in contract.subscribe_subjects
         ):
             raise ContractError("durable subscription outside durable_roots")
-        if (
-            (
-                contract.name in self._tasks.remotes
-                and not (
-                    contract.name in self._tasks.authorities
-                    and self._tasks.authorities[contract.name].connected
-                )
-            )
-            or contract.name in self._launches
-            and self._launches[contract.name] is not replacing
-        ):
-            raise AgentNameInUse(contract.name)
+        self._check_name(contract.name, replacing)
+
+    def _check_name(self, name: str, replacing: Launch | None) -> None:
+        if name in self._tasks.remotes:
+            authority = self._tasks.authorities.get(name)
+            if authority is None or not authority.connected:
+                raise AgentNameInUse(name)
+        if name in self._launches and self._launches[name] is not replacing:
+            raise AgentNameInUse(name)
 
     def _retired(self, launch: Launch, failure: Exception | None) -> None:
         del self._launches[launch.contract.name]

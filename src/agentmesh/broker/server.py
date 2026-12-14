@@ -234,14 +234,7 @@ async def _run_server(
     work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
     try:
         store = _store_dir(config, work)
-        try:
-            process = await _spawn(
-                config, work, store, extra, () if owner is None else (owner.fd,)
-            )
-        except BaseException:
-            if owner:
-                owner.owner.unlink()
-            raise
+        process = await _start_broker(config, work, store, extra, owner)
         output = ServerOutput(process)
         try:
             if owner:
@@ -258,14 +251,40 @@ async def _run_server(
                 _process=process,
             )
         finally:
-            try:
-                await _stop(process, config.stop_timeout)
-            finally:
-                if owner and process.returncode is not None:
-                    owner.owner.unlink()
-                await output.close()
+            await _stop_broker(process, output, owner, config.stop_timeout)
     finally:
         shutil.rmtree(work)
+
+
+async def _start_broker(
+    config: ServerConfig,
+    work: Path,
+    store: Path | None,
+    extra: tuple[str, ...],
+    owner: Ownership | None,
+) -> asyncio.subprocess.Process:
+    try:
+        return await _spawn(
+            config, work, store, extra, () if owner is None else (owner.fd,)
+        )
+    except BaseException:
+        if owner:
+            owner.owner.unlink()
+        raise
+
+
+async def _stop_broker(
+    process: asyncio.subprocess.Process,
+    output: ServerOutput,
+    owner: Ownership | None,
+    timeout: float,
+) -> None:
+    try:
+        await _stop(process, timeout)
+    finally:
+        if owner and process.returncode is not None:
+            owner.owner.unlink()
+        await output.close()
 
 
 class ServerOutput:
