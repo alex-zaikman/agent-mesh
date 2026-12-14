@@ -15,6 +15,9 @@ from anyio import AsyncFile, CancelScope, ClosedResourceError, wait_writable
 
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 
+# A single ASCII byte can occupy six bytes as a JSON Unicode escape.
+MAX_MCP_LINE = 6 * MAX_FRAME_BYTES
+
 
 class MCPInput(AsyncFile[str]):
     """Keep cancellation independent of a blocked stdin thread."""
@@ -24,7 +27,20 @@ class MCPInput(AsyncFile[str]):
         self.reader = reader
 
     async def readline(self) -> str:
-        return (await self.reader.readline()).decode("utf-8", errors="replace")
+        oversized = False
+        while True:
+            try:
+                data = await self.reader.readuntil()
+            except asyncio.LimitOverrunError as exc:
+                oversized = True
+                await self.reader.readexactly(exc.consumed)
+                continue
+            except asyncio.IncompleteReadError as exc:
+                data = exc.partial
+            # Let the SDK report a parse error without parsing a truncated request.
+            if oversized:
+                return "\n"
+            return data.decode("utf-8", errors="replace")
 
 
 @contextmanager
@@ -47,7 +63,7 @@ async def mcp_input() -> AsyncGenerator[MCPInput | None]:
         # Regular files and /dev/null cannot be registered with every selector.
         yield None
         return
-    reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
+    reader = asyncio.StreamReader(limit=MAX_MCP_LINE)
     with _private_stdin() as saved, os.fdopen(os.dup(saved.fileno()), "rb") as pipe:
         transport, _ = await asyncio.get_running_loop().connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader), pipe
@@ -68,7 +84,7 @@ class MCPOutput(AsyncFile[str]):
         try:
             async with asyncio.timeout(self.timeout):
                 return await self._write(b)
-        except TimeoutError:
+        except TimeoutError, BrokenPipeError:
             self.scope.cancel()
             raise ClosedResourceError from None
 
@@ -81,8 +97,6 @@ class MCPOutput(AsyncFile[str]):
                 count = os.write(fd, pending)
             except BlockingIOError:
                 await wait_writable(fd)
-            except BrokenPipeError:
-                raise ClosedResourceError from None
             else:
                 pending = pending[count:]
         return len(b)

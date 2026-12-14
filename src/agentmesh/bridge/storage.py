@@ -172,9 +172,7 @@ class StateClient:
             if session.client.closed and handle not in self.busy:
                 del self.sessions[handle]
         if not isinstance(args, Handle):
-            return _Session(
-                await BridgeClient.open(self.path, settings=self.settings), args
-            )
+            return await self._connect(args)
         if args.handle in self.busy:
             raise StateError(Status.FULL)
         session = self.sessions.get(args.handle)
@@ -182,6 +180,13 @@ class StateClient:
             raise StateError(Status.DENIED)
         self.busy.add(args.handle)
         return session
+
+    async def _connect(self, args: Arguments) -> _Session:
+        try:
+            client = await BridgeClient.open(self.path, settings=self.settings)
+        except BridgeError as exc:
+            raise StateError(Status.UNAVAILABLE) from exc
+        return _Session(client, args)
 
     def _retain(self, session: _Session, op: Op, result: Result) -> bool:
         if op not in (Op.OPEN, Op.DOWNLOAD, Op.UPLOAD):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -167,3 +168,38 @@ async def test_closing_expired_watch_is_idempotent(peer: SidecarPeer) -> None:
     assert await initial is None
     await link.close()
     await changes.aclose()
+
+
+async def test_missing_socket_is_unavailable_before_dispatch(tmp_path: Path) -> None:
+    path = tmp_path / "gone"
+    async with Client(shim(path)) as client:
+        response = await client.call_tool(
+            Op.PUT, {"bucket": "data", "key": "k", "data": ""}
+        )
+        assert response.is_error
+        assert response.content[0].text == Status.UNAVAILABLE
+        assert response.structured_content["correlation_id"]
+    with pytest.raises(StateError, match=Status.UNAVAILABLE):
+        await StateClient(path).put("data", "k", b"")
+
+
+@guard_process_test
+async def test_closed_stdout_releases_watch_without_stdin_eof(
+    peer: SidecarPeer,
+) -> None:
+    async with launch_shim(peer.path, parameters=shim(peer.path)) as host:
+        await host.initialize()
+        await host.send(
+            "tools/call",
+            {"name": Op.OPEN, "arguments": {"bucket": "data", "key": "k"}},
+            request_id=1,
+        )
+        link = await peer.connection()
+        request = await link.request()
+        host.close_stdout()
+        await asyncio.sleep(0)
+        await link.reply(
+            state_reply(request, Result(handle=uuid4(), status=Status.MISSING))
+        )
+        assert await link.reader.read() == b""
+        assert await host.process.wait() == 0

@@ -43,6 +43,9 @@ class MCPProcess:
         self._transport = transport
         self._output_fd = output_fd
 
+    def close_stdout(self) -> None:
+        self._transport.close()
+
     def pause_stdout(self) -> AbstractContextManager[asyncio.Event]:
         """Stop draining stdout and signal when the child begins its reply."""
         return pause_stream_reads(self._transport, self._output_fd)
