@@ -175,7 +175,6 @@ Check the team's work and return a result or blockers to the owner.
             Request | Delivery | AgentNotice | Notice | Retired | None
         ] = asyncio.Queue(2 * INTAKE_LIMIT)
         self.seen: dict[str, Decimal] = {}
-        self.started = chat.started_at
 
     @asynccontextmanager
     async def _inbox(self, socket: Path) -> AsyncGenerator[StartedRuntime]:
@@ -241,6 +240,7 @@ Check the team's work and return a result or blockers to the owner.
                         await self.requester.stop()
 
     async def _intake(self) -> None:
+        started = self.chat.started_at
         async for event in self.chat.inputs():
             if event.actor != self.owner:
                 continue
@@ -259,7 +259,7 @@ Check the team's work and return a result or blockers to the owner.
             }
             if (
                 event.event in self.seen
-                or event.order < max(self.started, stamp - FRESHNESS)
+                or event.order < max(started, stamp - FRESHNESS)
                 or event.order > stamp + 5
                 or not event.text.strip()
             ):

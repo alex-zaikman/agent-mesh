@@ -18,9 +18,28 @@ from agentmesh.spawner import Kind, SpawnContract
 from agentmesh.spawner.manager import STEER
 from agentmesh.steering.chat import Question, Update
 from tests.toolkit.chat import LocalChat, Workforce, arguments, card, hire, shim
+from tests.toolkit.slack import SlackPeer
 
 
 class TestManager:
+    async def test_manager_configured_before_slack_connects(
+        self, tmp_path: Path
+    ) -> None:
+        team = Workforce(tmp_path)
+        peer = SlackPeer()
+        async with asyncio.timeout(15), peer.server:
+            chat = peer.client()
+            async with (
+                team.configured(chat, chat.owner) as host,
+                chat,
+                asyncio.TaskGroup() as group,
+            ):
+                peer.ws = await peer.sessions.get()
+                await peer.message(ts=f"{peer.opened_at:.9f}")
+                running = group.create_task(host.run())
+                assert await team.manager.turns.get() == "work"
+                running.cancel()
+
     async def test_startup_accepts_queued_request_once_and_ignores_previous_session(
         self, tmp_path: Path
     ) -> None:

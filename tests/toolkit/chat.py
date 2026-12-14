@@ -30,6 +30,7 @@ from agentmesh.spawner import (
 )
 from agentmesh.steering.chat import (
     Approval,
+    Chat,
     Decision,
     Input,
     Output,
@@ -134,12 +135,12 @@ class Workforce:
         return self.staff[spec.contract.name].start
 
     @asynccontextmanager
-    async def run(self) -> AsyncGenerator[None]:
+    async def configured(self, chat: Chat, owner: str) -> AsyncGenerator[Manager]:
         async with open_mesh(pinned(), runtime_builder=self.build) as mesh:
             self.host = Manager(
                 mesh,
-                self.chat,
-                "owner",
+                chat,
+                owner,
                 self.configs.config("lead"),
                 peers=frozenset({"peer"}),
                 workers=frozenset({"worker", "other"}),
@@ -159,13 +160,20 @@ class Workforce:
                 config=self.configs.config("peer"),
                 harness="codex",
             )
-            async with asyncio.TaskGroup() as group:
-                group.create_task(self.host.run())
-                try:
-                    async with asyncio.timeout(15):
-                        yield
-                finally:
-                    self.chat.incoming.put_nowait(None)
+            yield self.host
+
+    @asynccontextmanager
+    async def run(self) -> AsyncGenerator[None]:
+        async with (
+            self.configured(self.chat, "owner") as host,
+            asyncio.TaskGroup() as group,
+        ):
+            group.create_task(host.run())
+            try:
+                async with asyncio.timeout(15):
+                    yield
+            finally:
+                self.chat.incoming.put_nowait(None)
 
     async def post(self, thread: str, message: Output) -> None:
         root, actual, _ = await self.chat.posts.get()

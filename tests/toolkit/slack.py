@@ -51,20 +51,19 @@ class SlackPeer:
             self.acks.put_nowait(message.json())
         return ws
 
+    def client(self) -> Slack:
+        return Slack(
+            app="A",
+            workspace="T",
+            owner="U",
+            app_token="app",
+            bot_token="bot",
+            api_url=str(self.server.make_url("/")),
+        )
+
     @asynccontextmanager
     async def connect(self) -> AsyncGenerator[Slack]:
-        async with (
-            asyncio.timeout(12),
-            self.server,
-            Slack(
-                app="A",
-                workspace="T",
-                owner="U",
-                app_token="app",
-                bot_token="bot",
-                api_url=str(self.server.make_url("/")),
-            ) as chat,
-        ):
+        async with asyncio.timeout(12), self.server, self.client() as chat:
             self.ws = await self.sessions.get()
             self.inputs = chat.inputs()
             yield chat
