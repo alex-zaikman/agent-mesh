@@ -36,3 +36,11 @@ class TestAllocationStore:
 
         with open_allocations(tmp_path, scope) as reopened:
             assert await reopened.pending() == [linked]
+
+    def test_corrupt_store_blocks_replacement(self, tmp_path: Path) -> None:
+        scope = Scope(gateway="gateway", workspace="workspace", agent="worker")
+        with open_allocations(tmp_path, scope) as store:
+            database = Path(store.engine.url.database)
+        database.write_bytes(b"invalid database")
+        with pytest.raises(UnresolvedAllocation), open_allocations(tmp_path, scope):
+            pytest.fail("opened corrupt allocation store")

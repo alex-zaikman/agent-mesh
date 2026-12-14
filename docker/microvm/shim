@@ -1,0 +1,10 @@
+#!/usr/local/agentmesh/bin/python3 -I
+import os
+import sys
+
+from agentmesh.bridge.cli import main
+from agentmesh.contract.relay import SOCKET_ENV
+from agentmesh.contract.team import SOCKET_OPTION, WAKE_OPTION
+
+sys.argv[1:] = [SOCKET_OPTION, os.environ[SOCKET_ENV], WAKE_OPTION]
+main()

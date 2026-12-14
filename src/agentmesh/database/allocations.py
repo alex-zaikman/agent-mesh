@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
 
@@ -143,6 +143,19 @@ class AllocationStore:
 
 @contextmanager
 def open_allocations(directory: Path, scope: Scope) -> Generator[AllocationStore]:
+    """Keep the agent name reserved when prior compute cannot be accounted for."""
+    with ExitStack() as stack:
+        try:
+            store = stack.enter_context(_locked_store(directory, scope))
+        except UnresolvedAllocation:
+            raise
+        except Exception as error:
+            raise UnresolvedAllocation("cannot open allocation store") from error
+        yield store
+
+
+@contextmanager
+def _locked_store(directory: Path, scope: Scope) -> Generator[AllocationStore]:
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (directory / "allocations.lock").open("a") as lock:
         try:

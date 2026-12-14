@@ -55,16 +55,20 @@ async def guest(*argv: str) -> AsyncGenerator[asyncio.subprocess.Process]:
         await process.wait()
 
 
-async def start(process: asyncio.subprocess.Process, payload: str) -> Start:
+async def admitted_work(payload: str) -> Start:
     async with open_tasks() as tasks:
         message = await reserve(tasks, opening())
         received = await tasks.admit(incoming(message), WORKER, lambda: True, wake=True)
-        work = Start(
+        return Start(
             challenge=uuid4(),
             delivery=DeliveryContext.model_validate(received, from_attributes=True),
             correlation_id=message.correlation_id,
             payload=payload,
         )
+
+
+async def start(process: asyncio.subprocess.Process, payload: str) -> Start:
+    work = await admitted_work(payload)
     process.stdin.write(record(work))
     await process.stdin.drain()
     assert await process.stdout.readexactly(len(work.admitted)) == work.admitted

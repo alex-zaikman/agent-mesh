@@ -8,19 +8,18 @@ from collections.abc import AsyncIterator
 from grpc.aio import StreamStreamCall
 from openshell._proto import openshell_pb2 as pb
 
-from agentmesh.contract.relay import CHUNK_SIZE, Exchanges, Setup, Start, record
+from agentmesh.contract.relay import CHUNK_SIZE, Setup, record
+from agentmesh.runtimes.relay import RelaySession
 from agentmesh.runtimes.sandbox import RelayFailure, SandboxError
 
 
-class Interactive:
+class Interactive(RelaySession):
     def __init__(
         self, call: StreamStreamCall[pb.ExecSandboxInput, pb.ExecSandboxEvent]
     ) -> None:
+        super().__init__()
         self.call = call
         self.events: AsyncIterator[pb.ExecSandboxEvent] = aiter(call)
-        self.work: Start | None = None
-        self.launched = False
-        self.exchanges = Exchanges()
 
     async def write(self, data: bytes) -> None:
         for offset in range(0, len(data), CHUNK_SIZE):
@@ -45,13 +44,8 @@ class Interactive:
                 return
         raise SandboxError("incomplete bridge probe")
 
-    def can_start(self) -> bool:
-        return self.work is None and not self.call.done()
-
-    def start(self, work: Start) -> None:
-        if not self.can_start():
-            raise SandboxError("relay unavailable")
-        self.work = work
+    def _available(self) -> bool:
+        return not self.call.done()
 
     async def send(self, reader: asyncio.StreamReader) -> None:
         while data := await reader.read(CHUNK_SIZE):
@@ -61,11 +55,9 @@ class Interactive:
     async def exchange(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        if self.work is None or self.launched:
-            raise SandboxError("missing or reused admission")
-        self.launched = True
-        await self.write(record(self.work))
-        pending = self.work.admitted
+        work = self._begin()
+        await self.write(record(work))
+        pending = work.admitted
         status = None
         async with asyncio.TaskGroup() as group:
             sender = group.create_task(self.send(reader))
@@ -83,9 +75,7 @@ class Interactive:
                             pending = pending[len(prefix) :]
                             data = data[len(prefix) :]
                         if data:
-                            self.exchanges.received(data)
-                            writer.write(data)
-                            await writer.drain()
+                            await self._forward(data, writer)
                     case "stderr":
                         continue
                     case "exit":

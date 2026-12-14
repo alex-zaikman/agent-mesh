@@ -40,22 +40,16 @@ test:
     uv run pytest
 
 # Prepare a Linux glibc customer image with the private guest relay.
+[positional-arguments]
 sandbox-image image tag arch=`uname -m | sed 's/^arm64$/aarch64/'`:
     #!/usr/bin/env bash
     set -euo pipefail
     bundle=$(mktemp -d)
     trap 'rm -rf "$bundle"' EXIT
-    version=$(uv run --locked python -c 'import platform; print(platform.python_version())')
-    target="{{arch}}-unknown-linux-gnu"
-    uv python install --no-bin --install-dir .tools/guest "cpython-$version-linux-{{arch}}-gnu"
-    cp -R ".tools/guest/cpython-$version-linux-{{arch}}-gnu" "$bundle/python"
-    uv export --locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy -o "$bundle/requirements.txt" >/dev/null
-    uv pip install --only-binary :all: --require-hashes --python-platform "$target" --python-version "$version" --target "$bundle/wheels" -r "$bundle/requirements.txt"
-    mkdir -p "$bundle/agentmesh/bridge"
-    cp -R src/agentmesh/{__init__.py,contract,logs,settings} "$bundle/agentmesh/"
-    cp src/agentmesh/bridge/{__init__,client,errors,relay}.py "$bundle/agentmesh/bridge/"
-    find "$bundle/agentmesh" -name __pycache__ -prune -exec rm -rf {} +
-    docker build --network none -f docker/relay.Dockerfile --build-arg IMAGE="{{image}}" --build-arg SERIES="${version%.*}" -t "{{tag}}" "$bundle"
+
+    bash docker/bundle "$bundle" "$3" openshell
+    docker build --network none --file docker/relay.Dockerfile \
+        --build-arg "IMAGE=$1" --tag "$2" "$bundle"
 
 # Exercise the packaged guest on an isolated Docker gateway and local NATS.
 qualify-openshell:
@@ -64,3 +58,53 @@ qualify-openshell:
 # Exercise native file approvals with installed Codex and a local model peer.
 qualify-manager:
     uv run --locked python -m tests.toolkit.manager
+
+vm_builder := "agentmesh-m19-builder"
+vm_assets := ".tools/m19"
+
+# Build the offline ARM64 guest with a curated Linux app tree or the sample.
+[positional-arguments]
+microvm-image app="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+
+    uv run --locked python -m tests.toolkit.vm.assets
+    docker build --platform linux/arm64 --tag {{vm_builder}} \
+        --build-context assets={{vm_assets}}/context docker/microvm
+
+    mkdir "$stage/bundle" "$stage/out"
+    bash docker/bundle "$stage/bundle" aarch64 microvm "$1"
+    docker run --rm --network none \
+        --volume "$stage/bundle:/bundle:ro" \
+        --volume "$stage/out:/out" \
+        {{vm_builder}}
+    mv "$stage/out/"{kernel,initrd} {{vm_assets}}/
+
+# Snapshot a curated non-secret tree into a read-only guest input disk.
+[positional-arguments]
+microvm-workspace source output:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+
+    uv run --locked python -m tests.toolkit.vm.assets "$1" "$stage/input"
+    docker run --rm --network none --volume "$stage:/stage" \
+        --entrypoint mkfs.ext4 {{vm_builder}} \
+        -q -d /stage/input -F /stage/input.img 64M
+    mv "$stage/input.img" "$2"
+
+# Exercise the prepared sample guest with real vfkit, MCP and local NATS.
+qualify-microvm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+
+    for name in a b; do
+        printf %s "$name" > "$stage/id"
+        just microvm-workspace "$stage" "{{vm_assets}}/$name.img"
+    done
+    uv run --locked python -m tests.toolkit.vm.qualification
