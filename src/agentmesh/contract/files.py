@@ -31,7 +31,17 @@ def _block(value: str) -> str:
 Block = Annotated[
     str, Field(max_length=4 * ((BLOCK_BYTES + 2) // 3)), AfterValidator(_block)
 ]
-Revision = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,19})$")]
+
+
+def _revision(value: str) -> str:
+    if int(value) >= 1 << 64:
+        raise ValueError("revision exceeds unsigned range")
+    return value
+
+
+Revision = Annotated[
+    str, Field(pattern=r"^[1-9][0-9]{0,19}$"), AfterValidator(_revision)
+]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
@@ -42,7 +52,7 @@ class Key(WireModel):
 
 class Put(Key):
     data: Block
-    expected: Revision | None = None
+    expected: Revision | Literal["0"] | None = None
 
 
 class Lease(Key):

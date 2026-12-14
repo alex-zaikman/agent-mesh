@@ -47,3 +47,8 @@ def test_revision_preserves_unsigned_stream_precision() -> None:
 def test_noncanonical_bytes_rejected(data: str) -> None:
     with pytest.raises(ValidationError):
         Put(bucket="data", key="k", data=data)
+
+
+def test_revision_rejects_unsigned_overflow() -> None:
+    with pytest.raises(ValidationError):
+        Put(bucket="data", key="k", expected=str(1 << 64), data="")

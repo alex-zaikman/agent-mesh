@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid7
 
 from aiolimiter import AsyncLimiter
 from anyio import CancelScope, current_time
@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
-from agentmesh.bridge.stdio import mcp_output
+from agentmesh.bridge.stdio import mcp_input, mcp_output
 from agentmesh.bridge.storage import StateClient, StateError
 from agentmesh.contract.approval import APPROVAL_TOOL, Consent, Proposal
 from agentmesh.contract.errors import ProtocolError
@@ -147,6 +147,18 @@ def _define[Arguments: BaseModel, Result: BaseModel](
     )
 
 
+def _project_writes(schema: dict, buckets: list[str], readable: list[str]) -> None:
+    conditional = [name for name in buckets if name in readable]
+    if not conditional:
+        schema["properties"]["expected"] = {"type": "null"}
+    elif conditional != buckets:
+        schema["if"] = {
+            "required": ["expected"],
+            "properties": {"expected": {"type": "string"}},
+        }
+        schema["then"] = {"properties": {"bucket": {"enum": conditional}}}
+
+
 class Shim:
     """Own tool dispatch and lazily connect to the assigned sidecar."""
 
@@ -167,10 +179,11 @@ class Shim:
         self._budget = AsyncLimiter(CALLS_PER_SECOND, 1)
         self._view = view
         self._state = StateClient(path, settings)
-        self._state_calls = asyncio.BoundedSemaphore(CALLS_PER_SECOND)
+        self._state_calls: set[asyncio.Task] = set()
         self._tools = self._message_tools(wake_only)
-        for op, buckets in (state or {}).items():
-            self._tools[op] = self._state_tool(op, buckets)
+        catalog = state or {}
+        for op, buckets in catalog.items():
+            self._tools[op] = self._state_tool(op, buckets, catalog.get(Op.GET, []))
         if view is not None:
             self._add_team_tools()
         self._add_management_tools(approvals, actions)
@@ -234,21 +247,23 @@ class Shim:
                 partial(self._manage, action),
             )
 
-    def _state_tool(self, op: Op, buckets: list[str]) -> ToolDefinition:
+    def _state_tool(
+        self, op: Op, buckets: list[str], readable: list[str]
+    ) -> ToolDefinition:
         model = STATE_ARGUMENTS[op]
         schema = model.model_json_schema()
         if "bucket" in schema["properties"]:
             schema["properties"]["bucket"]["enum"] = buckets
+        if op == Op.PUT:
+            _project_writes(schema, buckets, readable)
 
         async def invoke(raw: dict[str, object]) -> Result:
             values = dict(raw)
             if model is Put:
                 values.setdefault("expected", None)
             args = model.model_validate_json(json.dumps(values))
-            if self._state_calls.locked():
-                raise StateError(Status.FULL)
-            async with self._state_calls:
-                return await self._state.invoke(op, args)
+            self._reserve_state_call()
+            return await self._state.invoke(op, args)
 
         return ToolDefinition(
             Tool(
@@ -259,6 +274,15 @@ class Shim:
             ),
             invoke,
         )
+
+    def _reserve_state_call(self) -> None:
+        # The stdio dispatcher owns the request task through response handoff.
+        task = asyncio.current_task()
+        assert task is not None
+        if len(self._state_calls) >= CALLS_PER_SECOND:
+            raise StateError(Status.FULL)
+        self._state_calls.add(task)
+        task.add_done_callback(self._state_calls.discard)
 
     async def _approve(self, args: Proposal) -> Consent:
         return await (await self._connection()).request_approval(args)
@@ -340,6 +364,8 @@ class Shim:
             identifier = _call_correlation(params.meta)
         except TypeError, ValueError:
             return _error("Invalid mesh correlation metadata.")
+        if identifier is None and params.name in Op:
+            identifier = uuid7()
         return await self._invoke(definition, params.arguments or {}, identifier)
 
     async def _invoke(
@@ -497,8 +523,14 @@ async def serve(
     server = Server(
         "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
     )
-    with mcp_output() as output, CancelScope() as transport:
-        async with stdio_server(stdout=output) as (reader, writer):
+    with (
+        CancelScope() as transport,
+        mcp_output(transport, settings.io_timeout) as output,
+    ):
+        async with (
+            mcp_input() as source,
+            stdio_server(stdin=source, stdout=output) as (reader, writer),
+        ):
             try:
                 await server.run(reader, writer, server.create_initialization_options())
             finally:

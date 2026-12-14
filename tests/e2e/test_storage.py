@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 from mcp import Client
 
 from agentmesh.bridge.storage import Entry, StateClient, StateError
@@ -27,10 +28,13 @@ from agentmesh.contract.storage import (
     Status,
 )
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import SpawnContract, open_mesh
+from agentmesh.spawner import SpawnContract, Team, open_mesh
+from agentmesh.spawner.harness import local_builder
+from agentmesh.spawner.microvm import MicroVM
 from agentmesh.spawner.remote import binding
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant
+from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.storage import (
     BUCKETS,
@@ -287,15 +291,24 @@ def test_remote_binding_rejects_state() -> None:
         binding("host", SpawnContract("remote", ["local"], state=GRANTS))
 
 
-@pytest.mark.parametrize(("damaged", "removed"), [(False, 1), (True, 0)])
+@pytest.mark.parametrize(
+    ("damage", "removed"),
+    [
+        (None, 1),
+        (b"invalid", 0),
+        (b"null", 0),
+        (b"inconsistent", 0),
+        (b'{"name":42,"bucket":"x","nuid":"x"}', 0),
+    ],
+)
 async def test_reconcile_only_complete_inventory(
-    tmp_path: Path, damaged: bool, removed: int
+    tmp_path: Path, damage: bytes | None, removed: int
 ) -> None:
     config = pinned(jetstream=True, store_dir=tmp_path)
     async with open_mesh(config, state=BUCKETS) as mesh:
         peer = await client(mesh, "peer")
         ref = await peer.upload("files", io.BytesIO(b"keep"))
-        before = await strand_chunks(mesh, damaged=damaged)
+        before = await strand_chunks(mesh, damage=damage)
     async with open_mesh(config, state=BUCKETS) as mesh:
         assert await retained_messages(mesh) == before - removed
         peer = await client(mesh, "peer")
@@ -355,3 +368,108 @@ async def test_lost_metadata_ack_quarantines_only_incomplete_upload(
         assert target.getvalue() == b"survives"
         fresh = await peer.upload("files", io.BytesIO(b"fresh"))
         assert fresh.object_id != good.object_id
+
+
+async def test_sandbox_replacement_preserves_incumbent(tmp_path: Path) -> None:
+    sandbox = MicroVM(
+        state=tmp_path,
+        workspace=tmp_path,
+        vfkit=tmp_path,
+        kernel=tmp_path,
+        initrd=tmp_path,
+        argv=["/bin/true"],
+    )
+    async with open_mesh(
+        pinned(jetstream=True),
+        state=BUCKETS,
+        runtime_builder=lambda spec: sandbox if spec.fresh else local_builder(spec),
+    ) as mesh:
+        team = Team(mesh)
+        harnesses = Harnesses(tmp_path)
+        worker = await team.spawn(
+            SpawnContract("worker"),
+            display_name="Worker",
+            purpose="Work",
+            harness="cursor",
+            config=harnesses.config("worker"),
+        )
+        with pytest.raises(ContractError, match="dedicated"):
+            await team.replace(
+                worker,
+                SpawnContract("worker", state=GRANTS),
+                display_name="New",
+                purpose="Work",
+                harness="codex",
+                config=harnesses.config("new"),
+            )
+        assert team.view_for(worker).caller.display_name == "Worker"
+
+
+@pytest.mark.parametrize(
+    ("marker", "content"),
+    [(".mesh.owner", b"0"), (".mesh.owner", b"unknown"), (".mesh.state", b"broken")],
+)
+async def test_unconfirmed_store_cannot_reopen(
+    tmp_path: Path, marker: str, content: bytes
+) -> None:
+    config = pinned(jetstream=True, store_dir=tmp_path)
+    (tmp_path / marker).write_bytes(content)
+    with pytest.raises(ServerStartError):
+        async with open_mesh(config, state=BUCKETS):
+            pytest.fail("uncertain storage admitted")
+    assert (tmp_path / marker).read_bytes() == content
+
+
+async def test_mcp_catalog_distinguishes_conditional_writers(tmp_path: Path) -> None:
+    write = StateGrant("outbox", frozenset({Access.WRITE}))
+    async with Client(shim(tmp_path / "offline", (*GRANTS, write))) as mcp:
+        tools = (await mcp.list_tools()).tools
+        schema = next(tool.input_schema for tool in tools if tool.name == Op.PUT)
+        validate = Draft202012Validator(schema).is_valid
+        args = {"bucket": "outbox", "key": "k", "data": ""}
+        assert validate(args)
+        assert not validate({**args, "expected": "0"})
+        assert validate({**args, "bucket": "data", "expected": "0"})
+
+
+async def test_existing_revision_has_one_winner_at_block_limit() -> None:
+    async with open_mesh(pinned(jetstream=True), state=BUCKETS) as mesh:
+        a = await client(mesh, "a")
+        b = await client(mesh, "b")
+        rev = await a.put("data", "job", b"")
+        values = (b"a" * BLOCK_BYTES, b"b" * BLOCK_BYTES)
+        results = await asyncio.gather(
+            a.put("data", "job", values[0], expected=rev),
+            b.put("data", "job", values[1], expected=rev),
+            return_exceptions=True,
+        )
+        assert [r.status for r in results if isinstance(r, StateError)] == [
+            Status.CONFLICT
+        ]
+        (winner,) = [
+            Entry(value, r)
+            for value, r in zip(values, results, strict=True)
+            if isinstance(r, int)
+        ]
+        assert await a.get("data", "job") == winner
+
+
+async def test_idle_mcp_watch_releases_single_slot() -> None:
+    settings = SidecarSettings(state_handles=1, state_idle_timeout=0.5)
+    async with open_mesh(
+        pinned(jetstream=True), state=BUCKETS, settings=settings
+    ) as mesh:
+        sdk = await client(mesh, "reader")
+        async with Client(shim(sdk.path)) as mcp:
+            watch = await call(mcp, Op.OPEN, bucket="data", key="job")
+            async with asyncio.timeout(HUNG_TEST_GUARD):
+                while True:
+                    try:
+                        assert await sdk.get("data", "job") is None
+                        break
+                    except StateError as exc:
+                        assert exc.status == Status.FULL
+            expired = await mcp.call_tool(Op.NEXT, {"handle": str(watch.handle)})
+            assert expired.is_error
+            fresh = await call(mcp, Op.OPEN, bucket="data", key="job")
+            assert fresh.handle != watch.handle

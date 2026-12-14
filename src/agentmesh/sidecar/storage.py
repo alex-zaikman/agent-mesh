@@ -28,6 +28,7 @@ from agentmesh.contract.files import (
     unpack,
 )
 from agentmesh.contract.storage import BLOCK_BYTES, MUTATIONS, STATE_TIMEOUT, Op, Status
+from agentmesh.proc.tasks import run_blocking
 from agentmesh.settings.sidecar import SidecarSettings
 
 logger = logging.getLogger(__name__)
@@ -134,12 +135,12 @@ class Transfer:
         data = unpack(args.data)
         if not data:
             raise Refusal(Status.INVALID)
-        await asyncio.to_thread(self.spool.write, data)
+        await run_blocking(self.spool.write, data)
         return Result(offset=self.spool.file.tell())
 
     async def _download(self, op: Op) -> Result:
         if op == Op.READ:
-            data = await asyncio.to_thread(self.spool.block)
+            data = await run_blocking(self.spool.block)
             return Result(data=pack(data), offset=self.spool.file.tell())
         if op == Op.FINISH and self.spool.file.tell() == self.ref.size:
             return Result(offset=self.ref.size)

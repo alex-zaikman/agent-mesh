@@ -208,8 +208,7 @@ class Mesh:
         operation = Operation.start()
         try:
             self._require_admission(contract)
-            if contract.state and isinstance(factory, SandboxFactory):
-                raise ContractError("dedicated turns do not support shared state")
+            self._check_factory(contract, factory)
         except (LifecycleError, MeshClosed, AgentNameInUse, ContractError) as error:
             operation.annotate(error)
             operation.log(
@@ -226,6 +225,11 @@ class Mesh:
         except Exception:
             launch.mark_observed()
             raise
+
+    @staticmethod
+    def _check_factory(contract: SpawnContract, factory: RuntimeFactory) -> None:
+        if contract.state and isinstance(factory, SandboxFactory):
+            raise ContractError("dedicated turns do not support shared state")
 
     def _new_launch(
         self,

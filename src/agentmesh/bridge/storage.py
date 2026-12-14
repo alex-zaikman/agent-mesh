@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -28,6 +28,7 @@ from agentmesh.contract.files import (
     unpack,
 )
 from agentmesh.contract.storage import BLOCK_BYTES, MUTATIONS, Op, Status
+from agentmesh.proc.tasks import run_blocking
 from agentmesh.settings.wire import WireSettings
 
 
@@ -46,8 +47,7 @@ class Entry:
 def _entry(result: Result) -> Entry | None:
     if result.status == Status.MISSING:
         return None
-    if result.data is None or not result.revision:
-        raise BridgeProtocolError("missing state value")
+    assert result.data is not None and result.revision
     return Entry(unpack(result.data), int(result.revision))
 
 
@@ -61,17 +61,77 @@ def _measure(source: BinaryIO) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-async def _request(client: BridgeClient, op: Op, args: Arguments) -> Result:
-    try:
-        result = await client.state_request(op, args)
-    except BridgeError as exc:
-        status = Status.UNKNOWN if op in MUTATIONS else Status.UNAVAILABLE
-        raise StateError(status) from exc
-    if result.status == Status.MISSING and op in (Op.GET, Op.OPEN):
+@dataclass
+class _Session:
+    client: BridgeClient
+    opening: Arguments
+
+    async def request(self, op: Op, args: Arguments) -> Result:
+        try:
+            result = await self.client.state_request(op, args)
+            self._validate(op, args, result)
+        except StateError:
+            raise
+        except BridgeError as exc:
+            status = Status.UNKNOWN if op in MUTATIONS else Status.UNAVAILABLE
+            raise StateError(status) from exc
         return result
-    if result.status not in (Status.OK, Status.IDLE):
-        raise StateError(result.status)
-    return result
+
+    def _validate(self, op: Op, args: Arguments, result: Result) -> None:
+        if result.status == Status.MISSING and op in (Op.GET, Op.OPEN):
+            return
+        if result.status == Status.IDLE and op == Op.NEXT:
+            return
+        if result.status == Status.IDLE:
+            raise BridgeProtocolError("unexpected idle reply")
+        if result.status != Status.OK:
+            raise StateError(result.status)
+        if isinstance(args, Offset):
+            self._check_transfer(op, args, result)
+        elif op in (Op.UPLOAD, Op.DOWNLOAD) and result.offset != 0:
+            raise BridgeProtocolError("invalid initial offset")
+        else:
+            _check_key(op, args, result)
+
+    def _check_transfer(self, op: Op, args: Offset, result: Result) -> None:
+        expected = args.offset
+        if isinstance(args, Chunk):
+            expected += len(unpack(args.data))
+        elif op == Op.READ:
+            if result.data is None:
+                raise BridgeProtocolError("missing download block")
+            expected += len(unpack(result.data))
+        if result.offset != expected:
+            raise BridgeProtocolError("wrong transfer offset")
+        if op == Op.COMMIT:
+            ref = result.reference
+            if (
+                ref is None
+                or Upload(bucket=ref.bucket, size=ref.size, digest=ref.digest)
+                != self.opening
+                or ref.size != expected
+            ):
+                raise BridgeProtocolError("wrong upload receipt")
+
+
+def _check_key(op: Op, args: Arguments, result: Result) -> None:
+    if op in (Op.GET, Op.OPEN, Op.NEXT) and (
+        result.data is None or not result.revision
+    ):
+        raise BridgeProtocolError("missing state value")
+    if op in (Op.PUT, Op.ACQUIRE, Op.RENEW) and not result.revision:
+        raise BridgeProtocolError("missing revision")
+    if op == Op.ACQUIRE and not result.acquisition:
+        raise BridgeProtocolError("missing acquisition")
+    if (
+        op == Op.RENEW
+        and isinstance(args, Lease)
+        and (
+            result.acquisition != args.acquisition
+            or int(result.revision or 0) <= int(args.revision)
+        )
+    ):
+        raise BridgeProtocolError("invalid renewal")
 
 
 class StateClient:
@@ -81,21 +141,21 @@ class StateClient:
         self.path = path
         self.settings = settings or WireSettings()
         self._closed = False
-        self.sessions: dict[UUID, BridgeClient] = {}
+        self.sessions: dict[UUID, _Session] = {}
         self.busy: set[UUID] = set()
 
     async def close(self) -> None:
         self._closed = True
         clients = list(self.sessions.values())
         self.sessions.clear()
-        await asyncio.gather(*(c.close() for c in clients))
+        await asyncio.gather(*(c.client.close() for c in clients))
 
     async def invoke(self, op: Op, args: Arguments) -> Result:
-        client = await self._checkout(args)
+        session = await self._checkout(args)
         keep = False
         try:
-            result = await _request(client, op, args)
-            keep = self._retain(client, op, result)
+            result = await session.request(op, args)
+            keep = self._retain(session, op, result)
             return result
         finally:
             if isinstance(args, Handle):
@@ -103,31 +163,33 @@ class StateClient:
             if not keep:
                 if isinstance(args, Handle):
                     self.sessions.pop(args.handle, None)
-                await client.close()
+                await session.client.close()
 
-    async def _checkout(self, args: Arguments) -> BridgeClient:
+    async def _checkout(self, args: Arguments) -> _Session:
         if self._closed:
             raise StateError(Status.UNAVAILABLE)
-        for handle, client in list(self.sessions.items()):
-            if client.closed and handle not in self.busy:
+        for handle, session in list(self.sessions.items()):
+            if session.client.closed and handle not in self.busy:
                 del self.sessions[handle]
         if not isinstance(args, Handle):
-            return await BridgeClient.open(self.path, settings=self.settings)
+            return _Session(
+                await BridgeClient.open(self.path, settings=self.settings), args
+            )
         if args.handle in self.busy:
             raise StateError(Status.FULL)
-        client = self.sessions.get(args.handle)
-        if client is None:
+        session = self.sessions.get(args.handle)
+        if session is None:
             raise StateError(Status.DENIED)
         self.busy.add(args.handle)
-        return client
+        return session
 
-    def _retain(self, client: BridgeClient, op: Op, result: Result) -> bool:
+    def _retain(self, session: _Session, op: Op, result: Result) -> bool:
         if op not in (Op.OPEN, Op.DOWNLOAD, Op.UPLOAD):
             return op in (Op.NEXT, Op.WRITE, Op.READ)
         handle = result.handle
         if self._closed or handle is None or handle in self.sessions:
             raise BridgeProtocolError("invalid state handle")
-        self.sessions[handle] = client
+        self.sessions[handle] = session
         return True
 
     async def get(self, bucket: str, key: str) -> Entry | None:
@@ -145,14 +207,12 @@ class StateClient:
                 expected=None if expected is None else str(expected),
             ),
         )
-        if not result.revision:
-            raise BridgeProtocolError("missing revision")
+        assert result.revision
         return int(result.revision)
 
     async def acquire(self, bucket: str, key: str) -> Lease:
         result = await self.invoke(Op.ACQUIRE, Key(bucket=bucket, key=key))
-        if not result.acquisition or not result.revision:
-            raise BridgeProtocolError("missing lease")
+        assert result.acquisition and result.revision
         return Lease(
             bucket=bucket,
             key=key,
@@ -162,8 +222,6 @@ class StateClient:
 
     async def renew(self, lease: Lease) -> Lease:
         result = await self.invoke(Op.RENEW, lease)
-        if result.acquisition != lease.acquisition or not result.revision:
-            raise BridgeProtocolError("invalid renewal")
         return lease.model_copy(update={"revision": result.revision})
 
     async def release(self, lease: Lease) -> None:
@@ -178,11 +236,15 @@ class StateClient:
         try:
             yield result.handle, result
         finally:
-            if result.handle in self.sessions:
-                await self.invoke(
-                    Op.CLOSE if op == Op.OPEN else Op.ABORT,
-                    Handle(handle=result.handle),
-                )
+            # Idle expiry or disconnect may have already released the handle.
+            with suppress(BridgeError):
+                await self._discard(op, result.handle)
+
+    async def _discard(self, op: Op, handle: UUID) -> None:
+        if handle in self.sessions:
+            await self.invoke(
+                Op.CLOSE if op == Op.OPEN else Op.ABORT, Handle(handle=handle)
+            )
 
     async def watch(self, bucket: str, key: str) -> AsyncGenerator[Entry | None]:
         async with self._open(Op.OPEN, Key(bucket=bucket, key=key)) as (handle, result):
@@ -194,26 +256,18 @@ class StateClient:
 
     async def upload(self, bucket: str, source: BinaryIO) -> Reference:
         """Upload from the current position of a seekable binary file."""
-        size, digest = await asyncio.to_thread(_measure, source)
+        size, digest = await run_blocking(_measure, source)
         spec = Upload(bucket=bucket, size=size, digest=digest)
         async with self._open(Op.UPLOAD, spec) as (handle, _):
             offset = 0
-            while data := await asyncio.to_thread(source.read, BLOCK_BYTES):
-                ack = await self.invoke(
+            while data := await run_blocking(source.read, BLOCK_BYTES):
+                await self.invoke(
                     Op.WRITE, Chunk(handle=handle, offset=offset, data=pack(data))
                 )
                 offset += len(data)
-                if ack.offset != offset:
-                    raise BridgeProtocolError("wrong upload offset")
             result = await self.invoke(Op.COMMIT, Offset(handle=handle, offset=offset))
-            ref = result.reference
-            if ref is None or (ref.size, ref.digest, ref.bucket) != (
-                size,
-                spec.digest,
-                bucket,
-            ):
-                raise StateError(Status.UNKNOWN)
-            return ref
+            assert result.reference
+            return result.reference
 
     async def download(self, ref: Reference, target: BinaryIO) -> None:
         """Write a verified stream. Discard partial output if the call fails."""
@@ -226,10 +280,10 @@ class StateClient:
                 )
                 data = unpack(result.data or "")
                 offset += len(data)
-                if not data or offset > ref.size or result.offset != offset:
+                if not data or offset > ref.size:
                     raise BridgeProtocolError("wrong download offset")
                 digest.update(data)
-                if await asyncio.to_thread(target.write, data) != len(data):
+                if await run_blocking(target.write, data) != len(data):
                     raise OSError("incomplete write")
             if digest.hexdigest() != ref.digest:
                 raise StateError(Status.INTEGRITY)

@@ -80,9 +80,11 @@ class MCPProcess:
 
 
 @asynccontextmanager
-async def launch_shim(path: Path) -> AsyncGenerator[MCPProcess]:
+async def launch_shim(
+    path: Path, *, parameters: StdioServerParameters | None = None
+) -> AsyncGenerator[MCPProcess]:
     """Launch the installed command with real pipes, always reaping it."""
-    parameters = shim_parameters(path)
+    parameters = parameters or shim_parameters(path)
     read_fd, write_fd = os.pipe()
     with (
         os.fdopen(read_fd, "rb", buffering=0) as output,
@@ -91,6 +93,7 @@ async def launch_shim(path: Path) -> AsyncGenerator[MCPProcess]:
         process = await asyncio.create_subprocess_exec(
             parameters.command,
             *parameters.args,
+            env={**os.environ, **(parameters.env or {})},
             stdin=asyncio.subprocess.PIPE,
             stdout=child_stdout,
         )

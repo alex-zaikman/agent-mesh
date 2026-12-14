@@ -211,8 +211,15 @@ class Storage:
         _verify(result.info, ref, self.bucket)
 
 
+DIGEST_PREFIX = "SHA-256="
+
+
+def object_digest(digest: bytes) -> str:
+    return DIGEST_PREFIX + urlsafe_b64encode(digest).decode()
+
+
 def _verify(info: ObjectInfo, ref: Reference, b: Bucket) -> None:
-    digest = "SHA-256=" + urlsafe_b64encode(bytes.fromhex(ref.digest)).decode()
+    digest = object_digest(bytes.fromhex(ref.digest))
     if (
         info.is_link()
         or info.bucket != b.physical

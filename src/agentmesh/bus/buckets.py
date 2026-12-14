@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from base64 import urlsafe_b64encode
+from base64 import b64decode, urlsafe_b64encode
 from collections import Counter
 from dataclasses import dataclass, field
+from hashlib import sha256
 from uuid import UUID
 
 from nats.errors import Error
@@ -22,6 +23,7 @@ from nats.js.api import (
 )
 
 from agentmesh.bus.client import Connection, _absent, _jetstream
+from agentmesh.bus.storage import DIGEST_PREFIX, object_digest
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.storage import STATE_TIMEOUT, Bucket, Store
 from agentmesh.contract.subjects import name_token
@@ -98,6 +100,37 @@ def _snapshot(state: StreamState) -> tuple[int, int, int]:
     return state.first_seq, state.last_seq, state.messages
 
 
+def _metadata(data: bytes) -> ObjectInfo:
+    record = json.loads(data)
+    if not isinstance(record, dict) or not isinstance(record.get("name"), str):
+        raise TypeError("invalid object record")
+    options = record.get("options")
+    if not isinstance(options, dict) or options.get("link") is not None:
+        raise ValueError("invalid object options")
+    info = ObjectInfo.from_response(record)
+    _check_layout(info, options.get("max_chunk_size"))
+    return info
+
+
+def _check_layout(info: ObjectInfo, block: object) -> None:
+    if (
+        type(block) is not int
+        or block <= 0
+        or type(info.size) is not int
+        or info.size < 0
+    ):
+        raise ValueError("invalid object size")
+    if type(info.chunks) is not int or info.chunks != (info.size + block - 1) // block:
+        raise ValueError("invalid chunk count")
+    if not isinstance(info.digest, str) or not info.digest.startswith(DIGEST_PREFIX):
+        raise ValueError("invalid digest")
+    digest = b64decode(
+        info.digest.removeprefix(DIGEST_PREFIX), altchars=b"-_", validate=True
+    )
+    if len(digest) != sha256().digest_size or info.digest != object_digest(digest):
+        raise ValueError("invalid digest")
+
+
 @dataclass
 class _Inventory:
     chunks: Counter[str] = field(default_factory=Counter)
@@ -114,15 +147,16 @@ class _Inventory:
         if kind != "M":
             raise ValueError("unexpected metadata")
         record = await js.get_msg(bucket.stream, seq=self.last)
-        info = ObjectInfo.from_response(json.loads(record.data or b""))
+        info = _metadata(record.data or b"")
         self._reference(bucket, identifier, info)
 
     def _reference(self, bucket: Bucket, identifier: str, info: ObjectInfo) -> None:
-        encoded = urlsafe_b64encode(str(UUID(info.name)).encode()).decode()
+        canonical = str(UUID(info.name))
+        encoded = urlsafe_b64encode(canonical.encode()).decode()
         if (
             info.bucket != bucket.physical
             or identifier != encoded
-            or info.is_link()
+            or info.name != canonical
             or info.deleted
             or info.chunks is None
             or info.nuid in self.referenced
@@ -180,7 +214,7 @@ async def reconcile(connection: Connection, b: Bucket) -> None:
     try:
         async with asyncio.timeout(STATE_TIMEOUT):
             groups = await _orphans(js, b)
-    except Error, TimeoutError, ValueError, TypeError, KeyError:
+    except Error, TimeoutError, ValueError, TypeError, KeyError, RecursionError:
         logger.warning("Object inventory incomplete, retaining all chunks")
         return
     for group in groups:

@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import threading
+from base64 import urlsafe_b64encode
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
 from agentmesh.bridge.storage import StateClient
-from agentmesh.contract.files import Lease, Result
+from agentmesh.contract.files import Lease, Result, StateReply, StateRequest
+from agentmesh.contract.protocol import Request
 from agentmesh.contract.storage import (
     BLOCK_BYTES,
     STATE_OPTION,
@@ -24,6 +29,7 @@ from agentmesh.contract.storage import (
     Store,
     tools,
 )
+from agentmesh.sidecar.storage import reply
 from agentmesh.spawner import Mesh
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.mcpprocess import shim_parameters
@@ -42,6 +48,11 @@ GRANTS = (
     StateGrant("locks", frozenset({Access.LEASE})),
     StateGrant("files", frozenset({Access.UPLOAD, Access.DOWNLOAD})),
 )
+
+
+def state_reply(request: Request, result: Result) -> StateReply:
+    assert isinstance(request, StateRequest)
+    return reply(request, result)
 
 
 def shim(path: Path, grants: tuple[StateGrant, ...] = GRANTS) -> StdioServerParameters:
@@ -87,13 +98,30 @@ async def observe_expiry(mesh: Mesh) -> None:
             await asyncio.sleep(0)
 
 
-async def strand_chunks(mesh: Mesh, *, damaged: bool = False) -> int:
+def _inconsistent_record(name: str, bucket: str) -> bytes:
+    return json.dumps(
+        {
+            "name": name,
+            "bucket": bucket,
+            "nuid": "absent",
+            "size": 123,
+            "chunks": 0,
+            "options": {"max_chunk_size": BLOCK_BYTES},
+        }
+    ).encode()
+
+
+async def strand_chunks(mesh: Mesh, *, damage: bytes | None = None) -> int:
     """Leave an uncommitted upload beside the existing valid files."""
     async with mesh._backends["files"].open() as store:
         prefix = f"$O.{store.bucket.physical}"
         await store.js.publish(f"{prefix}.C.incomplete", b"unreferenced")
-        if damaged:
-            await store.js.publish(f"{prefix}.M.broken", b"invalid record")
+        if damage is not None:
+            name = str(uuid4())
+            identifier = urlsafe_b64encode(name.encode()).decode()
+            if damage == b"inconsistent":
+                damage = _inconsistent_record(name, store.bucket.physical)
+            await store.js.publish(f"{prefix}.M.{identifier}", damage)
         return (await store.js.stream_info(store.bucket.stream)).state.messages
 
 
@@ -146,3 +174,19 @@ async def expire_during_conflict(
         relay.release.set()
         contender.cancel()
         await asyncio.gather(contender, return_exceptions=True)
+
+
+class PausedSource(io.BytesIO):
+    """Hold a seekable upload mid-measurement until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__(b"pending")
+        self.loop = asyncio.get_running_loop()
+        self.started = asyncio.Event()
+        self.resume = threading.Event()
+
+    def read(self, size: int = -1) -> bytes:
+        self.loop.call_soon_threadsafe(self.started.set)
+        if not self.resume.wait(HUNG_TEST_GUARD):
+            raise TimeoutError
+        return super().read(size)
