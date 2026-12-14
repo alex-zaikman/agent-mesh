@@ -79,6 +79,7 @@ _bundle bundle arch mode:
     find "$bundle/agentmesh" -name __pycache__ -prune -exec rm -rf {} +
 
 # Build the offline ARM64 guest with a curated Linux app tree or the sample.
+[positional-arguments]
 microvm-image app="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -87,8 +88,8 @@ microvm-image app="":
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     just _bundle "$stage" aarch64 vm
-    if [[ -n "{{app}}" ]]; then
-        uv run --locked python -m tests.toolkit.vm.assets "{{app}}" "$stage/app"
+    if [[ -n "$1" ]]; then
+        uv run --locked python -m tests.toolkit.vm.assets "$1" "$stage/app"
     else
         uv pip install --target "$stage/app" --python-platform aarch64-unknown-linux-gnu --python-version 3.14 --only-binary :all: --require-hashes -r tests/toolkit/vm/sample.lock
         cp -R "$stage/python" "$stage/app/python"
@@ -99,14 +100,15 @@ microvm-image app="":
     mv "$stage/out/"{kernel,initrd} .tools/m19/
 
 # Snapshot a curated non-secret tree into a read-only guest input disk.
+[positional-arguments]
 microvm-workspace source output:
     #!/usr/bin/env bash
     set -euo pipefail
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
-    uv run --locked python -m tests.toolkit.vm.assets "{{source}}" "$stage/input"
+    uv run --locked python -m tests.toolkit.vm.assets "$1" "$stage/input"
     docker run --rm --network none -v "$stage:/stage" --entrypoint mkfs.ext4 agentmesh-m19-builder -q -d /stage/input -F /stage/input.img 64M
-    mv "$stage/input.img" "{{output}}"
+    mv "$stage/input.img" "$2"
 
 # Exercise the prepared sample guest with real vfkit, MCP and local NATS.
 qualify-microvm:

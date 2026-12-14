@@ -8,6 +8,7 @@ from agentmesh.database.allocations import open_allocations
 from agentmesh.runtimes.microvm import MicroVMRuntime
 from agentmesh.runtimes.sandbox import (
     AllocationMode,
+    AllocationResult,
     SandboxError,
     Scope,
     UnresolvedAllocation,
@@ -90,3 +91,23 @@ def test_workspace_rejects_private_or_linked_files(tmp_path, name):
         path.touch()
     with pytest.raises(ValueError):
         stage(source, tmp_path / "snapshot")
+
+
+@pytest.mark.parametrize(
+    ("receipt", "result"),
+    [("absent", AllocationResult.NOT_CREATED), ("exited", AllocationResult.DELETED)],
+)
+async def test_recovery_preserves_launch_outcome_after_release(
+    runtime, receipt, result
+):
+    vm = runtime.new(uuid4())
+    row = vm.allocation.model_copy(update={"sandbox_id": vm.job.attempt})
+    await runtime.store.reserve(row)
+    vm.job.receipt.write_text(f"{vm.job.attempt} {receipt}")
+    [pending] = [item async for item in runtime.pending()]
+    await pending.stop()
+    await pending.release()
+    [resumed] = [item async for item in runtime.pending()]
+    await resumed.destroy()
+    assert resumed.allocation.result == result
+    assert not vm.job.receipt.exists()

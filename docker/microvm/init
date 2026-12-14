@@ -11,7 +11,8 @@ test "$(cat /sys/block/sda/ro)" = 1
 if touch /input/write; then exit 1; fi
 mount -t tmpfs -o size=64m,nosuid,nodev tmpfs /work
 cp -R /input/. /work/
-chown -R 1000:1000 /work
+agent=1000
+chown -R "$agent:$agent" /work
 chmod -R u+rwX /work
-env -i PATH=/bin /usr/local/agentmesh/bin/python3 -I -m agentmesh.bridge.vsock
+env -i PATH=/bin /usr/local/agentmesh/bin/python3 -I -m agentmesh.bridge.vsock "$agent"
 poweroff -f

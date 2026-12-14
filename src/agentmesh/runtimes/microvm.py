@@ -106,22 +106,39 @@ class VM:
         if not self.job.receipt.is_file():
             self.interrupt()
 
+    async def _connect(self, listener: socket.socket) -> None:
+        with listener:
+            endpoint, _ = await asyncio.get_running_loop().sock_accept(listener)
+        self.stream = GuestStream(*await asyncio.open_unix_connection(sock=endpoint))
+
     async def prepare_bridge(self, deadline: float) -> None:
-        if self.listener is None or self.interrupted or self.stream:
+        if (
+            self.listener is None
+            or self.monitor is None
+            or self.interrupted
+            or self.stream
+        ):
             raise SandboxError("no guest listener")
         async with asyncio.timeout_at(deadline):
-            with self.listener:
-                endpoint, _ = await asyncio.get_running_loop().sock_accept(
-                    self.listener
+            # A failed boot can leave accept pending even after a verified exit.
+            async with asyncio.TaskGroup() as group:
+                connection = group.create_task(self._connect(self.listener))
+                await asyncio.wait(
+                    (connection, self.monitor), return_when=asyncio.FIRST_COMPLETED
                 )
-            self.stream = GuestStream(
-                *await asyncio.open_unix_connection(sock=endpoint)
-            )
+                if not connection.done():
+                    connection.cancel()
+            if self.stream is None or self.interrupted:
+                raise SandboxError("VM stopped before guest connection")
             await self.stream.prepare(self.runtime.argv)
 
     def can_start(self) -> bool:
         return (
-            not self.interrupted and self.stream is not None and self.stream.can_start()
+            not self.interrupted
+            and self.monitor is not None
+            and not self.monitor.done()
+            and self.stream is not None
+            and self.stream.can_start()
         )
 
     def start(self, work: Start) -> None:
@@ -153,16 +170,17 @@ class VM:
             await asyncio.gather(self.monitor, return_exceptions=True)
         if not self.reserved or self.allocation.result or self.allocation.stopped:
             return
-        if self.allocation.sandbox_id:
+        sandbox_id = self.allocation.sandbox_id
+        if sandbox_id:
             while not self.job.receipt.is_file():
                 await asyncio.sleep(POLL_SECONDS)
-            if self.job.receipt.read_text() not in (
-                f"{self.job.attempt} exited",
-                f"{self.job.attempt} absent",
-            ):
+            evidence = self.job.receipt.read_text()
+            if evidence == f"{self.job.attempt} absent":
+                sandbox_id = None
+            elif evidence != f"{self.job.attempt} exited":
                 raise UnresolvedAllocation(self.job.attempt)
         await run_blocking(self.job.unload)
-        await self._save(stopped=True)
+        await self._save(stopped=True, sandbox_id=sandbox_id)
 
     async def release(self) -> None:
         if not self.allocation.stopped:

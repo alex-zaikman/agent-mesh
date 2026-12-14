@@ -10,7 +10,7 @@ from agentmesh.spawner import SpawnContract, open_mesh
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned
 from tests.toolkit.vm.assets import ASSETS
-from tests.toolkit.vm.check import crash_owner, crash_worker, factory
+from tests.toolkit.vm.check import crash_owner, crash_worker, factory, failed_boot
 
 
 async def qualify(state: Path) -> None:
@@ -32,9 +32,14 @@ async def qualify(state: Path) -> None:
             sent = [
                 await source.send(name, value) for name, value in zip("ab", payloads)
             ]
-            assert sorted([await source.next(), await source.next()]) == payloads
-            assert {(await source.messages.get()).in_reply_to for _ in workers} == {
-                s.message_id for s in sent
+            replies = set()
+            for _ in workers:
+                payload = await source.next()
+                delivery = await source.messages.get()
+                replies.add((delivery.sender, delivery.in_reply_to, payload))
+            assert replies == {
+                (name, receipt.message_id, payload)
+                for name, receipt, payload in zip("ab", sent, payloads)
             }
             while any(worker.active_turn_id for worker in workers):
                 await asyncio.sleep(0.1)
@@ -74,6 +79,7 @@ async def main():
         images = [ASSETS / f"{name}.img" for name in "ab"]
         before = list(map(digest, images))
         async with asyncio.timeout(150):
+            await failed_boot(Path(directory) / "boot")
             await qualify(Path(directory))
             await redelivery(Path(directory) / "retry")
             await crash_worker(Path(directory) / "worker")

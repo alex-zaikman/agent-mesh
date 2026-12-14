@@ -4,6 +4,7 @@ import asyncio
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ import pytest
 
 from agentmesh.contract.relay import SOCKET_ENV
 from agentmesh.proc.tasks import run_blocking
-from agentmesh.runtimes.sandbox import UnresolvedAllocation
+from agentmesh.runtimes.sandbox import SandboxError, UnresolvedAllocation
 from agentmesh.runtimes.vfkit import Job
 from agentmesh.sidecar.sandbox import cleanup, recover
 from agentmesh.spawner.microvm import MicroVM
@@ -85,6 +86,23 @@ async def stopped(events):
     print("both processes exited", round(time.monotonic() - start, 3), flush=True)
 
 
+async def failed_boot(state: Path) -> None:
+    async with factory(state, "a").open("a") as runtime:
+        vm = runtime.new(uuid4())
+        try:
+            await vm.allocate()
+            # Stop the child via its real owner before the guest can connect.
+            assert vm.control is not None
+            vm.control.shutdown(socket.SHUT_WR)
+            with pytest.raises(SandboxError, match="stopped before guest connection"):
+                await vm.prepare_bridge(asyncio.get_running_loop().time() + 30)
+            assert not vm.can_start()
+        finally:
+            await cleanup(vm, 10)
+        assert not await runtime.store.pending()
+        print("early exit rejected before admission", flush=True)
+
+
 @asynccontextmanager
 async def running(state, name):
     async with (
@@ -93,18 +111,21 @@ async def running(state, name):
     ):
         vm = runtime.new(uuid4())
         before = time.monotonic()
-        await vm.allocate()
-        await vm.prepare_bridge(asyncio.get_running_loop().time() + 30)
-        vm.start(await admitted_work(name))
-        exchange = asyncio.create_task(vm.exchange(*host))
         try:
-            assert await source.readline() == name.encode() + b"\n"
-            print("active", name, round(time.monotonic() - before, 3), flush=True)
-            yield vm, exchange, sink
+            await vm.allocate()
+            await vm.prepare_bridge(asyncio.get_running_loop().time() + 30)
+            vm.start(await admitted_work(name))
+            exchange = asyncio.create_task(vm.exchange(*host))
+            try:
+                assert await source.readline() == name.encode() + b"\n"
+                print("active", name, round(time.monotonic() - before, 3), flush=True)
+                yield vm, exchange, sink
+            finally:
+                exchange.cancel()
+                await asyncio.gather(exchange, return_exceptions=True)
         finally:
-            exchange.cancel()
-            await asyncio.gather(exchange, return_exceptions=True)
-            vm.interrupt()
+            if not vm.allocation.unresolved and not vm.allocation.result:
+                await cleanup(vm, 10)
 
 
 async def worker(state):
@@ -129,15 +150,15 @@ async def crash_worker(state):
             process.kill()
             await process.wait()
             await stopped(events)
-        backend = factory(state, "a")
-        await backend.reconcile("a")
-        await backend.reconcile("a")
-        assert not job.directory.exists()
-        print("worker death recovered", flush=True)
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
+        backend = factory(state, "a")
+        await backend.reconcile("a")
+    await backend.reconcile("a")
+    assert not job.directory.exists()
+    print("worker death recovered", flush=True)
 
 
 async def crash_owner(state):

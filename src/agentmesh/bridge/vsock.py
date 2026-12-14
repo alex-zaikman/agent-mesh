@@ -10,19 +10,20 @@ from agentmesh.bridge.relay import TRANSPORT_ERRORS, run
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.relay import VSOCK_PORT, RelayExit, packet, terminal
 
-AGENT = 1000
-
 
 async def main() -> None:
     if sys.platform != "linux":
         raise RuntimeError("guest requires Linux")
+    agent = int(sys.argv[1])
+    if agent <= 0:
+        raise ValueError("expected an unprivileged guest UID")
     directory = Path("/run/mesh")
     directory.mkdir(mode=0o710)
-    os.chown(directory, 0, AGENT)
+    os.chown(directory, 0, agent)
     path = str(directory / "bridge")
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(path)
-        os.chown(path, 0, AGENT)
+        os.chown(path, 0, agent)
         os.chmod(path, 0o660)
         listener.listen(1)
         listener.setblocking(False)
@@ -36,7 +37,7 @@ async def main() -> None:
 
         try:
             try:
-                status = await run(listener, path, source, emit, AGENT)
+                status = await run(listener, path, source, emit, agent)
             except TRANSPORT_ERRORS:
                 status = RelayExit.TRANSPORT
             host.write(terminal(status))

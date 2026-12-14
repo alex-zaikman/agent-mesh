@@ -60,9 +60,10 @@ with subprocess.Popen(
         )
 
     stale = send(dict(args, in_reply_to=str(uuid4())), 2)
-    assert stale.get("isError") or "code" in stale["structuredContent"]
-    denied = send(dict(args, action={"delegate_to": "other"}), 3)
-    assert denied.get("isError") or "code" in denied["structuredContent"]
+    assert stale["isError"]
+    peer = "b" if sys.argv[1] == "a" else "a"
+    denied = send(dict(args, action={"delegate_to": peer}), 3)
+    assert denied["structuredContent"]["code"] == "permission"
     assert "message_id" in send(args, 4)["structuredContent"]
     shim.stdin.close()
     assert shim.wait() == 0
