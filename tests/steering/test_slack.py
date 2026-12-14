@@ -12,7 +12,12 @@ from tests.toolkit.slack import SlackPeer
 
 
 class TestSlack:
-    async def test_private_thread_and_exact_card(self) -> None:
+    @pytest.mark.parametrize(
+        ("action", "approved"), [("approve_once", True), ("deny", False)]
+    )
+    async def test_private_thread_and_exact_card(
+        self, action: str, approved: bool
+    ) -> None:
         peer = SlackPeer()
         async with peer.connect() as chat:
             await peer.message(user="stranger", channel="D2")
@@ -40,9 +45,10 @@ class TestSlack:
             await peer.click("11.000002", "opaque")
             await peer.click(post.id, "different")
             await peer.click(post.id, "opaque", "stranger")
-            await peer.click(post.id, "opaque")
+            await peer.click(post.id, "opaque", action="unknown")
+            await peer.click(post.id, "opaque", action=action)
             assert await anext(peer.inputs) == Decision(
-                "U", thread, post.id, "opaque", True
+                "U", thread, post.id, "opaque", approved
             )
 
     async def test_retry_only_on_rate_limit(self) -> None:

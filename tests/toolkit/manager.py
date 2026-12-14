@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -24,9 +25,36 @@ from tests.toolkit.servers import pinned
 logger = logging.getLogger(__name__)
 
 
+type Call = dict[str, str]
+type Step = Callable[[dict[str, str]], Call]
+
+
+def file_change(_: dict[str, str]) -> Call:
+    patch = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: sample.txt\n+hello\n*** End Patch\nPATCH"
+    return {"name": "exec_command", "arguments": json.dumps({"cmd": patch})}
+
+
+def send(action: str) -> Step:
+    def message(delivery: dict[str, str]) -> Call:
+        return {
+            "namespace": "mcp__mesh",
+            "name": SEND_TOOL,
+            "arguments": json.dumps(
+                {
+                    "action": action,
+                    "conversation_id": delivery["conversation_id"],
+                    "in_reply_to": delivery["message_id"],
+                    "payload": action,
+                }
+            ),
+        }
+
+    return message
+
+
 class Provider:
-    def __init__(self) -> None:
-        self.steps = iter(["update", "file", None, "file", "file", "result", None])
+    def __init__(self, *steps: Step | None) -> None:
+        self.steps = iter(steps)
 
     async def responses(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -37,31 +65,8 @@ class Provider:
         )
         delivery = json.loads(prompt)["delivery"]
         events = [{"type": "response.created", "response": {"id": "resp_1"}}]
-        step = next(self.steps)
-        call = {"type": "function_call", "call_id": str(uuid4())}
-        if step == "file":
-            call.update(
-                name="exec_command",
-                arguments=json.dumps(
-                    {
-                        "cmd": "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: sample.txt\n+hello\n*** End Patch\nPATCH"
-                    }
-                ),
-            )
-        elif step:
-            call.update(
-                namespace="mcp__mesh",
-                name=SEND_TOOL,
-                arguments=json.dumps(
-                    {
-                        "action": step,
-                        "conversation_id": delivery["conversation_id"],
-                        "in_reply_to": delivery["message_id"],
-                        "payload": step,
-                    }
-                ),
-            )
-        if step:
+        if step := next(self.steps):
+            call = {"type": "function_call", "call_id": str(uuid4()), **step(delivery)}
             events.append({"type": "response.output_item.done", "item": call})
         events.append(
             {
@@ -120,7 +125,16 @@ async def run() -> None:
     if not binary:
         raise ValueError("Install Codex to qualify native approvals")
     app = web.Application()
-    app.router.add_post("/responses", Provider().responses)
+    script = Provider(
+        send("update"),
+        file_change,
+        None,
+        file_change,
+        file_change,
+        send("result"),
+        None,
+    )
+    app.router.add_post("/responses", script.responses)
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         async with (

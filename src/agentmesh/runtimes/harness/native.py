@@ -7,54 +7,20 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
 from uuid import UUID, uuid7
 
 from agentmesh.contract.approval import Proposal, Verdict
-from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.trace import DeliveryContext
-from agentmesh.proc.child import drain
+from agentmesh.runtimes.harness.server import Frame, Server, connect
 from agentmesh.runtimes.launch import Child
-from agentmesh.runtimes.lifecycle import join_shutdown
 
 type Gate = Callable[
     [Proposal, DeliveryContext, Callable[[], bool]], Awaitable[Verdict]
 ]
 type Report = Callable[[UUID, str], Awaitable[None]]
-type Frame = dict[str, Any]
 
-
-class Server:
-    def __init__(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        self.reader = reader
-        self.writer = writer
-
-    async def send(self, **frame: Any) -> None:
-        self.writer.write(json.dumps(frame).encode() + b"\n")
-        await self.writer.drain()
-
-    async def read(self) -> Frame:
-        frame = bytearray()
-        while len(frame) < MAX_FRAME_BYTES:
-            try:
-                frame.extend(await self.reader.readuntil())
-            except asyncio.LimitOverrunError as error:
-                frame.extend(await self.reader.readexactly(error.consumed))
-                continue
-            if len(frame) <= MAX_FRAME_BYTES:
-                return json.loads(frame)
-        raise ValueError("Codex event exceeds the frame limit")
-
-    async def call(self, identifier: int, method: str, **params: Any) -> Frame:
-        await self.send(id=identifier, method=method, params=params)
-        while True:
-            event = await self.read()
-            if "method" in event and "id" in event:
-                raise ValueError("unexpected approval during startup")
-            if event.get("id") == identifier:
-                return event["result"]
+MAX_FILE_BYTES = 256
+UNCONFIRMED = "Edit unconfirmed. Check the file before retrying."
 
 
 class FileTurn:
@@ -86,7 +52,7 @@ class FileTurn:
             and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}\.txt", path.name) is not None
             and not path.exists(follow_symlinks=False)
             and isinstance(change.get("diff"), str)
-            and len(json.dumps(change["diff"])) <= 256
+            and len(json.dumps(change["diff"])) <= MAX_FILE_BYTES
         )
 
     async def decide(self, request: Frame, item: str) -> None:
@@ -128,17 +94,42 @@ class FileTurn:
                 and item["changes"] == [preview]
                 and not path.is_symlink()
                 and path.is_file()
-                and path.stat().st_size <= 256
+                and path.stat().st_size <= MAX_FILE_BYTES
                 and path.read_bytes() == preview["diff"].encode()
             )
             await self.report(
                 self.delivery.task_id,
-                f"Confirmed creation of {path.name}."
-                if confirmed
-                else "Edit unconfirmed. Check the file before retrying.",
+                f"Confirmed creation of {path.name}." if confirmed else UNCONFIRMED,
             )
         elif item["status"] == "declined":
             await self.report(self.delivery.task_id, "Codex declined the file change.")
+
+    async def handle_item(
+        self,
+        event: Frame,
+        group: asyncio.TaskGroup,
+        pending: dict[int | str, asyncio.Task[None]],
+    ) -> None:
+        params = event["params"]
+        item = params.get("item", {})
+        match event.get("method"):
+            case "item/started" if item.get("type") == "fileChange":
+                if item["status"] == "inProgress" and len(item["changes"]) == 1:
+                    self.previews[item["id"]] = item["changes"][0]
+            case "item/fileChange/patchUpdated":
+                self.previews.pop(params["itemId"], None)
+            case "item/fileChange/requestApproval":
+                key = params["itemId"]
+                if key in self.used:
+                    raise ValueError("duplicate file request")
+                self.used.add(key)
+                pending[event["id"]] = group.create_task(self.decide(event, key))
+            case "item/completed" if item.get("type") == "fileChange":
+                await self.completed(item)
+            case "item/commandExecution/requestApproval":
+                await self.server.send(id=event["id"], result={"decision": "decline"})
+            case _ if "id" in event:
+                raise ValueError("unsupported Codex request")
 
     async def run(self, thread: str, turn: str) -> None:
         pending: dict[int | str, asyncio.Task[None]] = {}
@@ -147,57 +138,27 @@ class FileTurn:
                 while True:
                     event = await self.server.read()
                     params = event.get("params", {})
-                    method = event.get("method")
-                    if method == "serverRequest/resolved":
-                        if waiting := pending.pop(params["requestId"], None):
-                            waiting.cancel()
-                        continue
-                    if params.get("threadId") != thread:
-                        if "id" in event:
-                            raise ValueError("unrelated server request")
-                        continue
-                    if method == "turn/completed" and params["turn"]["id"] == turn:
-                        for waiting in pending.values():
-                            waiting.cancel()
-                        if params["turn"]["status"] != "completed":
-                            raise ValueError("Codex turn failed")
-                        break
-                    if params.get("turnId") != turn:
-                        if "id" in event:
-                            raise ValueError("wrong turn")
-                        continue
-                    item = params.get("item", {})
-                    match method:
-                        case "item/started" if item.get("type") == "fileChange":
-                            if (
-                                item["status"] == "inProgress"
-                                and len(item["changes"]) == 1
-                            ):
-                                self.previews[item["id"]] = item["changes"][0]
-                        case "item/fileChange/patchUpdated":
-                            self.previews.pop(params["itemId"], None)
-                        case "item/fileChange/requestApproval":
-                            key = params["itemId"]
-                            if key in self.used:
-                                raise ValueError("duplicate file request")
-                            self.used.add(key)
-                            pending[event["id"]] = group.create_task(
-                                self.decide(event, key)
-                            )
-                        case "item/completed" if item.get("type") == "fileChange":
-                            await self.completed(item)
-                        case "item/commandExecution/requestApproval":
-                            await self.server.send(
-                                id=event["id"], result={"decision": "decline"}
-                            )
-                        case _ if "id" in event:
-                            raise ValueError("unsupported Codex request")
+                    match event.get("method"):
+                        case "serverRequest/resolved":
+                            if waiting := pending.pop(params["requestId"], None):
+                                waiting.cancel()
+                        case _ if params.get("threadId") != thread:
+                            if "id" in event:
+                                raise ValueError("unrelated server request")
+                        case "turn/completed" if params["turn"]["id"] == turn:
+                            for waiting in pending.values():
+                                waiting.cancel()
+                            if params["turn"]["status"] != "completed":
+                                raise ValueError("Codex turn failed")
+                            return
+                        case _ if params.get("turnId") != turn:
+                            if "id" in event:
+                                raise ValueError("wrong turn")
+                        case _:
+                            await self.handle_item(event, group, pending)
         finally:
             if self.accepted:
-                await self.report(
-                    self.delivery.task_id,
-                    "Edit unconfirmed. Check the file before retrying.",
-                )
+                await self.report(self.delivery.task_id, UNCONFIRMED)
 
 
 async def app_server(
@@ -209,33 +170,8 @@ async def app_server(
     gate: Gate,
     report: Report,
 ) -> str:
-    process = await child.spawn(
-        asyncio.subprocess.PIPE, asyncio.subprocess.PIPE, one_shot=True
-    )
-    assert process.stdout and process.stdin
-    server = Server(process.stdout, process.stdin)
-    try:
-        await server.call(
-            1, "initialize", clientInfo={"name": "agentmesh", "version": "1"}
-        )
-        await server.send(method="initialized")
-        result = await server.call(
-            2,
-            "thread/resume" if previous else "thread/start",
-            cwd=str(workspace),
-            sandbox="read-only",
-            approvalPolicy="on-request",
-            **({"threadId": previous} if previous else {}),
-        )
-        if (
-            result.get("approvalPolicy") != "on-request"
-            or result.get("approvalsReviewer") != "user"
-            or result.get("sandbox") != {"type": "readOnly", "networkAccess": False}
-        ):
-            raise ValueError("Codex did not confirm the requested policy")
-        thread = result["thread"]["id"]
-        if previous and previous != thread:
-            raise ValueError("different Codex thread")
+    async with connect(child) as server:
+        thread = await server.start_thread(workspace, previous)
         response = await server.call(
             3,
             "turn/start",
@@ -246,9 +182,3 @@ async def app_server(
             thread, response["turn"]["id"]
         )
         return thread
-    finally:
-
-        async def cleanup() -> None:
-            await asyncio.gather(drain(server.reader), child.stop(process))
-
-        await join_shutdown(asyncio.create_task(cleanup()))

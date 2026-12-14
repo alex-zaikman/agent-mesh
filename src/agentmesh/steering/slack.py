@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from decimal import Decimal
+from enum import StrEnum
 from itertools import count
 from typing import Any, Self
 
@@ -30,11 +31,26 @@ from agentmesh.steering.chat import (
 )
 
 logger = logging.getLogger(__name__)
-BUTTONS = {"approve_once": "Approve once", "deny": "Deny"}
 CAPACITY = 128
 MAX_CARDS = 512
 SECTION_SIZE = 3000
 MAX_TEXT = 39000
+
+
+class Button(StrEnum):
+    APPROVE_ONCE = "approve_once"
+    DENY = "deny"
+
+    def render(self, token: str) -> dict[str, Any]:
+        return {
+            "type": "button",
+            "text": {
+                "type": "plain_text",
+                "text": self.value.replace("_", " ").capitalize(),
+            },
+            "action_id": self.value,
+            "value": token,
+        }
 
 
 def order(ts: str) -> Decimal:
@@ -63,15 +79,7 @@ def blocks(message: Output) -> list[dict[str, Any]]:
         result.append(
             {
                 "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": label},
-                        "action_id": key,
-                        "value": message.token,
-                    }
-                    for key, label in BUTTONS.items()
-                ],
+                "elements": [button.render(message.token) for button in Button],
             }
         )
     return result
@@ -149,41 +157,46 @@ class Slack:
         body = request.payload
         if body.get("api_app_id") != self.app or body.get("is_enterprise_install"):
             return None
-        if request.type == "events_api" and body.get("team_id") == self.workspace:
-            event = body["event"]
-            channel = event["channel"]
-            if (
-                event.get("type") != "message"
-                or event.get("user") != self.owner
-                or event.get("channel_type") != "im"
-                or event.get("subtype")
-                or event.get("bot_id")
-                or not event.get("text", "").strip()
-                or not channel.startswith("D")
-                or self.channel not in (None, channel)
-                or not isinstance(body.get("event_id"), str)
-                or not body["event_id"]
-                or any(
-                    a.get("is_enterprise_install")
-                    for a in body.get("authorizations", [])
-                )
-            ):
+        match request.type:
+            case "events_api" if body.get("team_id") == self.workspace:
+                return self._message(body)
+            case "interactive" if body.get("type") == "block_actions":
+                return self._decision(body)
+            case _:
                 return None
-            ts = event["ts"]
-            root = event.get("thread_ts", ts)
-            order(root)
-            stamp = order(ts)
-            self.channel = channel
-            kind = Request if root == ts else Reply
-            return kind(
-                self.owner,
-                self.workspace + "/" + body["event_id"],
-                root,
-                event["text"],
-                stamp,
-            )
-        if request.type != "interactive" or body.get("type") != "block_actions":
+
+    def _message(self, body: dict[str, Any]) -> Request | Reply | None:
+        event_id = body.get("event_id")
+        if not isinstance(event_id, str) or not event_id:
             return None
+        if any(
+            auth.get("is_enterprise_install") for auth in body.get("authorizations", [])
+        ):
+            return None
+        event = body["event"]
+        match event:
+            case {
+                "type": "message",
+                "channel_type": "im",
+                "channel": str(channel),
+                "user": user,
+                "text": str(text),
+                "ts": ts,
+            } if user == self.owner:
+                if event.get("subtype") or event.get("bot_id") or not text.strip():
+                    return None
+            case _:
+                return None
+        if not channel.startswith("D") or self.channel not in (None, channel):
+            return None
+        root = event.get("thread_ts", ts)
+        order(root)
+        stamp = order(ts)
+        self.channel = channel
+        kind = Request if root == ts else Reply
+        return kind(self.owner, f"{self.workspace}/{event_id}", root, text, stamp)
+
+    def _decision(self, body: dict[str, Any]) -> Decision | None:
         container = body["container"]
         if (
             body["team"]["id"] != self.workspace
@@ -198,7 +211,7 @@ class Slack:
         binding = self.cards.get(card)
         if (
             not binding
-            or action["action_id"] not in BUTTONS
+            or action["action_id"] not in Button
             or action["value"] != binding[1]
         ):
             return None
@@ -207,7 +220,7 @@ class Slack:
             binding[0],
             card,
             binding[1],
-            action["action_id"] == "approve_once",
+            action["action_id"] == Button.APPROVE_ONCE,
         )
 
     async def post(self, thread: str, message: Output) -> Post:

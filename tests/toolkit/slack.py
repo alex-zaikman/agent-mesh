@@ -93,12 +93,14 @@ class SlackPeer:
             },
         )
 
-    async def click(self, card: str, value: str, actor: str = "U") -> None:
+    async def click(
+        self, card: str, value: str, actor: str = "U", *, action: str = "approve_once"
+    ) -> None:
         await self.emit(
             "interactive",
             type="block_actions",
             team={"id": "T"},
             user={"id": actor},
             container={"channel_id": "D1", "message_ts": card},
-            actions=[{"action_id": "approve_once", "value": value}],
+            actions=[{"action_id": action, "value": value}],
         )
