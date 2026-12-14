@@ -18,6 +18,27 @@ async def pair():
         yield local, remote
 
 
+async def prepare(stream, source, sink, *, reply=None):
+    async def respond():
+        setup = Setup.model_validate_json(await source.readline())
+        for byte in packet(setup.probe if reply is None else reply):
+            sink.write(bytes([byte]))
+            await asyncio.sleep(0)
+
+    responder = asyncio.create_task(respond())
+    try:
+        await stream.prepare(("/bin/worker",))
+    finally:
+        await responder
+
+
+async def forward(stream, reader, writer):
+    try:
+        await stream.exchange(reader, writer)
+    finally:
+        writer.write_eof()
+
+
 @asynccontextmanager
 async def exchange(*, admit=True):
     async with (
@@ -27,15 +48,9 @@ async def exchange(*, admit=True):
     ):
         stream = GuestStream(*host)
         work = await admitted_work("wake")
-        async with asyncio.TaskGroup() as group:
-            prepared = group.create_task(stream.prepare(("/bin/worker",)))
-            setup = Setup.model_validate_json(await source.readline())
-            for byte in packet(setup.probe):
-                sink.write(bytes([byte]))
-                await asyncio.sleep(0)
-            await prepared
+        await prepare(stream, source, sink)
         stream.start(work)
-        task = asyncio.create_task(stream.exchange(*sidecar))
+        task = asyncio.create_task(forward(stream, *sidecar))
         try:
             assert Start.model_validate_json(await source.readline()) == work
             if admit:

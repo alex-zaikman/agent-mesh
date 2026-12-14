@@ -15,7 +15,7 @@ from agentmesh.credentials.openshell import OpenShellCredentials
 from agentmesh.database.allocations import AllocationStore, open_allocations
 from agentmesh.database.journal import open_journal
 from agentmesh.runtimes.openshell import OpenShellRuntime
-from agentmesh.runtimes.sandbox import Scope, UnresolvedAllocation
+from agentmesh.runtimes.sandbox import Scope
 from agentmesh.settings.credentials import OpenShellSettings
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.grants import Grants, ProfiledFactory
@@ -87,17 +87,10 @@ class OpenShell(ProfiledFactory):
         self, agent: str
     ) -> AsyncGenerator[OpenShellRuntime[AllocationStore]]:
         scope = Scope(gateway=self.gateway, workspace=self.workspace, agent=agent)
-        opened = False
-        try:
-            with open_allocations(self.state, scope) as store:
-                opened = True
-                yield OpenShellRuntime(
-                    self.channel, scope, store, self.image, self.argv, self.settings
-                )
-        except Exception as error:
-            if opened:
-                raise
-            raise UnresolvedAllocation("cannot open allocation store") from error
+        with open_allocations(self.state, scope) as store:
+            yield OpenShellRuntime(
+                self.channel, scope, store, self.image, self.argv, self.settings
+            )
 
     async def reconcile(self, agent: str) -> None:
         """Recover interrupted allocations without spawning or accepting work."""

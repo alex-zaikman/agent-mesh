@@ -34,10 +34,17 @@ def check_host() -> None:
 
 def host_id() -> str:
     check_host()
-    data = subprocess.check_output(
-        ["/usr/sbin/ioreg", "-ard1", "-c", "IOPlatformExpertDevice"], timeout=5
-    )
-    devices = plistlib.loads(data)
+    try:
+        data = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-ard1", "-c", "IOPlatformExpertDevice"], timeout=5
+        )
+        devices = plistlib.loads(data)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        plistlib.InvalidFileException,
+    ) as error:
+        raise UnresolvedAllocation("cannot identify VM host") from error
     if len(devices) != 1 or not devices[0].get("IOPlatformUUID"):
         raise UnresolvedAllocation("unknown VM host")
     return f"vfkit:{devices[0]['IOPlatformUUID']}"

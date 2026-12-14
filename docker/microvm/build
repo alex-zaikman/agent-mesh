@@ -4,26 +4,38 @@ set -euo pipefail
 
 dracut=(/usr/lib/dracut/dracut-install --destrootdir "$PWD")
 
+copy_bundle() {
+    cp -R "/bundle/$1" "$2"
+    # The host umask must not prevent the guest user from traversing the bundle.
+    chmod -R a+rX,go-w "$2"
+}
+
 install_runtime() {
     local python="$PWD/usr/local/agentmesh"
     mkdir -p dev input proc run sys tmp usr/local work
     cp /bin/busybox bin/
-    cp -R /bundle/python "$python"
+    copy_bundle python "$python"
 
     # Resolve only the trusted interpreter. The app supplies its own dependencies.
     "${dracut[@]}" --resolvelazy "$python"/bin/python3 "$python"/lib/python*/lib-dynload/*.so
     # Verify native dependencies without access to the builder's libraries.
-    chroot "$PWD" /usr/local/agentmesh/bin/python3 -I -B - <<'PYTHON'
+    chroot --userspec="$(id -u nobody):$(id -g nobody)" \
+        "$PWD" /usr/local/agentmesh/bin/python3 -I -B - <<'PYTHON'
 import ctypes
+import sys
 import sysconfig
 from pathlib import Path
 
 import agentmesh.bridge.mcp
+from agentmesh.contract.relay import GUEST_PYTHON
+
+if sys.executable != GUEST_PYTHON:
+    sys.exit("guest interpreter path mismatch")
 
 for extension in (Path(sysconfig.get_path("stdlib")) / "lib-dynload").glob("*.so"):
     ctypes.CDLL(str(extension))
 PYTHON
-    cp -R /bundle/app app
+    copy_bundle app app
 }
 
 install_kernel() {

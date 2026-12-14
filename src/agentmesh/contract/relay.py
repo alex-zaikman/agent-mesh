@@ -89,25 +89,34 @@ VM_HEADER = Struct("!BBI")
 VM_VERSION = 1
 
 
+class _Kind(IntEnum):
+    DATA = 0
+    EXIT = 1
+
+    def validate(self, value: int) -> None:
+        if self is _Kind.DATA:
+            if not 0 < value <= CHUNK_SIZE:
+                raise ValueError("invalid relay chunk")
+        elif value:
+            RelayExit(value)
+
+    def pack(self, value: int) -> bytes:
+        self.validate(value)
+        return VM_HEADER.pack(VM_VERSION, self, value)
+
+
 def packet(data: bytes) -> bytes:
-    if not 0 < len(data) <= CHUNK_SIZE:
-        raise ValueError("invalid relay chunk")
-    return VM_HEADER.pack(VM_VERSION, 0, len(data)) + data
+    return _Kind.DATA.pack(len(data)) + data
 
 
 def terminal(status: int) -> bytes:
-    if status:
-        RelayExit(status)
-    return VM_HEADER.pack(VM_VERSION, 1, status)
+    return _Kind.EXIT.pack(status)
 
 
 def header(raw: bytes) -> tuple[bool, int]:
     version, kind, value = VM_HEADER.unpack(raw)
-    if version != VM_VERSION or kind not in (0, 1):
-        raise ValueError("unknown relay header")
-    if kind:
-        if value:
-            RelayExit(value)
-    elif not 0 < value <= CHUNK_SIZE:
-        raise ValueError("invalid relay length")
-    return bool(kind), value
+    if version != VM_VERSION:
+        raise ValueError("unknown relay version")
+    frame = _Kind(kind)
+    frame.validate(value)
+    return frame is _Kind.EXIT, value

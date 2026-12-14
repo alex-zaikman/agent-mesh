@@ -117,7 +117,13 @@ class VM(StoredSandbox):
                 )
                 if not connection.done():
                     connection.cancel()
-            if self.stream is None or self.interrupted:
+            if self.interrupted:
+                raise SandboxError("VM interrupted before guest connection")
+            if self.stream is None:
+                outcome = await run_blocking(self.job.outcome)
+                logger.error(
+                    "VM startup failed attempt=%s outcome=%s", self.job.attempt, outcome
+                )
                 raise SandboxError("VM stopped before guest connection")
             await self.stream.prepare(self.runtime.argv)
 

@@ -15,8 +15,10 @@ from agentmesh.runtimes.sandbox import (
     UnresolvedAllocation,
 )
 from agentmesh.runtimes.vfkit import Assets
+from agentmesh.runtimes.vm_owner import Outcome
 from agentmesh.sidecar.sandbox import recover
 from tests.toolkit.vm.assets import stage
+from tests.toolkit.vm.recovery import interrupted
 
 SCOPE = Scope(gateway="test-host", workspace="test-image", agent="worker")
 
@@ -51,80 +53,80 @@ async def test_profile_rejected_without_allocation(runtime):
     assert not await runtime.store.pending()
 
 
-@pytest.mark.parametrize("evidence", [None, "wrong exited", "wrong absent"])
-async def test_missing_or_wrong_receipt_quarantines(runtime, evidence):
-    vm = runtime.new(uuid4())
-    row = vm.allocation.model_copy(update={"sandbox_id": vm.job.attempt})
-    await runtime.store.reserve(row)
-    vm.job.directory.mkdir()
-    if evidence:
-        vm.job.receipt.write_text(evidence)
+@pytest.mark.parametrize(
+    ("evidence", "timeout"),
+    [
+        (None, 0),
+        (Outcome.EXITED.receipt("wrong"), 2),
+        (Outcome.ABSENT.receipt("wrong"), 2),
+    ],
+)
+async def test_missing_or_wrong_receipt_quarantines(runtime, evidence, timeout):
+    vm = await interrupted(runtime, evidence=evidence)
     with pytest.raises(UnresolvedAllocation):
-        await recover(runtime, 0.1)
+        await recover(runtime, timeout)
     [pending] = await runtime.store.pending()
     assert pending.unresolved and not pending.stopped and not pending.released
     assert vm.job.directory.exists()
-    vm.job.receipt.write_text(f"{vm.job.attempt} exited")
+    vm.job.receipt.write_text(Outcome.EXITED.receipt(vm.job.attempt))
     await recover(runtime, 2)
     assert not vm.job.directory.exists()
     assert not await runtime.store.pending()
 
 
 @pytest.mark.parametrize(
-    "stage_name", ["reserved", "exited", "stopped", "released", "removed"]
+    "state",
+    [
+        pytest.param({"launched": False}, id="reserved"),
+        pytest.param({"evidence": Outcome.EXITED}, id="exited"),
+        pytest.param({"stopped": True}, id="stopped"),
+        pytest.param({"stopped": True, "released": True}, id="released"),
+        pytest.param(
+            {"stopped": True, "released": True, "removed": True}, id="removed"
+        ),
+    ],
 )
-async def test_recovery_only_removes_owned_attempt(runtime, stage_name):
-    vm = runtime.new(uuid4())
+async def test_recovery_only_removes_owned_attempt(runtime, state):
+    vm = await interrupted(runtime, **state)
     peer = runtime.new(uuid4())
     peer.job.directory.mkdir()
-    row = vm.allocation
-    if stage_name != "reserved":
-        row = row.model_copy(
-            update={
-                "sandbox_id": vm.job.attempt,
-                "stopped": stage_name in ("stopped", "released", "removed"),
-                "released": stage_name in ("released", "removed"),
-            }
-        )
-    if stage_name == "exited":
-        vm.job.receipt.write_text(f"{vm.job.attempt} exited")
-    if stage_name != "removed":
-        vm.job.directory.mkdir()
-    await runtime.store.reserve(row)
     await recover(runtime, 2)
     await recover(runtime, 2)
     assert not vm.job.directory.exists() and peer.job.directory.exists()
     assert not await runtime.store.pending()
 
 
-@pytest.mark.parametrize("name", [".env", "link", "credentials", "service.pem"])
-def test_workspace_rejects_private_or_linked_files(tmp_path, name):
+@pytest.mark.parametrize("name", [".env", "credentials", "service.pem"])
+def test_workspace_rejects_private_files(tmp_path, name):
     source = tmp_path / "source"
     source.mkdir()
-    path = source / name
-    if name == "link":
-        path.symlink_to(tmp_path)
-    else:
-        path.touch()
+    (source / name).touch()
+    with pytest.raises(ValueError):
+        stage(source, tmp_path / "snapshot")
+
+
+def test_workspace_rejects_links(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "link").symlink_to(tmp_path)
     with pytest.raises(ValueError):
         stage(source, tmp_path / "snapshot")
 
 
 @pytest.mark.parametrize(
     ("receipt", "result"),
-    [("absent", AllocationResult.NOT_CREATED), ("exited", AllocationResult.DELETED)],
+    [
+        (Outcome.ABSENT, AllocationResult.NOT_CREATED),
+        (Outcome.EXITED, AllocationResult.DELETED),
+    ],
 )
 async def test_recovery_preserves_launch_outcome_after_release(
     runtime, receipt, result
 ):
-    vm = runtime.new(uuid4())
-    row = vm.allocation.model_copy(update={"sandbox_id": vm.job.attempt})
-    await runtime.store.reserve(row)
-    vm.job.receipt.write_text(f"{vm.job.attempt} {receipt}")
-    [pending] = [item async for item in runtime.pending()]
+    pending = await interrupted(runtime, evidence=receipt)
     await pending.stop()
     await pending.release()
     [resumed] = [item async for item in runtime.pending()]
     await resumed.destroy()
     assert resumed.allocation.result == result
-    assert not vm.job.receipt.exists()
+    assert not resumed.job.receipt.exists()
