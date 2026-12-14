@@ -25,7 +25,8 @@ from agentmesh.spawner import (
 )
 from agentmesh.spawner.harness import prepare
 from agentmesh.steering.chat import Approval, Decision, Update
-from tests.toolkit.chat import LocalChat, Workforce, card
+from tests.toolkit.chat import LocalChat, Workforce
+from tests.toolkit.faults import entry, file_card
 from tests.toolkit.hub import PEER, ROUTE, hub
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.ports import ANY_FREE_PORT
@@ -147,22 +148,36 @@ async def remote_exercise(
             jobs.create_task(host.run())
             thread, opening = await team.start()
             await team.manager.client.delegate("peer", "file", parent=opening)
+            operations = set()
             for approve, decision, effect in (
                 (False, "denied", "declined"),
                 (True, "approved", "created"),
                 (False, "denied", "declined"),
             ):
-                choice = await card(team.chat, approve)
-                assert choice.thread == thread and not target.exists()
+                choice = await file_card(team, thread, approve)
+                assert not target.exists()
                 team.chat.incoming.put_nowait(choice)
                 status = "Approval" if approve else "Denial"
                 await team.post(
                     thread, Update(f"{status} recorded. Awaiting the caller's outcome.")
                 )
                 original, report, _ = await team.chat.posts.get()
-                assert original == thread and report.text.endswith(
-                    f"Decision {decision}. Worker receipt confirmed. File effect {effect}."
-                ), report
+                row = await entry(a, choice)
+                evidence = row.outcome.evidence
+                assert evidence.assignment.task == opening.task_id
+                assert evidence.operation not in operations
+                operations.add(evidence.operation)
+                assert (row.decision, row.outcome.received, row.outcome.effect) == (
+                    decision,
+                    True,
+                    effect,
+                )
+                assert (original, report) == (
+                    thread,
+                    Update(
+                        f"{evidence.operation} · Decision {decision}. Worker receipt confirmed. File effect {effect}."
+                    ),
+                )
                 if approve:
                     assert target.read_bytes() == b"hello\n"
                     target.unlink()
@@ -172,7 +187,7 @@ async def remote_exercise(
                     "remote %s verified modes=%s operation=%s",
                     effect,
                     modes,
-                    report.text.split()[0],
+                    evidence.operation,
                 )
             result = await team.manager.messages.get()
             assert result.kind == Kind.RESULT and result.task_id == opening.task_id

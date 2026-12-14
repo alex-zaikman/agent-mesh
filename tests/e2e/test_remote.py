@@ -19,6 +19,7 @@ from agentmesh.contract.approval import APPROVAL_TOOL, Proposal, Verdict
 from agentmesh.contract.remote import (
     Assignment,
     Binding,
+    Effect,
     Grant,
     Outcome,
     Request,
@@ -329,11 +330,14 @@ async def test_upstream_loss_expires_before_leaf_reconnect(tmp_path: Path) -> No
             async with right.open():
                 await left.mutual.wait()
                 await relay.accepted.get()
+                closed_at_accept = []
+                relay.on_accept = lambda: closed_at_accept.append(right.closed.is_set())
                 lost = asyncio.get_running_loop().time()
                 await relay.drop_next()
                 await right.connection.flush()
                 await right.closed.wait()
                 reconnect = await relay.accepted.get()
+                assert closed_at_accept[0]
                 assert reconnect - lost > right.link.lease
                 assert not right.live() and not left.live()
 
@@ -393,7 +397,7 @@ async def test_reconcile_only_updates_original_thread_without_a_wake(
             ),
         )
         host.approvals.open(uuid4(), "new")
-        evidence = Outcome(evidence=identity, received=True, effect="created")
+        evidence = Outcome(evidence=identity, received=True, effect=Effect.CREATED)
         await worker.observe(evidence)
         await host.team.reconcile_remote()
         await team.post(

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -19,13 +20,26 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from agentmesh.broker.leaf import principal
 from agentmesh.broker.server import HOST, configured_server, quoted
 from agentmesh.contract.approval import Verdict
-from agentmesh.contract.remote import Assignment, Evidence
+from agentmesh.contract.remote import (
+    Assignment,
+    Evidence,
+    Grant,
+    Reply,
+    ReplyReceipt,
+    Request,
+    Result,
+    Wake,
+)
+from agentmesh.contract.subjects import agent_subject
 from agentmesh.database.evidence import Address, Ledger
-from agentmesh.spawner import Participant, SpawnContract, serve_worker
+from agentmesh.spawner import Participant, SpawnContract, StartedRuntime, serve_worker
 from agentmesh.spawner.remote import binding
-from agentmesh.spawner.transport import RemoteLink
+from agentmesh.spawner.transport import RemoteLink, Session
+from agentmesh.spawner.worker import Worker
 from tests.toolkit.binary import NATS_SERVER
+from tests.toolkit.chat import Participant as Actor
 from tests.toolkit.chat import Workforce
+from tests.toolkit.messages import a_sent, received
 from tests.toolkit.ports import available_port
 from tests.toolkit.servers import pinned
 
@@ -159,3 +173,75 @@ async def previous_workspace(owner: Ledger, original: Evidence, count: int) -> N
             "digest",
             Address("owner", "previous", "unrelated", "card"),
         )
+
+
+def assignment(text: str) -> Wake:
+    wake = received(
+        sender=ROUTE.can_talk_to[0], target=agent_subject(ROUTE.name), payload=text
+    )
+    return Wake(assignment=Assignment.for_wake(uuid4(), wake), wake=wake)
+
+
+class WorkerGate:
+    """Hold the previous runtime open and inject an unconfirmed reply receipt."""
+
+    def __init__(self) -> None:
+        self.actor = Actor()
+        self.actor.release.clear()
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.refused = asyncio.Event()
+        self.seconds = 15
+        self.before_grant: Callable[[], None] | None = None
+
+    @asynccontextmanager
+    async def start(self, path: Path) -> AsyncGenerator[StartedRuntime]:
+        async with self.actor.start(path) as started:
+            try:
+                yield started
+            finally:
+                self.closing.set()
+                await self.release.wait()
+
+    async def owner(self, request: Request) -> Result:
+        if isinstance(request, Grant):
+            if self.before_grant:
+                self.before_grant()
+            return Result(ok=True, seconds=self.seconds)
+        if isinstance(request, Reply):
+            send = request.send
+            return Result(
+                ok=True,
+                sent=a_sent(
+                    id=send.id,
+                    correlation_id=send.correlation_id,
+                    operation_id=send.operation_id,
+                ),
+            )
+        if isinstance(request, ReplyReceipt):
+            self.refused.set()
+            return Result(ok=False)
+        raise AssertionError(request)
+
+
+@asynccontextmanager
+async def controlled_worker(
+    root: Path,
+) -> AsyncGenerator[tuple[Worker, Actor, WorkerGate]]:
+    gate = WorkerGate()
+    route = binding("owner", ROUTE)
+    async with asyncio.timeout(18), hub(root) as (a, b), asyncio.TaskGroup() as group:
+        worker = Worker(replace(b, state_dir=None), route, gate.start)
+        owner = Session(a, route, gate.owner)
+
+        async def serve() -> None:
+            async with worker.session.open(worker=True):
+                await worker.session.closed.wait()
+
+        group.create_task(serve())
+        async with owner.open():
+            await worker.session.ready.wait()
+            try:
+                yield worker, gate.actor, gate
+            finally:
+                gate.release.set()

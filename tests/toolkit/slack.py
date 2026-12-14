@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from agentmesh.steering.chat import now
-from agentmesh.steering.slack import Slack
+from agentmesh.steering.slack import Button, Slack
 from tests.toolkit.ports import ANY_FREE_PORT
 
 
@@ -20,6 +20,7 @@ class SlackPeer:
         self.sessions: asyncio.Queue[web.WebSocketResponse] = asyncio.Queue()
         self.acks: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.posts: list[dict[str, Any]] = []
+        self.delivered: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
         self.failures: list[int] = []
         app = web.Application()
         app.router.add_post("/apps.connections.open", self.open)
@@ -41,7 +42,23 @@ class SlackPeer:
                 status=self.failures.pop(0),
                 headers={"Retry-After": "1"},
             )
-        return web.json_response({"ok": True, "channel": "D1", "ts": "12.123456"})
+        stamp = f"{now():.9f}"
+        self.delivered.put_nowait((stamp, self.posts[-1]))
+        return web.json_response({"ok": True, "channel": "D1", "ts": stamp})
+
+    async def card(self, thread: str, target: str) -> tuple[str, str]:
+        stamp, post = await self.delivered.get()
+        assert post["thread_ts"] == thread
+        assert f"\nTarget: {target}\n" in post["text"]
+        buttons = post["blocks"][-1]["elements"]
+        tokens = {button["action_id"]: button["value"] for button in buttons}
+        token = tokens[Button.APPROVE_ONCE]
+        assert tokens == {Button.APPROVE_ONCE: token, Button.DENY: token}
+        return stamp, token
+
+    async def expect(self, thread: str, text: str) -> None:
+        _, post = await self.delivered.get()
+        assert (post["thread_ts"], post["text"]) == (thread, text)
 
     async def socket(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -95,7 +112,12 @@ class SlackPeer:
         )
 
     async def click(
-        self, card: str, value: str, actor: str = "U", *, action: str = "approve_once"
+        self,
+        card: str,
+        value: str,
+        actor: str = "U",
+        *,
+        action: str = Button.APPROVE_ONCE,
     ) -> None:
         await self.emit(
             "interactive",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
@@ -87,7 +88,10 @@ class Evidence(WireModel):
     operation: UUID
 
 
-type Effect = Literal["created", "declined", "unknown"]
+class Effect(StrEnum):
+    CREATED = "created"
+    DECLINED = "declined"
+    UNKNOWN = "unknown"
 
 
 class Outcome(WireModel):

@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 from agentmesh.bridge.client import connect
-from agentmesh.contract.protocol import Received, Send, Sent
+from agentmesh.contract.protocol import Received, Send, SendReceipt, Sent
 from agentmesh.contract.remote import (
     Assignment,
     Binding,
@@ -77,7 +77,9 @@ class Proxy:
         self.auth.connected = self.session.live
         self.turn: asyncio.Task[Result] | None = None
         self.path: Path
-        self.replies: dict[UUID, asyncio.Event] = {}
+        self.replies: dict[UUID, asyncio.Future[bool]] = {}
+        self.admitted: set[UUID] = set()
+        self.unconfirmed: UUID | None = None
         self.completed: UUID | None = None
         self.finished = asyncio.Event()
         self.granted = False
@@ -118,8 +120,10 @@ class Proxy:
                 ok=True, seconds=remaining, retention=self.tasks.remaining(wake.task_id)
             )
         if isinstance(request, ReplyReceipt):
-            if event := self.replies.get(request.operation):
-                event.set()
+            if request.operation in self.admitted:
+                confirmation = self.replies[request.operation]
+                if not confirmation.done():
+                    confirmation.set_result(True)
                 return Result(ok=True)
             return Result(ok=False)
         if isinstance(request, ConsentRequest) and self.granted and self.consent:
@@ -139,13 +143,22 @@ class Proxy:
             with correlation(send.correlation_id, message_id=wake.id):
                 async with connect(self.path) as client:
                     if self.remaining(wake):
-                        self.replies.setdefault(send.operation_id, asyncio.Event())
+                        operation = send.operation_id
+                        if operation in self.replies and operation not in self.admitted:
+                            return Result(ok=False)
+                        self.replies.setdefault(
+                            operation, asyncio.get_running_loop().create_future()
+                        )
                         receipt = await client.reply(
                             send.action,
                             send.payload,
                             parent=wake,
                             operation_id=send.operation_id,
                         )
+                        if isinstance(receipt, SendReceipt):
+                            self.admitted.add(operation)
+                        elif operation not in self.admitted:
+                            self.replies.pop(operation).set_result(True)
                         if self.approvals:
                             self.approvals.expire_invalid()
                         return Result(ok=True, sent=Sent(id=send.id, receipt=receipt))
@@ -175,15 +188,20 @@ class Proxy:
                 self.session.link.lease, self.turn.cancel
             )
             await self.turn
-            if not self.granted:
+            if not self.granted or any(
+                not reply.done() for reply in self.replies.values()
+            ):
                 raise RemoteUnavailable
             self.completed = wake.id
         finally:
             if self.grant_timer:
                 self.grant_timer.cancel()
-            for event in self.replies.values():
-                event.set()
+            for receipt in self.replies.values():
+                if not receipt.done():
+                    self.unconfirmed = wake.task_id
+                    receipt.set_result(False)
             self.replies.clear()
+            self.admitted.clear()
             self.finished.set()
             self.turn = None
             if self.consent:

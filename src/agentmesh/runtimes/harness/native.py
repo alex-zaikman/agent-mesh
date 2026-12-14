@@ -107,14 +107,14 @@ class FileTurn:
                 self.delivery.task_id,
                 f"Confirmed creation of {path.name}." if confirmed else UNCONFIRMED,
                 operation,
-                "created" if confirmed else "unknown",
+                Effect.CREATED if confirmed else Effect.UNKNOWN,
             )
         elif item["status"] == "declined":
             await self.report(
                 self.delivery.task_id,
                 "Codex declined the file change.",
                 operation,
-                "declined",
+                Effect.DECLINED,
             )
 
     async def handle_item(
@@ -175,7 +175,7 @@ class FileTurn:
                     self.delivery.task_id,
                     UNCONFIRMED,
                     self.operations.get(item),
-                    "unknown",
+                    Effect.UNKNOWN,
                 )
 
 

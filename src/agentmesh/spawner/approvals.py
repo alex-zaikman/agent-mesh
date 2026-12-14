@@ -76,6 +76,29 @@ class Approvals:
         request.future.set_result(Verdict.APPROVED if event.approve else Verdict.DENIED)
         return True
 
+    async def remote_request(
+        self,
+        name: str,
+        auth: Authority,
+        proposal: Proposal,
+        wake: Received,
+        current: Callable[[], bool],
+        *,
+        native: bool,
+    ) -> tuple[Verdict, Pending] | None:
+        launch = auth.launch_id
+        if not launch:
+            return None
+        key = launch, wake.message_id, wake.delivery_attempt, proposal.operation_id
+        # A remote decision belongs to a single durable claimant.
+        if key in self.operations:
+            return None
+        verdict = await self.request(name, auth, proposal, wake, current, native=native)
+        pending = self.operations.get(key)
+        if pending and verdict in (Verdict.APPROVED, Verdict.DENIED):
+            return verdict, pending
+        return None
+
     async def request(
         self,
         name: str,

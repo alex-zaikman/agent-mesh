@@ -24,7 +24,7 @@ from agentmesh.database.evidence import Address, Ledger, Record
 from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.tasks import Tasks
-from agentmesh.spawner.approvals import Approvals
+from agentmesh.spawner.approvals import MAX_PROPOSALS, Approvals
 from agentmesh.spawner.transport import RemoteUnavailable, Session, now
 from agentmesh.steering.chat import Update
 
@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 class ReportingFailed(Exception):
     """The original thread did not confirm delivery."""
+
+    def __init__(self, operation: UUID | None) -> None:
+        self.operation = operation
+        super().__init__(str(operation) if operation else "relay evidence unavailable")
 
 
 def ledger(session: Session) -> Ledger | None:
@@ -53,6 +57,7 @@ class Decision:
     request: ConsentRequest
     verdict: Verdict
     deadline: float
+    address: Address
 
 
 class OwnerConsent:
@@ -66,11 +71,12 @@ class OwnerConsent:
         self.store = ledger(session)
         self.decisions: dict[UUID, Decision] = {}
         self.lock = asyncio.Lock()
-        self.failures: list[ReportingFailed] = []
+        self.failures: dict[UUID | None, ReportingFailed] = {}
 
     @property
     def workspace(self) -> str:
-        return getattr(self.approvals.chat, "workspace", "local")
+        workspace = getattr(self.approvals.chat, "workspace", None)
+        return workspace if isinstance(workspace, str) and workspace.strip() else ""
 
     async def decide(
         self, request: ConsentRequest, wake: Received, current: Callable[[], bool]
@@ -81,9 +87,12 @@ class OwnerConsent:
         name = session.binding.name
         auth = self.auth
         channel = self.approvals
+        workspace, thread = self.workspace, channel.thread
         refused = Result(ok=False)
         if (
             not self.store
+            or not workspace
+            or not thread
             or not session.peer
             or not auth.launch_id
             or not auth.matches(proposal, wake)
@@ -98,6 +107,8 @@ class OwnerConsent:
                 or prior.request != request.model_copy(update={"confirm": None})
                 or prior.verdict != request.confirm
                 or not await self.tasks.confirm_remote(name, wake)
+                or not self.original_thread(prior.address)
+                or channel.thread != prior.address.thread
                 or not current()
                 or now() >= prior.deadline
             ):
@@ -105,18 +116,22 @@ class OwnerConsent:
             return Result(
                 ok=True, decision=prior.verdict, seconds=prior.deadline - now()
             )
-        key = auth.launch_id, wake.id, wake.delivery_attempt, operation
-        if key in channel.operations or not await self.tasks.confirm_remote(name, wake):
+        if not await self.tasks.confirm_remote(name, wake):
             return refused
-        verdict = await channel.request(
-            name, auth, proposal, wake, current, native=request.native
+        decision = await channel.remote_request(
+            name,
+            auth,
+            proposal,
+            wake,
+            lambda: (
+                self.workspace == workspace and channel.thread == thread and current()
+            ),
+            native=request.native,
         )
-        pending = channel.operations.get(key)
-        if (
-            not pending
-            or not pending.card
-            or verdict not in (Verdict.APPROVED, Verdict.DENIED)
-        ):
+        if not decision:
+            return refused
+        verdict, pending = decision
+        if not pending.card:
             return refused
         identity = Evidence(
             session=session.generation,
@@ -124,37 +139,44 @@ class OwnerConsent:
             assignment=request.assignment,
             operation=operation,
         )
-        address = Address(channel.owner, self.workspace, channel.thread, pending.card)
+        address = Address(channel.owner, workspace, thread, pending.card)
         retention = self.tasks.remaining(wake.task_id)
-        await self.store.claim(
-            identity,
-            time() + retention,
-            verdict,
-            request.native,
-            digest(request),
-            address,
-        )
+        try:
+            await self.store.claim(
+                identity,
+                time() + retention,
+                verdict,
+                request.native,
+                digest(request),
+                address,
+            )
+        except JournalUnavailable:
+            self.failed(operation, "storage")
+            if pending.live():
+                await channel.report(
+                    wake.task_id,
+                    f"{operation} · Decision storage failed. Consent unavailable.",
+                )
+            return refused
         if not pending.live() or not current():
             return refused
-        self.decisions[operation] = Decision(request, verdict, pending.deadline)
+        self.decisions[operation] = Decision(
+            request, verdict, pending.deadline, address
+        )
         return Result(
             ok=True, decision=verdict, retention=self.tasks.remaining(wake.task_id)
         )
 
     async def observe(self, outcome: Outcome) -> Result:
-        if not self.store:
+        if (
+            not self.store
+            or outcome.evidence.session != self.session.generation
+            or outcome.evidence.worker != self.session.peer
+        ):
             return Result(ok=False)
         async with self.lock:
-            rows = await self.store.read(outcome.evidence)
-            if not rows:
+            if not await self.store.observe(outcome):
                 return Result(ok=False)
-            row = rows[0]
-            if outcome.effect and (
-                not row.native
-                or (outcome.effect == "created" and row.decision != Verdict.APPROVED)
-            ):
-                return Result(ok=False)
-            await self.store.observe(outcome)
             for record in await self.store.read(outcome.evidence):
                 if record.outcome.effect or not record.native:
                     await self.notify(record)
@@ -162,14 +184,23 @@ class OwnerConsent:
 
     def original_thread(self, address: Address) -> bool:
         return bool(
-            address.owner == self.approvals.owner
+            address.workspace
+            and address.owner == self.approvals.owner
             and address.workspace == self.workspace
             and address.thread
         )
 
+    def failed(self, operation: UUID | None, reason: str) -> None:
+        if operation not in self.failures and len(self.failures) >= MAX_PROPOSALS:
+            del self.failures[next(iter(self.failures))]
+        self.failures[operation] = ReportingFailed(operation)
+        logger.warning(
+            "remote status unconfirmed operation=%s error=%s", operation, reason
+        )
+
     async def notify(self, row: Record) -> None:
         address = row.address
-        if not self.store or not self.original_thread(address):
+        if not self.store or not self.original_thread(address) or row.expires <= time():
             return
         outcome = row.outcome
         receipt = "confirmed" if outcome.received else "unknown"
@@ -179,52 +210,59 @@ class OwnerConsent:
         if row.reported == status:
             return
         try:
-            async with asyncio.timeout(APPROVAL_TIMEOUT):
+            async with asyncio.timeout(min(APPROVAL_TIMEOUT, row.expires - time())):
                 await self.approvals.chat.post(
                     address.thread, Update(f"{outcome.evidence.operation} · {status}")
                 )
+                await self.store.reported(outcome.evidence, status)
+        except asyncio.CancelledError:
+            self.failed(outcome.evidence.operation, "cancelled")
+            raise
         except Exception as error:  # noqa: BLE001 - the durable row remains unreported
-            failure = ReportingFailed(str(outcome.evidence.operation))
-            self.failures[:] = [failure]
-            logger.warning(
-                "remote status unconfirmed operation=%s error=%s",
-                failure,
-                type(error).__name__,
-            )
-            return
-        await self.store.reported(outcome.evidence, status)
+            self.failed(outcome.evidence.operation, type(error).__name__)
+        else:
+            self.failures.pop(outcome.evidence.operation, None)
 
     async def reconcile(self, task: UUID | None = None) -> None:
         if not self.store:
             return
-        async with self.lock:
-            await self.store.purge()
-            async for row in self.store.entries(task):
-                if not self.original_thread(row.address):
-                    continue
-                identity = row.outcome.evidence
-                if (
-                    task is None
-                    and self.session.live()
-                    and (
-                        not row.outcome.received
-                        or row.native
-                        and row.outcome.effect in (None, "unknown")
-                    )
-                ):
-                    try:
-                        result = await self.session.call(
-                            identity, self.session.link.lease
-                        )
-                    except RemoteUnavailable:
-                        pass
-                    else:
-                        if result.outcome and result.outcome.evidence == identity:
-                            await self.store.observe(result.outcome)
-                            for updated in await self.store.read(identity):
-                                await self.notify(updated)
-                            continue
-                await self.notify(row)
+        try:
+            async with asyncio.timeout(APPROVAL_TIMEOUT), self.lock:
+                await self.store.purge()
+                self.failures.pop(None, None)
+                async for row in self.store.entries(task):
+                    await self.recover(row, lookup=task is None)
+        except (JournalUnavailable, TimeoutError) as error:
+            self.failed(None, type(error).__name__)
+
+    async def recover(self, row: Record, *, lookup: bool) -> None:
+        if not self.store:
+            return
+        if not self.original_thread(row.address) or row.expires <= time():
+            return
+        identity = row.outcome.evidence
+        if (
+            lookup
+            and self.session.live()
+            and (
+                not row.outcome.received
+                or row.native
+                and row.outcome.effect in (None, Effect.UNKNOWN)
+            )
+        ):
+            try:
+                result = await self.session.call(
+                    identity, min(self.session.link.lease, row.expires - time())
+                )
+            except RemoteUnavailable:
+                pass
+            else:
+                if result.outcome and result.outcome.evidence == identity:
+                    await self.store.observe(result.outcome)
+                    for updated in await self.store.read(identity):
+                        await self.notify(updated)
+                    return
+        await self.notify(row)
 
 
 class WorkerConsent:

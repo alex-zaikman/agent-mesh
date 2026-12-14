@@ -24,7 +24,7 @@ from sqlalchemy import (
 )
 
 from agentmesh.contract.approval import Verdict
-from agentmesh.contract.remote import Assignment, Binding, Evidence, Outcome
+from agentmesh.contract.remote import Assignment, Binding, Effect, Evidence, Outcome
 from agentmesh.database.connection import open_engine
 from agentmesh.database.tasks import finish
 
@@ -72,6 +72,7 @@ class Record:
     decision: Verdict
     native: bool
     reported: str | None
+    expires: float
 
 
 def key(identity: Evidence) -> dict[str, UUID | int]:
@@ -130,24 +131,32 @@ class Ledger:
 
         await finish(write)
 
-    async def observe(self, outcome: Outcome) -> None:
-        def update() -> None:
+    async def observe(self, outcome: Outcome) -> bool:
+        def update() -> bool:
             statement = (
                 records.update()
                 .filter_by(scope=self.scope, **key(outcome.evidence))
                 .where(records.c.expires > time())
             )
-            if outcome.received:
-                statement = statement.values(received=True)
             if outcome.effect:
-                statement = statement.where(
-                    records.c.effect.is_(None) | (records.c.effect == "unknown")
-                ).values(effect=outcome.effect)
-            if outcome.received or outcome.effect:
-                with open_engine(self.url) as engine, engine.begin() as db:
-                    db.execute(statement)
+                statement = statement.where(records.c.native.is_(True))
+                if outcome.effect == Effect.CREATED:
+                    statement = statement.where(records.c.decision == Verdict.APPROVED)
+            with open_engine(self.url) as engine, engine.begin() as db:
+                changed = False
+                if outcome.received:
+                    changed = bool(db.execute(statement.values(received=True)).rowcount)
+                if outcome.effect:
+                    result = db.execute(
+                        statement.where(
+                            records.c.effect.is_(None)
+                            | (records.c.effect == Effect.UNKNOWN)
+                        ).values(effect=outcome.effect)
+                    )
+                    changed |= bool(result.rowcount)
+                return changed
 
-        await finish(update)
+        return await finish(update)
 
     async def reported(self, identity: Evidence, status: str) -> None:
         def update() -> None:
@@ -209,7 +218,9 @@ class Ledger:
                         operation=row.operation,
                     )
                     outcome = Outcome(
-                        evidence=evidence, received=row.received, effect=row.effect
+                        evidence=evidence,
+                        received=row.received,
+                        effect=Effect(row.effect) if row.effect else None,
                     )
                     entries.append(
                         Record(
@@ -218,6 +229,7 @@ class Ledger:
                             Verdict(row.decision),
                             row.native,
                             row.reported,
+                            row.expires,
                         )
                     )
                 return entries

@@ -35,6 +35,7 @@ from agentmesh.sidecar.notices import NoticeKind as NoticeKind
 from agentmesh.sidecar.tasks import ProfileRefused as ProfileRefused
 from agentmesh.spawner.agent import Agent as Agent
 from agentmesh.spawner.agent import AgentNotice as AgentNotice
+from agentmesh.spawner.consent import ReportingFailed as ReportingFailed
 from agentmesh.spawner.errors import AgentNameInUse as AgentNameInUse
 from agentmesh.spawner.errors import CleanupUnconfirmed as CleanupUnconfirmed
 from agentmesh.spawner.errors import MeshClosed as MeshClosed

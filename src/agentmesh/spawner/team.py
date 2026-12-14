@@ -266,7 +266,8 @@ class Team:
             if self._capacity is not None and len(self._members) >= self._capacity:
                 raise ValueError("team capacity reached")
             identity = route.requester, link.host, link.peer, owner
-            if self.tasks.remotes.setdefault(name, identity) != identity:
+            reserved = self.tasks.remotes.get(name)
+            if reserved is not None and reserved != identity:
                 raise ValueError("reserved remote route")
             auth = Authority(frozenset(), partial(self._dispatch, name))
             proxy = Proxy(link, route, self.tasks, auth, self.approvals)
@@ -282,7 +283,13 @@ class Team:
                 auth,
                 proxy,
             )
-            member = await self._join(spec)
+            self.tasks.remotes[name] = identity
+            try:
+                member = await self._join(spec)
+            except BaseException:
+                if reserved is None:
+                    del self.tasks.remotes[name]
+                raise
             self._proxies[name] = proxy
             watcher = asyncio.create_task(
                 self._watch_remote(member, proxy), context=self._context.copy()
@@ -291,26 +298,24 @@ class Team:
             watcher.add_done_callback(self._watchers.discard)
             return member.agent
 
-    async def _finish_reply(self, task: UUID, operation: UUID) -> None:
-        # The final admission can reach Manager before its sender receives the receipt.
-        for proxy in tuple(self._proxies.values()):
+    async def _finish_replies(self, task: UUID) -> bool:
+        # Manager may see a result before its sender receives the receipt.
+        pending = set()
+        timeout = self.tasks.remaining(task)
+        for proxy in self._proxies.values():
+            if proxy.unconfirmed == task:
+                return False
             wake = proxy.auth.wake
-            if (
-                wake
-                and wake.task_id == task
-                and (receipt := proxy.replies.get(operation))
-            ):
-                try:
-                    async with asyncio.timeout(
-                        min(proxy.session.link.lease, self.tasks.remaining(task))
-                    ):
-                        await receipt.wait()
-                except TimeoutError:
-                    logger.warning(
-                        "remote receipt unconfirmed task=%s operation=%s",
-                        task,
-                        operation,
-                    )
+            if wake and wake.task_id == task and proxy.replies:
+                timeout = min(timeout, proxy.session.link.lease)
+                pending.update(proxy.replies.values())
+        if not pending:
+            return True
+        done, missing = await asyncio.wait(pending, timeout=timeout)
+        if missing or not all(reply.result() for reply in done):
+            logger.warning("remote receipt unconfirmed task=%s", task)
+            return False
+        return True
 
     async def wait_remote(self, agent: Agent, message_id: UUID) -> None:
         """Confirm the current or most recently finished turn before shutdown."""
@@ -556,7 +561,7 @@ class Team:
             failure
             for proxy in self._proxies.values()
             if proxy.consent
-            for failure in proxy.consent.failures
+            for failure in proxy.consent.failures.values()
         )
 
     async def reconcile_remote(self, task: UUID | None = None) -> None:

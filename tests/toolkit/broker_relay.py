@@ -17,6 +17,7 @@ class BrokerRelay:
     """Observe progress and control delivery of real broker traffic."""
 
     def __init__(self) -> None:
+        self.on_accept: Callable[[], None] | None = None
         self.accepted: asyncio.Queue[float] = asyncio.Queue()
         self.terminated = asyncio.Event()
         self.retries = 0
@@ -69,6 +70,8 @@ class BrokerRelay:
             def accept(
                 reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             ) -> None:
+                if self.on_accept:
+                    self.on_accept()
                 self.accepted.put_nowait(asyncio.get_running_loop().time())
                 self._connections.put_nowait(writer)
                 sessions.create_task(_relay(reader, writer, target, self))

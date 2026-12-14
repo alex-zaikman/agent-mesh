@@ -68,6 +68,7 @@ class Socket:
         self.request = request
         self.deadline = deadline
         self.clients: set[asyncio.Task[None]] = set()
+        self.receipts: list[asyncio.Task[Result] | asyncio.Task[None]] = []
         self.pending = 0
         self.calls = 0
         self.closed = False
@@ -112,11 +113,19 @@ class Socket:
         self.clients.add(task)
         task.add_done_callback(self.clients.discard)
 
-    async def close(self) -> None:
+    async def close(self) -> bool:
+        completed = self.closed
         self.closed = True
         for task in self.clients:
             task.cancel()
-        await asyncio.gather(*self.clients, return_exceptions=True)
+        if not completed:
+            for receipt in self.receipts:
+                receipt.cancel()
+        await asyncio.gather(*self.clients, *self.receipts, return_exceptions=True)
+        return all(
+            not receipt.cancelled() and receipt.exception() is None
+            for receipt in self.receipts
+        )
 
     async def serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -200,18 +209,19 @@ class Socket:
             writer.write(encode_frame(response))
             await writer.drain()
             if isinstance(response, Sent) and isinstance(response.receipt, SendReceipt):
-                await self.session.call(
-                    ReplyReceipt(
-                        assignment=self.request.assignment,
-                        operation=request.operation_id,
-                    ),
-                    self.session.link.lease,
+                # The runtime may disconnect as soon as it reads Sent.
+                receipt = ReplyReceipt(
+                    assignment=self.request.assignment,
+                    operation=request.operation_id,
                 )
+                call = self.session.call(receipt, self.session.link.lease)
+                self.receipts.append(asyncio.create_task(call))
             elif isinstance(response, Decided) and response.receipt.result in (
                 Verdict.APPROVED,
                 Verdict.DENIED,
             ):
-                await self.consent.report(request.operation_id)
+                report = self.consent.report(request.operation_id)
+                self.receipts.append(asyncio.create_task(report))
 
 
 class Worker:
@@ -221,13 +231,13 @@ class Worker:
         self.session = Session(link, route, self.handle)
         self.factory = factory
         self.store = ledger(self.session)
-        self.busy = False
+        self.turn = asyncio.Lock()
 
     async def handle(self, request: Request) -> Result:
         if isinstance(request, Evidence) and self.store:
             rows = await self.store.read(request)
             return Result(ok=True, outcome=rows[0].outcome if rows else None)
-        if self.busy or not isinstance(request, Wake):
+        if not isinstance(request, Wake):
             return Result(ok=False)
         wake = request.wake
         route = self.session.binding
@@ -237,53 +247,57 @@ class Worker:
             or request.assignment != Assignment.for_wake(request.assignment.proxy, wake)
         ):
             return Result(ok=False)
-        self.busy = True
-        try:
-            start = now()
-            grant = await self.session.call(
-                Grant(assignment=request.assignment), self.session.link.lease
-            )
-            deadline = start + grant.seconds
-            consent = WorkerConsent(
-                self.session,
-                self.store,
-                request.assignment,
-                deadline,
-                start + grant.retention,
-            )
-            socket = Socket(self.session, request, deadline, consent)
-            factory = self.factory
-            if isinstance(factory, HarnessSpec):
-                native = factory.config.native_approvals
-                factory = local_builder(
-                    replace(
-                        factory,
-                        approvals=self.store is not None,
-                        gate=socket.gate if native else None,
-                        report=socket.report if native else None,
-                        fresh=True,
-                    )
+        # A cancelled turn may still be unwinding its runtime and socket.
+        async with self.turn:
+            try:
+                return await self.run(request)
+            finally:
+                if self.store:
+                    await self.store.purge()
+
+    async def run(self, request: Wake) -> Result:
+        wake = request.wake
+        start = now()
+        grant = await self.session.call(
+            Grant(assignment=request.assignment), self.session.link.lease
+        )
+        deadline = start + grant.seconds
+        consent = WorkerConsent(
+            self.session,
+            self.store,
+            request.assignment,
+            deadline,
+            start + grant.retention,
+        )
+        socket = Socket(self.session, request, deadline, consent)
+        factory = self.factory
+        if isinstance(factory, HarnessSpec):
+            native = factory.config.native_approvals
+            factory = local_builder(
+                replace(
+                    factory,
+                    approvals=self.store is not None,
+                    gate=socket.gate if native else None,
+                    report=socket.report if native else None,
+                    fresh=True,
                 )
-            with socket_path() as path, message_context(wake):
-                async with asyncio.timeout_at(deadline):
-                    if not socket.live():
-                        raise RemoteUnavailable
-                    async with await asyncio.start_unix_server(
-                        socket.accept, path=path, limit=MAX_FRAME_BYTES
-                    ):
-                        try:
-                            async with factory(path) as started:
-                                if not socket.live():
-                                    raise RemoteUnavailable
-                                await started.runtime.wake(wake.payload)
-                                socket.closed = True
-                        finally:
-                            await socket.close()
-            return Result(ok=True)
-        finally:
-            self.busy = False
-            if self.store:
-                await self.store.purge()
+            )
+        with socket_path() as path, message_context(wake):
+            async with asyncio.timeout_at(deadline):
+                if not socket.live():
+                    raise RemoteUnavailable
+                async with await asyncio.start_unix_server(
+                    socket.accept, path=path, limit=MAX_FRAME_BYTES
+                ):
+                    try:
+                        async with factory(path) as started:
+                            if not socket.live():
+                                raise RemoteUnavailable
+                            await started.runtime.wake(wake.payload)
+                            socket.closed = True
+                    finally:
+                        confirmed = await socket.close()
+        return Result(ok=confirmed)
 
 
 async def serve_worker(
