@@ -7,7 +7,6 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from time import time_ns
 from uuid import uuid4
 
 from mcp import Client
@@ -38,6 +37,7 @@ from agentmesh.steering.chat import (
     Reply,
     Request,
     Update,
+    now,
 )
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.mcpprocess import shim_parameters
@@ -48,12 +48,13 @@ class LocalChat:
     def __init__(self) -> None:
         self.incoming: asyncio.Queue[Input | None] = asyncio.Queue()
         self.posts: asyncio.Queue[tuple[str, Output, Post]] = asyncio.Queue()
-        self.clock = Decimal(time_ns()) / 10**9
+        self.started_at = now()
+        self.clock = self.started_at
         self.confirm = asyncio.Event()
         self.confirm.set()
 
     def tick(self) -> Decimal:
-        self.clock = max(self.clock + Decimal("0.000001"), Decimal(time_ns()) / 10**9)
+        self.clock = max(self.clock + Decimal("0.000001"), now())
         return self.clock
 
     def send(

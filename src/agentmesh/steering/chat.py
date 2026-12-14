@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from time import time_ns
 from typing import Protocol
+
+
+def now() -> Decimal:
+    """Return Unix seconds in the same units as chat ordering keys."""
+    return Decimal(time_ns()) / 10**9
 
 
 @dataclass(frozen=True)
@@ -58,5 +64,10 @@ type Output = Update | Question | Approval
 
 
 class Chat(Protocol):
+    @property
+    def started_at(self) -> Decimal:
+        """Start of this intake session, before any input can be queued."""
+        ...
+
     def inputs(self) -> AsyncIterator[Input]: ...
     async def post(self, thread: str, message: Output) -> Post: ...

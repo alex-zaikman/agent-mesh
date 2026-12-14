@@ -10,6 +10,7 @@ from typing import Any
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from agentmesh.steering.chat import now
 from agentmesh.steering.slack import Slack
 from tests.toolkit.ports import ANY_FREE_PORT
 
@@ -27,6 +28,7 @@ class SlackPeer:
         self.server = TestServer(app, port=ANY_FREE_PORT)
 
     async def open(self, _: web.Request) -> web.Response:
+        self.opened_at = now()
         return web.json_response(
             {"ok": True, "url": str(self.server.make_url("/socket").with_scheme("ws"))}
         )

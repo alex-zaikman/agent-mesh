@@ -65,6 +65,8 @@ class TestSlack:
     async def test_reconnect_retains_the_confirmed_card_and_dm(self) -> None:
         peer = SlackPeer()
         async with peer.connect() as chat:
+            started = chat.started_at
+            assert started <= peer.opened_at
             await peer.message()
             root = await anext(peer.inputs)
             card = await chat.post(
@@ -72,6 +74,7 @@ class TestSlack:
             )
             await chat.socket.connect_to_new_endpoint(force=True)
             peer.ws = await peer.sessions.get()
+            assert chat.started_at == started
             await peer.message(channel="D2")
             await peer.click(card.id, "opaque")
             assert await anext(peer.inputs) == Decision(

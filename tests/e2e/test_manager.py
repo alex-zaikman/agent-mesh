@@ -17,10 +17,31 @@ from agentmesh.contract.team import SEND_TOOL, ManagementStatus
 from agentmesh.spawner import Kind, SpawnContract
 from agentmesh.spawner.manager import STEER
 from agentmesh.steering.chat import Question, Update
-from tests.toolkit.chat import Workforce, arguments, card, hire, shim
+from tests.toolkit.chat import LocalChat, Workforce, arguments, card, hire, shim
 
 
 class TestManager:
+    async def test_startup_accepts_queued_request_once_and_ignores_previous_session(
+        self, tmp_path: Path
+    ) -> None:
+        previous = LocalChat().send("previous session")
+        team = Workforce(tmp_path)
+        team.chat.incoming.put_nowait(previous)
+        first = team.chat.send("during startup")
+        team.chat.incoming.put_nowait(first)
+        async with team.run():
+            later = team.chat.send("after startup")
+            assert await team.manager.turns.get() == "during startup"
+            await team.post(
+                later.thread,
+                Update(f"Already working. Reply in thread {first.thread}."),
+            )
+            opening = await team.manager.messages.get()
+            await team.manager.reply(opening, Kind.UPDATE, "working")
+            await team.post(first.thread, Update("working"))
+            await team.manager.reply(opening, Kind.RESULT, "done")
+            await team.post(first.thread, Update("done"))
+
     async def test_steer_answer_steer_and_reuse(self, tmp_path: Path) -> None:
         team = Workforce(tmp_path)
         chat, manager = team.chat, team.manager

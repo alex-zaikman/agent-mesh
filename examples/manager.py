@@ -4,8 +4,9 @@ Use absolute paths and dedicated, trusted Codex profiles under
 ROOT/{manager,worker}/state/home/.codex. Configure a single-workspace Slack
 app with Socket Mode (connections:write), interactivity, a writable Messages
 tab, message.im events and the im:history and chat:write bot scopes.
-Send the bot a DM and continue in the thread. Only native creation of a
-small .txt file at workspace root is eligible for one-time approval.
+Wait for the ready message, then DM the bot and continue in the thread.
+Only creation of a small .txt file at workspace root is eligible for
+one-time native approval.
 """
 
 from __future__ import annotations
@@ -68,14 +69,16 @@ async def run(server: Path, cli: Path, shim: Path, root: Path) -> None:
             bot_token=settings.slack_bot_token.get_secret_value(),
         ) as chat,
     ):
-        await Manager(
+        manager = Manager(
             mesh,
             chat,
             settings.slack_owner_id,
             config("manager"),
             profiles={"codex": profile},
             workers=frozenset({"worker"}),
-        ).run()
+        )
+        print("Slack manager ready. Send the bot a DM.", flush=True)
+        await manager.run()
 
 
 if __name__ == "__main__":
