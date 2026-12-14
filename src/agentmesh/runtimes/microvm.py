@@ -26,6 +26,7 @@ from agentmesh.runtimes.vfkit import Assets, Job, listen
 from agentmesh.runtimes.vsock import GuestStream
 
 logger = logging.getLogger(__name__)
+PROFILES_DISABLED = "VM profiles disabled"
 
 
 @dataclass
@@ -40,7 +41,7 @@ class MicroVMRuntime:
         self, attempt: UUID, mode: AllocationMode = AllocationMode.PROVIDER_FREE
     ) -> VM:
         if mode != AllocationMode.PROVIDER_FREE:
-            raise SandboxError("VM profiles disabled")
+            raise SandboxError(PROFILES_DISABLED)
         return VM(self, Allocation(scope=self.scope, attempt=attempt, mode=mode))
 
     async def pending(self) -> AsyncIterator[VM]:
@@ -187,13 +188,13 @@ class VM:
             await self._save(unresolved=reason)
 
     def expect(self, provider: str | None, epoch: str) -> None:
-        raise SandboxError("VM profiles disabled")
+        raise SandboxError(PROFILES_DISABLED)
 
     async def link_attach(self, request: UUID) -> None:
-        raise SandboxError("VM profiles disabled")
+        raise SandboxError(PROFILES_DISABLED)
 
     async def revoked(self, request: UUID, epoch: str) -> None:
-        raise SandboxError("VM profiles disabled")
+        raise SandboxError(PROFILES_DISABLED)
 
     async def verify(self, *, detaching: str | None = None) -> None:
-        raise SandboxError("VM profiles disabled")
+        raise SandboxError(PROFILES_DISABLED)

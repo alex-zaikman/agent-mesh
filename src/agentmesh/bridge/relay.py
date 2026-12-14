@@ -25,6 +25,14 @@ from agentmesh.contract.relay import (
 )
 from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
 
+TRANSPORT_ERRORS = (
+    OSError,
+    ValueError,
+    EOFError,
+    ExceptionGroup,
+    asyncio.LimitOverrunError,
+)
+
 type Output = Callable[[bytes], Awaitable[None]]
 
 
@@ -191,7 +199,7 @@ async def main() -> int:
             listener.bind(path)
             listener.listen(1)
             return await serve(listener, path)
-    except OSError, ValueError, EOFError, ExceptionGroup, asyncio.LimitOverrunError:
+    except TRANSPORT_ERRORS:
         # Diagnostics on this stream must never become application frames.
         return RelayExit.TRANSPORT
 

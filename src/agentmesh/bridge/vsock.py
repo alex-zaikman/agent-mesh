@@ -6,7 +6,7 @@ import socket
 import sys
 from pathlib import Path
 
-from agentmesh.bridge.relay import run
+from agentmesh.bridge.relay import TRANSPORT_ERRORS, run
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.relay import VSOCK_PORT, RelayExit, packet, terminal
 
@@ -37,13 +37,7 @@ async def main() -> None:
         try:
             try:
                 status = await run(listener, path, source, emit, AGENT)
-            except (
-                OSError,
-                ValueError,
-                EOFError,
-                ExceptionGroup,
-                asyncio.LimitOverrunError,
-            ):
+            except TRANSPORT_ERRORS:
                 status = RelayExit.TRANSPORT
             host.write(terminal(status))
             await host.drain()
