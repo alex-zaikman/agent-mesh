@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,13 +18,23 @@ from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
 from agentmesh.contract.relay import GUEST_PYTHON
+from agentmesh.credentials.grants import AuthBinding
+from agentmesh.runtimes.openshell import AuthVolume, volume_name
 from agentmesh.runtimes.sandbox import AllocationMode, SandboxError
 from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.spawner import SpawnContract, UnresolvedAllocation, open_mesh
 from agentmesh.spawner.openshell import OpenShell
 from tests.toolkit.access import qualify_access
 from tests.toolkit.examples import run_example
-from tests.toolkit.gateway import WORKSPACE, connect, docker, images, isolated
+from tests.toolkit.gateway import (
+    WORKSPACE,
+    connect,
+    docker,
+    images,
+    isolated,
+    volume,
+    witness,
+)
 from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned
@@ -66,6 +77,7 @@ def factory_for(
         workspace=WORKSPACE,
         state=state,
         profiles={PROFILE: PROVIDER} if approved else None,
+        auth_profile=PROFILE if approved else None,
         image=image,
         argv=(
             "/bin/sh",
@@ -82,21 +94,6 @@ def factory_for(
             "$HOME",
         ),
     )
-
-
-async def witness(channel: grpc.aio.Channel, name: str, argv: list[str]) -> None:
-    stream = OpenShellStub(channel).ExecSandbox(
-        pb.ExecSandboxRequest(
-            workspace_scope=dm.WorkspaceSelector(workspace=WORKSPACE),
-            sandbox=name,
-            command=argv,
-            request_id=str(uuid4()),
-            no_login_shell=True,
-        ),
-        timeout=10,
-    )
-    exits = [event.exit.exit_code async for event in stream if event.HasField("exit")]
-    assert exits == [0], exits
 
 
 async def resources(channel: grpc.aio.Channel) -> list[pb.Sandbox]:
@@ -123,7 +120,12 @@ class LostReply(grpc.aio.UnaryUnaryClientInterceptor):
         call = await continuation(client_call_details, request)
         if type(request).__name__ == self.stage:
             response = await call
-            await hold(response.receipt.desired.sandbox_id)
+            if isinstance(request, pb.CreateSandboxRequest):
+                await hold(response.sandbox.metadata.id)
+            elif isinstance(request, pb.DeleteSandboxRequest):
+                await hold(response.sandbox_id)
+            else:
+                await hold(response.receipt.desired.sandbox_id)
         return call
 
 
@@ -138,12 +140,21 @@ async def crash(directory: Path, image: str, stage: str) -> None:
             await hold((await runtime.new(uuid4()).allocate()).id)
             return
         sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
-        identity = await sandbox.allocate()
+        selected, expected = await grants.check_provider(sandbox, PROFILE)
+        identity = await sandbox.allocate(selected)
         grant = await grants.attach(
-            sandbox, uuid4(), PROFILE, datetime.now(UTC) + timedelta(minutes=2)
+            sandbox,
+            uuid4(),
+            PROFILE,
+            datetime.now(UTC) + timedelta(minutes=2),
+            expected,
         )
         await grants.revoke(sandbox, grant)
         await sandbox.stop()
+        if stage == "DeleteSandboxRequest":
+            await sandbox.release()
+            await sandbox.destroy()
+            raise AssertionError("missed deletion")
         assert stage == "stopped"
         await hold(identity.id)
 
@@ -168,9 +179,10 @@ async def recover_crash(
     try:
         assert process.stdout
         original = (await process.stdout.readline()).decode().strip()
-        assert original and [s.metadata.id for s in await resources(channel)] == [
-            original
-        ]
+        ids = [s.metadata.id for s in await resources(channel)]
+        assert original and (
+            ids == [original] or (stage == "DeleteSandboxRequest" and not ids)
+        )
     finally:
         if process.returncode is None:
             process.kill()
@@ -311,26 +323,69 @@ async def missing_image(channel: grpc.aio.Channel, state: Path) -> None:
     logger.info("missing image refused, unconfirmed stop retained as unresolved")
 
 
+async def refuse_mount(
+    channel: grpc.aio.Channel, state: Path, image: str, case: str
+) -> None:
+    factory = factory_for(channel, state, image)
+    async with factory.managed("worker") as (runtime, grants):
+        saved = await runtime.store.enroll(AuthBinding(PROFILE, PROVIDER, "fixture"))
+        details = AuthVolume(volume_name(saved.volume), WORKSPACE)
+        labels = {} if case == "unlabeled" else details.labels
+        with nullcontext() if case == "missing" else volume(details.name, labels):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            with pytest.raises(grpc.aio.AioRpcError) as refusal:
+                await sandbox.allocate(saved.volume)
+            assert refusal.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            reason = {
+                "missing": f"docker volume '{details.name}' does not exist",
+                "unlabeled": f"docker volume '{details.name}': external resource not admitted by required labels",
+                "disabled": "caller driver config is disabled",
+            }[case]
+            assert reason in refusal.value.details()
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(sandbox, 30, grants)
+            assert not sandbox.allocation.result and not sandbox.allocation.released
+            assert await resources(channel) == []
+            assert not docker("ps", "-aq", "--filter", f"volume={details.name}")
+    with pytest.raises(UnresolvedAllocation):
+        await factory.reconcile("worker")
+    logger.info("%s volume refused and quarantined", case)
+
+
 async def main() -> None:
     with TemporaryDirectory() as tmp, images() as image:
         async with isolated(Path(tmp)) as channel, asyncio.timeout(360):
+            for case in ("missing", "unlabeled"):
+                await refuse_mount(channel, Path(tmp) / case, image, case)
             await qualify(channel, Path(tmp) / "state", image)
             async with qualify_access(channel, Path(tmp), image):
                 await profiled_example(Path(tmp), image)
-                for stage in (
-                    "AttachSandboxProviderRequest",
-                    "DetachSandboxProviderRequest",
-                    "stopped",
-                ):
-                    await recover_crash(
-                        factory_for(channel, Path(tmp) / "state", image),
-                        channel,
-                        Path(tmp),
-                        image,
-                        stage,
-                    )
-            await missing_image(channel, Path(tmp) / "missing")
-        logger.info("qualification workspace empty and removed")
+                enrolled = factory_for(
+                    channel, Path(tmp) / "state", image, approved=True
+                )
+                details = await enrolled.prepare_auth_volume("worker")
+                with volume(details.name, details.labels):
+                    for stage in (
+                        "CreateSandboxRequest",
+                        "DeleteSandboxRequest",
+                        "AttachSandboxProviderRequest",
+                        "DetachSandboxProviderRequest",
+                        "stopped",
+                    ):
+                        await recover_crash(
+                            factory_for(channel, Path(tmp) / "state", image),
+                            channel,
+                            Path(tmp),
+                            image,
+                            stage,
+                        )
+            await missing_image(channel, Path(tmp) / "missing-image")
+        with TemporaryDirectory() as disabled:
+            async with isolated(Path(disabled), mounts=False) as channel:
+                await refuse_mount(
+                    channel, Path(disabled) / "worker", image, "disabled"
+                )
+        logger.info("qualification workspaces empty and removed")
 
 
 if __name__ == "__main__":

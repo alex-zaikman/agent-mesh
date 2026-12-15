@@ -51,10 +51,17 @@ class Compute(OpenShellPeer):
         self.finish.set()
         self.delete = asyncio.Event()
         self.delete.set()
+        self.omit_next_mount = False
         self.lose_create = False
         self.reject: Failure | None = None
         self.restrictions = []
         self.lose_delete = False
+        self.stopping = asyncio.Event()
+        self.stop = asyncio.Event()
+        self.stop.set()
+        self.lookup = asyncio.Event()
+        self.lookup.set()
+        self.looking_up = asyncio.Event()
         self.stop_failed = False
         self.conflict: str | None = None
         self.relay = "normal"
@@ -63,7 +70,11 @@ class Compute(OpenShellPeer):
         self.attached: asyncio.Queue[str] = asyncio.Queue()
         self.detached: asyncio.Queue[str] = asyncio.Queue()
         self.next_lookup: grpc.StatusCode | tuple[str, str] | None = None
+        self.provider_id = str(uuid4())
+        self.provider_version = 1
         self.lookups: list[tuple[str, str]] = []
+        self.fail_status = False
+        self.fail_read = False
         self.lost_attach = False
         self.lost_detach = False
         self.reject_detach = False
@@ -80,6 +91,8 @@ class Compute(OpenShellPeer):
     ) -> pb.ProviderResponse:
         workspace = request.workspace_scope.workspace
         name = request.name
+        self.looking_up.set()
+        await self.lookup.wait()
         self.lookups.append((workspace, name))
         outcome, self.next_lookup = self.next_lookup, None
         if isinstance(outcome, grpc.StatusCode):
@@ -87,7 +100,14 @@ class Compute(OpenShellPeer):
         elif outcome is not None:
             workspace, name = outcome
         return pb.ProviderResponse(
-            provider=dm.Provider(metadata=dm.ObjectMeta(workspace=workspace, name=name))
+            provider=dm.Provider(
+                metadata=dm.ObjectMeta(
+                    workspace=workspace,
+                    name=name,
+                    id=self.provider_id,
+                    resource_version=self.provider_version,
+                )
+            )
         )
 
     def mutate(
@@ -113,6 +133,8 @@ class Compute(OpenShellPeer):
             receipt_id=request.request_id,
         )
         receipt.kind = kind
+        receipt.desired.provider_id = self.provider_id
+        receipt.desired.provider_resource_version = self.provider_version
         receipt.desired.sandbox = request.sandbox
         receipt.desired.sandbox_id = sandbox.metadata.id
         receipt.desired.attachment_epoch = sandbox.spec.provider_attachment_epoch
@@ -153,6 +175,8 @@ class Compute(OpenShellPeer):
         request: pb.GetSandboxProviderStatusRequest,
         context: grpc.aio.ServicerContext,
     ) -> pb.GetSandboxProviderStatusResponse:
+        if self.fail_status:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "status unavailable")
         receipt = self.receipts[request.receipt_id]
         attach = receipt.kind == pb.PROVIDER_MUTATION_KIND_ATTACH
         if not attach:
@@ -193,18 +217,30 @@ class Compute(OpenShellPeer):
         self.created.put_nowait(request.name)
         if self.lose_create:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
-        return pb.SandboxResponse(sandbox=sandbox)
+        return self._snapshot(sandbox)
 
     async def GetSandbox(
         self, request: pb.GetSandboxRequest, context: grpc.aio.ServicerContext
     ) -> pb.SandboxResponse:
+        if self.fail_read:
+            self.fail_read = False
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lookup unavailable")
         if request.name not in self.resources:
             await context.abort(grpc.StatusCode.NOT_FOUND, "gone")
-        return pb.SandboxResponse(sandbox=self.resources[request.name])
+        return self._snapshot(self.resources[request.name])
+
+    def _snapshot(self, sandbox: pb.Sandbox) -> pb.SandboxResponse:
+        response = pb.SandboxResponse(sandbox=sandbox)
+        if self.omit_next_mount:
+            self.omit_next_mount = False
+            alter_mount(response.sandbox, "missing")
+        return response
 
     async def StopSandbox(
         self, request: pb.StopSandboxRequest, context: grpc.aio.ServicerContext
     ) -> pb.SandboxResponse:
+        self.stopping.set()
+        await self.stop.wait()
         if self.stop_failed:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "unknown")
         sandbox = self.resources[request.name]
@@ -219,6 +255,12 @@ class Compute(OpenShellPeer):
         self, request: pb.DeleteSandboxRequest, context: grpc.aio.ServicerContext
     ) -> pb.DeleteSandboxResponse:
         await self.delete.wait()
+        if self.conflict == "late mount":
+            self.resources[request.name].spec.template.ClearField("driver_config")
+            return pb.DeleteSandboxResponse(
+                outcome=pb.DELETION_OUTCOME_COMPLETED,
+                sandbox_id=self.resources[request.name].metadata.id,
+            )
         sandbox = self.resources.pop(request.name)
         assert sandbox.status.phase == pb.SANDBOX_PHASE_STOPPED
         self.deleted.put_nowait(request.name)
@@ -346,7 +388,10 @@ def stdout(data: bytes) -> pb.ExecSandboxEvent:
 
 @asynccontextmanager
 async def compute(
-    directory: Path, *, profiles: dict[str, str] | None = None
+    directory: Path,
+    *,
+    profiles: dict[str, str] | None = None,
+    auth_profile: str | None = None,
 ) -> AsyncIterator[tuple[Compute, OpenShell]]:
     peer = Compute()
     async with serve_openshell(peer) as (_, channel):
@@ -356,9 +401,40 @@ async def compute(
                 channel,
                 gateway="local",
                 profiles=profiles,
+                auth_profile=auth_profile,
                 workspace=WORKSPACE,
                 state=directory,
                 image="prepared",
                 argv=("/bin/cat",),
             ),
         )
+
+
+def worker_config(
+    factory: OpenShell,
+    profile: str | None = None,
+    provider: str | None = None,
+    *,
+    enabled: bool = True,
+) -> OpenShell:
+    return OpenShell(
+        factory.channel,
+        gateway=factory.gateway,
+        workspace=factory.workspace,
+        state=factory.state,
+        image=factory.image,
+        argv=factory.argv,
+        profiles={profile: provider} if profile and provider else None,
+        auth_profile=profile if enabled else None,
+    )
+
+
+def alter_mount(remote: pb.Sandbox, fault: str) -> None:
+    config = remote.spec.template.driver_config
+    mounts = config["docker"]["mounts"]
+    if fault == "extra":
+        mounts.append(dict(mounts[0]))
+    elif fault == "missing":
+        config.Clear()
+    else:
+        mounts[0][fault] = True if fault == "read_only" else "different"

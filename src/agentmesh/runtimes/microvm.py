@@ -50,6 +50,7 @@ class MicroVMRuntime:
         for row in await self.store.pending():
             if (
                 row.scope != self.scope
+                or row.volume is not None
                 or row.mode != AllocationMode.PROVIDER_FREE
                 or row.sandbox_id not in (None, row.attempt.hex)
             ):
@@ -70,7 +71,9 @@ class VM(StoredSandbox):
         self.stream: GuestStream | None = None
         self.monitor: asyncio.Task[None] | None = None
 
-    async def allocate(self) -> SandboxIdentity:
+    async def allocate(self, volume: UUID | None = None) -> SandboxIdentity:
+        if volume is not None:
+            raise SandboxError(PROFILES_DISABLED)
         if self.reserved or self.interrupted:
             raise SandboxError("allocation unavailable")
         await self._reserve()
@@ -198,6 +201,12 @@ class VM(StoredSandbox):
             await self._save(unresolved=reason)
 
     def expect(self, provider: str | None, epoch: str) -> None:
+        raise SandboxError(PROFILES_DISABLED)
+
+    async def identity_conflict(self) -> None:
+        raise SandboxError(PROFILES_DISABLED)
+
+    async def observe_mount(self, config: object, admitting: bool) -> None:
         raise SandboxError(PROFILES_DISABLED)
 
     async def link_attach(self, request: UUID) -> None:

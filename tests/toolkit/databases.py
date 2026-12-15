@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from os import getenv
@@ -9,8 +10,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import URL, Engine, create_engine, select
+from sqlalchemy import URL, Connection, Engine, create_engine, event, select
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -91,3 +93,22 @@ def journal_url(tmp_path: Path) -> Iterator[URL]:
             yield isolated_url
     else:
         yield local_database(tmp_path / "journal.db")
+
+
+@contextmanager
+def interrupt_commit(engine: Engine, *, rollback: bool) -> Iterator[None]:
+    """Fail the database commit or lose the waiting caller during commit."""
+    loop = asyncio.get_running_loop()
+    caller = asyncio.current_task()
+    assert caller
+
+    def interrupt(connection: Connection) -> None:
+        if rollback:
+            raise SQLAlchemyError("commit refused")
+        loop.call_soon_threadsafe(caller.cancel)
+
+    event.listen(engine, "commit", interrupt)
+    try:
+        yield
+    finally:
+        event.remove(engine, "commit", interrupt)

@@ -213,20 +213,23 @@ class DedicatedTurns:
             deadline = datetime.now(UTC) + timedelta(
                 seconds=self.deadline - asyncio.get_running_loop().time()
             )
+            volume = expected = None
             if profile:
                 if not self.grants:
                     raise GrantDenied("no grant policy")
-                await self.grants.check_provider(sandbox, profile)
+                volume, expected = await self.grants.check_provider(sandbox, profile)
                 if not self.live():
                     raise TimeoutError
-            await sandbox.allocate()
+            await sandbox.allocate(volume)
             if profile and self.grants:
-                self.grant = await self.grants.attach(sandbox, task, profile, deadline)
+                self.grant = await self.grants.attach(
+                    sandbox, task, profile, deadline, expected
+                )
                 if not self.live():
                     raise TimeoutError
             await sandbox.prepare_bridge(self.deadline)
             if self.grant and self.grants:
-                await self.grants.ready(sandbox, self.grant)
+                await self.grants.ready(sandbox, self.grant, expected)
             # A cancelled session can still be draining a task journal write.
             session = asyncio.create_task(self._handoff(sandbox))
             try:

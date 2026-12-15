@@ -9,7 +9,7 @@ from base64 import b32encode
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -17,6 +17,9 @@ from pydantic import BaseModel, ConfigDict
 from agentmesh.contract.relay import RelayExit, Start
 from agentmesh.contract.sandbox import SandboxIdentity
 from agentmesh.proc.tasks import join_shutdown
+
+if TYPE_CHECKING:
+    from google.protobuf.struct_pb2 import Struct
 
 
 class UnresolvedAllocation(RuntimeError):
@@ -57,6 +60,7 @@ class Allocation(BaseModel):
     scope: Scope
     attempt: UUID
     mode: AllocationMode
+    volume: UUID | None = None
     sandbox_id: str | None = None
     instance: str | None = None
     epoch: str | None = None
@@ -69,6 +73,10 @@ class Allocation(BaseModel):
     delete_request: UUID | None = None
     result: AllocationResult | None = None
     unresolved: str | None = None
+
+    @property
+    def allows_auth_volume(self) -> bool:
+        return self.mode == AllocationMode.PROFILED
 
     @property
     def name(self) -> str:
@@ -119,7 +127,9 @@ class StoredSandbox:
 class Sandbox(Protocol):
     @property
     def allocation(self) -> Allocation: ...
-    async def allocate(self) -> SandboxIdentity: ...
+    async def allocate(self, volume: UUID | None = None) -> SandboxIdentity: ...
+    async def identity_conflict(self) -> None: ...
+    async def observe_mount(self, config: Struct, admitting: bool) -> None: ...
     async def link_attach(self, request: UUID) -> None: ...
     def expect(self, provider: str | None, epoch: str) -> None: ...
     async def verify(self, *, detaching: str | None = None) -> None: ...
