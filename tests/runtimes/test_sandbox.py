@@ -12,11 +12,12 @@ from grpc.aio import AioRpcError
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agentmesh.runtimes.sandbox import AllocationResult
+from agentmesh.runtimes.sandbox import AllocationMode, AllocationResult
 from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.spawner import UnresolvedAllocation
+from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.openshellpeer import Failure
-from tests.toolkit.sandboxes import compute
+from tests.toolkit.sandboxes import alter_mount, compute, worker_config
 
 
 class TestSandboxRecovery:
@@ -181,3 +182,49 @@ class TestSandboxRecovery:
                     await factory.reconcile("worker")
                 assert [await peer.deleted.get() for _ in names] == names
                 assert len(set(names)) == len(names)
+
+
+async def test_mount_disagreement_after_delete_survives_absence(tmp_path: Path) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, _ = await grants.check_provider(sandbox, PROFILE)
+            identity = await sandbox.allocate(volume)
+            peer.conflict = "late mount"
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(sandbox, 10, grants)
+            assert sandbox.allocation.delete_request and not sandbox.allocation.result
+        del peer.resources[identity.name]
+        with pytest.raises(UnresolvedAllocation):
+            await worker_config(factory).reconcile("worker")
+        async with factory.open("worker") as runtime:
+            assert await runtime.store.pending() == [sandbox.allocation]
+
+
+@pytest.mark.parametrize(
+    "fault", ["extra", "source", "target", "type", "read_only", "subpath", "missing"]
+)
+async def test_mount_changes_block_admission_but_allow_stop(
+    tmp_path: Path, fault: str
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, _ = await grants.check_provider(sandbox, PROFILE)
+            identity = await sandbox.allocate(volume)
+            alter_mount(peer.resources[identity.name], fault)
+            with pytest.raises(UnresolvedAllocation):
+                await sandbox.verify()
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(sandbox, 10, grants)
+            assert (
+                peer.stopped.get_nowait(),
+                peer.deleted.qsize(),
+                peer.executions,
+            ) == (identity.name, 0, 0)

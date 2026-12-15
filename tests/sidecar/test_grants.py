@@ -13,12 +13,13 @@ from agentmesh.contract.protocol import Reason, Received
 from agentmesh.contract.sandbox import SandboxIdentity
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.credentials.grants import Grant, GrantDenied, TaskBinding
+from agentmesh.runtimes.openshell import driver_config
 from agentmesh.runtimes.sandbox import AllocationMode, UnresolvedAllocation
 from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.sidecar.tasks import Handoff, Preparation, open_tasks
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.grants import DEADLINE, PROFILE, PROVIDER
-from tests.toolkit.sandboxes import compute
+from tests.toolkit.sandboxes import compute, worker_config
 from tests.toolkit.sidecars import opening_delivery, unused_publisher
 
 WORKER = SpawnContract("worker")
@@ -234,3 +235,139 @@ async def test_recovery_quarantines_changed_attach_epoch(tmp_path: Path) -> None
             0,
             0,
         )
+
+
+@pytest.mark.parametrize(
+    ("profile", "provider"), [("alias", PROVIDER), (PROFILE, "another")]
+)
+async def test_rebinding_refused_after_disabled_recovery(
+    tmp_path: Path, profile: str, provider: str
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        first = await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, expected = await grants.check_provider(sandbox, PROFILE)
+            await sandbox.allocate(volume)
+            await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE, expected)
+        with pytest.raises(UnresolvedAllocation):
+            await factory.prepare_auth_volume("worker")
+        disabled = worker_config(factory)
+        await disabled.reconcile("worker")
+        assert peer.detached.qsize() == 1 and not peer.resources
+        changed = worker_config(factory, profile, provider)
+        with pytest.raises(GrantDenied):
+            await changed.prepare_auth_volume("worker")
+        async with changed.managed("worker") as (runtime, grants):
+            with pytest.raises(GrantDenied):
+                await grants.check_provider(
+                    runtime.new(uuid4(), AllocationMode.PROFILED), profile
+                )
+        assert await factory.prepare_auth_volume("worker") == first
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "version"), [("replacement", 1), ("", 1), ("original", 0)]
+)
+async def test_provider_identity_required_before_compute(
+    tmp_path: Path, provider_id: str, version: int
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        peer.provider_id = "original"
+        async with factory.managed("worker") as (runtime, grants):
+            with pytest.raises(GrantDenied):
+                await grants.check_provider(
+                    runtime.new(uuid4(), AllocationMode.PROFILED), PROFILE
+                )
+        first = await factory.prepare_auth_volume("worker")
+        peer.provider_id = provider_id
+        peer.provider_version = version
+        with pytest.raises(GrantDenied):
+            await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            with pytest.raises(GrantDenied):
+                await grants.check_provider(
+                    runtime.new(uuid4(), AllocationMode.PROFILED), PROFILE
+                )
+        peer.provider_id = "original"
+        peer.provider_version = 2
+        assert await factory.prepare_auth_volume("worker") == first
+        assert peer.created.empty()
+
+
+async def test_mount_conflict_contains_original_and_survives_restart(
+    tmp_path: Path,
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, expected = await grants.check_provider(sandbox, PROFILE)
+            identity = await sandbox.allocate(volume)
+            grant = await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE, expected)
+            await sandbox.unresolved("TimeoutError")
+            remote = peer.resources[identity.name]
+            remote.spec.template.ClearField("driver_config")
+            with pytest.raises(UnresolvedAllocation):
+                await grants.ready(sandbox, grant, expected)
+            remote.spec.template.driver_config.CopyFrom(driver_config(volume))
+            peer.stop.clear()
+            with pytest.RaisesGroup(UnresolvedAllocation):
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(cleanup(sandbox, 10, grants, grant))
+                    await peer.stopping.wait()
+                    assert peer.detached.get_nowait() == identity.name
+                    peer.stop.set()
+        with pytest.raises(UnresolvedAllocation):
+            await worker_config(factory).reconcile("worker")
+        assert sandbox.allocation.stopped and not sandbox.allocation.released
+        assert peer.deleted.empty() and peer.executions == 0
+
+
+async def test_enrollment_cancellation_releases_lock_without_binding(
+    tmp_path: Path,
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        peer.lookup.clear()
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(factory.prepare_auth_volume("worker"))
+            await peer.looking_up.wait()
+            with pytest.raises(UnresolvedAllocation):
+                await factory.prepare_auth_volume("worker")
+            task.cancel()
+        peer.lookup.set()
+        async with factory.open("worker") as runtime:
+            assert await runtime.store.enrolled() is None
+        details = await factory.prepare_auth_volume("worker")
+        assert await factory.prepare_auth_volume("worker") == details
+        with pytest.raises(UnresolvedAllocation):
+            await factory.prepare_auth_volume("another")
+
+
+async def test_disabled_profile_keeps_ordinary_provider_access_unmounted(
+    tmp_path: Path,
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        disabled = worker_config(factory, PROFILE, PROVIDER, enabled=False)
+        with pytest.raises(GrantDenied):
+            await disabled.prepare_auth_volume("worker")
+        async with disabled.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, expected = await grants.check_provider(sandbox, PROFILE)
+            identity = await sandbox.allocate(volume)
+            grant = await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE, expected)
+            assert not peer.resources[identity.name].spec.template.HasField(
+                "driver_config"
+            )
+            await cleanup(sandbox, 10, grants, grant)

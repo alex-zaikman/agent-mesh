@@ -313,8 +313,12 @@ class TestDedicatedTurns:
     ) -> None:
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
-            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE) as (
+                peer,
+                factory,
+            ),
         ):
+            await factory.prepare_auth_volume("worker")
             peer.ready.clear()
             source = Participant()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
@@ -364,9 +368,13 @@ class TestDedicatedTurns:
         settings = SidecarSettings(turn_timeout=5)
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
-            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE) as (
+                peer,
+                factory,
+            ),
             open_mesh(pinned(), settings=settings) as mesh,
         ):
+            await factory.prepare_auth_volume("worker")
             peer.probe.clear()
             source = Participant()
             await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
@@ -474,7 +482,10 @@ class TestDedicatedTurns:
         status: int | None,
         starts: int,
     ) -> None:
-        async with compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory):
+        async with compute(
+            tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+        ) as (peer, factory):
+            await factory.prepare_auth_volume("worker")
             peer.relay = fault
             notices = asyncio.Queue()
             source = Participant()
@@ -575,11 +586,15 @@ class TestDedicatedTurns:
         broker_relay: BrokerRelay,
     ) -> None:
         async with (
-            compute(tmp_path, profiles={PROFILE: PROVIDER}) as (peer, factory),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE) as (
+                peer,
+                factory,
+            ),
             open_mesh(
                 pinned(jetstream=True), settings=SidecarSettings(retry_delays=(0.02,))
             ) as mesh,
         ):
+            await factory.prepare_auth_volume("worker")
             peer.finish.clear()
             source = Participant()
             await source.spawn(mesh, "source", can_talk_to=["worker"])
@@ -781,4 +796,88 @@ class TestDedicatedTurns:
                 assert broker_relay.retries == 0
                 await peer.deleted.get()
                 await peer.deleted.get()
+            await worker.stop()
+
+    @pytest.mark.parametrize("next_profile", [PROFILE, "alias", "other", None])
+    async def test_auth_volume_waits_for_cleanup_and_exact_profile(
+        self, mesh: Mesh, tmp_path: Path, next_profile: str | None
+    ) -> None:
+        profiles = {PROFILE: PROVIDER, "alias": PROVIDER, "other": "another"}
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles=profiles, auth_profile=PROFILE) as (
+                peer,
+                factory,
+            ),
+        ):
+            details = await factory.prepare_auth_volume("worker")
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory)
+            peer.stop.clear()
+            peer.delete.clear()
+            try:
+                await source.send("worker", "first", credential_profile=PROFILE)
+                assert await source.next() == "first"
+                await peer.stopping.wait()
+                first = await peer.created.get()
+                config = peer.resources[first].spec.template.driver_config
+                assert config == {
+                    "docker": {
+                        "mounts": [
+                            {
+                                "type": "volume",
+                                "source": details.name,
+                                "target": details.target,
+                                "read_only": False,
+                            }
+                        ]
+                    }
+                }
+                peer.probe.clear()
+                peer.provider_version += 1
+                await source.send("worker", "second", credential_profile=next_profile)
+                assert peer.created.empty()
+                peer.stop.set()
+                assert await peer.stopped.get() == first
+                assert peer.created.empty()
+                peer.delete.set()
+                second = await peer.created.get()
+                assert peer.deleted.get_nowait() == first
+                assert peer.resources[second].spec.template.driver_config == (
+                    config if next_profile == PROFILE else {}
+                )
+            finally:
+                peer.stop.set()
+                peer.delete.set()
+                peer.probe.set()
+            assert await source.next() == "second"
+            assert await peer.deleted.get() == second
+            await worker.stop()
+
+    @pytest.mark.parametrize("field", ["provider_id", "provider_resource_version"])
+    async def test_final_provider_change_revokes_before_start(
+        self, mesh: Mesh, tmp_path: Path, field: str
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE) as (
+                peer,
+                factory,
+            ),
+        ):
+            await factory.prepare_auth_volume("worker")
+            peer.probe.clear()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            receipt = await source.send("worker", "work", credential_profile=PROFILE)
+            await peer.preparing.wait()
+            (attachment,) = peer.receipts.values()
+            attachment.desired.ClearField(field)
+            peer.probe.set()
+            name = await peer.deleted.get()
+            assert peer.started.empty() and peer.detached.get_nowait() == name
+            assert_delivery_notice(await notices.get(), NoticeKind.TURN_FAILED, receipt)
             await worker.stop()

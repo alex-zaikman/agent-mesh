@@ -12,7 +12,12 @@ from grpc.aio import AioRpcError
 from openshell import from_grpc_error
 from openshell._proto import openshell_pb2 as pb
 
-from agentmesh.credentials.grants import CredentialError, GrantDenied, TaskBinding
+from agentmesh.credentials.grants import (
+    CredentialError,
+    GrantDenied,
+    ProviderVersion,
+    TaskBinding,
+)
 from agentmesh.credentials.journal import Action
 from agentmesh.credentials.openshell import (
     MINIMUM_REPLAY_WINDOW,
@@ -440,3 +445,24 @@ class TestOpenShellCredentials:
         await client.apply(detach_id)
         harness.status(Action.DETACH, pb.PROVIDER_READINESS_STATE_REVOKED)
         assert await client.observe(detach_id) is Readiness.REVOKED
+
+
+@pytest.mark.parametrize(
+    ("identifier", "version"),
+    [("another", 1), ("original", 2), ("", 1), ("original", 0)],
+)
+async def test_ready_requires_exact_preflight_version(
+    harness: CredentialHarness, identifier: str, version: int
+) -> None:
+    client = harness.client()
+    request = await harness.prepare_attachment()
+    harness.snapshot()
+    harness.mutation(Action.ATTACH, request)
+    await client.apply(request)
+    receipt = harness.receipt(Action.ATTACH)
+    receipt.desired.provider_id = identifier
+    receipt.desired.provider_resource_version = version
+    harness.status(Action.ATTACH, pb.PROVIDER_READINESS_STATE_READY, receipt=receipt)
+    with pytest.raises(GrantDenied):
+        await client.status(request, ProviderVersion("original", 1))
+    await harness.prepare_revocation(version=INITIAL_VERSION + 1)

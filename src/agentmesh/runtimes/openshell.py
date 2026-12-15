@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from google.protobuf.struct_pb2 import Struct
 from grpc import StatusCode
 from grpc.aio import AioRpcError, Channel
 from openshell import from_grpc_error
@@ -38,6 +40,48 @@ if TYPE_CHECKING:
 
 LABEL = "agentmesh-allocation"
 IDENTITY_CONFLICT = "mutation identity conflict"
+MOUNT_CONFLICT = "auth mount conflict"
+AUTH_TARGET = "/sandbox/auth"
+
+
+@dataclass(frozen=True)
+class AuthVolume:
+    name: str
+    workspace: str
+    target: str = AUTH_TARGET
+
+    @property
+    def labels(self) -> dict[str, str]:
+        return {
+            "openshell.ai/sandbox-attachable": "true",
+            "openshell.ai/sandbox-attachable-workspace": self.workspace,
+        }
+
+
+def volume_name(volume: UUID) -> str:
+    return f"agentmesh-{volume.hex}"
+
+
+def driver_config(volume: UUID | None) -> Struct:
+    config = Struct()
+    if volume:
+        config.update(
+            {
+                "docker": {
+                    "mounts": [
+                        {
+                            "type": "volume",
+                            "source": volume_name(volume),
+                            "target": AUTH_TARGET,
+                            "read_only": False,
+                        }
+                    ]
+                }
+            }
+        )
+    return config
+
+
 PROVISIONING = {pb.SANDBOX_PHASE_PROVISIONING, pb.SANDBOX_PHASE_STARTING}
 
 
@@ -99,6 +143,7 @@ class OpenShellSandbox(StoredSandbox):
     ) -> None:
         super().__init__(runtime.store, allocation, recovering)
         self.runtime = runtime
+        self.mount_conflict = allocation.unresolved == MOUNT_CONFLICT
         self.submitted = recovering
         self.recovering = recovering
         self.stream: Interactive | None = None
@@ -124,6 +169,8 @@ class OpenShellSandbox(StoredSandbox):
     async def verify(self, *, detaching: str | None = None) -> None:
         if await self._read(detaching=detaching) != pb.SANDBOX_PHASE_READY:
             raise SandboxError("sandbox unavailable")
+        if not detaching:
+            self._require_mount()
         # Preserve the verified epoch before a child can outlive its supervisor.
         if self.providers and not self.allocation.attach_epoch:
             await self._save(attach_epoch=self.expected_epoch)
@@ -140,9 +187,17 @@ class OpenShellSandbox(StoredSandbox):
         ):
             await self._save(unresolved=reason)
 
-    async def allocate(self) -> SandboxIdentity:
+    def _require_mount(self) -> None:
+        if self.mount_conflict or self.allocation.unresolved == IDENTITY_CONFLICT:
+            raise UnresolvedAllocation(self.allocation.name)
+
+    async def allocate(self, volume: UUID | None = None) -> SandboxIdentity:
         if self.reserved:
             raise SandboxError("allocation already used")
+        if volume is not None:
+            if self.allocation.mode != AllocationMode.PROFILED:
+                raise SandboxError("auth mount requires a profiled allocation")
+            self.allocation = self.allocation.model_copy(update={"volume": volume})
         runtime = self.runtime
         row = self.allocation
         request = pb.CreateSandboxRequest(
@@ -156,6 +211,8 @@ class OpenShellSandbox(StoredSandbox):
                 restart_policy=pb.SANDBOX_RESTART_POLICY_NEVER,
             ),
         )
+        if volume:
+            request.spec.template.driver_config.CopyFrom(driver_config(volume))
         await self._reserve()
         self.submitted = True
         try:
@@ -167,12 +224,28 @@ class OpenShellSandbox(StoredSandbox):
                 self.submitted = False
             raise
         await self._verify(response.sandbox)
+        self._require_mount()
         await self._wait_ready()
         return self.allocation.identity
 
     async def _verify(
         self, remote: pb.Sandbox, *, detaching: str | None = None
     ) -> None:
+        if remote.spec.template.driver_config != driver_config(self.allocation.volume):
+            self.mount_conflict = True
+        try:
+            changes = self._identity_changes(remote, detaching=detaching)
+        except UnresolvedAllocation:
+            await self._save(unresolved=IDENTITY_CONFLICT)
+            raise
+        if self.mount_conflict and self.allocation.unresolved != MOUNT_CONFLICT:
+            changes["unresolved"] = MOUNT_CONFLICT
+        if changes:
+            await self._save(**changes)
+
+    def _identity_changes(
+        self, remote: pb.Sandbox, *, detaching: str | None = None
+    ) -> dict[str, str | None]:
         row = self.allocation
         meta = remote.metadata
         providers = self.providers
@@ -214,11 +287,12 @@ class OpenShellSandbox(StoredSandbox):
             or (instance and not row.instance)
             or (epoch and not row.epoch)
         ):
-            await self._save(
-                sandbox_id=meta.id,
-                instance=instance or row.instance,
-                epoch=epoch or row.epoch,
-            )
+            return {
+                "sandbox_id": meta.id,
+                "instance": instance or row.instance,
+                "epoch": epoch or row.epoch,
+            }
+        return {}
 
     async def _read(self, *, detaching: str | None = None) -> int:
         row = self.allocation
@@ -235,6 +309,7 @@ class OpenShellSandbox(StoredSandbox):
         except AioRpcError as error:
             if error.code() != StatusCode.NOT_FOUND:
                 raise
+            self._require_mount()
             if row.delete_request and row.released and row.stopped:
                 await self._save(result=AllocationResult.DELETED, unresolved=None)
                 return pb.SANDBOX_PHASE_DELETING
@@ -252,6 +327,7 @@ class OpenShellSandbox(StoredSandbox):
         phase = await self._read()
         if await self._wait_provisioned(phase) != pb.SANDBOX_PHASE_READY:
             raise SandboxError("sandbox unavailable")
+        self._require_mount()
 
     async def prepare_bridge(self, deadline: float) -> None:
         if (
@@ -326,24 +402,25 @@ class OpenShellSandbox(StoredSandbox):
                 ),
                 timeout=self.runtime.timeout,
             )
-            try:
-                await self._verify(response.sandbox)
-            except UnresolvedAllocation:
-                await self._save(unresolved=IDENTITY_CONFLICT)
-                raise
+            await self._verify(response.sandbox)
         while await self._read() != pb.SANDBOX_PHASE_STOPPED:
             await asyncio.sleep(POLL_SECONDS)
         await self._save(stopped=True)
 
     async def release(self) -> None:
+        self._require_mount()
         if not self.allocation.stopped or (
             self.allocation.attach_request and not self.allocation.detach_request
         ):
             raise UnresolvedAllocation(self.allocation.name)
         if not self.allocation.released:
+            if await self._read() != pb.SANDBOX_PHASE_STOPPED:
+                raise UnresolvedAllocation(self.allocation.name)
+            self._require_mount()
             await self._save(released=True)
 
     async def destroy(self) -> None:
+        self._require_mount()
         row = self.allocation
         if row.result:
             return
@@ -352,6 +429,7 @@ class OpenShellSandbox(StoredSandbox):
         phase = await self._read()
         if self.allocation.result:
             return
+        self._require_mount()
         if phase == pb.SANDBOX_PHASE_STOPPED:
             token = row.delete_request or uuid4()
             if not row.delete_request:
@@ -372,5 +450,6 @@ class OpenShellSandbox(StoredSandbox):
             raise UnresolvedAllocation(row.name)
         while not self.allocation.result:
             await self._read()
+            self._require_mount()
             if not self.allocation.result:
                 await asyncio.sleep(POLL_SECONDS)

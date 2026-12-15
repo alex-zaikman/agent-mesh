@@ -19,6 +19,7 @@ from agentmesh.credentials.grants import (
     CredentialError,
     Grant,
     GrantDenied,
+    ProviderVersion,
     TaskBinding,
 )
 from agentmesh.credentials.journal import (
@@ -68,7 +69,7 @@ class OpenShellCredentials:
         self._timeout = (settings or OpenShellSettings()).rpc_timeout
         self._clock = clock
 
-    async def check_provider(self, workspace: str, provider: str) -> None:
+    async def check_provider(self, workspace: str, provider: str) -> ProviderVersion:
         """Check the selected workspace provider before allocating compute."""
         request = pb.GetProviderRequest(
             workspace_scope=dm.WorkspaceSelector(workspace=workspace), name=provider
@@ -86,6 +87,7 @@ class OpenShellCredentials:
         metadata = result.provider.metadata
         if (metadata.workspace, metadata.name) != (workspace, provider):
             raise ProviderLookupFailed
+        return ProviderVersion(metadata.id, metadata.resource_version)
 
     async def prepare_attach(self, grant: Grant, binding: TaskBinding) -> UUID:
         """Record an attach intent for a live grant on a dedicated sandbox."""
@@ -186,7 +188,9 @@ class OpenShellCredentials:
         state, _ = await self.status(request_id)
         return state
 
-    async def status(self, request_id: UUID) -> tuple[Readiness, str]:
+    async def status(
+        self, request_id: UUID, expected: ProviderVersion | None = None
+    ) -> tuple[Readiness, str]:
         """Return the observed state and its validated desired epoch."""
         mutation, receipt_id = await run_blocking(self._journal.load, request_id)
         if receipt_id is None:
@@ -211,6 +215,11 @@ class OpenShellCredentials:
         epoch = status.receipt.desired.attachment_epoch
         match status.state, mutation.action:
             case pb.PROVIDER_READINESS_STATE_READY, Action.ATTACH:
+                desired = status.receipt.desired
+                if expected and expected != ProviderVersion(
+                    desired.provider_id, desired.provider_resource_version
+                ):
+                    raise GrantDenied("provider changed during preparation")
                 await run_blocking(self._journal.require_attachable, grant)
                 grant.require_live(self._clock(UTC))
                 return Readiness.READY, epoch

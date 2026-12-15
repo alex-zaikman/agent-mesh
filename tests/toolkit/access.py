@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import secrets
 from collections.abc import AsyncGenerator
@@ -17,9 +18,13 @@ from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
 from agentmesh.contract.relay import GUEST_PYTHON
+from agentmesh.runtimes.openshell import AUTH_TARGET, AuthVolume
+from agentmesh.runtimes.sandbox import AllocationMode
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.spawner import NoticeKind, SpawnContract, open_mesh
 from agentmesh.spawner.openshell import OpenShell
-from tests.toolkit.gateway import WORKSPACE, connect, docker
+from tests.toolkit.gateway import WORKSPACE, connect, docker, volume, witness
 from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned
@@ -53,11 +58,25 @@ def allowed():
             return response.status==200
     except OSError:
         return False
+root=Path(sys.argv[4])
+hint=root/'hint'
 if token:
     assert allowed()
+    if sys.argv[6]=='new':
+        assert not list(root.iterdir())
+        hint.write_text(sys.argv[5])
+        (root/'placeholder').write_text(token)
+    else:
+        assert hint.read_text()==sys.argv[5]
     Path('/tmp/approved').touch()
     while not Path('/tmp/check').exists():
         time.sleep(.05)
+elif sys.argv[6]=='remount':
+    assert hint.read_text()==sys.argv[5]
+    token=(root/'placeholder').read_text()
+    assert token
+else:
+    assert not hint.exists()
 assert not allowed()
 Path('/tmp/denied').touch()
 """
@@ -183,28 +202,77 @@ async def qualify_access(
         async with (
             provider(channel, ip, secret),
             connect(directory, gate) as worker_channel,
-            open_mesh(pinned()) as mesh,
         ):
-            factory = OpenShell(
-                worker_channel,
-                gateway="test",
-                workspace=WORKSPACE,
-                state=directory / "profiled",
-                image=image,
-                profiles={PROFILE: PROVIDER, "missing": "absent-provider"},
-                argv=(
-                    GUEST_PYTHON,
-                    "-I",
-                    "-c",
-                    AGENT,
-                    PROBE,
-                    f"http://{ip}:{PORT}/probe",
-                    KEY,
-                    hashlib.sha256(secret.encode()).hexdigest(),
-                ),
+            args = (
+                PROBE,
+                f"http://{ip}:{PORT}/probe",
+                KEY,
+                hashlib.sha256(secret.encode()).hexdigest(),
+                AUTH_TARGET,
             )
+            await mounted_turns(worker_channel, directory, image, args, gate, service)
+            yield
+    finally:
+        docker("rm", "-f", service)
+
+
+def assert_healthy(service: str) -> None:
+    assert (
+        docker(
+            "exec",
+            service,
+            "python",
+            "-c",
+            f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{PORT}/health').status)",
+        )
+        == "200"
+    )
+
+
+def assert_mount(details: AuthVolume) -> str:
+    workloads = docker("ps", "-q", "--filter", f"volume={details.name}").splitlines()
+    (workload,) = workloads
+    mounts = json.loads(docker("inspect", "--format", "{{json .Mounts}}", workload))
+    (mount,) = [item for item in mounts if item["Destination"] == details.target]
+    assert (mount["Type"], mount["Name"], mount["RW"]) == ("volume", details.name, True)
+    return workload
+
+
+async def mounted_turns(
+    channel: grpc.aio.Channel,
+    directory: Path,
+    image: str,
+    args: tuple[str, ...],
+    gate: StopGate,
+    service: str,
+) -> None:
+    def worker_for(agent: str, marker: str, phase: str) -> OpenShell:
+        return OpenShell(
+            channel,
+            gateway="test",
+            workspace=WORKSPACE,
+            state=directory / agent,
+            image=image,
+            profiles={PROFILE: PROVIDER, "missing": "absent-provider"},
+            auth_profile=PROFILE,
+            argv=(GUEST_PYTHON, "-I", "-c", AGENT, *args, marker, phase),
+        )
+
+    marker = uuid4().hex
+    other_marker = uuid4().hex
+    factory = worker_for("worker", marker, "new")
+    other = worker_for("other", other_marker, "new")
+    first = await factory.prepare_auth_volume("worker")
+    second = await other.prepare_auth_volume("other")
+    assert first.name != second.name
+    with volume(first.name, first.labels), volume(second.name, second.labels):
+        async with open_mesh(
+            pinned(), settings=SidecarSettings(shutdown_timeout=90)
+        ) as mesh:
             source = Participant()
-            await source.spawn(mesh, "requester", durable=False, can_talk_to=["worker"])
+            await source.spawn(
+                mesh, "requester", durable=False, can_talk_to=["worker", "other"]
+            )
             notices = asyncio.Queue()
             worker = await mesh.spawn(
                 SpawnContract("worker", can_talk_to=["requester"]),
@@ -229,45 +297,86 @@ async def qualify_access(
                 )
                 assert gate.stopping.empty()
                 logger.info("missing provider reported before compute, reusing worker")
-                await source.send("worker", "use", credential_profile=PROFILE)
+                original = await source.send(
+                    "worker", "use", credential_profile=PROFILE
+                )
                 assert await source.next() == "approved"
-                name = await gate.stopping.get()
-                stream = OpenShellStub(channel).ExecSandbox(
-                    pb.ExecSandboxRequest(
-                        workspace_scope=SCOPE,
-                        sandbox=name,
-                        request_id=str(uuid4()),
-                        no_login_shell=True,
-                        command=[
-                            "/bin/sh",
-                            "-c",
-                            "touch /tmp/check; until test -f /tmp/denied; do sleep .1; done",
-                        ],
-                    ),
-                    timeout=10,
+                sibling = await mesh.spawn(
+                    SpawnContract("other", can_talk_to=["requester"]), other
                 )
-                assert [
-                    e.exit.exit_code async for e in stream if e.HasField("exit")
-                ] == [0]
-                assert (
-                    docker(
-                        "exec",
-                        service,
-                        "python",
+                await source.send("other", "use", credential_profile=PROFILE)
+                assert await source.next() == "approved"
+                names = {await gate.stopping.get(), await gate.stopping.get()}
+                workload = assert_mount(first)
+                container = docker("inspect", "--format", "{{.Name}}", workload)
+                (name,) = [n for n in names if n in container]
+                (sibling_name,) = names - {name}
+                assert assert_mount(second) != workload
+                await witness(
+                    channel,
+                    sibling_name,
+                    ["grep", "-qx", other_marker, second.target + "/hint"],
+                )
+                await witness(
+                    channel, name, ["grep", "-qx", marker, first.target + "/hint"]
+                )
+                logger.info("two concurrent dedicated volumes isolated")
+                await witness(
+                    channel,
+                    name,
+                    [
+                        "/bin/sh",
                         "-c",
-                        f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{PORT}/health').status)",
-                    )
-                    == "200"
+                        "touch /tmp/check; until test -f /tmp/denied; do sleep .1; done",
+                    ],
                 )
+                assert_healthy(service)
                 logger.info("same child denied after revocation before stop")
             finally:
                 gate.resume.set()
+            await sibling.stop()
             await source.send("worker", "ordinary")
             assert await source.next() == "denied"
             assert await gate.stopping.get() != name
             await worker.stop()
-            assert docker("logs", service).splitlines().count("/probe 200") == 1
+            assert docker("logs", service).splitlines().count("/probe 200") == 2
             logger.info("ordinary replacement denied")
-            yield
-    finally:
-        docker("rm", "-f", service)
+
+            fresh = worker_for("worker", marker, "again")
+            assert await fresh.prepare_auth_volume("worker") == first
+            async with fresh.managed("worker") as (runtime, grants):
+                assert grants.enrollment
+                sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+                try:
+                    identity = await sandbox.allocate(grants.enrollment.volume)
+                    assert identity.name != name
+                    assert_mount(first)
+                    await witness(
+                        channel,
+                        identity.name,
+                        [GUEST_PYTHON, "-I", "-c", *args, marker, "remount"],
+                    )
+                finally:
+                    await cleanup(sandbox, 30, grants)
+            assert await gate.stopping.get() == identity.name
+            assert docker("logs", service).splitlines().count("/probe 200") == 2
+            assert_healthy(service)
+            logger.info(
+                "provider-free remount preserved hint and denied saved placeholder"
+            )
+            worker = await mesh.spawn(
+                SpawnContract("worker", can_talk_to=["requester"]), fresh
+            )
+            retry = await source.send("worker", "again", credential_profile=PROFILE)
+            assert retry.task_id != original.task_id
+            assert await source.next() == "approved"
+            assert await gate.stopping.get() not in (identity.name, name)
+            await worker.stop()
+            assert docker("logs", service).splitlines().count("/probe 200") == 3
+            async with fresh.managed("worker") as (_, grants):
+                issued = {
+                    grants.journal.load(key)[0].grant.id
+                    for key in grants.journal.requests()
+                }
+                assert len(issued) == 2
+            logger.info("fresh approval recovered hint and service access")

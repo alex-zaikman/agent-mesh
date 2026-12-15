@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from uuid import UUID, uuid4
 
@@ -17,6 +18,35 @@ class CredentialError(RuntimeError):
 
 class GrantDenied(CredentialError):
     """Refuse an unapproved, expired, or incorrectly bound grant."""
+
+
+@dataclass(frozen=True)
+class AuthBinding:
+    profile: str
+    provider: str
+    provider_id: str
+
+
+@dataclass(frozen=True)
+class ProviderVersion:
+    id: str
+    version: int
+
+    def bind(self, profile: str, provider: str) -> AuthBinding:
+        if not self.id or self.version <= 0:
+            raise GrantDenied("provider identity unavailable")
+        return AuthBinding(profile, provider, self.id)
+
+
+@dataclass(frozen=True)
+class Enrollment:
+    binding: AuthBinding
+    volume: UUID
+
+    def require(self, binding: AuthBinding) -> UUID:
+        if self.binding != binding:
+            raise GrantDenied("auth volume binding changed")
+        return self.volume
 
 
 class TaskBinding(BaseModel):

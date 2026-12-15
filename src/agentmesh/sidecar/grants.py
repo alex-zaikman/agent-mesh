@@ -11,7 +11,15 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from agentmesh.contract.sandbox import POLL_SECONDS
-from agentmesh.credentials.grants import Grant, GrantPolicy, TaskBinding
+from agentmesh.credentials.grants import (
+    AuthBinding,
+    Enrollment,
+    Grant,
+    GrantDenied,
+    GrantPolicy,
+    ProviderVersion,
+    TaskBinding,
+)
 from agentmesh.credentials.journal import (
     Action,
     Journal,
@@ -39,12 +47,37 @@ class Grants:
     client: OpenShellCredentials
     journal: Journal
 
-    async def check_provider(self, sandbox: Sandbox, profile: str) -> None:
+    auth_profile: str | None = None
+    enrollment: Enrollment | None = None
+
+    async def resolve(
+        self, workspace: str, profile: str
+    ) -> tuple[AuthBinding, ProviderVersion]:
         provider = self.policy.provider_for(profile)
-        await self.client.check_provider(sandbox.allocation.scope.workspace, provider)
+        current = await self.client.check_provider(workspace, provider)
+        return current.bind(profile, provider), current
+
+    async def check_provider(
+        self, sandbox: Sandbox, profile: str
+    ) -> tuple[UUID | None, ProviderVersion | None]:
+        workspace = sandbox.allocation.scope.workspace
+        if profile != self.auth_profile:
+            await self.client.check_provider(
+                workspace, self.policy.provider_for(profile)
+            )
+            return None, None
+        if not self.enrollment:
+            raise GrantDenied("auth volume not enrolled")
+        binding, current = await self.resolve(workspace, profile)
+        return self.enrollment.require(binding), current
 
     async def attach(
-        self, sandbox: Sandbox, task: UUID, profile: str, deadline: datetime
+        self,
+        sandbox: Sandbox,
+        task: UUID,
+        profile: str,
+        deadline: datetime,
+        expected: ProviderVersion | None = None,
     ) -> Grant:
         row = sandbox.allocation
         binding = TaskBinding(
@@ -69,20 +102,30 @@ class Grants:
                 if retry:
                     raise
                 await sandbox.verify()
-        await self.ready(sandbox, grant)
+        await self.ready(sandbox, grant, expected)
         return grant
 
-    async def ready(self, sandbox: Sandbox, grant: Grant) -> None:
+    async def ready(
+        self, sandbox: Sandbox, grant: Grant, expected: ProviderVersion | None = None
+    ) -> None:
         request = sandbox.allocation.attach_request
         assert request is not None
-        await self._wait(sandbox, request, grant.provider)
+        if sandbox.allocation.volume and expected is None:
+            raise GrantDenied("missing provider identity")
+        await self._wait(sandbox, request, grant.provider, expected)
         await sandbox.verify()
         grant.require_live(datetime.now(UTC))
 
-    async def _wait(self, sandbox: Sandbox, request: UUID, provider: str | None) -> str:
+    async def _wait(
+        self,
+        sandbox: Sandbox,
+        request: UUID,
+        provider: str | None,
+        expected: ProviderVersion | None = None,
+    ) -> str:
         goal = Readiness.READY if provider else Readiness.REVOKED
         while True:
-            state, epoch = await self.client.status(request)
+            state, epoch = await self.client.status(request, expected)
             if state not in (goal, Readiness.PENDING) or not epoch:
                 raise ReconciliationRequired("provider status unavailable")
             sandbox.expect(provider, epoch)

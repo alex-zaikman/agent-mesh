@@ -6,14 +6,17 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import (
     URL,
     Boolean,
     CheckConstraint,
     Column,
+    Connection,
     Engine,
     Enum,
+    ForeignKey,
     Integer,
     MetaData,
     Table,
@@ -22,6 +25,7 @@ from sqlalchemy import (
     select,
 )
 
+from agentmesh.credentials.grants import AuthBinding, Enrollment
 from agentmesh.database.connection import open_engine
 from agentmesh.database.tasks import finish
 from agentmesh.logs.context import current_correlation_id
@@ -74,17 +78,89 @@ allocations = Table(
 )
 
 
+enrollments = Table(
+    "auth_enrollment",
+    metadata,
+    Column(
+        "id",
+        Integer,
+        ForeignKey(store_scope.c.id),
+        CheckConstraint("id = 1"),
+        primary_key=True,
+    ),
+    Column("profile", Text, nullable=False),
+    Column("provider", Text, nullable=False),
+    Column("provider_id", Text, nullable=False),
+    Column("volume", Uuid, nullable=False, unique=True),
+)
+mounts = Table(
+    "auth_mounts",
+    metadata,
+    Column("attempt", Uuid, ForeignKey(allocations.c.attempt), primary_key=True),
+    Column("volume", Uuid, ForeignKey(enrollments.c.volume), nullable=False),
+)
+SEPARATE_FIELDS = {"scope", "volume"}
+
+
+def require_idle(db: Connection) -> None:
+    if db.scalar(
+        select(allocations.c.attempt).where(allocations.c.result.is_(None)).limit(1)
+    ):
+        raise UnresolvedAllocation("pending allocation")
+
+
+def enrollment(db: Connection) -> Enrollment | None:
+    row = db.execute(select(enrollments)).one_or_none()
+    if row is None:
+        return None
+    return Enrollment(
+        AuthBinding(row.profile, row.provider, row.provider_id), row.volume
+    )
+
+
 class AllocationStore:
     def __init__(self, engine: Engine, scope: Scope) -> None:
         self.engine = engine
         self.scope = scope
 
+    async def enrolled(self) -> Enrollment | None:
+        def read() -> Enrollment | None:
+            with self.engine.connect() as db:
+                return enrollment(db)
+
+        return await finish(read)
+
+    async def enroll(self, binding: AuthBinding) -> Enrollment:
+        def save() -> Enrollment:
+            with self.engine.begin() as db:
+                require_idle(db)
+                prior = enrollment(db)
+                if prior:
+                    prior.require(binding)
+                    return prior
+                new = Enrollment(binding, uuid4())
+                db.execute(
+                    enrollments.insert().values(
+                        id=1,
+                        profile=binding.profile,
+                        provider=binding.provider,
+                        provider_id=binding.provider_id,
+                        volume=new.volume,
+                    )
+                )
+                return new
+
+        return await finish(save)
+
     async def pending(self) -> list[Allocation]:
         def read() -> list[Allocation]:
             with self.engine.connect() as db:
                 rows = db.execute(
-                    select(allocations).where(allocations.c.result.is_(None))
+                    select(allocations, mounts.c.volume)
+                    .outerjoin(mounts)
+                    .where(allocations.c.result.is_(None))
                 )
+                saved = enrollment(db)
                 pending = []
                 for row in rows.mappings():
                     fields = {
@@ -95,6 +171,12 @@ class AllocationStore:
                     allocation = Allocation.model_validate(
                         {"scope": self.scope, **fields}
                     )
+                    if allocation.volume and (
+                        not saved
+                        or allocation.volume != saved.volume
+                        or allocation.mode != AllocationMode.PROFILED
+                    ):
+                        raise UnresolvedAllocation("invalid auth mount")
                     if allocation.name != row.name:
                         raise UnresolvedAllocation("allocation identity changed")
                     pending.append(allocation)
@@ -107,13 +189,24 @@ class AllocationStore:
             if allocation.scope != self.scope:
                 raise UnresolvedAllocation(allocation.name)
             with self.engine.begin() as db:
+                if allocation.volume:
+                    require_idle(db)
                 db.execute(
                     allocations.insert().values(
                         name=allocation.name,
                         correlation_id=current_correlation_id(),
-                        **allocation.model_dump(exclude={"scope"}),
+                        **allocation.model_dump(exclude=SEPARATE_FIELDS),
                     )
                 )
+
+                if allocation.volume:
+                    if allocation.mode != AllocationMode.PROFILED:
+                        raise UnresolvedAllocation(allocation.name)
+                    db.execute(
+                        mounts.insert().values(
+                            attempt=allocation.attempt, volume=allocation.volume
+                        )
+                    )
 
         await finish(insert)
 
@@ -122,6 +215,7 @@ class AllocationStore:
             if (
                 previous.scope != self.scope
                 or updated.scope != self.scope
+                or previous.volume != updated.volume
                 or previous.attempt != updated.attempt
             ):
                 raise UnresolvedAllocation(previous.name)
@@ -132,8 +226,8 @@ class AllocationStore:
                         allocations.c.name == previous.name,
                         allocations.c.result.is_(None),
                     )
-                    .filter_by(**previous.model_dump(exclude={"scope"}))
-                    .values(**updated.model_dump(exclude={"scope"}))
+                    .filter_by(**previous.model_dump(exclude=SEPARATE_FIELDS))
+                    .values(**updated.model_dump(exclude=SEPARATE_FIELDS))
                 )
                 if result.rowcount != 1:
                     raise UnresolvedAllocation(previous.name)
@@ -182,4 +276,6 @@ def _locked_store(directory: Path, scope: Scope) -> Generator[AllocationStore]:
                     db.execute(store_scope.insert().values(id=1, **scope.model_dump()))
                 elif saved != scope.model_dump():
                     raise UnresolvedAllocation("allocation scope changed")
+                if db.exec_driver_sql("PRAGMA foreign_key_check(auth_mounts)").first():
+                    raise UnresolvedAllocation("dangling auth mount")
             yield AllocationStore(engine, scope)

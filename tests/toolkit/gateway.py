@@ -70,7 +70,7 @@ CMD ["touch","/tmp/unexpected"]
 
 
 @contextmanager
-def gateway(directory: Path) -> Generator[int]:
+def gateway(directory: Path, *, mounts: bool) -> Generator[int]:
     with socket.socket() as probe:
         probe.bind((HOST, ANY_FREE_PORT))
         port = probe.getsockname()[1]
@@ -98,6 +98,8 @@ def gateway(directory: Path) -> Generator[int]:
     (tls / "gateway.toml").write_text(f"""[openshell]
 version = 2
 [openshell.drivers.docker]
+allow_driver_config = {str(mounts).lower()}
+enable_bind_mounts = false
 supervisor_network_mode = "bridge"
 grpc_endpoint = "https://host.docker.internal:{port}"
 image_pull_policy = "never"
@@ -150,8 +152,10 @@ gateway_id = "openshell"
 
 
 @asynccontextmanager
-async def isolated(directory: Path) -> AsyncGenerator[grpc.aio.Channel]:
-    with gateway(directory) as port:
+async def isolated(
+    directory: Path, *, mounts: bool = True
+) -> AsyncGenerator[grpc.aio.Channel]:
+    with gateway(directory, mounts=mounts) as port:
         (directory / "endpoint").write_text(f"{HOST}:{port}")
         async with connect(directory) as channel:
             await workspace(channel)
@@ -199,3 +203,46 @@ async def remove_workspace(channel: grpc.aio.Channel) -> None:
         pb.DeleteWorkspaceRequest(name=WORKSPACE, request_id=str(uuid4())),
         timeout=10,
     )
+
+
+@contextmanager
+def volume(name: str, labels: dict[str, str]) -> Generator[None]:
+    assert name not in docker("volume", "ls", "-q").splitlines()
+    flags = [
+        arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")
+    ]
+    assert docker("volume", "create", *flags, name) == name
+    try:
+        docker(
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--pull",
+            "never",
+            "-v",
+            f"{name}:/data",
+            BASE,
+            "chmod",
+            "0777",
+            "/data",
+        )
+        yield
+    finally:
+        docker("volume", "rm", name)
+        assert name not in docker("volume", "ls", "-q").splitlines()
+
+
+async def witness(channel: grpc.aio.Channel, name: str, argv: list[str]) -> None:
+    stream = OpenShellStub(channel).ExecSandbox(
+        pb.ExecSandboxRequest(
+            workspace_scope=dm.WorkspaceSelector(workspace=WORKSPACE),
+            sandbox=name,
+            command=argv,
+            request_id=str(uuid4()),
+            no_login_shell=True,
+        ),
+        timeout=10,
+    )
+    exits = [event.exit.exit_code async for event in stream if event.HasField("exit")]
+    assert exits == [0], exits
