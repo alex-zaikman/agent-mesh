@@ -47,21 +47,18 @@ http.server.HTTPServer(('',int(sys.argv[2])),Handler).serve_forever()
 """
 
 PROBE = """
-import hashlib,os,sys,time,urllib.request
+import errno,hashlib,os,sys,time,urllib.error,urllib.request
 from pathlib import Path
 token=os.getenv(sys.argv[2],'')
 assert hashlib.sha256(token.encode()).hexdigest()!=sys.argv[3]
-def allowed():
+def probe():
     request=urllib.request.Request(sys.argv[1],headers={'Authorization':'Bearer '+(token or 'none')})
-    try:
-        with urllib.request.urlopen(request,timeout=4) as response:
-            return response.status==200
-    except OSError:
-        return False
+    with urllib.request.urlopen(request,timeout=4) as response:
+        assert response.status==200
 root=Path(sys.argv[4])
 hint=root/'hint'
 if token:
-    assert allowed()
+    probe()
     if sys.argv[6]=='new':
         assert not list(root.iterdir())
         hint.write_text(sys.argv[5])
@@ -77,7 +74,12 @@ elif sys.argv[6]=='remount':
     assert token
 else:
     assert not hint.exists()
-assert not allowed()
+try:
+    probe()
+except urllib.error.URLError as error:
+    assert isinstance(error.reason,PermissionError) and error.reason.errno==errno.EACCES
+else:
+    raise AssertionError('unexpected provider access')
 Path('/tmp/denied').touch()
 """
 

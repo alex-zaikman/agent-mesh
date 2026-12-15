@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -37,6 +38,8 @@ from agentmesh.settings.credentials import OpenShellSettings
 
 if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
+
+logger = logging.getLogger(__name__)
 
 LABEL = "agentmesh-allocation"
 IDENTITY_CONFLICT = "mutation identity conflict"
@@ -192,19 +195,31 @@ class OpenShellSandbox(StoredSandbox):
             return
         reason = self.conflict or self.allocation.unresolved or reason
         if self.allocation.unresolved != reason:
+            if self.conflict:
+                logger.error(
+                    "unresolved OpenShell attempt=%s reason=%s",
+                    self.allocation.attempt,
+                    self.conflict,
+                )
             await self._save(unresolved=reason)
 
-    async def _identity_conflict(self) -> None:
+    async def identity_conflict(self) -> None:
         self.conflict = IDENTITY_CONFLICT
         await self.unresolved(IDENTITY_CONFLICT)
+
+    def _require_identity(self) -> None:
+        # A later lookup by name cannot explain a conflicting mutation target.
+        if self.conflict == IDENTITY_CONFLICT:
+            raise UnresolvedAllocation(self.allocation.name)
 
     def _require_mount(self) -> None:
         if self.conflict:
             raise UnresolvedAllocation(self.allocation.name)
 
     async def observe_mount(self, config: Struct, admitting: bool = False) -> None:
+        self._require_identity()
         if config != driver_config(self.allocation.volume):
-            self.conflict = self.conflict or MOUNT_CONFLICT
+            self.conflict = MOUNT_CONFLICT
             await self.unresolved(MOUNT_CONFLICT)
         if admitting:
             self._require_mount()
@@ -213,7 +228,7 @@ class OpenShellSandbox(StoredSandbox):
         if self.reserved:
             raise SandboxError("allocation already used")
         if volume is not None:
-            if self.allocation.mode != AllocationMode.PROFILED:
+            if not self.allocation.allows_auth_volume:
                 raise SandboxError("auth mount requires a profiled allocation")
             self.allocation = self.allocation.model_copy(update={"volume": volume})
         runtime = self.runtime
@@ -256,7 +271,7 @@ class OpenShellSandbox(StoredSandbox):
             await self.observe_mount(config)
             raise
         except UnresolvedAllocation:
-            await self._identity_conflict()
+            await self.identity_conflict()
             raise
         await self.observe_mount(config)
         if changes:
@@ -323,9 +338,7 @@ class OpenShellSandbox(StoredSandbox):
 
     async def _read(self, *, detaching: str | None = None) -> int:
         row = self.allocation
-        # A later lookup by name cannot explain a conflicting mutation target.
-        if self.conflict == IDENTITY_CONFLICT:
-            raise UnresolvedAllocation(row.name)
+        self._require_identity()
         try:
             response = await self.runtime.stub.GetSandbox(
                 pb.GetSandboxRequest(
@@ -471,7 +484,7 @@ class OpenShellSandbox(StoredSandbox):
             )
             absent = response.outcome == pb.DELETION_OUTCOME_ALREADY_ABSENT
             if response.sandbox_id != ("" if absent else row.sandbox_id):
-                await self._identity_conflict()
+                await self.identity_conflict()
                 raise UnresolvedAllocation(row.name)
         elif phase != pb.SANDBOX_PHASE_DELETING or not row.delete_request:
             raise UnresolvedAllocation(row.name)

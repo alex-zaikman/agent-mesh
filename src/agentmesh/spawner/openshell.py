@@ -14,7 +14,7 @@ from agentmesh.database.allocations import AllocationStore, open_allocations
 from agentmesh.database.journal import open_journal
 from agentmesh.runtimes.openshell import AuthVolume, OpenShellRuntime, volume_name
 from agentmesh.runtimes.relay import checked_argv
-from agentmesh.runtimes.sandbox import Scope, UnresolvedAllocation
+from agentmesh.runtimes.sandbox import Scope
 from agentmesh.settings.credentials import OpenShellSettings
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.grants import Grants, ProfiledFactory
@@ -73,8 +73,7 @@ class OpenShell(ProfiledFactory):
         if not self.auth_profile:
             raise GrantDenied("auth volume disabled")
         async with self.managed(agent) as (runtime, grants):
-            if await runtime.store.pending():
-                raise UnresolvedAllocation("pending allocation")
+            await runtime.store.require_idle()
             binding, _ = await grants.resolve(self.workspace, self.auth_profile)
             saved = await runtime.store.enroll(binding)
             return AuthVolume(volume_name(saved.volume), self.workspace)

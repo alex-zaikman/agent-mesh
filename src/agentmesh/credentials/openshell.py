@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, tzinfo
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID, uuid4
 
 from google.protobuf.struct_pb2 import Struct
@@ -38,7 +38,10 @@ if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
 
 
-type MountObserver = Callable[[Struct, bool], Awaitable[None]]
+class SnapshotObserver(Protocol):
+    async def identity_conflict(self) -> None: ...
+    async def observe_mount(self, config: Struct, admitting: bool) -> None: ...
+
 
 # OpenShell 0.1.12 permits operators to reduce the replay window to one minute.
 MINIMUM_REPLAY_WINDOW = timedelta(minutes=1)
@@ -97,13 +100,13 @@ class OpenShellCredentials:
         grant: Grant,
         binding: TaskBinding,
         *,
-        observe_mount: MountObserver | None = None,
+        observer: SnapshotObserver | None = None,
     ) -> UUID:
         """Record an attach intent for a live grant on a dedicated sandbox."""
         grant.require_binding(binding)
         grant.require_live(self._clock(UTC))
         version, providers = await self._snapshot(
-            binding.sandbox, observe_mount, Action.ATTACH
+            binding.sandbox, observer, Action.ATTACH
         )
         now = self._clock(UTC)
         grant.require_live(now)
@@ -117,13 +120,13 @@ class OpenShellCredentials:
         binding: TaskBinding,
         *,
         dedicated: bool = False,
-        observe_mount: MountObserver | None = None,
+        observer: SnapshotObserver | None = None,
     ) -> UUID:
         """Record a detach intent, including after the grant deadline."""
         grant.require_binding(binding)
         await run_blocking(self._journal.begin_revocation, grant)
         version, providers = await self._snapshot(
-            binding.sandbox, observe_mount, Action.DETACH
+            binding.sandbox, observer, Action.DETACH
         )
         if dedicated and providers != (grant.provider,):
             raise ReconciliationRequired("cannot verify attachment")
@@ -143,30 +146,30 @@ class OpenShellCredentials:
         return mutation.request_id
 
     async def apply(
-        self, request_id: UUID, *, observe_mount: MountObserver | None = None
+        self, request_id: UUID, *, observer: SnapshotObserver | None = None
     ) -> str | None:
         """Submit a recorded intent or replay it verbatim if unacknowledged."""
         mutation, receipt_id = await run_blocking(self._journal.load, request_id)
         if receipt_id is not None:
             return
 
-        await self._require_replayable(mutation, observe_mount)
+        await self._require_replayable(mutation, observer)
         try:
             receipt = await self._submit(mutation)
         except AioRpcError as error:
             if error.code() != StatusCode.UNAVAILABLE:
                 raise
-            await self._require_replayable(mutation, observe_mount)
+            await self._require_replayable(mutation, observer)
             receipt = await self._submit(mutation)
         self._check_receipt(mutation, receipt)
         await run_blocking(self._journal.acknowledge, request_id, receipt.receipt_id)
         return receipt.desired.attachment_epoch
 
     async def _require_replayable(
-        self, mutation: Mutation, observe_mount: MountObserver | None
+        self, mutation: Mutation, observer: SnapshotObserver | None
     ) -> None:
         grant = mutation.grant
-        await self._snapshot(grant.binding.sandbox, observe_mount, mutation.action)
+        await self._snapshot(grant.binding.sandbox, observer, mutation.action)
         match mutation.action:
             case Action.ATTACH:
                 await run_blocking(self._journal.require_attachable, grant)
@@ -259,7 +262,7 @@ class OpenShellCredentials:
     async def _snapshot(
         self,
         sandbox: SandboxIdentity,
-        observe_mount: MountObserver | None,
+        observer: SnapshotObserver | None,
         action: Action,
     ) -> tuple[int, tuple[str, ...]]:
         response = await self._stub.GetSandbox(
@@ -277,9 +280,11 @@ class OpenShellCredentials:
             or not remote.metadata.resource_version
             or not remote.HasField("spec")
         ):
+            if observer is not None:
+                await observer.identity_conflict()
             raise CredentialError("the gateway did not confirm the sandbox identity")
-        if observe_mount is not None:
-            await observe_mount(
+        if observer is not None:
+            await observer.observe_mount(
                 remote.spec.template.driver_config, action == Action.ATTACH
             )
         return remote.metadata.resource_version, tuple(remote.spec.providers)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,9 +13,14 @@ from grpc.aio import AioRpcError
 from agentmesh.contract.protocol import Reason, Received
 from agentmesh.contract.sandbox import SandboxIdentity
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.credentials.grants import Grant, GrantDenied, TaskBinding
+from agentmesh.credentials.grants import (
+    CredentialError,
+    Grant,
+    GrantDenied,
+    TaskBinding,
+)
 from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.runtimes.openshell import driver_config
+from agentmesh.runtimes.openshell import MOUNT_CONFLICT, driver_config, logger
 from agentmesh.runtimes.sandbox import AllocationMode, UnresolvedAllocation
 from agentmesh.sidecar.sandbox import cleanup
 from agentmesh.sidecar.tasks import Handoff, Preparation, open_tasks
@@ -303,6 +309,7 @@ async def test_provider_identity_required_before_compute(
 
 async def test_mount_conflict_contains_original_and_survives_restart(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async with compute(
         tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
@@ -318,6 +325,11 @@ async def test_mount_conflict_contains_original_and_survives_restart(
             remote.spec.template.ClearField("driver_config")
             with pytest.raises(UnresolvedAllocation):
                 await grants.ready(sandbox, grant, expected)
+            assert (
+                logger.name,
+                logging.ERROR,
+                f"unresolved OpenShell attempt={sandbox.allocation.attempt} reason={MOUNT_CONFLICT}",
+            ) in caplog.record_tuples
             remote.spec.template.driver_config.CopyFrom(driver_config(volume))
             peer.stop.clear()
             with pytest.RaisesGroup(UnresolvedAllocation):
@@ -450,3 +462,58 @@ async def test_cleanup_retries_failed_quarantine_write(tmp_path: Path) -> None:
             await worker_config(factory).reconcile("worker")
         async with factory.open("worker") as runtime:
             assert await runtime.store.pending() == [sandbox.allocation]
+
+
+async def test_conflicting_stop_blocks_detach_replay_after_restart(
+    tmp_path: Path,
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, expected = await grants.check_provider(sandbox, PROFILE)
+            await sandbox.allocate(volume)
+            grant = await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE, expected)
+            peer.reject_detach = True
+            peer.conflict = "stop"
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(sandbox, 10, grants, grant)
+        peer.reject_detach = False
+        peer.conflict = None
+        with pytest.raises(UnresolvedAllocation):
+            await worker_config(factory).reconcile("worker")
+        assert (peer.stopped.qsize(), peer.detached.qsize(), peer.deleted.qsize()) == (
+            1,
+            0,
+            0,
+        )
+
+
+async def test_snapshot_identity_conflict_blocks_cleanup_after_matching_read(
+    tmp_path: Path,
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, expected = await grants.check_provider(sandbox, PROFILE)
+            identity = await sandbox.allocate(volume)
+            remote = peer.resources[identity.name]
+            remote.metadata.id = str(uuid4())
+            peer.omit_next_mount = True
+            with pytest.raises(CredentialError):
+                await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE, expected)
+            remote.metadata.id = identity.id
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(sandbox, 10, grants)
+        with pytest.raises(UnresolvedAllocation):
+            await worker_config(factory).reconcile("worker")
+        assert (peer.attached.qsize(), peer.stopped.qsize(), peer.deleted.qsize()) == (
+            0,
+            0,
+            0,
+        )

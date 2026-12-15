@@ -203,6 +203,9 @@ class VM(StoredSandbox):
     def expect(self, provider: str | None, epoch: str) -> None:
         raise SandboxError(PROFILES_DISABLED)
 
+    async def identity_conflict(self) -> None:
+        raise SandboxError(PROFILES_DISABLED)
+
     async def observe_mount(self, config: object, admitting: bool) -> None:
         raise SandboxError(PROFILES_DISABLED)
 

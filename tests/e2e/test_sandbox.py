@@ -798,9 +798,12 @@ class TestDedicatedTurns:
                 await peer.deleted.get()
             await worker.stop()
 
-    @pytest.mark.parametrize("next_profile", [PROFILE, "alias", "other", None])
+    @pytest.mark.parametrize(
+        ("next_profile", "mounted"),
+        [(PROFILE, True), ("alias", False), ("other", False), (None, False)],
+    )
     async def test_auth_volume_waits_for_cleanup_and_exact_profile(
-        self, mesh: Mesh, tmp_path: Path, next_profile: str | None
+        self, mesh: Mesh, tmp_path: Path, next_profile: str | None, mounted: bool
     ) -> None:
         profiles = {PROFILE: PROVIDER, "alias": PROVIDER, "other": "another"}
         async with (
@@ -844,9 +847,9 @@ class TestDedicatedTurns:
                 peer.delete.set()
                 second = await peer.created.get()
                 assert peer.deleted.get_nowait() == first
-                assert peer.resources[second].spec.template.driver_config == (
-                    config if next_profile == PROFILE else {}
-                )
+                actual = peer.resources[second].spec.template.driver_config
+                assert actual in (config, {})
+                assert bool(actual) == mounted
             finally:
                 peer.stop.set()
                 peer.delete.set()

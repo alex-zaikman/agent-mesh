@@ -123,6 +123,13 @@ class AllocationStore:
         self.engine = engine
         self.scope = scope
 
+    async def require_idle(self) -> None:
+        def check() -> None:
+            with self.engine.connect() as db:
+                require_idle(db)
+
+        await finish(check)
+
     async def enrolled(self) -> Enrollment | None:
         def read() -> Enrollment | None:
             with self.engine.connect() as db:
@@ -174,7 +181,7 @@ class AllocationStore:
                     if allocation.volume and (
                         not saved
                         or allocation.volume != saved.volume
-                        or allocation.mode != AllocationMode.PROFILED
+                        or not allocation.allows_auth_volume
                     ):
                         raise UnresolvedAllocation("invalid auth mount")
                     if allocation.name != row.name:
@@ -200,7 +207,7 @@ class AllocationStore:
                 )
 
                 if allocation.volume:
-                    if allocation.mode != AllocationMode.PROFILED:
+                    if not allocation.allows_auth_volume:
                         raise UnresolvedAllocation(allocation.name)
                     db.execute(
                         mounts.insert().values(
