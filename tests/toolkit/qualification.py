@@ -327,16 +327,23 @@ async def refuse_mount(
     channel: grpc.aio.Channel, state: Path, image: str, case: str
 ) -> None:
     factory = factory_for(channel, state, image)
-    async with factory.open("worker") as runtime:
+    async with factory.managed("worker") as (runtime, grants):
         saved = await runtime.store.enroll(AuthBinding(PROFILE, PROVIDER, "fixture"))
         details = AuthVolume(volume_name(saved.volume), WORKSPACE)
         labels = {} if case == "unlabeled" else details.labels
         with nullcontext() if case == "missing" else volume(details.name, labels):
             sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
-            with pytest.raises((SandboxError, grpc.aio.AioRpcError)):
+            with pytest.raises(grpc.aio.AioRpcError) as refusal:
                 await sandbox.allocate(saved.volume)
+            assert refusal.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            reason = {
+                "missing": f"docker volume '{details.name}' does not exist",
+                "unlabeled": f"docker volume '{details.name}': external resource not admitted by required labels",
+                "disabled": "caller driver config is disabled",
+            }[case]
+            assert reason in refusal.value.details()
             with pytest.raises(UnresolvedAllocation):
-                await cleanup(sandbox, 30)
+                await cleanup(sandbox, 30, grants)
             assert not sandbox.allocation.result and not sandbox.allocation.released
             assert await resources(channel) == []
             assert not docker("ps", "-aq", "--filter", f"volume={details.name}")

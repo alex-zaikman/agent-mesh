@@ -204,6 +204,28 @@ async def test_mount_disagreement_after_delete_survives_absence(tmp_path: Path) 
             assert await runtime.store.pending() == [sandbox.allocation]
 
 
+async def test_create_mount_conflict_survives_matching_lookup(tmp_path: Path) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, _ = await grants.check_provider(sandbox, PROFILE)
+            peer.omit_next_mount = True
+            with pytest.raises(UnresolvedAllocation):
+                await sandbox.allocate(volume)
+            with pytest.raises(UnresolvedAllocation):
+                await cleanup(sandbox, 10, grants)
+        with pytest.raises(UnresolvedAllocation):
+            await worker_config(factory).reconcile("worker")
+        assert (peer.stopped.get_nowait(), peer.deleted.qsize(), peer.executions) == (
+            peer.created.get_nowait(),
+            0,
+            0,
+        )
+
+
 @pytest.mark.parametrize(
     "fault", ["extra", "source", "target", "type", "read_only", "subpath", "missing"]
 )

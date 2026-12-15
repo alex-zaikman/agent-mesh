@@ -106,7 +106,7 @@ def rejected(error: AioRpcError) -> bool:
 
 
 class UnconfirmedAttachment(UnresolvedAllocation):
-    """A lost detach reply requires journal replay before containment."""
+    """An unconfirmed provider transition requires replay before containment."""
 
 
 class OpenShellRuntime[Store: Allocations]:
@@ -420,6 +420,10 @@ class OpenShellSandbox(StoredSandbox):
         if not self.submitted:
             await self._save(result=AllocationResult.NOT_CREATED)
             return
+        row = self.allocation
+        # The pre-attach epoch cannot identify the target of a containment stop.
+        if row.attach_request and not row.detach_request and not self.expected_epoch:
+            raise UnconfirmedAttachment(row.name)
         phase = await self._read()
         if self.allocation.result:
             return

@@ -283,6 +283,7 @@ def _locked_store(directory: Path, scope: Scope) -> Generator[AllocationStore]:
                     db.execute(store_scope.insert().values(id=1, **scope.model_dump()))
                 elif saved != scope.model_dump():
                     raise UnresolvedAllocation("allocation scope changed")
-                if db.exec_driver_sql("PRAGMA foreign_key_check(auth_mounts)").first():
+                check = f"PRAGMA foreign_key_check({mounts.name})"
+                if db.exec_driver_sql(check).first():
                     raise UnresolvedAllocation("dangling auth mount")
             yield AllocationStore(engine, scope)

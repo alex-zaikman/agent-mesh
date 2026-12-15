@@ -387,6 +387,44 @@ async def test_disabled_profile_keeps_ordinary_provider_access_unmounted(
             await cleanup(sandbox, 10, grants, grant)
 
 
+@pytest.mark.parametrize("fault", ["lookup", "rejected detach", "lost detach"])
+async def test_recover_interrupted_attach_after_transient_cleanup_failure(
+    tmp_path: Path, fault: str
+) -> None:
+    async with compute(
+        tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE
+    ) as (peer, factory):
+        await factory.prepare_auth_volume("worker")
+        async with factory.managed("worker") as (runtime, grants):
+            sandbox = runtime.new(uuid4(), AllocationMode.PROFILED)
+            volume, expected = await grants.check_provider(sandbox, PROFILE)
+            identity = await sandbox.allocate(volume)
+            peer.lost_attach = fault != "lookup"
+            peer.fail_status = fault == "lookup"
+            with pytest.raises(AioRpcError):
+                await grants.attach(sandbox, uuid4(), PROFILE, DEADLINE, expected)
+
+        disabled = worker_config(factory)
+        peer.lost_attach = peer.fail_status = False
+        peer.fail_read = fault == "lookup"
+        peer.reject_detach = fault == "rejected detach"
+        peer.lost_detach = fault == "lost detach"
+        with pytest.raises(UnresolvedAllocation):
+            await disabled.reconcile("worker")
+        assert peer.stopped.empty() and peer.deleted.empty()
+
+        peer.reject_detach = peer.lost_detach = False
+        await disabled.reconcile("worker")
+        assert (
+            peer.attached.qsize(),
+            peer.detached.qsize(),
+            peer.stopped.get_nowait(),
+            peer.deleted.get_nowait(),
+            peer.executions,
+            peer.resources,
+        ) == (1, 1, identity.name, identity.name, 0, {})
+
+
 async def test_cleanup_replays_lost_detach_before_containment(tmp_path: Path) -> None:
     async with compute(
         tmp_path, profiles={PROFILE: PROVIDER}, auth_profile=PROFILE

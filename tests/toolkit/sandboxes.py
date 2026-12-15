@@ -73,6 +73,8 @@ class Compute(OpenShellPeer):
         self.provider_id = str(uuid4())
         self.provider_version = 1
         self.lookups: list[tuple[str, str]] = []
+        self.fail_status = False
+        self.fail_read = False
         self.lost_attach = False
         self.lost_detach = False
         self.reject_detach = False
@@ -173,6 +175,8 @@ class Compute(OpenShellPeer):
         request: pb.GetSandboxProviderStatusRequest,
         context: grpc.aio.ServicerContext,
     ) -> pb.GetSandboxProviderStatusResponse:
+        if self.fail_status:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "status unavailable")
         receipt = self.receipts[request.receipt_id]
         attach = receipt.kind == pb.PROVIDER_MUTATION_KIND_ATTACH
         if not attach:
@@ -213,14 +217,20 @@ class Compute(OpenShellPeer):
         self.created.put_nowait(request.name)
         if self.lose_create:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "lost")
-        return pb.SandboxResponse(sandbox=sandbox)
+        return self._snapshot(sandbox)
 
     async def GetSandbox(
         self, request: pb.GetSandboxRequest, context: grpc.aio.ServicerContext
     ) -> pb.SandboxResponse:
+        if self.fail_read:
+            self.fail_read = False
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "lookup unavailable")
         if request.name not in self.resources:
             await context.abort(grpc.StatusCode.NOT_FOUND, "gone")
-        response = pb.SandboxResponse(sandbox=self.resources[request.name])
+        return self._snapshot(self.resources[request.name])
+
+    def _snapshot(self, sandbox: pb.Sandbox) -> pb.SandboxResponse:
+        response = pb.SandboxResponse(sandbox=sandbox)
         if self.omit_next_mount:
             self.omit_next_mount = False
             alter_mount(response.sandbox, "missing")

@@ -50,11 +50,16 @@ class Grants:
     auth_profile: str | None = None
     enrollment: Enrollment | None = None
 
+    async def _lookup(
+        self, workspace: str, profile: str
+    ) -> tuple[str, ProviderVersion]:
+        provider = self.policy.provider_for(profile)
+        return provider, await self.client.check_provider(workspace, provider)
+
     async def resolve(
         self, workspace: str, profile: str
     ) -> tuple[AuthBinding, ProviderVersion]:
-        provider = self.policy.provider_for(profile)
-        current = await self.client.check_provider(workspace, provider)
+        provider, current = await self._lookup(workspace, profile)
         return current.bind(profile, provider), current
 
     async def check_provider(
@@ -62,9 +67,7 @@ class Grants:
     ) -> tuple[UUID | None, ProviderVersion | None]:
         workspace = sandbox.allocation.scope.workspace
         if profile != self.auth_profile:
-            await self.client.check_provider(
-                workspace, self.policy.provider_for(profile)
-            )
+            await self._lookup(workspace, profile)
             return None, None
         if not self.enrollment:
             raise GrantDenied("auth volume not enrolled")
