@@ -9,7 +9,7 @@ from base64 import b32encode
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -17,6 +17,9 @@ from pydantic import BaseModel, ConfigDict
 from agentmesh.contract.relay import RelayExit, Start
 from agentmesh.contract.sandbox import SandboxIdentity
 from agentmesh.proc.tasks import join_shutdown
+
+if TYPE_CHECKING:
+    from google.protobuf.struct_pb2 import Struct
 
 
 class UnresolvedAllocation(RuntimeError):
@@ -121,6 +124,7 @@ class Sandbox(Protocol):
     @property
     def allocation(self) -> Allocation: ...
     async def allocate(self, volume: UUID | None = None) -> SandboxIdentity: ...
+    async def observe_mount(self, config: Struct, admitting: bool) -> None: ...
     async def link_attach(self, request: UUID) -> None: ...
     def expect(self, provider: str | None, epoch: str) -> None: ...
     async def verify(self, *, detaching: str | None = None) -> None: ...

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import socket
 import subprocess
 from collections.abc import AsyncGenerator, Generator
@@ -26,8 +27,17 @@ BASE = "nvcr.io/nvidia/base/ubuntu:24.04"
 
 
 def docker(*args: str, stdin: str | None = None) -> str:
+    executable = shutil.which("docker")
+    if not executable:
+        raise FileNotFoundError("docker")
+    # Let CPython use posix_spawn on macOS. Forking a live gRPC poller can abort.
     return subprocess.run(
-        ["docker", *args], input=stdin, text=True, stdout=subprocess.PIPE, check=True
+        [executable, *args],
+        input=stdin,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+        close_fds=False,
     ).stdout.strip()
 
 

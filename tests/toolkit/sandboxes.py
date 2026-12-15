@@ -51,6 +51,7 @@ class Compute(OpenShellPeer):
         self.finish.set()
         self.delete = asyncio.Event()
         self.delete.set()
+        self.omit_next_mount = False
         self.lose_create = False
         self.reject: Failure | None = None
         self.restrictions = []
@@ -219,7 +220,11 @@ class Compute(OpenShellPeer):
     ) -> pb.SandboxResponse:
         if request.name not in self.resources:
             await context.abort(grpc.StatusCode.NOT_FOUND, "gone")
-        return pb.SandboxResponse(sandbox=self.resources[request.name])
+        response = pb.SandboxResponse(sandbox=self.resources[request.name])
+        if self.omit_next_mount:
+            self.omit_next_mount = False
+            alter_mount(response.sandbox, "missing")
+        return response
 
     async def StopSandbox(
         self, request: pb.StopSandboxRequest, context: grpc.aio.ServicerContext

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from google.protobuf.struct_pb2 import Struct
 from grpc import StatusCode
 from grpc.aio import AioRpcError, Channel
 from openshell import from_grpc_error
@@ -36,6 +37,8 @@ from agentmesh.settings.credentials import OpenShellSettings
 if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
 
+
+type MountObserver = Callable[[Struct, bool], Awaitable[None]]
 
 # OpenShell 0.1.12 permits operators to reduce the replay window to one minute.
 MINIMUM_REPLAY_WINDOW = timedelta(minutes=1)
@@ -89,11 +92,19 @@ class OpenShellCredentials:
             raise ProviderLookupFailed
         return ProviderVersion(metadata.id, metadata.resource_version)
 
-    async def prepare_attach(self, grant: Grant, binding: TaskBinding) -> UUID:
+    async def prepare_attach(
+        self,
+        grant: Grant,
+        binding: TaskBinding,
+        *,
+        observe_mount: MountObserver | None = None,
+    ) -> UUID:
         """Record an attach intent for a live grant on a dedicated sandbox."""
         grant.require_binding(binding)
         grant.require_live(self._clock(UTC))
-        version, providers = await self._snapshot(binding.sandbox)
+        version, providers = await self._snapshot(
+            binding.sandbox, observe_mount, Action.ATTACH
+        )
         now = self._clock(UTC)
         grant.require_live(now)
         if grant.provider in providers:
@@ -101,12 +112,19 @@ class OpenShellCredentials:
         return await self._record(Action.ATTACH, grant, version, now)
 
     async def prepare_detach(
-        self, grant: Grant, binding: TaskBinding, *, dedicated: bool = False
+        self,
+        grant: Grant,
+        binding: TaskBinding,
+        *,
+        dedicated: bool = False,
+        observe_mount: MountObserver | None = None,
     ) -> UUID:
         """Record a detach intent, including after the grant deadline."""
         grant.require_binding(binding)
         await run_blocking(self._journal.begin_revocation, grant)
-        version, providers = await self._snapshot(binding.sandbox)
+        version, providers = await self._snapshot(
+            binding.sandbox, observe_mount, Action.DETACH
+        )
         if dedicated and providers != (grant.provider,):
             raise ReconciliationRequired("cannot verify attachment")
         return await self._record(Action.DETACH, grant, version, self._clock(UTC))
@@ -124,27 +142,31 @@ class OpenShellCredentials:
         await run_blocking(self._journal.record, mutation)
         return mutation.request_id
 
-    async def apply(self, request_id: UUID) -> str | None:
+    async def apply(
+        self, request_id: UUID, *, observe_mount: MountObserver | None = None
+    ) -> str | None:
         """Submit a recorded intent or replay it verbatim if unacknowledged."""
         mutation, receipt_id = await run_blocking(self._journal.load, request_id)
         if receipt_id is not None:
             return
 
-        await self._require_replayable(mutation)
+        await self._require_replayable(mutation, observe_mount)
         try:
             receipt = await self._submit(mutation)
         except AioRpcError as error:
             if error.code() != StatusCode.UNAVAILABLE:
                 raise
-            await self._require_replayable(mutation)
+            await self._require_replayable(mutation, observe_mount)
             receipt = await self._submit(mutation)
         self._check_receipt(mutation, receipt)
         await run_blocking(self._journal.acknowledge, request_id, receipt.receipt_id)
         return receipt.desired.attachment_epoch
 
-    async def _require_replayable(self, mutation: Mutation) -> None:
+    async def _require_replayable(
+        self, mutation: Mutation, observe_mount: MountObserver | None
+    ) -> None:
         grant = mutation.grant
-        await self._snapshot(grant.binding.sandbox)
+        await self._snapshot(grant.binding.sandbox, observe_mount, mutation.action)
         match mutation.action:
             case Action.ATTACH:
                 await run_blocking(self._journal.require_attachable, grant)
@@ -234,7 +256,12 @@ class OpenShellCredentials:
             case _:
                 return Readiness.FAILED, epoch
 
-    async def _snapshot(self, sandbox: SandboxIdentity) -> tuple[int, tuple[str, ...]]:
+    async def _snapshot(
+        self,
+        sandbox: SandboxIdentity,
+        observe_mount: MountObserver | None,
+        action: Action,
+    ) -> tuple[int, tuple[str, ...]]:
         response = await self._stub.GetSandbox(
             pb.GetSandboxRequest(
                 workspace_scope=dm.WorkspaceSelector(workspace=sandbox.workspace),
@@ -251,6 +278,10 @@ class OpenShellCredentials:
             or not remote.HasField("spec")
         ):
             raise CredentialError("the gateway did not confirm the sandbox identity")
+        if observe_mount is not None:
+            await observe_mount(
+                remote.spec.template.driver_config, action == Action.ATTACH
+            )
         return remote.metadata.resource_version, tuple(remote.spec.providers)
 
     @staticmethod

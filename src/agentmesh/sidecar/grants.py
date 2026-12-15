@@ -91,10 +91,14 @@ class Grants:
             supervised=True,
         )
         for retry in (False, True):
-            request = await self.client.prepare_attach(grant, binding)
+            request = await self.client.prepare_attach(
+                grant, binding, observe_mount=sandbox.observe_mount
+            )
             await sandbox.link_attach(request)
             try:
-                epoch = await self.client.apply(request)
+                epoch = await self.client.apply(
+                    request, observe_mount=sandbox.observe_mount
+                )
                 if epoch:
                     sandbox.expect(grant.provider, epoch)
                 break
@@ -203,10 +207,15 @@ class Grants:
             else:
                 await sandbox.verify(detaching=grant.provider)
                 request = await self.client.prepare_detach(
-                    grant, grant.binding, dedicated=True
+                    grant,
+                    grant.binding,
+                    dedicated=True,
+                    observe_mount=sandbox.observe_mount,
                 )
             try:
-                desired = await self.client.apply(request)
+                desired = await self.client.apply(
+                    request, observe_mount=sandbox.observe_mount
+                )
                 if desired:
                     sandbox.expect(None, desired)
                 break
