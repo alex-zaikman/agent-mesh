@@ -20,10 +20,28 @@ from agentmesh.spawner.remote import binding
 from agentmesh.spawner.transport import Session
 from agentmesh.steering.chat import Update
 from tests.toolkit.chat import Participant, Workforce
-from tests.toolkit.faults import Relay, entry, file_card, file_spec
+from tests.toolkit.faults import Loss, Relay, entry, file_card, file_spec
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.hub import PEER, ROUTE, WorkerGate, assignment
 from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
+
+
+def unknown_effect(row: Record, *, received: bool) -> Update:
+    receipt = "confirmed" if received else "unknown"
+    return Update(
+        f"{row.outcome.evidence.operation} · Decision approved. Worker receipt {receipt}. File effect unknown."
+    )
+
+
+def assert_unknown_effect(team: Workforce, row: Record) -> None:
+    # EOF can cancel the initial receipt before it reaches the owner.
+    if not row.outcome.received:
+        thread, update, _ = team.chat.posts.get_nowait()
+        assert (thread, update) == (
+            row.address.thread,
+            unknown_effect(row, received=True),
+        )
+    assert team.chat.posts.empty()
 
 
 @asynccontextmanager
@@ -80,13 +98,9 @@ async def crash_file_worker(
             process.kill()
             assert await process.wait() == -signal.SIGKILL
             row = await entry(owner, choice)
-            receipt = "confirmed" if row.outcome.received else "unknown"
-            await team.post(
-                thread,
-                Update(
-                    f"{row.outcome.evidence.operation} · Decision approved. Worker receipt {receipt}. File effect unknown."
-                ),
-            )
+            if relay.loss == Loss.RECEIPT:
+                assert not row.outcome.received
+            await team.post(thread, unknown_effect(row, received=row.outcome.received))
             await team.post(thread, Update(REMOTE_UNCONFIRMED))
             team.chat.incoming.put_nowait(None)
         assert not is_running(int((workspace / "filepeer.pid").read_text()))
