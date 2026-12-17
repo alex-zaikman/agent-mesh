@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,7 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
+import agentmesh
 from agentmesh.contract.relay import GUEST_PYTHON
 from agentmesh.credentials.grants import AuthBinding
 from agentmesh.runtimes.openshell import AuthVolume, volume_name
@@ -174,6 +176,9 @@ async def recover_crash(
         str(directory),
         image,
         stage,
+        # Use posix_spawn for this trusted helper on macOS. Forking the
+        # gateway's live gRPC poller can abort before the child starts.
+        close_fds=False,
         stdout=asyncio.subprocess.PIPE,
     )
     try:
@@ -390,6 +395,10 @@ async def main() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    if source := os.getenv("AGENTMESH_GUEST_SOURCE"):
+        assert Path(agentmesh.__file__).parent == Path(source)
+        assert Path(source).is_relative_to(sys.prefix)
+        logger.info("installed host or recovery process: %s", source)
     if len(sys.argv) > 1:
         asyncio.run(crash(Path(sys.argv[2]), sys.argv[3], sys.argv[4]))
     else:

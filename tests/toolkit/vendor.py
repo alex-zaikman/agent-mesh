@@ -84,6 +84,11 @@ async def main() -> None:
 
         tools = [tool.name for tool in (await client.list_tools()).tools]
         assert "wait_for_message" not in tools
+        if role in ("approved", "unapproved"):
+            expected = {"list_participants", "list_destinations", "send_message"}
+            if role == "approved":
+                expected.add("request_approval")
+            assert set(tools) == expected
         if role in ("manager", "reviewer"):
             assert set(tools) == {
                 "list_participants",

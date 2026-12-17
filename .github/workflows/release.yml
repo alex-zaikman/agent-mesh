@@ -1,0 +1,202 @@
+name: Release
+
+"on":
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [prepare, resume]
+        default: prepare
+        required: true
+      original_run:
+        description: Original prepare run ID (resume only)
+        type: string
+      candidate:
+        description: Original main commit (resume only)
+        type: string
+      artifact:
+        description: Original artifact ID (resume only)
+        type: string
+      approval:
+        description: Independently retained approval digest (resume only)
+        type: string
+      backup:
+        description: Restore from protected backup instead of Actions (resume only)
+        type: boolean
+      publish:
+        description: Request protected publication (resume only)
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agent-mesh-pypi
+  cancel-in-progress: false
+
+env:
+  COMMIT: ${{ inputs.mode == 'prepare' && github.sha || inputs.candidate }}
+  ORIGINAL_RUN: ${{ inputs.mode == 'prepare' && github.run_id || inputs.original_run }}
+
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main' && github.repository == 'alex-zaikman/agent-mesh'
+    runs-on: ubuntu-latest
+    outputs:
+      transfer: ${{ steps.transfer.outputs.artifact-id }}
+      original: ${{ steps.origin.outputs.id }}
+      approval: ${{ steps.summary.outputs.approval }}
+    steps:
+      - name: Require a reviewed main release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          PUBLISH: ${{ inputs.publish }}
+          BACKUP: ${{ inputs.backup }}
+        run: |
+          [[ "$COMMIT" =~ ^[a-f0-9]{40}$ && "$ORIGINAL_RUN" =~ ^[0-9]+$ ]]
+          if [[ "$MODE" == prepare ]]; then
+            [[ "$PUBLISH" == false && "$BACKUP" == false && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGINAL_RUN" |
+            jq -e --arg sha "$COMMIT" '.head_sha==$sha and .head_branch=="main" and .event=="workflow_dispatch" and .path==".github/workflows/release.yml"'
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+          fetch-depth: 0
+      - &just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
+        with:
+          just-version: "1.59.0"
+      - &uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version-file: .github/release-uv.txt
+          enable-cache: false
+          require-checksums: true
+      - if: inputs.mode == 'prepare'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          just release preflight
+          just build-release
+          just release seal
+      - if: inputs.mode == 'resume' && !inputs.backup
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.ORIGINAL_RUN }}
+          artifact-ids: ${{ inputs.artifact }}
+          path: dist
+          merge-multiple: true
+      - if: inputs.backup
+        env:
+          BACKUP_URL: ${{ secrets.RELEASE_BACKUP_URL }}
+          ORIGINAL_ID: ${{ inputs.artifact }}
+          APPROVAL: ${{ inputs.approval }}
+        run: |
+          curl --proto '=https' --fail --silent --max-time 120 --max-filesize 52428800 -o backup.zip -- "$BACKUP_URL"
+          just release restore
+      - if: inputs.mode == 'resume'
+        env:
+          ORIGINAL_ID: ${{ inputs.artifact }}
+          APPROVAL: ${{ inputs.approval }}
+          GH_TOKEN: ${{ github.token }}
+        run: just release resume
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+      - id: origin
+        env:
+          ORIGINAL_ID: ${{ inputs.mode == 'prepare' && steps.transfer.outputs.artifact-id || inputs.artifact }}
+        run: |
+          [[ "$ORIGINAL_ID" =~ ^[0-9]+$ ]]
+          echo "id=$ORIGINAL_ID" >> "$GITHUB_OUTPUT"
+      - id: summary
+        env:
+          ORIGINAL_ID: ${{ steps.origin.outputs.id }}
+        run: just release summary
+
+  qualify:
+    needs: stage
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+        python: ["3.14.10", "3.15.2"]
+    runs-on: ${{ matrix.os }}
+    env: &record
+      ORIGINAL_ID: ${{ needs.stage.outputs.original }}
+      APPROVAL: ${{ needs.stage.outputs.approval }}
+    steps:
+      - *checkout
+      - *just
+      - *uv
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.stage.outputs.transfer }}
+          merge-multiple: true
+          path: dist
+      - run: |
+          just install
+          just release check
+          mkdir pair
+          cp dist/*.whl dist/*.tar.gz pair
+          just qualify-release pair "${{ matrix.python }}"
+
+  publish:
+    if: inputs.publish && inputs.mode == 'resume'
+    needs: [stage, qualify]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env: *record
+    steps:
+      - *checkout
+      - *just
+      - *uv
+      - *download
+      - run: just publish-release
+        env:
+          AUTHORIZED: ${{ vars.RELEASE_APPROVAL }}
+          STARTED: ${{ vars.RELEASE_STARTED }}
+          GH_TOKEN: ${{ github.token }}
+
+  verify:
+    needs: [stage, publish]
+    runs-on: ubuntu-latest
+    env: *record
+    steps:
+      - *checkout
+      - *just
+      - *uv
+      - *download
+      - run: just release verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  github:
+    needs: [stage, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env: *record
+    steps:
+      - *checkout
+      - *just
+      - *uv
+      - *download
+      - run: just release github
+        env:
+          GH_TOKEN: ${{ github.token }}

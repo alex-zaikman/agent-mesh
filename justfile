@@ -47,7 +47,7 @@ sandbox-image image tag arch=`uname -m | sed 's/^arm64$/aarch64/'`:
     bundle=$(mktemp -d)
     trap 'rm -rf "$bundle"' EXIT
 
-    bash docker/bundle "$bundle" "$3" openshell
+    bash docker/bundle "$bundle" "$3" openshell "" "${AGENTMESH_GUEST_SOURCE:-src/agentmesh}"
     docker build --network none --file docker/relay.Dockerfile \
         --build-arg "IMAGE=$1" --tag "$2" "$bundle"
 
@@ -118,3 +118,43 @@ qualify-remote role config:
 # Repeat the installed Codex file consent flow over both loopback TLS routes.
 qualify-remote-manager:
     uv run --locked python -c 'import asyncio, logging; from tests.toolkit.manager import run, logger; logging.basicConfig(); logger.setLevel(logging.INFO); asyncio.run(run((False,False))); asyncio.run(run((True,True)))'
+
+# Refuse stale output. uv builds the wheel from the source archive.
+[positional-arguments]
+build-release directory="dist":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "$1"
+    test -z "$(ls -A "$1")" || { echo "Choose an empty build directory" >&2; exit 1; }
+    uv build --no-sources --no-create-gitignore --out-dir "$1"
+    git rev-parse HEAD
+    uv --version
+    uname -sm
+    shasum -a 256 "$1"/*
+
+# Exercise both distributions in fresh consumer environments.
+[positional-arguments]
+qualify-release directory="dist" python="3.14.10":
+    RELEASE_DIRECTORY="$1" RELEASE_PYTHON="$2" uv run --locked python -m tests.toolkit.evidence -n 0 -v -s \
+        tests/e2e/release.py::test_base_exchange_and_recovery \
+        tests/e2e/release.py::test_same_schema_and_decoder_policy \
+        tests/e2e/release.py::test_pristine_mcp_command \
+        tests/e2e/release.py::test_messaging_and_storage \
+        tests/e2e/release.py::test_slack_without_mcp \
+        tests/e2e/release.py::test_custom_adapter_and_permissions \
+        tests/e2e/release.py::test_postgres_driver \
+        tests/e2e/release.py::test_checkout_import_is_rejected
+
+# Inspect and promote immutable release artifacts without installing the project.
+[positional-arguments]
+release action:
+    uv run --no-project --python 3.14 python -I tests/toolkit/promotion.py "$1"
+
+# Protected release workflow only.
+publish-release:
+    just release publish
+
+# Exercise the installed wheel and its allowlisted guest modules on Docker.
+[positional-arguments]
+qualify-release-openshell directory="dist":
+    uv run --locked python -m tests.toolkit.installed_openshell "$1"

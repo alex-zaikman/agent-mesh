@@ -18,7 +18,7 @@ install_wheels() {
 }
 
 install_bridge() {
-    local module
+    local module package=${5:-src/agentmesh}
     local modules=(__init__ client errors relay)
     local dependencies=(--locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy)
     if [[ $backend == microvm ]]; then
@@ -30,9 +30,9 @@ install_bridge() {
     install_wheels "$bundle/requirements.txt" "$site"
 
     mkdir -p "$site/agentmesh/bridge"
-    cp -R src/agentmesh/{__init__.py,contract,logs,settings} "$site/agentmesh/"
+    cp -R "$package"/{__init__.py,contract,logs,settings} "$site/agentmesh/"
     for module in "${modules[@]}"; do
-        cp "src/agentmesh/bridge/$module.py" "$site/agentmesh/bridge/"
+        cp "$package/bridge/$module.py" "$site/agentmesh/bridge/"
     done
     find "$site/agentmesh" -name __pycache__ -prune -exec rm -rf {} +
 }
@@ -52,7 +52,7 @@ install_app() {
 
 uv python install --no-bin --install-dir .tools/guest "$distribution"
 cp -R ".tools/guest/$distribution" "$bundle/python"
-install_bridge
+install_bridge "$@"
 if [[ $backend == microvm ]]; then
     install_app "$4"
 fi
