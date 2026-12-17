@@ -7,6 +7,7 @@ import asyncio
 import subprocess
 from pathlib import Path
 
+from agentmesh.broker.errors import ServerStartError
 from agentmesh.broker.installer import install, managed_path, ready_server
 from agentmesh.spawner.demo import exchange
 
@@ -24,7 +25,8 @@ def main() -> None:
             install(path)
             print(f"Ready: {path}")
             return
-        reply = asyncio.run(exchange(args.nats_server or ready_server(), "hello"))
+        executable = args.nats_server.absolute() if args.nats_server else ready_server()
+        reply = asyncio.run(exchange(executable, "hello"))
         if reply != "HELLO":
             raise RuntimeError(f"unexpected reply {reply!r}")
         print(f"hello → {reply}")
@@ -33,6 +35,7 @@ def main() -> None:
     except (
         OSError,
         RuntimeError,
+        ServerStartError,
         ValueError,
         subprocess.TimeoutExpired,
         ExceptionGroup,
