@@ -59,6 +59,9 @@ class Relay:
                     and body.effect
                 )
             ):
+                # A crash must wait for durable effect evidence even if the receipt was lost.
+                if isinstance(body, Outcome) and body.effect is None:
+                    continue
                 self.dropped.set()
                 continue
             await target.publish(message.subject, message.payload)

@@ -6,6 +6,8 @@ import asyncio
 import signal
 from pathlib import Path
 
+import pytest
+
 from agentmesh.contract.remote import Outcome
 from agentmesh.database.evidence import Ledger
 from agentmesh.spawner import Kind, serve_worker
@@ -16,7 +18,11 @@ from tests.toolkit.chat import Participant, Workforce
 from tests.toolkit.faults import Loss, Relay, restart, split
 from tests.toolkit.hub import PEER, ROUTE, hub
 from tests.toolkit.processes import HUNG_TEST_GUARD
-from tests.toolkit.remote_process import crash_file_worker, endpoint
+from tests.toolkit.remote_process import (
+    assert_unknown_effect,
+    crash_file_worker,
+    endpoint,
+)
 
 
 class TestRemoteProcess:
@@ -116,14 +122,15 @@ class TestRemoteProcess:
             assert not (workspace / "decisions").exists()
             assert not (workspace / "sample.txt").exists()
 
+    @pytest.mark.parametrize("loss", [Loss.RECEIPT, Loss.EFFECT])
     async def test_file_without_completion_evidence_remains_unknown(
-        self, tmp_path: Path
+        self, tmp_path: Path, loss: Loss
     ) -> None:
         team = Workforce(tmp_path)
         workspace = team.configs.config(PEER.name).workspace
         workspace.mkdir(parents=True, exist_ok=True)
         (workspace / "interrupt-before-completion").touch()
-        relay = Relay(Loss.EFFECT)
+        relay = Relay(loss)
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
             split(tmp_path, relay) as (owner, worker),
@@ -131,7 +138,7 @@ class TestRemoteProcess:
             row = await crash_file_worker(team, owner, worker, relay)
             assert row.outcome.effect is None
             await restart(team, owner, worker)
-            assert team.chat.posts.empty()
+            assert_unknown_effect(team, row)
             assert (workspace / "decisions").read_text() == "accept\n"
             assert (workspace / "sample.txt").read_bytes() == b"hello\n"
 
