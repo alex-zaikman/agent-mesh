@@ -11,12 +11,13 @@ from enum import StrEnum
 from pathlib import Path
 
 from agentmesh.bus.client import Connection, Subscription, connect
-from agentmesh.contract.remote import ConsentRequest, Outcome, Result, packet
+from agentmesh.contract.remote import Challenge, ConsentRequest, Outcome, Result, packet
 from agentmesh.contract.subjects import relay_subject
 from agentmesh.database.evidence import Ledger, Record
 from agentmesh.spawner import HarnessSpec, RemoteLink, serve_worker
 from agentmesh.spawner.harness import prepare
 from agentmesh.spawner.remote import binding
+from agentmesh.spawner.transport import PROBES_PER_LEASE
 from agentmesh.steering.chat import Approval, Decision, Update
 from tests.toolkit.chat import Workforce
 from tests.toolkit.harnesses import Harnesses
@@ -76,6 +77,13 @@ async def endpoint(link: RemoteLink) -> AsyncIterator[tuple[Subscription, Connec
         source = await connection.subscribe(relay_subject(link.peer, link.host))
         await connection.flush()
         yield source, connection
+
+
+async def wait_for_late_join(source: Subscription) -> None:
+    """Leave only the last probe of the initial lease for the owner."""
+    for _ in range(PROBES_PER_LEASE - 1):
+        frame = packet((await source.next(None)).payload)
+        assert frame.worker and frame.peer is None and isinstance(frame.body, Challenge)
 
 
 @asynccontextmanager
