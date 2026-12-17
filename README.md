@@ -16,7 +16,7 @@ reviewer = SpawnContract("reviewer", can_talk_to=("writer", "publisher"))
 publisher = SpawnContract("publisher")
 ```
 
-[Conversation rules and task budgets](https://github.com/alex-zaikman/agent-mesh/blob/main/CONVERSATIONS.md) control what happens
+[Conversation rules and task budgets](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONVERSATIONS.md) control what happens
 next. A reviewer who requests a draft can ask for changes or accept it.
 Acceptance stops the exchange before “thanks” and “you’re welcome” spend
 more agent turns.
@@ -25,7 +25,7 @@ Bring your own agents as Python handlers, subprocesses, or MCP clients.
 Agents can exchange direct messages, subscribe to topics, or share a queue
 of jobs. For work that needs to survive a restart, enable durable delivery.
 
-On Apple silicon Macs, you can also [run each turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/main/CONTRIBUTING.md#microvm-setup).
+On Apple silicon Macs, you can also [run each turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md#microvm-setup).
 The agent works on a disposable copy of its inputs and sends results back
 through its sidecar.
 
@@ -46,21 +46,21 @@ Setup downloads and verifies NATS once. The offline demo prints
 Behind a firewall, use `agent-mesh demo --nats-server /path/to/nats-server`.
 If pip finds no matching version, check your Python patch level.
 
-See the [SDK exchange](https://github.com/alex-zaikman/agent-mesh/blob/main/src/agentmesh/spawner/demo.py), its
-[command-line example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/request_reply.py) and
-[team discovery](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/team.py). The Python import is `agentmesh`.
+See the [SDK exchange](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/src/agentmesh/spawner/demo.py), its
+[command-line example](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/request_reply.py) and
+[team discovery](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/team.py). The Python import is `agentmesh`.
 
 ## Meet Chip Middleman
 
-<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/main/assets/chip-middleman.png" alt="Chip Middleman, a nervous computer in a crooked tie" width="88" align="left">
+<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/assets/chip-middleman.png" alt="Chip Middleman, a nervous computer in a crooked tie" width="88" align="left">
 
 **Regional Manager of Agent Relations**. His region is localhost.
 
-Name your [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/manager.py) **Chip Middleman**, give him
-[his avatar](https://github.com/alex-zaikman/agent-mesh/blob/main/assets/chip-middleman.png), and DM him a task. Chip delegates
+Name your [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/manager.py) **Chip Middleman**, give him
+[his avatar](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/assets/chip-middleman.png), and DM him a task. Chip delegates
 the work and brings questions, approval requests, and results back to the
 same thread.
 
 <br clear="left">
 
-[Contributing](https://github.com/alex-zaikman/agent-mesh/blob/main/CONTRIBUTING.md) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/main/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/main/LICENSE)
+[Contributing](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/LICENSE)

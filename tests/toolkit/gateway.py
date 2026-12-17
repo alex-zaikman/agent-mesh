@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
 import shutil
 import socket
 import subprocess
@@ -18,6 +21,7 @@ from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
 from agentmesh.broker.server import HOST
+from agentmesh.contract.relay import GUEST_PYTHON
 from tests.toolkit.ports import ANY_FREE_PORT
 
 VERSION = version("openshell")
@@ -60,7 +64,11 @@ CMD ["touch","/tmp/unexpected"]
 """,
     )
     try:
-        subprocess.run(["just", "sandbox-image", original, prepared], check=True)
+        subprocess.run(
+            ["just", "sandbox-image", original, prepared],
+            cwd=os.getenv("AGENTMESH_IMAGE_BUILD_DIR"),
+            check=True,
+        )
         try:
             assert (
                 docker(
@@ -72,6 +80,8 @@ CMD ["touch","/tmp/unexpected"]
                 )
                 == '["NONE"]'
             )
+            if source := os.getenv("AGENTMESH_GUEST_SOURCE"):
+                verify_guest(prepared, Path(source))
             yield prepared
         finally:
             docker("image", "rm", prepared)
@@ -256,3 +266,35 @@ async def witness(channel: grpc.aio.Channel, name: str, argv: list[str]) -> None
     )
     exits = [event.exit.exit_code async for event in stream if event.HasField("exit")]
     assert exits == [0], exits
+
+
+def verify_guest(image: str, source: Path) -> None:
+    files = json.loads(
+        docker(
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--entrypoint",
+            GUEST_PYTHON,
+            image,
+            "-I",
+            "-c",
+            """
+import agentmesh.bridge.relay, hashlib, json, pathlib
+root = pathlib.Path(agentmesh.__file__).parent
+print(json.dumps({str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
+                  for p in root.rglob("*.py")}))
+""",
+        )
+    )
+    assert {name.split("/")[0] for name in files} == {
+        "__init__.py",
+        "contract",
+        "logs",
+        "settings",
+        "bridge",
+    }
+    assert files == {
+        name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in files
+    }
