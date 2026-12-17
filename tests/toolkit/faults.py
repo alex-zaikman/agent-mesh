@@ -20,6 +20,7 @@ from agentmesh.spawner.harness import prepare
 from agentmesh.spawner.remote import binding
 from agentmesh.steering.chat import Approval, Decision, Update
 from tests.toolkit.chat import Workforce
+from tests.toolkit.filepeer import COMPLETION_LOCK, INTERRUPT_BEFORE_COMPLETION
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.hub import PEER, ROUTE, hub
 
@@ -129,9 +130,9 @@ async def approve_file(team: Workforce, thread: str, relay: Relay) -> Decision:
     # Completion can overtake the receipt. Only order them for effect-only loss.
     if (
         relay.loss == Loss.EFFECT
-        and not (workspace / "interrupt-before-completion").exists()
+        and not (workspace / INTERRUPT_BEFORE_COMPLETION).exists()
     ):
-        with (workspace / "completion.lock").open("w") as lock:
+        with (workspace / COMPLETION_LOCK).open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             team.chat.incoming.put_nowait(choice)
             await relay.received.wait()

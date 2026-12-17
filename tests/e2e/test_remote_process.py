@@ -16,6 +16,7 @@ from agentmesh.spawner.remote import binding
 from agentmesh.steering.chat import Update
 from tests.toolkit.chat import Participant, Workforce
 from tests.toolkit.faults import Loss, Relay, restart, split
+from tests.toolkit.filepeer import INTERRUPT_BEFORE_COMPLETION
 from tests.toolkit.hub import PEER, ROUTE, hub
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.remote_process import (
@@ -129,7 +130,7 @@ class TestRemoteProcess:
         team = Workforce(tmp_path)
         workspace = team.configs.config(PEER.name).workspace
         workspace.mkdir(parents=True, exist_ok=True)
-        (workspace / "interrupt-before-completion").touch()
+        (workspace / INTERRUPT_BEFORE_COMPLETION).touch()
         relay = Relay(loss)
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
