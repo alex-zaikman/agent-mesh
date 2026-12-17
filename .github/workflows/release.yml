@@ -74,7 +74,7 @@ jobs:
       - &uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
-          version: "0.13.8"
+          version-file: .github/release-uv.txt
           enable-cache: false
           require-checksums: true
       - if: inputs.mode == 'prepare'

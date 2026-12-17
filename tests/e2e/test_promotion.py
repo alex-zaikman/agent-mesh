@@ -28,6 +28,7 @@ from tests.toolkit.rehearsal import (
     backup,
     inventory,
     prepare,
+    qualify_sample,
 )
 
 
@@ -182,3 +183,13 @@ class TestPromotion:
         async with api_response(200, b"null") as url:
             with pytest.raises(ValueError, match="Unexpected API response"):
                 await asyncio.to_thread(read, url, absent=True)
+
+    @pytest.mark.parametrize("options", [(), ("-k", "test_pass"), ("--collect-only",)])
+    def test_incomplete_qualification_fails(
+        self, tmp_path: Path, options: tuple[str, ...]
+    ) -> None:
+        result = qualify_sample(tmp_path, *options)
+        assert result.returncode == 1
+        assert "Missing qualification evidence:" in result.stderr
+        assert "sample.py::test_absent" in result.stderr
+        assert "absent.py" in result.stderr

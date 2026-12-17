@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -86,3 +88,31 @@ async def api_response(status: int, body: bytes) -> AsyncIterator[str]:
     app.router.add_get("/", respond)
     async with TestServer(app) as server:
         yield str(server.make_url("/"))
+
+
+def qualify_sample(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    absent = root / "absent.py"
+    absent.write_text(
+        "import pytest\npytest.skip('unavailable', allow_module_level=True)\n"
+    )
+    sample = root / "sample.py"
+    sample.write_text(
+        "import pytest\n"
+        "def test_pass(): assert True\n"
+        "def test_absent(): pytest.skip('unavailable')\n"
+    )
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tests.toolkit.evidence",
+            "-o",
+            "addopts=",
+            str(sample),
+            str(absent),
+            *args,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
