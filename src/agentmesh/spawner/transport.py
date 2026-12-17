@@ -35,6 +35,8 @@ from agentmesh.contract.wire import encode
 
 logger = logging.getLogger(__name__)
 
+PROBES_PER_LEASE = 4
+
 
 class RemoteUnavailable(Exception):
     """No confirmed outcome from this generation."""
@@ -186,6 +188,12 @@ class Session:
             except BusError, ProtocolError:
                 self.stop()
 
+    def wake_pump(self, echo: tuple[UUID, UUID] | None) -> None:
+        try:
+            self.echoes.put_nowait(echo)
+        except asyncio.QueueFull:
+            self.stop()
+
     def receive(self, message: Message) -> None:
         if self.closed.is_set() or message.subject != relay_subject(
             self.link.peer, self.link.host
@@ -218,10 +226,7 @@ class Session:
                         and not task.cancelling()
                     ):
                         task.cancel()
-            if self.echoes.full():
-                self.stop()
-            else:
-                self.echoes.put_nowait((frame.generation, body.nonce))
+            self.wake_pump((frame.generation, body.nonce))
             return
         if frame.peer != self.generation:
             return
@@ -239,7 +244,10 @@ class Session:
                     self.deadline, self.stop
                 )
                 self.issued = 0
-                self.ready.set()
+                if not self.ready.is_set():
+                    # The initial lease may expire before the next scheduled probe.
+                    self.ready.set()
+                    self.wake_pump(None)
             return
         if not self.live():
             return
@@ -272,13 +280,13 @@ class Session:
                     Challenge(nonce=self.challenge, active=tuple(self.pending)),
                     self.index,
                 )
-                end = now() + self.link.lease / 4
+                end = now() + self.link.lease / PROBES_PER_LEASE
                 if self.ready.is_set():
                     end = min(end, self.deadline)
                 with suppress(TimeoutError):
                     async with asyncio.timeout_at(end):
-                        while True:
-                            generation, nonce = await self.echoes.get()
+                        while (echo := await self.echoes.get()) is not None:
+                            generation, nonce = echo
                             if self.peer in (None, generation):
                                 await self.send(Echo(answer=nonce), peer=generation)
         except BusError:
@@ -289,7 +297,7 @@ class Session:
     @asynccontextmanager
     async def open(self, *, worker: bool = False) -> AsyncGenerator[Session]:
         self.worker = worker
-        self.echoes: asyncio.Queue[tuple[UUID, UUID]] = asyncio.Queue(MAX_CALLS)
+        self.echoes: asyncio.Queue[tuple[UUID, UUID] | None] = asyncio.Queue(MAX_CALLS)
         async with (
             self.link.endpoint() as (url, password, tls),
             connect(

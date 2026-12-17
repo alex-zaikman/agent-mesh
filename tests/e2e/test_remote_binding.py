@@ -22,11 +22,20 @@ from agentmesh.spawner import (
     presets,
     serve_worker,
 )
-from agentmesh.spawner.transport import RemoteUnavailable
+from agentmesh.spawner.remote import binding
+from agentmesh.spawner.transport import RemoteUnavailable, Session
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.chat import Participant
 from tests.toolkit.clock import loop_clock
-from tests.toolkit.hub import PEER, ROUTE, assignment, controlled_worker, hub
+from tests.toolkit.faults import endpoint, wait_for_late_join
+from tests.toolkit.hub import (
+    PEER,
+    ROUTE,
+    WorkerGate,
+    assignment,
+    controlled_worker,
+    hub,
+)
 from tests.toolkit.servers import pinned
 
 
@@ -86,6 +95,23 @@ class TestRemoteBinding:
                 await team.attach_remote(broken, "owner", PEER, ROUTE)
             with pytest.raises(ValueError, match="reserved remote route"):
                 await team.attach_remote(a, "incorrect", PEER, ROUTE)
+
+    async def test_owner_joining_on_the_last_probe_can_start_a_turn(
+        self, tmp_path: Path
+    ) -> None:
+        actor = Participant()
+        async with (
+            asyncio.timeout(18),
+            hub(tmp_path) as (a, b),
+            endpoint(a) as (probes, _),
+            asyncio.TaskGroup() as group,
+        ):
+            group.create_task(serve_worker(b, "owner", ROUTE, actor.start))
+            await wait_for_late_join(probes)
+            owner = Session(a, binding("owner", ROUTE), WorkerGate().owner)
+            async with owner.open():
+                assert await owner.call(assignment("first"), a.lease) == Result(ok=True)
+                assert await actor.turns.get() == "first"
 
     async def test_cancelled_handshake_releases_the_name(self, tmp_path: Path) -> None:
         relay = BrokerRelay()
