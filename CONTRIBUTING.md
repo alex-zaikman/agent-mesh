@@ -12,6 +12,36 @@ Read [README.md](README.md) for an overview and [AGENTS.md](AGENTS.md) for the
 engineering rules. AGENTS.md is written for coding agents, but it is the
 authoritative rule book for human contributors too.
 
+## Running an installed package
+
+Use a fresh environment when switching from a development checkout.
+The installer has pinned archives for Linux and macOS on arm64 and x86-64.
+The release matrix covers Linux x86-64 and Apple silicon macOS. Setup
+keeps verified files under `~/.local/share/agent-mesh`. The SDK never
+downloads a broker. Pass an executable path to `ServerConfig(executable=...)`
+or use the demo’s `--nats-server` option for an offline installation.
+
+The base package supports local messaging, teams and JetStream state and
+files. The `mcp` extra provides `agent-mesh-mcp` and scripted harness
+integration. Install the [Acme adapter](examples/acme) separately.
+The `slack` extra supports thread replies and owner decisions. Only
+authorized launches get the approval tool. Local tests use a Slack peer
+and separate remote worker processes with direct and leaf TLS connections
+to a local hub. They do not qualify a live workspace or two remote hosts.
+The `postgres` release check loads the driver only.
+
+The `openshell` extra needs a supervised Docker gateway. Keep the task
+journal, credential store and worker state private and persistent.
+Reconcile interrupted workers before reuse. Give each worker its own
+volume and require fresh approval on every profiled turn. Store only
+non-secret hints there. The supervisor must revoke access before stopping
+the sandbox and quarantine unresolved cleanup.
+
+Generate the schema with `agentmesh.contract.protocol.wire_schema()`.
+`AGENTMESH_WIRE_UNKNOWN_FIELDS` defaults to `reject`. Choose `ignore`
+to tolerate additional fields. `AGENTMESH_WIRE_IO_TIMEOUT` and
+`AGENTMESH_WIRE_WAIT_TIMEOUT` each default to 30 seconds.
+
 ## Development Setup
 
 ### Prerequisites

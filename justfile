@@ -10,7 +10,7 @@ default:
 # current patch before creating the environment.
 install:
     uv python install 3.14 --upgrade --no-bin
-    uv sync --locked
+    uv sync --locked --reinstall-package agent-mesh-kit
     uv run pre-commit install
     uv run python -m tests.toolkit.binary
 
