@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,8 @@ def main() -> None:
             file.write(change["diff"])
         if Path("interrupt-before-completion").exists():
             return
+        with Path("completion.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         status = "completed"
     send(method="item/completed", params={**ids, "item": {**item, "status": status}})
     send(
