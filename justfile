@@ -148,7 +148,7 @@ qualify-release directory="dist" python="3.14.10":
 # Inspect and promote immutable release artifacts without installing the project.
 [positional-arguments]
 release action:
-    uv run --no-project --python 3.14 python -I tests/toolkit/promotion.py "$1"
+    uv run --no-project python -I tests/toolkit/promotion.py "$1"
 
 # Protected release workflow only.
 publish-release:

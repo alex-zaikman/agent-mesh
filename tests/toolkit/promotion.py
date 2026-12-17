@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -198,6 +199,22 @@ def inventory(project: dict) -> dict | None:
     )
 
 
+def verify_inventory(
+    candidate: dict,
+    approval: str,
+    fetch: Callable[[], dict | None],
+    pause: Callable[[int], None] = time.sleep,
+) -> None:
+    """Allow a minute for cached absence or a matching partial upload to clear."""
+    for attempt in range(7):
+        if attempt:
+            pause(10)
+        remote = fetch()
+        if remote is not None and not uploads(candidate, remote, approval, approval):
+            return
+    raise ValueError("Incomplete public inventory")
+
+
 def github_release(
     candidate: dict,
     tag: str,
@@ -265,7 +282,9 @@ def github_release(
 def public_install(project: dict) -> None:
     with tempfile.TemporaryDirectory() as root:
         subprocess.run(
-            ["uv", "venv", "--seed", "--python", "3.14", "venv"], cwd=root, check=True
+            ["uv", "venv", "--seed", "--python", project["requires-python"], "venv"],
+            cwd=root,
+            check=True,
         )
         constraints = Path(root) / "constraints.txt"
         constraints.write_text(f"{project['name']}=={project['version']}\n")
@@ -353,7 +372,6 @@ def main(action: str) -> None:
     if action == "resume":
         return
     exists = tag_exists(tag, commit)
-    remote = inventory(project)
     if action == "publish":
         require(
             ENV["AUTHORIZED"] == approval
@@ -362,7 +380,7 @@ def main(action: str) -> None:
             and ENV["GITHUB_JOB"] == "publish",
             "Not approved",
         )
-        paths = uploads(candidate, remote, ENV["STARTED"], approval)
+        paths = uploads(candidate, inventory(project), ENV["STARTED"], approval)
         require(not paths or not exists, "Premature tag")
         if paths:
             subprocess.run(
@@ -376,10 +394,7 @@ def main(action: str) -> None:
                 check=True,
             )
         return
-    require(
-        remote is not None and not uploads(candidate, remote, approval, approval),
-        "Incomplete public inventory",
-    )
+    verify_inventory(candidate, approval, lambda: inventory(project))
     if action == "verify":
         public_install(project)
     elif action == "github":
