@@ -132,11 +132,9 @@ build-release directory="dist":
     uname -sm
     shasum -a 256 "$1"/*
 
-release_python := "3.14.10"
-
 # Exercise both distributions in fresh consumer environments.
 [positional-arguments]
-qualify-release directory="dist" python=release_python:
+qualify-release directory="dist" python="3.14.10":
     RELEASE_DIRECTORY="$1" RELEASE_PYTHON="$2" uv run --locked python -m tests.toolkit.evidence -n 0 -v -s \
         tests/e2e/release.py::test_base_exchange_and_recovery \
         tests/e2e/release.py::test_same_schema_and_decoder_policy \
@@ -150,7 +148,7 @@ qualify-release directory="dist" python=release_python:
 # Inspect and promote immutable release artifacts without installing the project.
 [positional-arguments]
 release action:
-    uv run --no-project --python {{release_python}} python -I tests/toolkit/promotion.py "$1"
+    uv run --no-project python -I tests/toolkit/promotion.py "$1"
 
 # Protected release workflow only.
 publish-release:

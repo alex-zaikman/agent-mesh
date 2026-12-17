@@ -282,7 +282,7 @@ def github_release(
 def public_install(project: dict) -> None:
     with tempfile.TemporaryDirectory() as root:
         subprocess.run(
-            ["uv", "venv", "--seed", "--python", sys.executable, "venv"],
+            ["uv", "venv", "--seed", "--python", project["requires-python"], "venv"],
             cwd=root,
             check=True,
         )
