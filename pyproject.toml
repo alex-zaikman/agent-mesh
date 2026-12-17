@@ -41,7 +41,7 @@ claude = "agentmesh.runtimes.harness.claude:ClaudeCode"
 cursor = "agentmesh.runtimes.harness.cursor:Cursor"
 
 [project.urls]
-Documentation = "https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md#running-an-installed-package"
+Documentation = "https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONTRIBUTING.md#running-an-installed-package"
 Examples = "https://github.com/alex-zaikman/agent-mesh/tree/main/examples"
 Security = "https://github.com/alex-zaikman/agent-mesh/security/policy"
 Repository = "https://github.com/alex-zaikman/agent-mesh"
