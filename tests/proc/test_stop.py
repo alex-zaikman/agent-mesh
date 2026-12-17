@@ -36,7 +36,7 @@ class TestStop:
             pid = await program.started()
             with watchdog(pid) as watch:
                 os.kill(pid, signal.SIGSTOP)
-                while not is_stopped(pid):
+                while not await asyncio.to_thread(is_stopped, pid):
                     await asyncio.sleep(0)
                 assert process.returncode is None
                 progress = asyncio.Event()

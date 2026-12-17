@@ -20,7 +20,7 @@ from agentmesh.spawner.remote import binding
 from agentmesh.spawner.transport import Session
 from agentmesh.steering.chat import Update
 from tests.toolkit.chat import Participant, Workforce
-from tests.toolkit.faults import Loss, Relay, entry, file_card, file_spec
+from tests.toolkit.faults import Loss, Relay, approve_file, entry, file_spec
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.hub import PEER, ROUTE, WorkerGate, assignment
 from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
@@ -89,11 +89,7 @@ async def crash_file_worker(
             jobs.create_task(host.run())
             thread, opening = await team.start()
             await team.manager.client.delegate(PEER.name, "file", parent=opening)
-            choice = await file_card(team, thread, True)
-            team.chat.incoming.put_nowait(choice)
-            await team.post(
-                thread, Update("Approval recorded. Awaiting the caller's outcome.")
-            )
+            choice = await approve_file(team, thread, relay)
             await relay.dropped.wait()
             process.kill()
             assert await process.wait() == -signal.SIGKILL

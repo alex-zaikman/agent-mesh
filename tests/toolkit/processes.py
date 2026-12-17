@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import os
 import signal
+import subprocess
+import sys
 import threading
 from collections.abc import Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
@@ -95,6 +97,10 @@ def is_running(pid: int) -> bool:
 
 def is_stopped(pid: int) -> bool:
     """Return whether `pid` is stopped, without collecting its wait status."""
+    if sys.platform == "darwin":
+        # asyncio's child watcher can consume CLD_STOPPED before we observe it.
+        state = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "state="])
+        return state.strip().startswith(b"T")
     try:
         info = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
     except ChildProcessError:

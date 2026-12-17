@@ -28,6 +28,8 @@ def report(event):
     with socket.create_connection(($host, $port)) as connection:
         connection.sendall(("%s %s\\n" % (event, os.getpid())).encode())
 
+if mode == "hold":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 report("started")
 
 if mode == "echo":
@@ -45,10 +47,7 @@ if mode == "echo":
 elif mode.startswith("status "):
     sys.stdin.read()
     raise SystemExit(int(mode.removeprefix("status ")))
-elif mode == "hold":
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.pause()
-elif mode == "wait":
+elif mode in ("hold", "wait"):
     signal.pause()
 elif mode == "close":
     os.close(0)

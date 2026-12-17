@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
 from typing import Any
+
+COMPLETION_LOCK = "completion.lock"
+INTERRUPT_BEFORE_COMPLETION = "interrupt-before-completion"
 
 
 def send(**event: Any) -> None:
@@ -53,8 +57,10 @@ def main() -> None:
     if decision == "accept":
         with path.open("x") as file:
             file.write(change["diff"])
-        if Path("interrupt-before-completion").exists():
+        if Path(INTERRUPT_BEFORE_COMPLETION).exists():
             return
+        with Path(COMPLETION_LOCK).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         status = "completed"
     send(method="item/completed", params={**ids, "item": {**item, "status": status}})
     send(

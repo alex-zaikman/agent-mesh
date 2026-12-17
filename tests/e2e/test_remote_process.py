@@ -16,6 +16,7 @@ from agentmesh.spawner.remote import binding
 from agentmesh.steering.chat import Update
 from tests.toolkit.chat import Participant, Workforce
 from tests.toolkit.faults import Loss, Relay, restart, split
+from tests.toolkit.filepeer import INTERRUPT_BEFORE_COMPLETION
 from tests.toolkit.hub import PEER, ROUTE, hub
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.remote_process import (
@@ -129,7 +130,7 @@ class TestRemoteProcess:
         team = Workforce(tmp_path)
         workspace = team.configs.config(PEER.name).workspace
         workspace.mkdir(parents=True, exist_ok=True)
-        (workspace / "interrupt-before-completion").touch()
+        (workspace / INTERRUPT_BEFORE_COMPLETION).touch()
         relay = Relay(loss)
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
@@ -142,18 +143,23 @@ class TestRemoteProcess:
             assert (workspace / "decisions").read_text() == "accept\n"
             assert (workspace / "sample.txt").read_bytes() == b"hello\n"
 
+    @pytest.mark.parametrize(
+        ("loss", "received"), [(Loss.EFFECT, True), (Loss.RECEIPT, False)]
+    )
     async def test_crash_after_creation_recovers_the_effect_without_replay(
-        self, tmp_path: Path
+        self, tmp_path: Path, loss: Loss, received: bool
     ) -> None:
         team = Workforce(tmp_path)
-        relay = Relay(Loss.EFFECT)
+        relay = Relay(loss)
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
             split(tmp_path, relay) as (owner, worker),
         ):
             row = await crash_file_worker(team, owner, worker, relay)
             identity = row.outcome.evidence
-            assert row.outcome == Outcome(evidence=identity, received=True, effect=None)
+            assert row.outcome == Outcome(
+                evidence=identity, received=received, effect=None
+            )
             await restart(team, owner, worker)
             await team.post(
                 row.address.thread,
