@@ -1,12 +1,40 @@
+<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/assets/chip-middleman.png" width="112" align="right" alt="Chip Middleman, a little computer in a crooked tie">
+
 # agent-mesh
 
-agent-mesh is a Python library for running AI agents locally and controlling
-who they can message.
+Run a team of AI agents on your machine and decide **who can message whom**.
+Write agents as Python handlers, run them as subprocesses, or connect MCP
+clients. A trusted sidecar checks every send against the rules you set.
 
-Imagine a writer, a reviewer, and a publisher. The writer can send drafts to
-the reviewer. Only the reviewer can pass them to the publisher. If the writer
-tries to skip review and message the publisher directly, agent-mesh blocks
-the send.
+## Try two agents locally
+
+Use a fresh virtual environment on Linux x86-64 or Apple silicon macOS
+with CPython 3.14.10 or later, excluding 3.15.0 and 3.15.1.
+You need internet access for installation and setup. The demo runs
+offline without Docker, a model or an API key.
+
+```sh
+python -m pip install agent-mesh-kit
+agent-mesh setup
+agent-mesh demo
+```
+
+You should see **`hello → HELLO`**.
+
+Setup downloads and verifies NATS. The demo starts a local server,
+sends `hello` from one agent to another, prints the worker’s reply and
+shuts everything down.
+
+If pip finds no matching package, check `python --version`. Run
+`agent-mesh setup` again to repair a damaged installation. To use your
+own executable, skip setup and pass `--nats-server /path/to/nats-server`
+to `agent-mesh demo`.
+
+## Keep a reviewer in the loop
+
+Suppose a writer can send drafts to a reviewer, and only the reviewer
+can pass them to a publisher. Define those permissions in Python with
+the `agentmesh` import.
 
 ```python
 from agentmesh.spawner import SpawnContract
@@ -16,51 +44,22 @@ reviewer = SpawnContract("reviewer", can_talk_to=("writer", "publisher"))
 publisher = SpawnContract("publisher")
 ```
 
-[Conversation rules and task budgets](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONVERSATIONS.md) control what happens
-next. A reviewer who requests a draft can ask for changes or accept it.
-Acceptance stops the exchange before “thanks” and “you’re welcome” spend
-more agent turns.
+If the writer tries to send a draft straight to the publisher, the
+sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONVERSATIONS.md) let
+the reviewer request changes or accept the draft and close the exchange.
+Enable durable delivery when work needs to survive a restart.
 
-Bring your own agents as Python handlers, subprocesses, or MCP clients.
-Agents can exchange direct messages, subscribe to topics, or share a queue
-of jobs. For work that needs to survive a restart, enable durable delivery.
+## Explore the examples
 
-On Apple silicon Macs, you can also [run each turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md#microvm-setup).
-The agent works on a disposable copy of its inputs and sends results back
-through its sidecar.
+The base install runs Python agents. Install `agent-mesh-kit[mcp]` for
+the `agent-mesh-mcp` command or `agent-mesh-kit[slack]` for Slack integration.
 
-## Try it locally
+- Read the [two-agent exchange](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/src/agentmesh/spawner/demo.py) or
+  [send your own message](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/request_reply.py).
+- See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/team.py).
+- Meet [Chip Middleman](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/manager.py), the Slack manager
+  pictured above. He brings questions, approvals and results back to
+  the original thread. [Get his avatar](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/assets/chip-middleman.png).
+- On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md#microvm-setup).
 
-Use a fresh virtual environment with CPython 3.14.10 or later
-(excluding 3.15.0 and 3.15.1). The release targets Linux x86-64 and
-Apple silicon macOS. No Docker, model or API key is needed.
-
-```sh
-python -m pip install agent-mesh-kit
-agent-mesh setup
-agent-mesh demo
-```
-
-Setup downloads and verifies NATS once. The offline demo prints
-`hello → HELLO`. If the server is missing or damaged, repeat setup.
-Behind a firewall, use `agent-mesh demo --nats-server /path/to/nats-server`.
-If pip finds no matching version, check your Python patch level.
-
-See the [SDK exchange](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/src/agentmesh/spawner/demo.py), its
-[command-line example](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/request_reply.py) and
-[team discovery](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/team.py). The Python import is `agentmesh`.
-
-## Meet Chip Middleman
-
-<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/assets/chip-middleman.png" alt="Chip Middleman, a nervous computer in a crooked tie" width="88" align="left">
-
-**Regional Manager of Agent Relations**. His region is localhost.
-
-Name your [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/examples/manager.py) **Chip Middleman**, give him
-[his avatar](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/assets/chip-middleman.png), and DM him a task. Chip delegates
-the work and brings questions, approval requests, and results back to the
-same thread.
-
-<br clear="left">
-
-[Contributing](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/LICENSE)
+[Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/a5e9c7a14b534d7ac00369475b50bd2ef7549dfa/LICENSE)

@@ -12,6 +12,7 @@ import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from email.parser import BytesParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -30,6 +31,19 @@ def sources() -> Iterator[Path]:
     )
 
 
+def check_listing(metadata: bytes) -> None:
+    """Check the project page PyPI will derive from each distribution."""
+    page = BytesParser().parsebytes(metadata)
+    assert page["Summary"] == PROJECT["description"]
+    assert page["Keywords"].split(",") == PROJECT["keywords"]
+    assert set(page.get_all("Classifier")) == set(PROJECT["classifiers"])
+    assert page["Description-Content-Type"] == "text/markdown"
+    assert (
+        page.get_payload(decode=True).strip()
+        == (REPO_ROOT / PROJECT["readme"]).read_bytes().strip()
+    )
+
+
 def artifacts(directory: Path) -> tuple[Path, Path]:
     """Check the exact archive set and all packaged sources before installation."""
     wheel, source = (directory / name for name in artifact_names(PROJECT))
@@ -38,6 +52,8 @@ def artifacts(directory: Path) -> tuple[Path, Path]:
     for path in wheel, source:
         assert path.is_file() and not path.is_symlink()
     with zipfile.ZipFile(wheel) as package, tarfile.open(source) as archive:
+        check_listing(package.read(f"{stem}.dist-info/METADATA"))
+        check_listing(archive.extractfile(f"{stem}/PKG-INFO").read())
         for path in sources():
             name = path.relative_to(REPO_ROOT / "src")
             assert package.read(str(name)) == path.read_bytes()
