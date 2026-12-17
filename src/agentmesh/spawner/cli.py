@@ -1,0 +1,43 @@
+"""Provision a local broker or run the offline two-agent demo."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import subprocess
+from pathlib import Path
+
+from agentmesh.broker.installer import install, managed_path, ready_server
+from agentmesh.spawner.demo import exchange
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("setup", help="install or verify the pinned nats-server")
+    demo = commands.add_parser("demo", help="exchange a local message")
+    demo.add_argument("--nats-server", type=Path, help="use your own broker executable")
+    args = parser.parse_args()
+    try:
+        if args.command == "setup":
+            path = managed_path()
+            install(path)
+            print(f"Ready: {path}")
+            return
+        reply = asyncio.run(exchange(args.nats_server or ready_server(), "hello"))
+        if reply != "HELLO":
+            raise RuntimeError(f"unexpected reply {reply!r}")
+        print(f"hello → {reply}")
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted\n")
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.TimeoutExpired,
+        ExceptionGroup,
+    ) as error:
+        parser.exit(
+            1,
+            f"{error}. Check the broker or use 'agent-mesh demo --nats-server PATH'.\n",
+        )

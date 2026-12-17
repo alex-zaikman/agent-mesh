@@ -16,7 +16,7 @@ reviewer = SpawnContract("reviewer", can_talk_to=("writer", "publisher"))
 publisher = SpawnContract("publisher")
 ```
 
-[Conversation rules and task budgets](CONVERSATIONS.md) control what happens
+[Conversation rules and task budgets](https://github.com/alex-zaikman/agent-mesh/blob/main/CONVERSATIONS.md) control what happens
 next. A reviewer who requests a draft can ask for changes or accept it.
 Acceptance stops the exchange before “thanks” and “you’re welcome” spend
 more agent turns.
@@ -25,28 +25,42 @@ Bring your own agents as Python handlers, subprocesses, or MCP clients.
 Agents can exchange direct messages, subscribe to topics, or share a queue
 of jobs. For work that needs to survive a restart, enable durable delivery.
 
-On Apple silicon Macs, you can also [run each turn in a fresh Linux VM](CONTRIBUTING.md#microvm-setup).
+On Apple silicon Macs, you can also [run each turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/main/CONTRIBUTING.md#microvm-setup).
 The agent works on a disposable copy of its inputs and sends results back
 through its sidecar.
 
 ## Try it locally
 
-Follow the [setup guide](CONTRIBUTING.md#development-setup), then run the
-[two-agent example](examples/request_reply.py) with the path to the installed
-`nats-server` as its first argument. One agent sends `hello` and the other
-replies `HELLO`. You can try it without a model or API key.
+Use a fresh virtual environment with CPython 3.14.10 or later
+(excluding 3.15.0 and 3.15.1). The release targets Linux x86-64 and
+Apple silicon macOS. No Docker, model or API key is needed.
+
+```sh
+python -m pip install agent-mesh-kit
+agent-mesh setup
+agent-mesh demo
+```
+
+Setup downloads and verifies NATS once. The offline demo prints
+`hello → HELLO`. If the server is missing or damaged, repeat setup.
+Behind a firewall, use `agent-mesh demo --nats-server /path/to/nats-server`.
+If pip finds no matching version, check your Python patch level.
+
+See the [SDK exchange](https://github.com/alex-zaikman/agent-mesh/blob/main/src/agentmesh/spawner/demo.py), its
+[command-line example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/request_reply.py) and
+[team discovery](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/team.py). The Python import is `agentmesh`.
 
 ## Meet Chip Middleman
 
-<img src="assets/chip-middleman.png" alt="Chip Middleman, a nervous computer in a crooked tie" width="88" align="left">
+<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/main/assets/chip-middleman.png" alt="Chip Middleman, a nervous computer in a crooked tie" width="88" align="left">
 
 **Regional Manager of Agent Relations**. His region is localhost.
 
-Name your [Slack manager](examples/manager.py) **Chip Middleman**, give him
-[his avatar](assets/chip-middleman.png), and DM him a task. Chip delegates
+Name your [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/manager.py) **Chip Middleman**, give him
+[his avatar](https://github.com/alex-zaikman/agent-mesh/blob/main/assets/chip-middleman.png), and DM him a task. Chip delegates
 the work and brings questions, approval requests, and results back to the
 same thread.
 
 <br clear="left">
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+[Contributing](https://github.com/alex-zaikman/agent-mesh/blob/main/CONTRIBUTING.md) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/main/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/main/LICENSE)

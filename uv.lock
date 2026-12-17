@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "agent-mesh"
+name = "agent-mesh-kit"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -38,7 +38,7 @@ slack = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "agent-mesh", extra = ["mcp", "openshell", "slack"] },
+    { name = "agent-mesh-kit", extra = ["mcp", "openshell", "slack"] },
     { name = "hypothesis" },
     { name = "import-linter" },
     { name = "jsonschema" },
@@ -72,7 +72,7 @@ provides-extras = ["mcp", "slack", "openshell", "postgres"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "agent-mesh", extras = ["mcp", "openshell", "slack"] },
+    { name = "agent-mesh-kit", extras = ["mcp", "openshell", "slack"] },
     { name = "hypothesis", specifier = ">=6.173.0" },
     { name = "import-linter", specifier = ">=2.17" },
     { name = "jsonschema", specifier = ">=4.26.0" },

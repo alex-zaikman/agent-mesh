@@ -42,7 +42,7 @@ def main() -> None:
     except ModuleNotFoundError as error:
         if error.name not in {"mcp", "aiolimiter"}:
             raise
-        parser.exit(2, "Install agent-mesh[mcp] to run the MCP shim.\n")
+        parser.exit(2, "Install agent-mesh-kit[mcp] to run the MCP shim.\n")
 
     try:
         settings = WireSettings()
