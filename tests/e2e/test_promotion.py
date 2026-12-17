@@ -16,6 +16,7 @@ from tests.toolkit.promotion import (
     restore,
     uploads,
     verify_approval,
+    verify_inventory,
 )
 from tests.toolkit.rehearsal import (
     COMMIT,
@@ -72,6 +73,43 @@ class TestPromotion:
         state["urls"][0]["digests"]["sha256"] = "0" * 64
         with pytest.raises(ValueError, match="Conflicting"):
             uploads(prepare(tmp_path / "pair"), state, "approved", "approved")
+
+    @pytest.mark.parametrize(
+        "pending", [[], [None], [None, inventory(WHEEL)], [inventory(SOURCE)]]
+    )
+    def test_public_verification_waits_only_for_missing_files(
+        self, tmp_path: Path, pending: list[dict | None]
+    ) -> None:
+        responses = iter([*pending, inventory(WHEEL, SOURCE)])
+        waits = []
+        verify_inventory(
+            prepare(tmp_path / "pair"), "approved", responses.__next__, waits.append
+        )
+        assert (list(responses), waits) == ([], [10] * len(pending))
+
+    @pytest.mark.parametrize("pending", [None, inventory(WHEEL)])
+    def test_persistent_missing_files_stop_verification(
+        self, tmp_path: Path, pending: dict | None
+    ) -> None:
+        waits = []
+        with pytest.raises(ValueError, match="Incomplete public inventory"):
+            verify_inventory(
+                prepare(tmp_path / "pair"), "approved", lambda: pending, waits.append
+            )
+        assert waits == [10] * 6
+
+    @pytest.mark.parametrize(
+        ("response", "message"),
+        [(inventory("other.whl"), "Conflicting"), (inventory(), "Ambiguous")],
+    )
+    def test_public_verification_stops_immediately_on_conflict(
+        self, tmp_path: Path, response: dict, message: str
+    ) -> None:
+        responses = iter([response, inventory(WHEEL, SOURCE)])
+        with pytest.raises(ValueError, match=message):
+            verify_inventory(
+                prepare(tmp_path / "pair"), "approved", responses.__next__, pytest.fail
+            )
 
     def test_expired_artifact_recovers_from_matching_backup(
         self, tmp_path: Path
