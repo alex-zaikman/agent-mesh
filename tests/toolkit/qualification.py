@@ -176,6 +176,9 @@ async def recover_crash(
         str(directory),
         image,
         stage,
+        # Use posix_spawn for this trusted helper on macOS. Forking the
+        # gateway's live gRPC poller can abort before the child starts.
+        close_fds=False,
         stdout=asyncio.subprocess.PIPE,
     )
     try:
