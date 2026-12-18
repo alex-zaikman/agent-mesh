@@ -136,15 +136,7 @@ build-release directory="dist":
 [positional-arguments]
 qualify-release directory="dist" python="3.14.10":
     RELEASE_DIRECTORY="$1" RELEASE_PYTHON="$2" uv run --locked python -m tests.toolkit.evidence -n 0 -v -s \
-        tests/e2e/release.py::test_base_exchange_and_recovery \
-        tests/e2e/release.py::test_otel_without_mcp \
-        tests/e2e/release.py::test_same_schema_and_decoder_policy \
-        tests/e2e/release.py::test_pristine_mcp_command \
-        tests/e2e/release.py::test_messaging_and_storage \
-        tests/e2e/release.py::test_slack_without_mcp \
-        tests/e2e/release.py::test_custom_adapter_and_permissions \
-        tests/e2e/release.py::test_postgres_driver \
-        tests/e2e/release.py::test_checkout_import_is_rejected
+        tests/e2e/release.py
 
 # Inspect and promote immutable release artifacts without installing the project.
 [positional-arguments]
