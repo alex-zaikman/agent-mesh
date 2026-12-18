@@ -81,6 +81,12 @@ def retirement_probe(mesh: Mesh, name: str) -> Callable[[], Awaitable[None]]:
     )
 
 
+def require_receipt(result: SendReceipt | Refused) -> SendReceipt:
+    if isinstance(result, Refused):
+        raise TypeError(f"send refused: {result.code}")
+    return result
+
+
 class Participant:
     """Expose the agent-side bridge and record turns on a real mesh."""
 

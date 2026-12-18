@@ -17,13 +17,12 @@ from opentelemetry.sdk.metrics import MeterProvider
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 
-from agentmesh.contract.protocol import SendReceipt
 from agentmesh.database.connection import open_engine
 from agentmesh.sidecar.publication import sent
 from agentmesh.spawner import open_mesh
 from agentmesh.spawner.telemetry import MAX_SERIES, configure_telemetry
 from agentmesh.telemetry import context as ot
-from tests.toolkit.meshes import Participant
+from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.messages import an_envelope
 from tests.toolkit.otlp import host_process
 from tests.toolkit.servers import pinned
@@ -76,13 +75,11 @@ async def exchange() -> list[str]:
         await owner.spawn(mesh, "owner", durable=False, can_talk_to=["worker"])
         await worker.spawn(mesh, "worker", durable=False)
         operation = uuid7()
-        job = await owner.send("worker", "job", operation_id=operation)
-        if not isinstance(job, SendReceipt):
-            raise TypeError("opening was refused")
+        job = require_receipt(await owner.send("worker", "job", operation_id=operation))
         received = await worker.messages.get()
-        replay = await owner.send("worker", "job", operation_id=operation)
-        if not isinstance(replay, SendReceipt):
-            raise TypeError("replay was refused")
+        replay = require_receipt(
+            await owner.send("worker", "job", operation_id=operation)
+        )
         return [
             str(job.trace_id),
             str(job.message_id),

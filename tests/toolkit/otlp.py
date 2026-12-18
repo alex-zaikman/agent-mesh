@@ -33,11 +33,11 @@ type Batch = (
 
 
 def host_process(
-    module: str, argument: str, endpoint: str
+    module: str, argument: str, endpoint: str, *extra: str
 ) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
     return subprocess.run(
-        [sys.executable, "-m", module, argument],
+        [sys.executable, "-m", module, argument, *extra],
         env=dict(
             env,
             OTEL_EXPORTER_OTLP_ENDPOINT=endpoint,
