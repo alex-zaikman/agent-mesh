@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 
 from pydantic import BaseModel
 
@@ -42,14 +42,6 @@ def in_process[ModelT: BaseModel](
         return InProcessRuntime(model, handler)
 
     return register
-
-
-def text_runtime(
-    handler: Callable[[str], Coroutine[object, object, None]],
-) -> Lifecycle:
-    """Run `handler` on the raw text of each payload."""
-    require_async_handler(handler)
-    return Lifecycle(handler)
 
 
 def require_async_handler(handler: object) -> None:

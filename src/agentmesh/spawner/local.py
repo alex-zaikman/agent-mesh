@@ -6,7 +6,8 @@ from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from agentmesh.runtimes.handler import require_async_handler, text_runtime
+from agentmesh.runtimes.handler import require_async_handler
+from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import LocalFactory, StartedRuntime
 
 
@@ -16,7 +17,7 @@ def on_text(handler: Callable[[str], Coroutine[object, object, None]]) -> LocalF
 
     @asynccontextmanager
     async def start(_socket: Path) -> AsyncGenerator[StartedRuntime]:
-        async with text_runtime(handler) as runtime:
+        async with Lifecycle(handler) as runtime:
             yield StartedRuntime(runtime)
 
     return start
