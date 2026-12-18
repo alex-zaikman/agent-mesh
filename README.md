@@ -51,27 +51,25 @@ Enable durable delivery when work needs to survive a restart.
 
 ## Observe your agents
 
-The mesh carries `trace_id` through sends and replies automatically, even
-with export off. Search local logs by that ID or follow a draft from writer
-to reviewer in a trace viewer. To group several tasks, start them inside
-`with trace_scope():` from `agentmesh.telemetry`. Use `task_id` to distinguish
-them and inspect delivery times, retries and refusals.
-
-Metrics show active tasks, delivery latency and reported
-token usage. Set `jetstream_metrics=True` on `open_mesh` for backlog and
+The mesh propagates `trace_id` automatically. Search local logs by that ID
+even with export off. In a trace viewer, follow a draft from writer to
+reviewer and inspect retries and refusals. Use `task_id` to separate tasks
+that share a trace. Metrics show active tasks, delivery latency and reported
+token usage. Pass `jetstream_metrics=True` to `open_mesh` for backlog and
 delivery advisories.
 
 Install `agent-mesh-kit[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
 OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
-before opening the mesh. The [runnable example](https://github.com/alex-zaikman/agent-mesh/blob/c1543ffc56373870373d09d8587c26109ce37791/examples/telemetry.py)
-prints a trace ID to find in both traces and logs.
+before opening the mesh.
 
-Send directly to [Grafana Cloud](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/)
-or [self-hosted SigNoz](https://signoz.io/docs/ingestion/self-hosted/overview/),
-or route through an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/)
-to your own storage. Your backend handles retention, queries and dashboards.
-Mesh telemetry excludes prompts, message bodies and credentials. Keep exporter
-secrets on the host. Agent-authored telemetry requires a separate opt-in endpoint.
+Follow the **[telemetry integration guide](https://github.com/alex-zaikman/agent-mesh/blob/93c4b7b5a09a49022f8cc40e21f3b81414f121b2/TELEMETRY.md)**
+to run the [example](https://github.com/alex-zaikman/agent-mesh/blob/c1543ffc56373870373d09d8587c26109ce37791/examples/telemetry.py)
+with Grafana and Prometheus, connect Grafana Cloud or self-hosted SigNoz,
+or route data through an OpenTelemetry Collector.
+
+Your backend controls retention, queries and dashboards. Mesh telemetry
+excludes prompts, message bodies and credentials. Keep exporter secrets
+on the host. Agent-authored telemetry requires separate opt-in.
 
 ## Explore the examples
 
