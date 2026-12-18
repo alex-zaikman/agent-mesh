@@ -31,6 +31,7 @@ def _session(output: bytes) -> TurnResult:
 
 
 class Codex(Harness):
+    command = "codex"
     profile_dirs = (("CODEX_HOME", ".codex"),)
     model: ModelName | None = None
     reasoning_effort: (

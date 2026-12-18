@@ -21,6 +21,7 @@ from agentmesh.runtimes.launch import CLAUDE_ENHANCED_PREFIX, CLAUDE_TELEMETRY
 
 
 class ClaudeCode(Harness):
+    command = "claude"
     profile_dirs = (("CLAUDE_CONFIG_DIR", ".claude"),)
     model: ModelName | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None

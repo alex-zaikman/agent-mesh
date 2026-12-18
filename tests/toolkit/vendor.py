@@ -9,12 +9,49 @@ import os
 import sys
 import tomllib
 import traceback
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
+
+# A launcher forwards this variable to select a script instead of a role.
+PLAY_ENV = "AGENTMESH_VENDOR_PLAY"
+DEV_TEAM = "dev_team"
+FIRST_PATCH, REVISED_PATCH, SHIPPED = "patch", "patch with a test", "shipped"
+
+type Call = Callable[..., Awaitable[dict[str, Any]]]
+
+
+async def dev_team(
+    call: Call,
+    delivery: dict[str, Any],
+    current: dict[str, str],
+    opener: dict[str, str],
+) -> dict[str, Any]:
+    """Play the developer or the reviewer, whichever this delivery addresses."""
+    match delivery["kind"], delivery["sender"]:
+        case "request", "lead":
+            action, payload, parent = {"delegate_to": "reviewer"}, FIRST_PATCH, current
+        case "request", _:
+            action, payload, parent = "changes", "add a test", current
+        case "changes", _:
+            action, payload, parent = "revision", REVISED_PATCH, current
+        case "revision", _:
+            await call(
+                "send_message",
+                **current,
+                action={"delegate_to": "release"},
+                payload=REVISED_PATCH,
+            )
+            action, payload, parent = "approve", "approved", current
+        case "approve", _:
+            action, payload, parent = "result", SHIPPED, opener
+        case _:
+            raise ValueError("unexpected delivery")
+    return await call("send_message", **parent, action=action, payload=payload)
 
 
 def flag(key: str) -> str:
@@ -71,6 +108,7 @@ async def main() -> None:
         "conversation_id": delivery["conversation_id"],
         "in_reply_to": delivery["message_id"],
     }
+    current = parent
     ref = {**parent, "delivery_attempt": delivery["delivery_attempt"]}
     path = Path(delivery["task_id"])
     session = str(uuid4())
@@ -126,7 +164,9 @@ async def main() -> None:
         if "list_participants" in tools:
             await call("list_participants")
             await call("list_destinations")
-        if role in ("worker", "owner"):
+        if os.environ.get(PLAY_ENV) == DEV_TEAM:
+            receipt = await dev_team(call, delivery, current, parent)
+        elif role in ("worker", "owner"):
             match delivery["kind"]:
                 case "request":
                     receipt = await call(

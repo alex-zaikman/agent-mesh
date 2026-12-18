@@ -25,6 +25,7 @@ _MCP = _DIRECTORY / "mcp.json"
 
 
 class Cursor(Harness):
+    command = "cursor-agent"
     workspace_files = (_ROLE, _PERMISSIONS, _MCP)
     profile_dirs = (("CURSOR_CONFIG_DIR", ".cursor"),)
     model: ModelName | None = None
