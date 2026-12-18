@@ -62,7 +62,7 @@ Install `agent-mesh-kit[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
 OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
 before opening the mesh.
 
-Follow the **[telemetry integration guide](https://github.com/alex-zaikman/agent-mesh/blob/93c4b7b5a09a49022f8cc40e21f3b81414f121b2/TELEMETRY.md)**
+Follow the **[telemetry integration guide](https://github.com/alex-zaikman/agent-mesh/blob/0c8d24e8adda9c678c8dc4ca0e34d4fe4df0218a/TELEMETRY.md)**
 to run the [example](https://github.com/alex-zaikman/agent-mesh/blob/c1543ffc56373870373d09d8587c26109ce37791/examples/telemetry.py)
 with Grafana and Prometheus, connect Grafana Cloud or self-hosted SigNoz,
 or route data through an OpenTelemetry Collector.
