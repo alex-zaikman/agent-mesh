@@ -16,6 +16,7 @@ from agentmesh.spawner import SpawnContract, open_mesh, presets
 from agentmesh.telemetry import names, trace_scope
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant
+from tests.toolkit.otelhost import outage, run_host
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.sidecars import wire_peer
@@ -68,12 +69,24 @@ async def test_delegation_and_replay(recording, durable):
         ]
         for before, after in pairwise(chain):
             assert after.parent.span_id == before.context.span_id
-            assert after.attributes[names.KIND]
-            assert after.attributes[names.SENDER] and after.attributes[names.RECIPIENT]
-        assert secret not in str([s.attributes for s in chain])
+        assert [
+            (
+                s.attributes[names.SENDER],
+                s.attributes[names.RECIPIENT],
+                s.attributes[names.KIND],
+            )
+            for s in chain[1:]
+        ] == [
+            ("owner", "manager", Kind.REQUEST),
+            ("owner", "manager", Kind.REQUEST),
+            ("manager", "worker", Kind.REQUEST),
+            ("manager", "worker", Kind.REQUEST),
+            ("worker", "manager", Kind.RESULT),
+            ("worker", "manager", Kind.RESULT),
+        ]
         logs = recording.logs.get_finished_logs()
         assert any(entry.log_record.trace_id == identity.int for entry in logs)
-        assert secret not in str([entry.log_record.body for entry in logs])
+        recording.assert_absent(secret)
         assert sum(p.value for p in recording.points(names.SENT)) == 3
 
 
@@ -298,3 +311,10 @@ async def test_agent_endpoint(tmp_path, adapter, recording):
                     f"{endpoint}/v1/{signal}" in arg and 'protocol="binary"' in arg
                     for arg in env["arguments"]
                 )
+
+
+def test_unavailable_collector_preserves_delivery_and_replay(held_port: int) -> None:
+    identity, sent, received, repeated, replay, message = run_host(
+        outage, f"http://127.0.0.1:{held_port}"
+    )
+    assert (received, repeated, replay, message) == (sent, sent, identity, "job")

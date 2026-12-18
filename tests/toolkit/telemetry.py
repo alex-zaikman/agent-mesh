@@ -48,6 +48,14 @@ class Capture:
     metrics: InMemoryMetricReader = field(default_factory=InMemoryMetricReader)
     logs: InMemoryLogRecordExporter = field(default_factory=InMemoryLogRecordExporter)
 
+    def assert_absent(self, marker: str) -> None:
+        for signal in (
+            *self.spans.get_finished_spans(),
+            *self.logs.get_finished_logs(),
+            self.metrics.get_metrics_data(),
+        ):
+            assert marker not in signal.to_json()
+
     def matching(self, name, identity=None):
         return [
             span

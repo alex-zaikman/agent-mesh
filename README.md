@@ -60,7 +60,7 @@ delivery advisories.
 
 Install `agent-mesh-kit[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
 OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
-before opening the mesh. The [runnable example](https://github.com/alex-zaikman/agent-mesh/blob/codex/m26a-telemetry/examples/telemetry.py)
+before opening the mesh. The [runnable example](https://github.com/alex-zaikman/agent-mesh/blob/c1543ffc56373870373d09d8587c26109ce37791/examples/telemetry.py)
 prints a trace ID to find in both traces and logs.
 
 Send directly to [Grafana Cloud](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/)

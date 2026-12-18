@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from functools import cache
@@ -17,6 +18,8 @@ from agentmesh.bus.errors import BusError
 from agentmesh.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
+
+logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 5
 
@@ -93,10 +96,12 @@ async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
                 try:
                     await snapshot.refresh(bus, directory)
                 except BusError:
+                    if snapshot.values:
+                        logger.warning("JetStream metrics unavailable")
                     snapshot.values = {}
                 await asyncio.sleep(POLL_SECONDS)
     except* BusError:
-        pass
+        logger.warning("JetStream metrics observer stopped")
     finally:
         snapshots().discard(snapshot)
         ready.set()

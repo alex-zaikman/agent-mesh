@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -480,8 +480,8 @@ class Tasks:
         code: Reason,
         task: Task | None,
         started: float,
+        publication: PublicationScope | None = None,
     ) -> Sent:
-        branch = _conversation_id(request)
         target = _subject(request, contract, task)
         if isinstance(request, Opening):
             target = target_subject(request.target)
@@ -492,22 +492,27 @@ class Tasks:
             and task.parent(request, contract.name) is not None
             and self._allows(contract.name, task.id, task)
         )
-        parent = (
-            task.opening.restore(task.trace_id)
-            if entitled and task
-            else ot.current()
-            if isinstance(request, Opening)
-            else trace.INVALID_SPAN_CONTEXT
-        )
-        with ot.operation(
-            f"{names.SEND} {destination}", parent=parent, kind=trace.SpanKind.PRODUCER
-        ) as span:
-            refused_trace = UUID(int=ot.current().trace_id)
-            span.set_attribute(names.SYSTEM, "nats")
-            span.set_attribute(names.OPERATION, names.SEND)
-            span.set_attribute(names.DESTINATION, destination)
-            span.set_attribute(names.SENDER, contract.name)
-            span.set_attribute(names.RECIPIENT, recipient(destination) or destination)
+        with ExitStack() as scope:
+            if publication is None:
+                parent = trace.INVALID_SPAN_CONTEXT
+                if isinstance(request, Opening):
+                    parent = ot.current()
+                elif entitled and task:
+                    parent = task.opening.restore(task.trace_id)
+                span = scope.enter_context(
+                    ot.operation(
+                        f"{names.SEND} {destination}",
+                        parent=parent,
+                        kind=trace.SpanKind.PRODUCER,
+                    )
+                )
+                span.set_attribute(names.SYSTEM, "nats")
+                span.set_attribute(names.OPERATION, names.SEND)
+                span.set_attribute(names.DESTINATION, destination)
+                span.set_attribute(names.SENDER, contract.name)
+                span.set_attribute(
+                    names.RECIPIENT, recipient(destination) or destination
+                )
             ot.error(code)
             ot.counter(names.REFUSALS).add(
                 1,
@@ -517,6 +522,28 @@ class Tasks:
                     names.ERROR: code,
                 },
             )
+            # A sender can lose authority while its reservation is being saved.
+            if publication and isinstance(request, Send) and not entitled:
+                scope.enter_context(
+                    ot.operation(names.REFUSAL, parent=trace.INVALID_SPAN_CONTEXT)
+                )
+                ot.error(code)
+            refused_trace = UUID(int=ot.current().trace_id)
+            scope.enter_context(bind_trace(refused_trace))
+            return await self._record_refusal(
+                request, contract, code, task, started, refused_trace
+            )
+
+    async def _record_refusal(
+        self,
+        request: Opening | Send,
+        contract: SpawnContract,
+        code: Reason,
+        task: Task | None,
+        started: float,
+        refused_trace: UUID,
+    ) -> Sent:
+        branch = _conversation_id(request)
         actions = ()
         task_id = None
         used = limit = None
@@ -657,14 +684,14 @@ class Tasks:
             ):
                 await self._undo(task.id, prior)
                 return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started
+                    request, contract, Reason.PERMISSION, prior, started, publication
                 )
             if not active() or task.expired(self._clock()):
                 await self._undo(task.id, prior)
                 if not active():
                     raise BridgeClosed("requester stopped")
                 return await self._refuse(
-                    request, contract, Reason.EXPIRED, prior, started
+                    request, contract, Reason.EXPIRED, prior, started, publication
                 )
             self._record(task, branch, contract, request, "reserved", started)
             return result

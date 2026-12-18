@@ -1,11 +1,11 @@
 """Use SDK diagnostics to distinguish dropped and rejected batches."""
 
-from opentelemetry.sdk.metrics import Counter, MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
 from agentmesh.spawner.telemetry import MAX_SERIES
 from agentmesh.telemetry import names
-from tests.toolkit.telemetry import Capture, blocked_batches
+from tests.toolkit.otelhost import churn, failed_queries, run_host
+from tests.toolkit.telemetry import blocked_batches, receiver
 
 
 def test_batch_pressure(monkeypatch):
@@ -24,19 +24,44 @@ def test_batch_pressure(monkeypatch):
 
 
 def test_agent_churn_plateaus():
-    reader = InMemoryMetricReader(cardinality_limits={Counter: MAX_SERIES})
-    meter = MeterProvider(metric_readers=[reader])
-    capture = Capture(metrics=reader)
-    try:
-        counter = meter.get_meter(names.SCOPE).create_counter(names.SENT)
-        for turn in range(2):
-            for i in range(MAX_SERIES * 2):
-                counter.add(1, {names.SENDER: f"agent-{turn}-{i}"})
-            points = capture.points(names.SENT)
-            assert len(points) == MAX_SERIES + 1
-            assert (
-                sum(p.value for p in points if p.attributes.get("otel.metric.overflow"))
-                == (2 * turn + 1) * MAX_SERIES
-            )
-    finally:
-        meter.shutdown()
+    with receiver() as peer:
+        run_host(churn, peer.url)
+    batches = [
+        metric.sum.data_points
+        for batch in peer.decode()
+        for resource in getattr(batch, "resource_metrics", ())
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == names.SENT
+    ]
+    assert [
+        (
+            len(points),
+            sum(
+                p.as_int
+                for p in points
+                if any(
+                    a.key == "otel.metric.overflow" and a.value.bool_value
+                    for a in p.attributes
+                )
+            ),
+        )
+        for points in batches[:2]
+    ] == [(MAX_SERIES + 1, MAX_SERIES), (MAX_SERIES + 1, 3 * MAX_SERIES)]
+
+
+def test_owned_query_errors_are_sanitized() -> None:
+    with receiver() as peer:
+        first, second, borrowed = run_host(failed_queries, peer.url)
+    batches = peer.decode()
+    assert "private_" not in str(batches)
+    failures = [
+        (span.parent_span_id.hex(), span.name)
+        for batch in batches
+        for resource in getattr(batch, "resource_spans", ())
+        for scope in resource.scope_spans
+        for span in scope.spans
+        if span.status.code == Status.STATUS_CODE_ERROR
+    ]
+    assert failures == [(first, "SELECT"), (second, "SELECT")]
+    assert borrowed not in (first, second)

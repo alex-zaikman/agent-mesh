@@ -155,11 +155,8 @@ class DeliveryScope(ExitStack):
         ot.counter(names.DELIVERIES).add(1)
         if admission.attempt > 1:
             ot.counter(names.REDELIVERIES).add(1)
-        if ot.inject():
-            ctx = self.span.get_span_context()
-            self.value = DeliveryParent(
-                self.generation, ot.Parent(ctx.span_id, int(ctx.trace_flags))
-            )
+        if ot.has_sdk_span():
+            self.value = DeliveryParent(self.generation, ot.saved())
             admission._delivery_parent = self.value
 
     def finish(self) -> None:

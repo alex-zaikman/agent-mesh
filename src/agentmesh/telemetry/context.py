@@ -41,9 +41,17 @@ def saved() -> Parent:
     return Parent(ctx.span_id, int(ctx.trace_flags))
 
 
+def has_sdk_span() -> bool:
+    return current().is_valid and not context.get_value(FALLBACK_KEY)
+
+
+def grpc_metadata() -> tuple[tuple[str, str], ...]:
+    return tuple(inject().items())
+
+
 def inject() -> dict[str, str]:
     headers: dict[str, str] = {}
-    if not context.get_value(FALLBACK_KEY):
+    if has_sdk_span():
         _propagator.inject(headers)
     return headers
 

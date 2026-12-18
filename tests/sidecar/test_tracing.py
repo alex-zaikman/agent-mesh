@@ -1,19 +1,34 @@
 """Check the binding between authenticated publications and transient parents."""
 
+from __future__ import annotations
+
+import asyncio
 import gc
 import sys
 import weakref
 from uuid import UUID
 
 import pytest
+from opentelemetry.trace import StatusCode
 
 from agentmesh.bus.streams import header_size, publication_headers
+from agentmesh.contract.conversation import Kind
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 from agentmesh.contract.protocol import Reason, Received
+from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.tasks import open_tasks
 from agentmesh.sidecar.tracing import DeliveryScope, PublicationScope, delivery_parent
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
-from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening
+from tests.toolkit.clock import LoopClock
+from tests.toolkit.conversations import (
+    SOURCE,
+    WORKER,
+    incoming,
+    opening,
+    reply,
+    reserve,
+)
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 
@@ -116,3 +131,70 @@ async def test_retained_admissions_and_expiry(request, sdk):
             assert not owner._tasks
             gc.collect()
             assert all(ref() is None for ref in refs)
+
+
+async def test_refusal_logs_the_receipt_trace(recording):
+    async with open_tasks() as owner:
+        with ot.trace_scope() as identity:
+            task = opening()
+            task.trace_id = identity
+            item = incoming(await reserve(owner, task))
+        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+        result = await owner.reserve(reply(parent, Kind.ACCEPT), WORKER, lambda: True)
+        receipt = result.receipt
+        assert receipt.code == Reason.KIND
+        assert receipt.trace_id == task.trace_id
+        (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}", task.trace_id)
+        log = recording.logs.get_finished_logs()[-1].log_record
+        assert log.attributes["operation_id"] == str(receipt.operation_id)
+        assert (log.trace_id, log.span_id) == (task.trace_id.int, span.context.span_id)
+
+
+async def test_expiry_during_save_records_one_failed_send(recording, tmp_path):
+    clock = LoopClock(lambda: 1.0)
+    async with open_tasks(tmp_path, clock=clock) as owner:
+        with ot.trace_scope() as identity:
+            task = opening()
+            task.trace_id = identity
+            item = incoming(await reserve(owner, task))
+        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+        with PublicationScope(object(), (), MAX_ENVELOPE_BYTES) as scope:
+            asyncio.get_running_loop().call_soon(clock.advance, task.budget.timeout)
+            result = await owner.reserve(
+                reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
+            )
+        assert result.receipt.code == Reason.EXPIRED
+        (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}")
+        assert span.context.trace_id == result.receipt.trace_id.int == task.trace_id.int
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes[names.ERROR] == Reason.EXPIRED
+        assert not recording.points(names.SENT)
+
+
+async def test_lost_authority_during_save_detaches_refusal(recording, tmp_path):
+    async with open_tasks(tmp_path) as owner:
+        with ot.trace_scope() as identity:
+            task = opening()
+            task.trace_id = identity
+            item = incoming(await reserve(owner, task))
+        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+        connected = asyncio.Event()
+        connected.set()
+        owner.authorities[WORKER.name] = Authority(
+            frozenset(), pytest.fail, ready=True, connected=connected.is_set
+        )
+        with PublicationScope(object(), (), MAX_ENVELOPE_BYTES) as scope:
+            asyncio.get_running_loop().call_soon(connected.clear)
+            result = await owner.reserve(
+                reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
+            )
+        assert result.receipt.code == Reason.PERMISSION
+        assert result.receipt.trace_id != identity
+        (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}")
+        assert span.status.status_code == StatusCode.ERROR
+        (refusal,) = recording.matching(names.REFUSAL, result.receipt.trace_id)
+        log = recording.logs.get_finished_logs()[-1].log_record
+        assert (log.trace_id, log.span_id) == (
+            result.receipt.trace_id.int,
+            refusal.context.span_id,
+        )
