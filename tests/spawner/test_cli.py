@@ -1,5 +1,6 @@
-"""Offline demo startup."""
+"""Offline demo startup and the installed command line."""
 
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,14 @@ from tests.toolkit.binary import NATS_SERVER
 from tests.toolkit.executables import StandIn
 from tests.toolkit.installation import command, interrupt_demo
 from tests.toolkit.processes import is_running
+
+
+def test_version_names_the_installed_release(tmp_path: Path) -> None:
+    result = command(tmp_path, "--version")
+    assert (result.returncode, result.stdout) == (
+        0,
+        f"agent-mesh {version('agent-mesh-kit')}\n",
+    )
 
 
 def test_external_broker(tmp_path: Path) -> None:

@@ -63,6 +63,24 @@ In the worker’s handler, `message` is the requester’s answer. Each available
 action gives a kind and a target. The connected `bridge` routes the reply
 and the sidecar rechecks permission on send.
 
+The simplest handler is an async function passed to `on_text()`. Give it a
+second parameter to receive the agent’s `bridge`, as the
+[review team](examples/review_team.py) does:
+
+```python
+from agentmesh.spawner import BridgeClient, Kind, on_text
+
+
+async def review(text: str, bridge: BridgeClient) -> None:
+    await bridge.reply(Kind.RESULT, "approved")
+
+
+await mesh.spawn(reviewer, on_text(review))
+```
+
+If the handler raises, the launcher logs the traceback and a `turn_failed`
+warning.
+
 ```python
 from agentmesh.bridge import Kind, Refused, current_delivery
 
@@ -111,6 +129,30 @@ The requester starts the task. The responder receives it. To reject a draft,
 the requester calls `await bridge.reply(REJECT, Message(text="Missing a name."))`
 in its result handler. Both decisions close the exchange, so check the final
 kind to see which one occurred.
+
+## Delegate part of a task
+
+An agent can hand part of a task to a third agent only when the task grants
+it that right. `can_talk_to` alone is not enough. Name each agent that may
+delegate, and the conversation its delegated work follows, when you start
+the task.
+
+```python
+opened = await mesh.start_task(
+    requester,
+    writer.name,
+    Message(text="Draft a greeting."),
+    delegates={writer.name: presets.review()},
+)
+```
+
+The writer can now call `await bridge.delegate(reviewer.name, draft)`. The
+grant does not widen `can_talk_to`: the writer still needs permission to
+reach the reviewer. A delegation without a grant is refused with the code
+`grant`; one to an agent outside `can_talk_to` is refused with `permission`.
+
+A receipt confirms that the sidecar accepted and published the message. It
+does not confirm that the recipient is running.
 
 ## Set a task budget
 

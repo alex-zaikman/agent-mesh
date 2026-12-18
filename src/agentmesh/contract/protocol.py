@@ -96,6 +96,7 @@ class Wait(WireModel):
 
 class Reason(StrEnum):
     PERMISSION = "permission"
+    GRANT = "grant"
     UNKNOWN = "unknown"
     CONFLICT = "conflict"
     CLOSED = "closed"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -228,6 +229,8 @@ class Mesh:
 
     @staticmethod
     def _check_factory(contract: SpawnContract, factory: RuntimeFactory) -> None:
+        if inspect.iscoroutinefunction(factory):
+            raise TypeError("spawn needs a runtime factory; wrap a handler in on_text")
         if contract.state and isinstance(factory, SandboxFactory):
             raise ContractError("dedicated turns do not support shared state")
 
