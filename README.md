@@ -48,6 +48,8 @@ If the writer tries to send a draft straight to the publisher, the
 sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONVERSATIONS.md) let
 the reviewer request changes or accept the draft and close the exchange.
 Enable durable delivery when work needs to survive a restart.
+The [dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
+runs this pattern with a Codex developer and a Claude Code reviewer.
 
 ## Explore the examples
 

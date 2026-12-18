@@ -19,13 +19,14 @@ class Harnesses:
             + Path(__file__).with_name("vendor.py").read_text()
         )
         self.binary.chmod(0o700)
+        self.shim = Path(shim_parameters(root).command)
 
     def config(self, key: str | UUID) -> HarnessConfig:
         root = self.root / str(key)
         return HarnessConfig(
             role=str(key),
             executable=self.binary,
-            shim=Path(shim_parameters(root).command),
+            shim=self.shim,
             env={},
             workspace=root / "work",
             state_dir=root / "state",
