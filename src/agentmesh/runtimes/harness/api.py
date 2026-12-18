@@ -10,7 +10,7 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Annotated, ClassVar
+from typing import Annotated, ClassVar, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -38,11 +38,45 @@ class Launch:
         )
 
 
+# OTLP integer measurements are signed 64-bit values.
+_MEASUREMENT_LIMIT = 1 << 63
+
+
+class TokenUsage(TypedDict, total=False):
+    input_tokens: int
+    output_tokens: int
+    cached_input_tokens: int
+
+
+def _tokens(raw: object) -> TokenUsage:
+    usage: TokenUsage = {}
+    if not isinstance(raw, dict):
+        return usage
+    for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+        value = raw.get(key)
+        if key == "cached_input_tokens" and value is None:
+            value = raw.get("cache_read_input_tokens")
+        if type(value) is int and 0 <= value < _MEASUREMENT_LIMIT:
+            usage[key] = value
+    return usage
+
+
+def _cost(raw: object) -> float | None:
+    if type(raw) is not int and type(raw) is not float:
+        return None
+    return float(raw) if 0 <= raw < _MEASUREMENT_LIMIT else None
+
+
 @dataclass(frozen=True)
 class TurnResult:
     session: str
-    usage: Mapping[str, object]
-    cost: object = None
+    usage: TokenUsage
+    cost: float | None = None
+
+    def __post_init__(self) -> None:
+        """Discard malformed measurements without losing the provider session."""
+        object.__setattr__(self, "usage", _tokens(self.usage))
+        object.__setattr__(self, "cost", _cost(self.cost))
 
 
 @dataclass(frozen=True)

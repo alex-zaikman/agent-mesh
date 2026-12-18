@@ -1,7 +1,9 @@
 """Bind trusted publication and admission state to short messaging spans."""
 
+from __future__ import annotations
+
 from collections.abc import Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from hashlib import sha256
 from time import time_ns
 
@@ -16,6 +18,7 @@ from agentmesh.logs.context import bind_message, current_launch_id
 from agentmesh.sidecar.state import (
     DeliveryParent,
     Incoming,
+    LinkGeneration,
     Opening,
     Reserved,
     Task,
@@ -75,7 +78,9 @@ def delivery_parent(item: Incoming) -> trace.SpanContext:
     return item._opening.restore(identity)
 
 
-def _producer(target: str, parent: trace.SpanContext, *, start: int | None = None):
+def _producer(
+    target: str, parent: trace.SpanContext, *, start: int | None = None
+) -> AbstractContextManager[trace.Span]:
     return ot.operation(
         names.messaging_span(names.SEND, target),
         parent=parent,
@@ -92,7 +97,9 @@ def task_scope(task: Task) -> Generator[None]:
 
 
 class PublicationScope(ExitStack):
-    def __init__(self, generation: object, roots: tuple[str, ...], limit: int):
+    def __init__(
+        self, generation: LinkGeneration, roots: tuple[str, ...], limit: int
+    ) -> None:
         super().__init__()
         self.start = time_ns()
         self.generation = generation
@@ -175,7 +182,7 @@ def refusal(
 
 
 class DeliveryScope(ExitStack):
-    def __init__(self, generation: object):
+    def __init__(self, generation: LinkGeneration) -> None:
         super().__init__()
         self.generation = generation
         self.start = time_ns()

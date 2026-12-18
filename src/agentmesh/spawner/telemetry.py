@@ -82,7 +82,7 @@ class MeshSpans(BatchSpanProcessor):
 class Connections:
     """Discard pool names, which can include host and database identifiers."""
 
-    def __init__(self, meter: metrics.Meter):
+    def __init__(self, meter: metrics.Meter) -> None:
         self.counter = meter.create_up_down_counter(names.DB_CONNECTIONS)
 
     def add(self, value: int, attributes: dict[str, str]) -> None:

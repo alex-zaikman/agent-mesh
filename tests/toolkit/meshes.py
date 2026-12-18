@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 from pydantic import RootModel
@@ -17,7 +18,7 @@ from sqlalchemy import event
 from agentmesh.bridge import MessageKind
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.contract.protocol import Refused, SendReceipt
-from agentmesh.contract.trace import DeliveryContext
+from agentmesh.contract.trace import DeliveryContext, MessageRef
 from agentmesh.logs.context import current_delivery
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
@@ -123,7 +124,9 @@ class Participant:
         self.path = path
 
         async def invoke(message: RootModel[str]) -> None:
-            self.messages.put_nowait(current_delivery())
+            delivery = current_delivery()
+            assert delivery is not None
+            self.messages.put_nowait(delivery)
             self.turns.put_nowait(message.root)
             if self.handle is not None:
                 await self.handle(message.root)
@@ -144,15 +147,27 @@ class Participant:
         )
 
     async def reply(
-        self, parent: DeliveryContext, kind: MessageKind, text: str, **options: Any
+        self,
+        parent: MessageRef,
+        kind: MessageKind,
+        text: str,
+        *,
+        operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
-        return await self.client.reply(kind, RootModel(text), parent=parent, **options)
+        return await self.client.reply(
+            kind, RootModel(text), parent=parent, operation_id=operation_id
+        )
 
     async def delegate(
-        self, parent: DeliveryContext, target: str, text: str, **options: Any
+        self,
+        parent: MessageRef,
+        target: str,
+        text: str,
+        *,
+        operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         return await self.client.delegate(
-            target, RootModel(text), parent=parent, **options
+            target, RootModel(text), parent=parent, operation_id=operation_id
         )
 
     async def next(self) -> str:

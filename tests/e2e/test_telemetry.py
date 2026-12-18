@@ -1,9 +1,13 @@
 """Follow real broker messages through admission, delivery and later replies."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 from dataclasses import replace
 from itertools import pairwise
+from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid7
 
 import pytest
@@ -11,6 +15,7 @@ from opentelemetry import trace
 
 from agentmesh.bridge import Kind, MessageRef
 from agentmesh.bus.streams import publish
+from agentmesh.contract.protocol import Refused, SendReceipt
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import SpawnContract, open_mesh, presets
 from agentmesh.telemetry import names, trace_scope
@@ -22,6 +27,9 @@ from tests.toolkit.servers import pinned
 from tests.toolkit.sidecars import wire_peer
 from tests.toolkit.streams import consumer_state, issued_connection
 
+if TYPE_CHECKING:
+    from tests.toolkit.telemetry import Capture
+
 pytest_plugins = ["tests.toolkit.telemetry"]
 
 # Pin the names customers query independently of the production formatter.
@@ -30,7 +38,7 @@ SEND_OWNER = "send agent.owner"
 
 
 @pytest.mark.parametrize("durable", [False, True])
-async def test_delegation_and_replay(recording, durable):
+async def test_delegation_and_replay(recording: Capture, durable: bool) -> None:
     async with (
         open_mesh(pinned(jetstream=durable)) as mesh,
         asyncio.timeout(HUNG_TEST_GUARD),
@@ -51,6 +59,7 @@ async def test_delegation_and_replay(recording, durable):
         work = await worker.messages.get()
         op = uuid7()
         reply = await worker.reply(work, Kind.RESULT, "ok", operation_id=op)
+        assert isinstance(reply, SendReceipt)
         assert (await manager.messages.get()).message_id == reply.message_id
         with trace_scope():
             assert (
@@ -72,7 +81,7 @@ async def test_delegation_and_replay(recording, durable):
             manager_turns[1],
         ]
         for before, after in pairwise(chain):
-            assert after.parent.span_id == before.context.span_id
+            recording.assert_child(after, before)
         assert [
             (
                 s.attributes[names.SENDER],
@@ -95,7 +104,7 @@ async def test_delegation_and_replay(recording, durable):
 
 
 @pytest.mark.parametrize("durable", [False, True])
-async def test_wait_reverse_after_257_tasks(recording, durable):
+async def test_wait_reverse_after_257_tasks(recording: Capture, durable: bool) -> None:
     async with open_mesh(pinned(jetstream=durable)) as mesh, asyncio.timeout(60):
         owner, worker = Participant(), Participant()
         await owner.spawn(mesh, "owner", durable=durable, can_talk_to=["worker"])
@@ -107,7 +116,7 @@ async def test_wait_reverse_after_257_tasks(recording, durable):
             for i in range(257):
                 await peer.start_wait()
                 receipt = await owner.send("worker", str(i))
-                m = (await peer.reply()).message
+                m = await peer.delivery()
                 assert m.trace_id == receipt.trace_id
                 refs.append(
                     (
@@ -125,7 +134,7 @@ async def test_wait_reverse_after_257_tasks(recording, durable):
             assert await owner.next() == "done"
             assert reply.trace_id == identity
             (span,) = recording.matching(SEND_OWNER, identity)
-            assert span.parent.span_id == delivery.context.span_id
+            recording.assert_child(span, delivery)
         await handle.stop()
         await worker.spawn(mesh, "worker", durable=durable, can_talk_to=["owner"])
         identity, reference = refs[1]
@@ -133,11 +142,11 @@ async def test_wait_reverse_after_257_tasks(recording, durable):
         assert await owner.next() == "new"
         (span,) = recording.matching(SEND_OWNER, identity)
         (opening,) = recording.matching(names.TASK_START, identity)
-        assert span.parent.span_id == opening.context.span_id
+        recording.assert_child(span, opening)
 
 
-async def test_redelivery_and_advisories(recording):
-    async def fail_once(text):
+async def test_redelivery_and_advisories(recording: Capture) -> None:
+    async def fail_once(text: str) -> None:
         if worker.messages.qsize() == 1 and not retried.is_set():
             retried.set()
             raise ValueError("do not export this")
@@ -164,17 +173,19 @@ async def test_redelivery_and_advisories(recording):
         await worker.reply(await worker.messages.get(), Kind.RESULT, "ok")
         assert await owner.next() == "ok"
         (reply,) = recording.matching(SEND_OWNER, receipt.trace_id)
-        assert reply.parent.span_id == attempts[1].context.span_id
+        recording.assert_child(reply, attempts[1])
         while not recording.points(names.PENDING):
             await asyncio.sleep(0.05)
         assert any(
-            p.attributes[names.EVENT] == "MSG_NAKED"
+            (p.attributes or {})[names.EVENT] == "MSG_NAKED"
             for p in recording.points(names.ADVISORIES)
         )
 
 
 @pytest.mark.parametrize("adapter", ["codex", "claude", "cursor"])
-async def test_harness_isolation(recording, tmp_path, adapter):
+async def test_harness_isolation(
+    recording: Capture, tmp_path: Path, adapter: str
+) -> None:
     config = Harnesses(tmp_path).config("worker")
     config = replace(
         config,
@@ -198,6 +209,7 @@ async def test_harness_isolation(recording, tmp_path, adapter):
         if adapter == "cursor":
             assert env["AGENTMESH_TRACE_ID"] == receipt.trace_id.hex
         else:
+            assert span.context is not None
             assert env["TRACEPARENT"].split("-")[1:3] == [
                 receipt.trace_id.hex,
                 trace.format_span_id(span.context.span_id),
@@ -207,7 +219,9 @@ async def test_harness_isolation(recording, tmp_path, adapter):
         assert sum(p.value for p in recording.points(names.TOKENS)) == 23
 
 
-async def test_acknowledged_reply_after_cold_restart(recording, tmp_path):
+async def test_acknowledged_reply_after_cold_restart(
+    recording: Capture, tmp_path: Path
+) -> None:
     config = pinned(jetstream=True, store_dir=tmp_path)
     owner, worker = Participant(), Participant()
     async with open_mesh(config) as mesh, asyncio.timeout(HUNG_TEST_GUARD):
@@ -216,7 +230,7 @@ async def test_acknowledged_reply_after_cold_restart(recording, tmp_path):
         async with wire_peer(worker.path) as peer:
             await peer.start_wait()
             receipt = await owner.send("worker", "original")
-            message = (await peer.reply()).message
+            message = await peer.delivery()
             await consumer_state(mesh, handle, 1, 0)
         await recording.ended(PROCESS_WORKER, receipt.trace_id)
     async with open_mesh(config) as mesh, asyncio.timeout(HUNG_TEST_GUARD):
@@ -228,10 +242,10 @@ async def test_acknowledged_reply_after_cold_restart(recording, tmp_path):
         assert await owner.next() == "ok"
         (opening,) = recording.matching(names.TASK_START, receipt.trace_id)
         (send,) = recording.matching(SEND_OWNER, receipt.trace_id)
-        assert send.parent.span_id == opening.context.span_id
+        recording.assert_child(send, opening)
 
 
-async def test_launch_and_denial_are_isolated(recording):
+async def test_launch_and_denial_are_isolated(recording: Capture) -> None:
     owner, worker = Participant(), Participant()
     async with open_mesh(pinned()) as mesh, asyncio.timeout(HUNG_TEST_GUARD):
         with trace_scope() as setup:
@@ -239,6 +253,7 @@ async def test_launch_and_denial_are_isolated(recording):
             await worker.spawn(mesh, "worker", durable=False)
         denied = await owner.send("other", "private")
         (refused,) = recording.matching("send agent.other", denied.trace_id)
+        assert isinstance(denied, Refused)
         assert refused.status.status_code == trace.StatusCode.ERROR
         assert refused.attributes[names.ERROR] == denied.code
         assert sum(p.value for p in recording.points(names.REFUSALS)) == 1
@@ -247,8 +262,8 @@ async def test_launch_and_denial_are_isolated(recording):
         await recording.ended(PROCESS_WORKER, receipt.trace_id)
 
 
-async def test_exhaustion_and_termination(recording):
-    async def fail(text):
+async def test_exhaustion_and_termination(recording: Capture) -> None:
+    async def fail(text: str) -> None:
         raise ValueError("private")
 
     owner, worker = Participant(), Participant(fail)
@@ -266,15 +281,17 @@ async def test_exhaustion_and_termination(recording):
             await publish(bus, "agent.worker", b"invalid", timeout=2)
         while True:
             points = recording.points(names.ADVISORIES)
-            events = {p.attributes[names.EVENT] for p in points}
+            events = {(p.attributes or {})[names.EVENT] for p in points}
             if {"MSG_TERMINATED", "MAX_DELIVERIES", "MSG_NAKED"} <= events:
                 break
             await asyncio.sleep(0.02)
-        assert all(set(p.attributes) == {names.STREAM, names.EVENT} for p in points)
+        assert all(
+            set(p.attributes or {}) == {names.STREAM, names.EVENT} for p in points
+        )
 
 
 @pytest.mark.parametrize("adapter", ["claude", "codex", "cursor", "app-server"])
-async def test_agent_endpoint(tmp_path, adapter, recording):
+async def test_agent_endpoint(tmp_path: Path, adapter: str, recording: Capture) -> None:
     config = Harnesses(tmp_path).config("worker")
     endpoint = "http://127.0.0.1:51980"
     config = replace(

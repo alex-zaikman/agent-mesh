@@ -142,9 +142,15 @@ class Branch(BaseModel):
                 del self.parents[role]
 
 
+class LinkGeneration:
+    """Identity token retired with the link, without retaining the link itself."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True, slots=True)
 class DeliveryParent:
-    generation: object
+    generation: LinkGeneration
     parent: Parent
 
 

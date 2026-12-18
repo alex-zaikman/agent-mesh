@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -86,26 +85,18 @@ async def invoke(child: Child, data: bytes) -> bytes:
 
 def record_usage(agent: str, result: TurnResult) -> None:
     span = trace.get_current_span()
-    if isinstance(result.usage, dict):
-        for direction, key, attribute in (
-            ("input", "input_tokens", names.INPUT),
-            ("output", "output_tokens", names.OUTPUT),
-            ("cached", "cached_input_tokens", names.CACHED),
-        ):
-            value = result.usage.get(key)
-            if direction == "cached" and value is None:
-                value = result.usage.get("cache_read_input_tokens")
-            if type(value) is int and 0 <= value < 2**63:
-                span.set_attribute(attribute, value)
-                ot.counter(names.TOKENS).add(
-                    value, {names.AGENT: agent, names.DIRECTION: direction}
-                )
-    if (
-        isinstance(result.cost, (float, int))
-        and 0 <= result.cost < 2**63
-        and math.isfinite(result.cost)
+    for direction, value, attribute in (
+        ("input", result.usage.get("input_tokens"), names.INPUT),
+        ("output", result.usage.get("output_tokens"), names.OUTPUT),
+        ("cached", result.usage.get("cached_input_tokens"), names.CACHED),
     ):
-        span.set_attribute(names.COST, float(result.cost))
+        if value is not None:
+            span.set_attribute(attribute, value)
+            ot.counter(names.TOKENS).add(
+                value, {names.AGENT: agent, names.DIRECTION: direction}
+            )
+    if result.cost is not None:
+        span.set_attribute(names.COST, result.cost)
 
 
 class Runner:

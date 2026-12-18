@@ -19,18 +19,21 @@ import pytest
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
-from agentmesh.bus.consumers import Delivery
+from agentmesh.bus.consumers import Delivery as BrokerDelivery
 from agentmesh.contract import presets
 from agentmesh.contract.conversation import Budget
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
+    Delivery,
+    DurableDelivery,
     Failure,
     FailureCode,
     Received,
     Request,
     Response,
+    SendReceipt,
     decode_response,
     encode_frame,
 )
@@ -43,7 +46,7 @@ from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
-from agentmesh.sidecar.state import Incoming, Opening, envelope_digest
+from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
 from agentmesh.sidecar.supervisor import Supervisor
 from agentmesh.sidecar.tasks import Tasks
 from agentmesh.spawner.paths import socket_path
@@ -57,7 +60,7 @@ async def pooled_attempt(
     bus: Connection,
     tasks: Tasks,
     worker: SpawnContract,
-    delivery: Delivery,
+    delivery: BrokerDelivery,
     settings: SidecarSettings,
 ) -> AsyncGenerator[Received | None]:
     """Hold an admitted worker until failure while other pulls reach the pool."""
@@ -188,12 +191,14 @@ class Sidecars:
     async def publish(self, *messages: Work) -> None:
         for item in messages:
             with bind_trace(item.trace_id):
-                item.receipt = await self.tasks.start_task(
+                receipt = await self.tasks.start_task(
                     "observer",
                     item.target,
                     item.payload,
                     conversation=presets.notification(),
                 )
+                assert isinstance(receipt, SendReceipt)
+                item.receipt = receipt
 
 
 class WirePeer:
@@ -225,6 +230,12 @@ class WirePeer:
         """Read and validate one complete response."""
         return decode_response(await self.reader.readuntil(FRAME_END))
 
+    async def delivery(self) -> Received:
+        response = await self.reply()
+        assert isinstance(response, (Delivery, DurableDelivery))
+        assert response.message is not None
+        return response.message
+
     def has_eof(self) -> bool:
         """Observe closure without waiting for the asyncio reader callback."""
         socket = self.writer.get_extra_info("socket")
@@ -238,7 +249,9 @@ class WirePeer:
     def pause_reads(self) -> AbstractContextManager[asyncio.Event]:
         """Pause incoming reads and observe the first unread bytes."""
         socket = self.writer.get_extra_info("socket")
-        return pause_stream_reads(self.writer.transport, socket.fileno())
+        transport = self.writer.transport
+        assert isinstance(transport, asyncio.ReadTransport)
+        return pause_stream_reads(transport, socket.fileno())
 
 
 @asynccontextmanager
@@ -272,7 +285,9 @@ async def opening_delivery(
         conversation=presets.request_reply(),
         delegates={},
     )
-    message = (await owner.reserve(request, sender, lambda: True)).envelope
+    reserved = await owner.reserve(request, sender, lambda: True)
+    assert isinstance(reserved, Reserved)
+    message = reserved.envelope
     return Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Coroutine, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, wraps
@@ -156,24 +156,29 @@ def has_meter_provider() -> bool:
 
 
 @cache
-def counter(name: str):
+def counter(name: str) -> metrics.Counter:
     return metrics.get_meter(names.SCOPE).create_counter(name)
 
 
 @cache
-def active(name: str):
+def active(name: str) -> metrics.UpDownCounter:
     return metrics.get_meter(names.SCOPE).create_up_down_counter(name)
 
 
 @cache
-def duration(name: str):
+def duration(name: str) -> metrics.Histogram:
     return metrics.get_meter(names.SCOPE).create_histogram(name, unit=names.SECONDS)
 
 
-def instrument(name: str):
-    def decorate(function):
+type AsyncOperation[**P, T] = Callable[P, Coroutine[object, object, T]]
+
+
+def instrument[**P, T](
+    name: str,
+) -> Callable[[AsyncOperation[P, T]], AsyncOperation[P, T]]:
+    def decorate(function: AsyncOperation[P, T]) -> AsyncOperation[P, T]:
         @wraps(function)
-        async def wrapped(*args, **kwargs):
+        async def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
             with operation(name):
                 return await function(*args, **kwargs)
 

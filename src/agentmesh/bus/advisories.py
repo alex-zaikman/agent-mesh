@@ -1,15 +1,17 @@
 """Read payload-free consumer events and operator INFO snapshots."""
 
+from __future__ import annotations
+
 import json
 from dataclasses import dataclass
 
 from agentmesh.bus.client import Connection, Message, _call, _jetstream
-from agentmesh.contract.subjects import MESH_STREAM
+from agentmesh.contract.subjects import MESH_STREAM, SEPARATOR, ConsumerEvent
 
 
 @dataclass(frozen=True)
 class Advisory:
-    event: str
+    event: ConsumerEvent
     stream: str
     consumer: str
     sequence: int
@@ -18,7 +20,7 @@ class Advisory:
 
 def decode(message: Message) -> Advisory | None:
     try:
-        event, stream, consumer = message.subject.rsplit(".", 3)[1:]
+        event, stream, consumer = message.subject.rsplit(SEPARATOR, 3)[1:]
         body = json.loads(message.payload)
         if (
             stream != MESH_STREAM
@@ -27,7 +29,11 @@ def decode(message: Message) -> Advisory | None:
         ):
             return None
         return Advisory(
-            event, stream, consumer, int(body["stream_seq"]), int(body["deliveries"])
+            ConsumerEvent(event),
+            stream,
+            consumer,
+            int(body["stream_seq"]),
+            int(body["deliveries"]),
         )
     except ValueError, TypeError, KeyError, OverflowError:
         return None

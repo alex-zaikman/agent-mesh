@@ -38,6 +38,7 @@ from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.state import (
     Duplicate,
     Incoming,
+    LinkGeneration,
     Opening,
     Reserved,
     envelope_digest,
@@ -72,7 +73,7 @@ class AgentLink:
         stream: SidecarSettings | None = None,
         report: Callable[[Notice], None] | None = None,
     ) -> None:
-        self.generation = object()
+        self.generation = LinkGeneration()
         self._contract = contract
         self.group = contract.queue_group
         self.io_timeout = io_timeout
@@ -149,7 +150,7 @@ class AgentLink:
             self._outcome.set_result(decision)
 
     def retire(self) -> None:
-        self.generation = object()
+        self.generation = LinkGeneration()
         self.ready.clear()
         if self._contract.durable:
             self.discard()
@@ -301,7 +302,7 @@ class AgentLink:
         self._tasks.observe_wake(message)
 
     def discard(self) -> None:
-        self.generation = object()
+        self.generation = LinkGeneration()
         if self._inbox:
             self.settle(Settlement.LEAVE_PENDING)
         self._inbox.clear()

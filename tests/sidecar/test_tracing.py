@@ -6,6 +6,8 @@ import asyncio
 import gc
 import sys
 import weakref
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from opentelemetry.trace import StatusCode
@@ -13,8 +15,9 @@ from opentelemetry.trace import StatusCode
 from agentmesh.bus.streams import header_size, publication_headers
 from agentmesh.contract.conversation import Kind
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.protocol import Reason, Received
+from agentmesh.contract.protocol import Reason, Received, Sent
 from agentmesh.sidecar.management import Authority
+from agentmesh.sidecar.state import LinkGeneration, Reserved
 from agentmesh.sidecar.tasks import open_tasks
 from agentmesh.sidecar.tracing import DeliveryScope, PublicationScope, delivery_parent
 from agentmesh.telemetry import context as ot
@@ -23,26 +26,33 @@ from tests.toolkit.clock import LoopClock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
+    assert_refused,
     incoming,
     opening,
     reply,
     reserve,
 )
 
+if TYPE_CHECKING:
+    from tests.toolkit.telemetry import Capture
+
 pytest_plugins = ["tests.toolkit.telemetry"]
 
 
 @pytest.mark.parametrize("roots", [(), ("agent",)])
 @pytest.mark.parametrize("offset", [0, -1])
-async def test_header_threshold_and_binding(recording, roots, offset):
+async def test_header_threshold_and_binding(
+    recording: Capture, roots: tuple[str, ...], offset: int
+) -> None:
     async with open_tasks() as owner:
         with (
             ot.operation(names.TASK_START) as start,
-            PublicationScope(object(), roots, 0) as scope,
+            PublicationScope(LinkGeneration(), roots, 0) as scope,
         ):
             task = opening()
             producer = start.get_span_context()
             result = await owner.reserve(task, SOURCE, lambda: True)
+            assert isinstance(result, Reserved)
             headers = (
                 publication_headers(str(result.envelope.id), None) if roots else {}
             )
@@ -73,11 +83,13 @@ async def test_header_threshold_and_binding(recording, roots, offset):
 
 
 @pytest.mark.parametrize("sdk", [False, True])
-async def test_retained_admissions_and_expiry(request, sdk):
+async def test_retained_admissions_and_expiry(
+    request: pytest.FixtureRequest, sdk: bool
+) -> None:
     if sdk:
         request.getfixturevalue("recording")
     now = 1.0
-    generation = object()
+    generation = LinkGeneration()
     with ot.trace_scope():
         async with open_tasks(clock=lambda: now) as owner:
             parents = set()
@@ -91,6 +103,7 @@ async def test_retained_admissions_and_expiry(request, sdk):
                     result = await owner.reserve(
                         task, SOURCE, lambda: True, publication=scope
                     )
+                    assert isinstance(result, Reserved)
                     assert bool(scope.headers) == sdk
                 item = incoming(result.envelope)
                 item.headers = scope.headers
@@ -130,64 +143,80 @@ async def test_retained_admissions_and_expiry(request, sdk):
             assert all(ref() is None for ref in refs)
 
 
-async def test_refusal_logs_the_receipt_trace(recording):
+async def test_refusal_logs_the_receipt_trace(recording: Capture) -> None:
     async with open_tasks() as owner:
         with ot.trace_scope():
             task = opening()
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+        assert isinstance(parent, Received)
         result = await owner.reserve(reply(parent, Kind.ACCEPT), WORKER, lambda: True)
+        assert isinstance(result, Sent)
         receipt = result.receipt
-        assert receipt.code == Reason.KIND
+        assert_refused(receipt, Reason.KIND)
         assert receipt.trace_id == task.trace_id
         (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}", task.trace_id)
         log = recording.logs.get_finished_logs()[-1].log_record
+        assert span.context and log.attributes
         assert log.attributes["operation_id"] == str(receipt.operation_id)
         assert (log.trace_id, log.span_id) == (task.trace_id.int, span.context.span_id)
 
 
-async def test_expiry_during_save_records_one_failed_send(recording, tmp_path):
+async def test_expiry_during_save_records_one_failed_send(
+    recording: Capture, tmp_path: Path
+) -> None:
     clock = LoopClock(lambda: 1.0)
     async with open_tasks(tmp_path, clock=clock) as owner:
         with ot.trace_scope():
             task = opening()
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
-        with PublicationScope(object(), (), MAX_ENVELOPE_BYTES) as scope:
+        assert isinstance(parent, Received)
+        with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
             asyncio.get_running_loop().call_soon(clock.advance, task.budget.timeout)
             result = await owner.reserve(
                 reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
             )
-        assert result.receipt.code == Reason.EXPIRED
+        assert isinstance(result, Sent)
+        assert_refused(result.receipt, Reason.EXPIRED)
         (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}")
+        assert span.context is not None
         assert span.context.trace_id == result.receipt.trace_id.int == task.trace_id.int
         assert span.status.status_code == StatusCode.ERROR
         assert span.attributes[names.ERROR] == Reason.EXPIRED
         assert not recording.points(names.SENT)
 
 
-async def test_lost_authority_during_save_detaches_refusal(recording, tmp_path):
+async def test_lost_authority_during_save_detaches_refusal(
+    recording: Capture, tmp_path: Path
+) -> None:
     async with open_tasks(tmp_path) as owner:
         with ot.trace_scope() as identity:
             task = opening()
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+        assert isinstance(parent, Received)
         connected = asyncio.Event()
         connected.set()
         owner.authorities[WORKER.name] = Authority(
-            frozenset(), pytest.fail, ready=True, connected=connected.is_set
+            frozenset(),
+            lambda *_: pytest.fail("unexpected management request"),
+            ready=True,
+            connected=connected.is_set,
         )
-        with PublicationScope(object(), (), MAX_ENVELOPE_BYTES) as scope:
+        with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
             asyncio.get_running_loop().call_soon(connected.clear)
             result = await owner.reserve(
                 reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
             )
-        assert result.receipt.code == Reason.PERMISSION
+        assert isinstance(result, Sent)
+        assert_refused(result.receipt, Reason.PERMISSION)
         assert result.receipt.trace_id != identity
         (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}")
         assert span.status.status_code == StatusCode.ERROR
         (refusal,) = recording.matching(names.REFUSAL, result.receipt.trace_id)
         log = recording.logs.get_finished_logs()[-1].log_record
+        assert refusal.context is not None
         assert (log.trace_id, log.span_id) == (
             result.receipt.trace_id.int,
             refusal.context.span_id,

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
+from uuid import UUID
 
 import pytest
 from opentelemetry import metrics as api_metrics
@@ -23,16 +24,17 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
-from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider, ReadableLogRecord
 from opentelemetry.sdk.logs.export import (
     BatchLogRecordProcessor,
     InMemoryLogRecordExporter,
+    LogRecordExportResult,
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agentmesh.logs.events import ExportEvent, MeshLogs
@@ -49,44 +51,61 @@ class Capture:
     metrics: InMemoryMetricReader = field(default_factory=InMemoryMetricReader)
     logs: InMemoryLogRecordExporter = field(default_factory=InMemoryLogRecordExporter)
 
+    @staticmethod
+    def assert_child(child: ReadableSpan, parent: ReadableSpan) -> None:
+        assert child.parent is not None and parent.context is not None
+        assert child.parent.trace_id == parent.context.trace_id
+        assert child.parent.span_id == parent.context.span_id
+
     def assert_absent(self, marker: str) -> None:
         for signal in (
             *self.spans.get_finished_spans(),
             *self.logs.get_finished_logs(),
             self.metrics.get_metrics_data(),
         ):
+            assert signal is not None
             assert marker not in signal.to_json()
 
-    def matching(self, name, identity=None):
+    def matching(self, name: str, identity: UUID | None = None) -> list[ReadableSpan]:
         return [
             span
             for span in self.spans.get_finished_spans()
             if span.name == name
-            and (identity is None or span.context.trace_id == identity.int)
+            and (
+                identity is None
+                or (span.context and span.context.trace_id == identity.int)
+            )
         ]
 
-    async def ended(self, name, identity=None, count=1):
+    async def ended(
+        self, name: str, identity: UUID | None = None, count: int = 1
+    ) -> list[ReadableSpan]:
         async with asyncio.timeout(HUNG_TEST_GUARD):
             while len(found := self.matching(name, identity)) < count:
                 await asyncio.sleep(0)
         return found
 
-    def points(self, name):
+    def points(self, name: str) -> list[NumberDataPoint]:
         data = self.metrics.get_metrics_data()
         if not data:
             return []
-        return [
+        points = (
             point
             for r in data.resource_metrics
             for scope in r.scope_metrics
             for metric in scope.metrics
             if metric.name == name
             for point in metric.data.data_points
-        ]
+        )
+        numbers = []
+        for point in points:
+            assert isinstance(point, NumberDataPoint)
+            numbers.append(point)
+        return numbers
 
 
 @pytest.fixture
-def recording(monkeypatch) -> Generator[Capture]:
+def recording(monkeypatch: pytest.MonkeyPatch) -> Generator[Capture]:
     capture = Capture()
     tracer = TracerProvider()
     meter = MeterProvider(metric_readers=[capture.metrics])
@@ -123,7 +142,13 @@ class Receiver:
     url: str
     requests: list[tuple[str, bytes]] = field(default_factory=list)
 
-    def decode(self):
+    def decode(
+        self,
+    ) -> list[
+        ExportTraceServiceRequest
+        | ExportMetricsServiceRequest
+        | ExportLogsServiceRequest
+    ]:
         types = {
             "traces": ExportTraceServiceRequest,
             "metrics": ExportMetricsServiceRequest,
@@ -206,29 +231,33 @@ def check_example(output: str, shared: Receiver, logs: Receiver | None = None) -
 class Gate:
     """Stop the exporter after it removes the first batch from its queue."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.started = Event()
         self.release = Event()
 
-    def export(self, batch):
+    def wait(self) -> None:
         self.started.set()
         if not self.release.wait(HUNG_TEST_GUARD):
             raise TimeoutError
-        return super().export(batch)
 
 
 class HeldSpans(Gate, InMemorySpanExporter):
-    pass
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        self.wait()
+        return super().export(spans)
 
 
 class HeldLogs(Gate, InMemoryLogRecordExporter):
-    pass
+    def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
+        self.wait()
+        return super().export(batch)
 
 
 @contextmanager
-def blocked_batches():
-    capture = Capture(spans=HeldSpans(), logs=HeldLogs())
+def blocked_batches() -> Generator[tuple[Capture, Callable[[], None]]]:
+    spans, logs = HeldSpans(), HeldLogs()
+    capture = Capture(spans=spans, logs=logs)
     meter = MeterProvider(metric_readers=[capture.metrics])
     options = {"meter_provider": meter, "max_export_batch_size": 1, "max_queue_size": 4}
     tracer = TracerProvider(meter_provider=meter)
@@ -236,18 +265,18 @@ def blocked_batches():
     tracer.add_span_processor(MeshSpans(capture.spans, **options))
     logger.add_log_record_processor(BatchLogRecordProcessor(capture.logs, **options))
 
-    def emit():
+    def emit() -> None:
         tracer.get_tracer(names.SCOPE).start_span(names.TASK_START).end()
         logger.get_logger(names.SCOPE).emit(body=ExportEvent.MESH_OPENED.value)
 
     try:
         emit()
-        assert capture.spans.started.wait(HUNG_TEST_GUARD)
-        assert capture.logs.started.wait(HUNG_TEST_GUARD)
+        assert spans.started.wait(HUNG_TEST_GUARD)
+        assert logs.started.wait(HUNG_TEST_GUARD)
         yield capture, emit
     finally:
-        capture.spans.release.set()
-        capture.logs.release.set()
+        spans.release.set()
+        logs.release.set()
         tracer.shutdown()
         logger.shutdown()
         meter.shutdown()

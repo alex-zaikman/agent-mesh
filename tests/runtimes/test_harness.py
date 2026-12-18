@@ -16,7 +16,7 @@ from agentmesh.runtimes.harness.codex import Codex
 from agentmesh.runtimes.harness.cursor import Cursor
 from agentmesh.runtimes.launch import Child
 from agentmesh.spawner import Launch, load_harness
-from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.harnesses import Harnesses, cli_launch
 from tests.toolkit.processes import guard_process_test, kill
 
 
@@ -49,10 +49,7 @@ def test_unknown_provider() -> None:
 async def test_rejects_failed_terminal_result(
     provider: Codex | ClaudeCode, tmp_path: Path
 ) -> None:
-    launch = Launch(
-        "worker", "role", tmp_path, tmp_path, tmp_path, {}, ("shim",), ("send_message",)
-    )
-    async with provider.bind(launch) as command:
+    async with provider.bind(cli_launch(tmp_path)) as command:
         assert "--model" not in command.arguments(None)
         assert "saved-session" in command.arguments("saved-session")
         with pytest.raises(ValueError):
@@ -71,6 +68,7 @@ child.wait()
     child = Child((sys.executable, "-c", program), {}, 0.1, group=True)
     proc = await child.spawn(asyncio.subprocess.DEVNULL, asyncio.subprocess.PIPE)
     try:
+        assert proc.stdout is not None
         descendant = int(await proc.stdout.readline())
         try:
             await child.stop(proc)
@@ -144,3 +142,34 @@ async def test_cursor_workspace_trust(tmp_path: Path, trusted: bool) -> None:
             assert ("--trust" in args) is trusted
             assert not {"--force", "-f", "--yolo", "--approve-mcps"}.intersection(args)
     assert not policy.exists()
+
+
+@pytest.mark.parametrize(
+    ("provider", "output"),
+    [
+        (
+            Codex(),
+            (
+                b'{"type":"thread.started","thread_id":"abc"}\n'
+                b'{"type":"turn.completed","usage":{"input_tokens":true,'
+                b'"cached_input_tokens":3,"output_tokens":-1}}'
+            ),
+        ),
+        (
+            ClaudeCode(),
+            (
+                b'{"type":"result","session_id":"abc","is_error":false,'
+                b'"total_cost_usd":true,"usage":{"input_tokens":9223372036854775808,'
+                b'"cache_read_input_tokens":3,"output_tokens":"6"}}'
+            ),
+        ),
+    ],
+)
+async def test_bad_measurements_do_not_discard_a_valid_turn(
+    provider: Codex | ClaudeCode, output: bytes, tmp_path: Path
+) -> None:
+    async with provider.bind(cli_launch(tmp_path)) as command:
+        result = command.read_session(output)
+    assert result.session == "abc"
+    assert result.usage == {"cached_input_tokens": 3}
+    assert result.cost is None

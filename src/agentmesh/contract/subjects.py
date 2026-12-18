@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from enum import StrEnum
 from typing import Annotated
 
 from pydantic import AfterValidator, StrictStr
@@ -145,7 +146,12 @@ def _text(value: object) -> str:
     return value
 
 
+class ConsumerEvent(StrEnum):
+    MAX_DELIVERIES = "MAX_DELIVERIES"
+    NAKED = "MSG_NAKED"
+    TERMINATED = "MSG_TERMINATED"
+
+
 CONSUMER_ADVISORIES = tuple(
-    f"$JS.EVENT.ADVISORY.CONSUMER.{event}.*.*"
-    for event in ("MAX_DELIVERIES", "MSG_NAKED", "MSG_TERMINATED")
+    f"$JS.EVENT.ADVISORY.CONSUMER.{event}.*.*" for event in ConsumerEvent
 )

@@ -434,7 +434,7 @@ class Mesh:
 
 
 @asynccontextmanager
-async def _startup(operation: Operation):
+async def _startup(operation: Operation) -> AsyncGenerator[ExitStack]:
     with ExitStack() as stack:
         stack.enter_context(operation.span(names.START))
         yield stack
