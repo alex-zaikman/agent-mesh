@@ -33,7 +33,7 @@ from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.storage import Budget as StateBudget
-from agentmesh.sidecar.tasks import Tasks, open_tasks
+from agentmesh.sidecar.tasks import MessageObserver, Tasks, open_tasks
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
 from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
@@ -440,8 +440,13 @@ async def open_mesh(
     default_conversation: Conversation | None = None,
     budget: Budget | None = None,
     ceiling: Budget = DEFAULT_CEILING,
+    on_message: MessageObserver | None = None,
 ) -> AsyncGenerator[Mesh]:
-    """Run a local mesh. By default workers may clarify and update before a final result."""
+    """Run a local mesh. By default workers may clarify and update before a final result.
+
+    on_message sees each message as a local agent is woken for it, with the
+    recipient's name. It runs on the trusted side and cannot change delivery.
+    """
     operation = Operation.start()
     operation.log("mesh opening", mesh_id=str(operation.id))
     closing_server = False
@@ -467,6 +472,7 @@ async def open_mesh(
                 default_conversation=default_conversation,
                 budget=budget,
                 ceiling=ceiling,
+                on_message=on_message,
             ) as tasks,
         ):
             operation.log("mesh opened", mesh_id=str(operation.id))

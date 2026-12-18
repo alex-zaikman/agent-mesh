@@ -293,7 +293,7 @@ class AgentLink:
             self.notify()
 
     def observe_wake(self, message: Received) -> None:
-        self._tasks.observe_wake(message)
+        self._tasks.observe_wake(self._contract.name, message)
 
     def discard(self) -> None:
         if self._inbox:

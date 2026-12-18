@@ -18,7 +18,7 @@ class InProcessRuntime[ModelT: BaseModel](Lifecycle):
         model: type[ModelT],
         handler: Callable[[ModelT], Awaitable[None]],
     ) -> None:
-        _require_async_handler(handler)
+        require_async_handler(handler)
         self._model = model
         self._handler = handler
         super().__init__(self._run)
@@ -44,7 +44,7 @@ def in_process[ModelT: BaseModel](
     return register
 
 
-def _require_async_handler(handler: object) -> None:
+def require_async_handler(handler: object) -> None:
     if inspect.iscoroutinefunction(handler):
         return
     call = inspect.getattr_static(handler, "__call__", None)

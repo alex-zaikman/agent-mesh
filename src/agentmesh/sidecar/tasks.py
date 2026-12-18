@@ -144,6 +144,9 @@ def _subject(
         return Reason.PERMISSION
 
 
+type MessageObserver = Callable[[str, Received], None]
+
+
 class Tasks:
     def __init__(
         self,
@@ -152,7 +155,9 @@ class Tasks:
         default: Conversation,
         budget: Budget,
         ceiling: Budget,
+        on_message: MessageObserver | None = None,
     ) -> None:
+        self._on_message = on_message
         self.remotes: dict[str, tuple[str, str, str, str]] = {}
         self.authorities: dict[str, Authority] = {}
         self._journal = journal
@@ -846,7 +851,12 @@ class Tasks:
             raise InterruptedError("handoff withdrawn")
         return decision
 
-    def observe_wake(self, message: Received) -> None:
+    def observe_wake(self, recipient: str, message: Received) -> None:
+        if self._on_message:
+            try:
+                self._on_message(recipient, message)
+            except Exception:  # noqa: BLE001 - an observer cannot stop delivery
+                logger.warning("message observer failed")
         task = self._tasks[message.task_id]
         task.wakes += 1
         self._dirty.add(task.id)
@@ -885,6 +895,7 @@ async def open_tasks(
     default_conversation: Conversation | None = None,
     budget: Budget | None = None,
     ceiling: Budget = DEFAULT_CEILING,
+    on_message: MessageObserver | None = None,
 ) -> AsyncGenerator[Tasks]:
     async with open_journal(store) as journal:
         owner = Tasks(
@@ -893,6 +904,7 @@ async def open_tasks(
             default_conversation or presets.collaboration(),
             budget or Budget(),
             ceiling,
+            on_message,
         )
         await owner.restore()
         maintenance = asyncio.create_task(owner.maintain())

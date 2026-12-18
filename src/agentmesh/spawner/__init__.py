@@ -15,6 +15,7 @@ from agentmesh.contract.conversation import MessageKind as MessageKind
 from agentmesh.contract.conversation import Role as Role
 from agentmesh.contract.conversation import Status as Status
 from agentmesh.contract.protocol import Reason as Reason
+from agentmesh.contract.protocol import Received as Received
 from agentmesh.contract.protocol import Refused as Refused
 from agentmesh.contract.spawn import SpawnContract as SpawnContract
 from agentmesh.contract.storage import Access as Access
@@ -36,6 +37,7 @@ from agentmesh.runtimes.sandbox import UnresolvedAllocation as UnresolvedAllocat
 from agentmesh.sidecar.generation import RuntimeFactory as RuntimeFactory
 from agentmesh.sidecar.generation import StartedRuntime as StartedRuntime
 from agentmesh.sidecar.notices import NoticeKind as NoticeKind
+from agentmesh.sidecar.tasks import MessageObserver as MessageObserver
 from agentmesh.sidecar.tasks import ProfileRefused as ProfileRefused
 from agentmesh.spawner.agent import Agent as Agent
 from agentmesh.spawner.agent import AgentNotice as AgentNotice
@@ -49,7 +51,9 @@ from agentmesh.spawner.errors import SidecarExited as SidecarExited
 from agentmesh.spawner.harness import HarnessConfig as HarnessConfig
 from agentmesh.spawner.harness import HarnessSpec as HarnessSpec
 from agentmesh.spawner.harness import RuntimeBuilder as RuntimeBuilder
+from agentmesh.spawner.harness import installed_config as installed_config
 from agentmesh.spawner.harness import local_builder as local_builder
+from agentmesh.spawner.local import on_text as on_text
 from agentmesh.spawner.manager import Manager as Manager
 from agentmesh.spawner.mesh import Mesh as Mesh
 from agentmesh.spawner.mesh import open_mesh as open_mesh

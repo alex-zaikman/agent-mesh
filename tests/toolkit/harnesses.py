@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from uuid import UUID
@@ -19,13 +20,22 @@ class Harnesses:
             + Path(__file__).with_name("vendor.py").read_text()
         )
         self.binary.chmod(0o700)
+        self.shim = Path(shim_parameters(root).command)
+
+    def path_with(self, **commands: Path) -> str:
+        """Return a PATH that finds each named command at its executable first."""
+        directory = self.root / "bin"
+        directory.mkdir(exist_ok=True)
+        for name, executable in commands.items():
+            (directory / name).symlink_to(executable)
+        return os.pathsep.join((str(directory), os.environ["PATH"]))
 
     def config(self, key: str | UUID) -> HarnessConfig:
         root = self.root / str(key)
         return HarnessConfig(
             role=str(key),
             executable=self.binary,
-            shim=Path(shim_parameters(root).command),
+            shim=self.shim,
             env={},
             workspace=root / "work",
             state_dir=root / "state",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,10 @@ from tests.toolkit.servers import pinned
 
 
 def run_example(
-    filename: str, *arguments: str, timeout: float = HUNG_TEST_GUARD
+    filename: str,
+    *arguments: str,
+    env: dict[str, str] | None = None,
+    timeout: float = HUNG_TEST_GUARD,
 ) -> str:
     script = Path(__file__).parents[2] / "examples" / filename
     result = subprocess.run(
@@ -19,6 +23,7 @@ def run_example(
         capture_output=True,
         text=True,
         check=True,
+        env=os.environ | (env or {}),
         timeout=timeout,
     )
     return result.stdout
