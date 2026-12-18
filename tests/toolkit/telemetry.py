@@ -12,21 +12,52 @@ from uuid import UUID
 import pytest
 from opentelemetry import metrics as api_metrics
 from opentelemetry import trace
+from opentelemetry.context import Context
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
-from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics import MeterProvider, TraceBasedExemplarFilter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.util.types import Attributes
 
+from agentmesh.contract.subjects import ConsumerEvent
 from agentmesh.logs.events import MeshLogs
 from agentmesh.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
+
+
+class SpanRecorder(SimpleSpanProcessor):
+    def __init__(self, exporter: InMemorySpanExporter, changed: asyncio.Event) -> None:
+        super().__init__(exporter)
+        self.changed = changed
+
+    def on_end(self, span: ReadableSpan) -> None:
+        super().on_end(span)
+        self.changed.set()
+
+
+class AdvisorySignals(TraceBasedExemplarFilter):
+    """Wake the reader on advisory measurements without changing SDK sampling."""
+
+    def __init__(self) -> None:
+        self.changed = asyncio.Event()
+
+    def should_sample(
+        self,
+        value: float,
+        time_unix_nano: int,
+        attributes: Attributes,
+        context: Context,
+    ) -> bool:
+        if attributes and names.EVENT in attributes:
+            self.changed.set()
+        return super().should_sample(value, time_unix_nano, attributes, context)
 
 
 @dataclass
@@ -38,6 +69,9 @@ class Capture:
     spans: InMemorySpanExporter = field(default_factory=InMemorySpanExporter)
     metrics: InMemoryMetricReader = field(default_factory=InMemoryMetricReader)
     logs: InMemoryLogRecordExporter = field(default_factory=InMemoryLogRecordExporter)
+
+    advisories: AdvisorySignals = field(default_factory=AdvisorySignals)
+    span_changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     @staticmethod
     def assert_child(child: ReadableSpan, parent: ReadableSpan) -> None:
@@ -69,9 +103,22 @@ class Capture:
         self, name: str, identity: UUID | None = None, count: int = 1
     ) -> list[ReadableSpan]:
         async with asyncio.timeout(HUNG_TEST_GUARD):
-            while len(found := self.matching(name, identity)) < count:
-                await asyncio.sleep(0)
-        return found
+            while True:
+                self.span_changed.clear()
+                found = self.matching(name, identity)
+                if len(found) >= count:
+                    return found
+                await self.span_changed.wait()
+
+    async def advisory_points(self, *expected: ConsumerEvent) -> list[NumberDataPoint]:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            while True:
+                self.advisories.changed.clear()
+                points = self.points(names.ADVISORIES)
+                events = {(p.attributes or {}).get(names.EVENT) for p in points}
+                if events.issuperset(expected):
+                    return points
+                await self.advisories.changed.wait()
 
     def points(self, name: str) -> list[NumberDataPoint]:
         data = self.metrics.get_metrics_data()
@@ -97,9 +144,11 @@ class Capture:
 def recording(monkeypatch: pytest.MonkeyPatch) -> Generator[Capture]:
     capture = Capture()
     tracer = TracerProvider()
-    meter = MeterProvider(metric_readers=[capture.metrics])
+    meter = MeterProvider(
+        metric_readers=[capture.metrics], exemplar_filter=capture.advisories
+    )
     logger = LoggerProvider()
-    tracer.add_span_processor(SimpleSpanProcessor(capture.spans))
+    tracer.add_span_processor(SpanRecorder(capture.spans, capture.span_changed))
     logger.add_log_record_processor(SimpleLogRecordProcessor(capture.logs))
     # Global provider registration is write-once. Isolate API lookups per test.
     monkeypatch.setattr(trace, "get_tracer", tracer.get_tracer)

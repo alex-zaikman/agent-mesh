@@ -10,9 +10,16 @@ from opentelemetry import trace
 
 from agentmesh.bridge import Kind, MessageRef
 from agentmesh.bus.streams import publish
+from agentmesh.contract.subjects import (
+    AGENT_PREFIX,
+    MESH_STREAM,
+    ConsumerEvent,
+    agent_subject,
+)
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import open_mesh
 from agentmesh.telemetry import names
+from tests.toolkit.jetstream_metrics import controlled_polls, manual_consumer
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
@@ -27,13 +34,14 @@ pytest_plugins = ["tests.toolkit.telemetry"]
 
 async def test_redelivery_and_advisories(recording: Capture) -> None:
     async def fail_once(text: str) -> None:
-        if worker.messages.qsize() == 1 and not retried.is_set():
+        if not retried.is_set():
             retried.set()
             raise ValueError("do not export this")
 
     retried = asyncio.Event()
     owner, worker = Participant(), Participant(fail_once)
-    settings = SidecarSettings(ack_wait=1, max_deliver=2, retry_delays=(0.02,))
+    # JetStream owns the retry delay. Completion is observed at the second handoff.
+    settings = SidecarSettings(max_deliver=2, retry_delays=(0.01,))
     async with (
         open_mesh(
             pinned(jetstream=True), settings=settings, jetstream_metrics=True
@@ -43,22 +51,25 @@ async def test_redelivery_and_advisories(recording: Capture) -> None:
         await owner.spawn(mesh, "owner", can_talk_to=["worker"])
         await worker.spawn(mesh, "worker", can_talk_to=["owner"])
         receipt = await owner.send("worker", "job")
-        attempts = await recording.ended(recording.PROCESS_WORKER, count=2)
+        attempts = await recording.ended(
+            recording.PROCESS_WORKER, receipt.trace_id, count=2
+        )
         assert [s.attributes[names.ATTEMPT] for s in attempts] == [1, 2]
         assert attempts[0].parent == attempts[1].parent
         assert attempts[0].status.status_code == trace.StatusCode.ERROR
         assert not attempts[0].events or all(
             "do not export this" not in str(e.attributes) for e in attempts[0].events
         )
-        await worker.reply(await worker.messages.get(), Kind.RESULT, "ok")
+        first, retry = await worker.messages.get(), await worker.messages.get()
+        assert (first.delivery_attempt, retry.delivery_attempt) == (1, 2)
+        await worker.reply(retry, Kind.RESULT, "ok")
         assert await owner.next() == "ok"
         (reply,) = recording.matching(recording.SEND_OWNER, receipt.trace_id)
         recording.assert_child(reply, attempts[1])
-        while not recording.points(names.PENDING):
-            await asyncio.sleep(0.05)
-        assert any(
-            (p.attributes or {})[names.EVENT] == "MSG_NAKED"
-            for p in recording.points(names.ADVISORIES)
+        (nak,) = await recording.advisory_points(ConsumerEvent.NAKED)
+        assert (nak.attributes, nak.value) == (
+            {names.EVENT: ConsumerEvent.NAKED, names.STREAM: MESH_STREAM},
+            1,
         )
 
 
@@ -89,28 +100,63 @@ async def test_acknowledged_reply_after_cold_restart(
 
 
 async def test_exhaustion_and_termination(recording: Capture) -> None:
-    async def fail(text: str) -> None:
-        raise ValueError("private")
-
-    owner, worker = Participant(), Participant(fail)
-    settings = SidecarSettings(ack_wait=1, max_deliver=2, retry_delays=(0.02,))
+    owner = Participant()
     async with (
-        open_mesh(
-            pinned(jetstream=True), settings=settings, jetstream_metrics=True
-        ) as mesh,
         asyncio.timeout(HUNG_TEST_GUARD),
+        open_mesh(
+            pinned(jetstream=True),
+            settings=SidecarSettings(max_deliver=1),
+            jetstream_metrics=True,
+        ) as mesh,
     ):
-        await owner.spawn(mesh, "owner", can_talk_to=["worker"])
-        await worker.spawn(mesh, "worker")
-        await owner.send("worker", "fail")
+        await owner.spawn(mesh, "owner", can_talk_to=["worker", "reader"])
+        await Participant().spawn(mesh, "worker")
+        async with manual_consumer(mesh, "reader") as consumer:
+            await owner.send("reader", "exhaust")
+            delivery = await consumer.next(0)
+            await delivery.nak(timeout=HUNG_TEST_GUARD)
+            await owner.send("reader", "marker")
+            marker = await consumer.next(0)
+            assert marker.sequence > delivery.sequence
+            await marker.ack(timeout=HUNG_TEST_GUARD)
         async with issued_connection(mesh, "owner") as bus:
-            await publish(bus, "agent.worker", b"invalid", timeout=2)
-        while True:
-            points = recording.points(names.ADVISORIES)
-            events = {(p.attributes or {})[names.EVENT] for p in points}
-            if {"MSG_TERMINATED", "MAX_DELIVERIES", "MSG_NAKED"} <= events:
-                break
-            await asyncio.sleep(0.02)
+            await publish(
+                bus, agent_subject("worker"), b"invalid", timeout=HUNG_TEST_GUARD
+            )
+        points = await recording.advisory_points(*ConsumerEvent)
+        assert {
+            ((point.attributes or {})[names.EVENT], point.value) for point in points
+        } == {(event, 1) for event in ConsumerEvent}
         assert all(
             set(p.attributes or {}) == {names.STREAM, names.EVENT} for p in points
         )
+
+
+async def test_gauges_follow_shared_consumer_grants(recording: Capture) -> None:
+    settings = SidecarSettings(durable_roots=(AGENT_PREFIX, "jobs"))
+    pool = {"queue_group": "workers", "listen_to": ["jobs.run"]}
+    async with (
+        asyncio.timeout(HUNG_TEST_GUARD),
+        open_mesh(pinned(jetstream=True), settings=settings) as mesh,
+        controlled_polls(mesh) as polls,
+    ):
+        assert not recording.points(names.PENDING)
+        first = await Participant().spawn(mesh, "first", **pool)
+        second = await Participant().spawn(mesh, "second", **pool)
+        await polls.refresh()
+        pending = recording.points(names.PENDING)
+        assert len(pending) == 3
+        assert [
+            p.value
+            for p in pending
+            if (p.attributes or {})[names.CONSUMER] == "workers"
+        ] == [0]
+        await first.stop()
+        await polls.refresh()
+        assert len(recording.points(names.ACK_PENDING)) == 2
+        await second.stop()
+        await polls.refresh()
+        assert not recording.points(names.PENDING)
+        assert not recording.points(names.ACK_PENDING)
+        assert [p.value for p in recording.points(names.MESSAGES)] == [0]
+        assert [p.value for p in recording.points(names.BYTES)] == [0]

@@ -34,8 +34,7 @@ class Gate:
 
     def wait(self) -> None:
         self.started.set()
-        if not self.release.wait(HUNG_TEST_GUARD):
-            raise TimeoutError
+        self.release.wait()
 
 
 class HeldSpans(Gate, InMemorySpanExporter):

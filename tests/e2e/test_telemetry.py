@@ -94,7 +94,7 @@ async def test_delegation_and_replay(recording: Capture, durable: bool) -> None:
 
 @pytest.mark.parametrize("durable", [False, True])
 async def test_wait_reverse_after_257_tasks(recording: Capture, durable: bool) -> None:
-    async with open_mesh(pinned(jetstream=durable)) as mesh, asyncio.timeout(60):
+    async with open_mesh(pinned(jetstream=durable)) as mesh:
         owner, worker = Participant(), Participant()
         await owner.spawn(mesh, "owner", durable=durable, can_talk_to=["worker"])
         handle = await worker.spawn(
@@ -103,16 +103,15 @@ async def test_wait_reverse_after_257_tasks(recording: Capture, durable: bool) -
         refs = []
         async with wire_peer(worker.path) as peer:
             for i in range(257):
-                await peer.start_wait()
-                receipt = await owner.send("worker", str(i))
-                m = await peer.delivery()
+                async with asyncio.timeout(HUNG_TEST_GUARD):
+                    await peer.start_wait()
+                    receipt = await owner.send("worker", str(i))
+                    m = await peer.delivery()
                 assert m.trace_id == receipt.trace_id
-                refs.append(
-                    (
-                        m.trace_id,
-                        MessageRef(conversation_id=m.conversation_id, message_id=m.id),
-                    )
+                reference = MessageRef(
+                    conversation_id=m.conversation_id, message_id=m.id
                 )
+                refs.append((m.trace_id, reference))
             if durable:
                 await consumer_state(mesh, handle, len(refs), 0)
             await recording.ended(recording.PROCESS_WORKER, count=len(refs))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from weakref import WeakSet, ref
@@ -21,6 +21,7 @@ from agentmesh.telemetry import instruments, names
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 5
+type WaitForPoll = Callable[[float], Awaitable[None]]
 
 
 class Snapshot:
@@ -76,7 +77,11 @@ async def count(sub: Subscription) -> None:
 
 
 async def observe(
-    url: str, directory: Directory, ready: asyncio.Event, live: WeakSet[Snapshot]
+    url: str,
+    directory: Directory,
+    ready: asyncio.Event,
+    live: WeakSet[Snapshot],
+    wait_for_poll: WaitForPoll,
 ) -> None:
     credential = directory.operator_credential()
     snapshot = Snapshot()
@@ -103,7 +108,7 @@ async def observe(
                     if snapshot.values:
                         logger.warning("JetStream metrics unavailable")
                     snapshot.values = {}
-                await asyncio.sleep(POLL_SECONDS)
+                await wait_for_poll(POLL_SECONDS)
     except* BusError:
         logger.warning("JetStream metrics observer stopped")
     finally:
@@ -113,14 +118,20 @@ async def observe(
 
 @asynccontextmanager
 async def monitor(
-    enabled: bool, url: str, directory: Directory
+    enabled: bool,
+    url: str,
+    directory: Directory,
+    *,
+    wait_for_poll: WaitForPoll = asyncio.sleep,
 ) -> AsyncGenerator[None]:
     meter = instruments.installed_meter() if enabled else None
     if meter is None:
         yield
         return
     ready = asyncio.Event()
-    task = asyncio.create_task(observe(url, directory, ready, snapshots(ref(meter))))
+    task = asyncio.create_task(
+        observe(url, directory, ready, snapshots(ref(meter)), wait_for_poll)
+    )
     try:
         await ready.wait()
         yield
