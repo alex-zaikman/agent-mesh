@@ -59,7 +59,12 @@ async def test_harness_isolation(
             ]
         assert span.attributes[names.INPUT] == 17
         assert span.attributes[names.OUTPUT] == 6
-        assert sum(p.value for p in recording.points(names.TOKENS)) == 23
+        tokens = recording.points(names.TOKENS)
+        assert sorted(
+            (p.attributes[names.AGENT], p.attributes[names.DIRECTION], p.value)
+            for p in tokens
+            if p.attributes
+        ) == [("worker", "input", 17), ("worker", "output", 6)]
 
 
 async def test_launch_and_denial_are_isolated(recording: Capture) -> None:

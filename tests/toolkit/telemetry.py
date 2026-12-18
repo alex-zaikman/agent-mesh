@@ -14,6 +14,7 @@ from opentelemetry import metrics as api_metrics
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.logs import LogRecord
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
@@ -27,7 +28,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.util.types import Attributes
 
 from agentmesh.contract.subjects import ConsumerEvent
-from agentmesh.logs.events import MeshLogs
+from agentmesh.logs.events import ExportEvent, MeshLogs
 from agentmesh.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
@@ -87,6 +88,16 @@ class Capture:
         ):
             assert signal is not None
             assert marker not in signal.to_json()
+
+    def decision(self, operation: UUID) -> LogRecord:
+        (decision,) = (
+            entry.log_record
+            for entry in self.logs.get_finished_logs()
+            if entry.log_record.body == ExportEvent.CONVERSATION_DECISION
+            and (entry.log_record.attributes or {}).get("operation_id")
+            == str(operation)
+        )
+        return decision
 
     def matching(self, name: str, identity: UUID | None = None) -> list[ReadableSpan]:
         return [

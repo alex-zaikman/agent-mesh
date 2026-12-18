@@ -12,18 +12,19 @@ from tempfile import TemporaryDirectory
 from uuid import uuid7
 
 import pytest
-from opentelemetry import metrics, trace
+from opentelemetry import metrics
 from opentelemetry.sdk.metrics import MeterProvider
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 
 from agentmesh.contract.protocol import SendReceipt
 from agentmesh.database.connection import open_engine
+from agentmesh.sidecar.publication import sent
 from agentmesh.spawner import open_mesh
 from agentmesh.spawner.telemetry import MAX_SERIES, configure_telemetry
 from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import instruments, names
 from tests.toolkit.meshes import Participant
+from tests.toolkit.messages import an_envelope
 from tests.toolkit.otlp import host_process
 from tests.toolkit.servers import pinned
 
@@ -32,33 +33,41 @@ def run_host[T](work: Callable[[], T], endpoint: str) -> T:
     return json.loads(host_process(__name__, work.__name__, endpoint).stdout)
 
 
-def churn() -> None:
+def churn() -> list[int]:
     provider = metrics.get_meter_provider()
     if not isinstance(provider, MeterProvider):
         raise TypeError("metric churn requires an SDK meter provider")
-    counter = instruments.counter(names.SENT)
+    checkpoints = []
+    total = 0
     for turn in range(2):
         for i in range(MAX_SERIES * 2):
-            counter.add(1, {names.SENDER: f"agent-{turn}-{i}"})
+            sent(
+                an_envelope(sender=f"agent-{turn}-{i}", target=f"jobs.private.{total}")
+            )
+            total += 1
         if not provider.force_flush():
             raise TimeoutError("metric export did not finish")
+        checkpoints.append(total)
+    return checkpoints
 
 
-def failed_queries() -> list[str]:
-    parents = []
+def queries() -> None:
     with TemporaryDirectory() as root, ExitStack() as stack:
         urls = [f"sqlite:///{Path(root) / f'private_db_{i}'}" for i in range(3)]
         borrowed = create_engine(urls[2])
         stack.callback(borrowed.dispose)
-        for target in (urls[0], urls[1], borrowed):
+        for role, target in (
+            ("first", urls[0]),
+            ("second", urls[1]),
+            ("borrowed", borrowed),
+        ):
             engine = stack.enter_context(open_engine(target))
-            with ot.operation("process agent.worker"), engine.connect() as connection:
-                parents.append(trace.format_span_id(ot.current().span_id))
+            with ot.operation(role), engine.connect() as connection:
+                connection.exec_driver_sql("select ?", ("private_value",)).one()
                 with pytest.raises(OperationalError):
                     connection.exec_driver_sql(
                         "select * from private_sql where value=?", ("private_arg",)
                     )
-    return parents
 
 
 async def exchange() -> list[str]:
@@ -84,11 +93,11 @@ async def exchange() -> list[str]:
         ]
 
 
-def outage() -> list[str]:
+def send_and_replay() -> list[str]:
     return asyncio.run(exchange())
 
 
 if __name__ == "__main__":
     configure_telemetry(service_name="test-host")
-    work = {fn.__name__: fn for fn in (churn, failed_queries, outage)}
+    work = {fn.__name__: fn for fn in (churn, queries, send_and_replay)}
     print(json.dumps(work[sys.argv[1]]()))

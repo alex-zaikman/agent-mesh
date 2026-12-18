@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -10,11 +11,8 @@ import pytest
 from opentelemetry.trace import StatusCode
 
 from agentmesh.contract.conversation import Kind
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
 from agentmesh.contract.protocol import Reason, Received, Sent
 from agentmesh.sidecar.management import Authority
-from agentmesh.sidecar.publication import PublicationScope
-from agentmesh.sidecar.state import LinkGeneration
 from agentmesh.sidecar.tasks import open_tasks
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
@@ -28,6 +26,7 @@ from tests.toolkit.conversations import (
     reply,
     reserve,
 )
+from tests.toolkit.journal import reserve_during_commit
 
 if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
@@ -48,9 +47,8 @@ async def test_refusal_logs_the_receipt_trace(recording: Capture) -> None:
         assert_refused(receipt, Reason.KIND)
         assert receipt.trace_id == task.trace_id
         (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}", task.trace_id)
-        log = recording.logs.get_finished_logs()[-1].log_record
-        assert span.context and log.attributes
-        assert log.attributes["operation_id"] == str(receipt.operation_id)
+        log = recording.decision(receipt.operation_id)
+        assert span.context is not None
         assert (log.trace_id, log.span_id) == (task.trace_id.int, span.context.span_id)
 
 
@@ -64,11 +62,10 @@ async def test_expiry_during_save_records_one_failed_send(
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
         assert isinstance(parent, Received)
-        with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
-            asyncio.get_running_loop().call_soon(clock.advance, task.budget.timeout)
-            result = await owner.reserve(
-                reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
-            )
+        request = reply(parent, Kind.RESULT)
+        result = await reserve_during_commit(
+            owner, request, partial(clock.advance, task.budget.timeout)
+        )
         assert isinstance(result, Sent)
         assert_refused(result.receipt, Reason.EXPIRED)
         (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}")
@@ -76,7 +73,9 @@ async def test_expiry_during_save_records_one_failed_send(
         assert span.context.trace_id == result.receipt.trace_id.int == task.trace_id.int
         assert span.status.status_code == StatusCode.ERROR
         assert span.attributes[names.ERROR] == Reason.EXPIRED
-        assert not recording.points(names.SENT)
+        (refusal,) = recording.points(names.REFUSALS)
+        assert refusal.value == 1
+        assert refusal.attributes and refusal.attributes[names.ERROR] == Reason.EXPIRED
 
 
 async def test_lost_authority_during_save_detaches_refusal(
@@ -96,20 +95,22 @@ async def test_lost_authority_during_save_detaches_refusal(
             ready=True,
             connected=connected.is_set,
         )
-        with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
-            asyncio.get_running_loop().call_soon(connected.clear)
-            result = await owner.reserve(
-                reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
-            )
+        request = reply(parent, Kind.RESULT)
+        result = await reserve_during_commit(owner, request, connected.clear)
         assert isinstance(result, Sent)
         assert_refused(result.receipt, Reason.PERMISSION)
         assert result.receipt.trace_id != identity
         (span,) = recording.matching(f"{names.SEND} {SOURCE.subject}")
         assert span.status.status_code == StatusCode.ERROR
         (refusal,) = recording.matching(names.REFUSAL, result.receipt.trace_id)
-        log = recording.logs.get_finished_logs()[-1].log_record
+        log = recording.decision(result.receipt.operation_id)
         assert refusal.context is not None
         assert (log.trace_id, log.span_id) == (
             result.receipt.trace_id.int,
             refusal.context.span_id,
         )
+    # A refused write must not consume the worker's right to reply.
+    async with open_tasks(tmp_path) as restarted:
+        retried = await reserve(restarted, request)
+        assert retried.in_reply_to == parent.id
+        assert retried.trace_id == identity

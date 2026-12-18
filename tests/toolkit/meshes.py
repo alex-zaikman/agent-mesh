@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
@@ -13,7 +12,6 @@ from uuid import UUID
 
 import pytest
 from pydantic import RootModel
-from sqlalchemy import event
 
 from agentmesh.bridge import MessageKind
 from agentmesh.bridge.client import BridgeClient, connect
@@ -34,6 +32,7 @@ from agentmesh.spawner import (
 from agentmesh.spawner import storage as storage_module
 from agentmesh.spawner.revocation import confirm_revoked
 from tests.toolkit.broker_relay import BrokerRelay
+from tests.toolkit.journal import hold_commit
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 
@@ -52,25 +51,8 @@ def assert_delivery_notice(
 @asynccontextmanager
 async def hold_task_commit(mesh: Mesh) -> AsyncGenerator[asyncio.Event]:
     """Hold the task journal's transaction while compute remains available."""
-    tasks = mesh._tasks
-    engine = tasks._journal._engine
-    loop = asyncio.get_running_loop()
-    entered = asyncio.Event()
-    release = threading.Event()
-
-    @event.listens_for(engine, "commit")
-    def pause(_connection: object) -> None:
-        loop.call_soon_threadsafe(entered.set)
-        if not release.wait(HUNG_TEST_GUARD):
-            raise TimeoutError("journal commit was not released")
-
-    try:
-        yield entered
-    finally:
-        release.set()
-        # Remove only after the writer has returned from the listener.
-        async with tasks._lock:
-            event.remove(engine, "commit", pause)
+    async with hold_commit(mesh._tasks) as writing:
+        yield writing
 
 
 @pytest.fixture

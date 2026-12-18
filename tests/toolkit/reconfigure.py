@@ -1,17 +1,23 @@
-"""Attempt to replace the active OTLP destination in an isolated host."""
+"""Exercise a real mesh after an attempt to replace its OTLP destination."""
 
-import logging
 import os
 import sys
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
+import pytest
 from opentelemetry import logs, metrics, trace
 
-from agentmesh.database.connection import open_engine
-from agentmesh.logs.events import ExportEvent
 from agentmesh.spawner.telemetry import configure_telemetry
-from agentmesh.telemetry import context, instruments, names
+from tests.toolkit.otelhost import send_and_replay
+
+
+def providers() -> tuple[
+    logs.LoggerProvider, metrics.MeterProvider, trace.TracerProvider
+]:
+    return (
+        logs.get_logger_provider(),
+        metrics.get_meter_provider(),
+        trace.get_tracer_provider(),
+    )
 
 
 def exercise(owner: str) -> None:
@@ -25,19 +31,15 @@ def exercise(owner: str) -> None:
         case endpoint:
             configure_telemetry(service_name="original")
             os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint
-    try:
+    original = providers()
+    with pytest.raises(RuntimeError):
         configure_telemetry(service_name="replacement")
-    except RuntimeError:
-        print("rejected")
-    with (
-        TemporaryDirectory() as directory,
-        context.operation(names.TASK_START),
-        open_engine(f"sqlite:///{Path(directory) / 'store.db'}") as engine,
-        engine.connect() as connection,
+    if any(
+        before is not after for before, after in zip(original, providers(), strict=True)
     ):
-        connection.exec_driver_sql("SELECT 1")
-        logging.getLogger(names.SCOPE).info(ExportEvent.TASK_SUMMARY)
-        instruments.counter(names.SENT).add(1)
+        raise RuntimeError("reconfiguration replaced an application provider")
+    identity, *_ = send_and_replay()
+    print(identity)
 
 
 if __name__ == "__main__":

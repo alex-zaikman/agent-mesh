@@ -23,6 +23,8 @@ from agentmesh.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.telemetry import Capture
 
+QUEUE_CAPACITY = 4
+
 
 class Gate:
     """Stop the exporter after it removes the first batch from its queue."""
@@ -54,7 +56,11 @@ def blocked_batches() -> Generator[tuple[Capture, Callable[[], None]]]:
     spans, logs = HeldSpans(), HeldLogs()
     capture = Capture(spans=spans, logs=logs)
     meter = MeterProvider(metric_readers=[capture.metrics])
-    options = {"meter_provider": meter, "max_export_batch_size": 1, "max_queue_size": 4}
+    options = {
+        "meter_provider": meter,
+        "max_export_batch_size": 1,
+        "max_queue_size": QUEUE_CAPACITY,
+    }
     tracer = TracerProvider(meter_provider=meter)
     logger = LoggerProvider(meter_provider=meter)
     tracer.add_span_processor(MeshSpans(capture.spans, **options))

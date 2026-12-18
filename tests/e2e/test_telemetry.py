@@ -14,7 +14,7 @@ from agentmesh.contract.protocol import SendReceipt
 from agentmesh.spawner import open_mesh, presets
 from agentmesh.telemetry import names, trace_scope
 from tests.toolkit.meshes import Participant
-from tests.toolkit.otelhost import outage, run_host
+from tests.toolkit.otelhost import run_host, send_and_replay
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.sidecars import wire_peer
@@ -135,6 +135,6 @@ async def test_wait_reverse_after_257_tasks(recording: Capture, durable: bool) -
 
 def test_unavailable_collector_preserves_delivery_and_replay(held_port: int) -> None:
     identity, sent, received, repeated, replay, message = run_host(
-        outage, f"http://127.0.0.1:{held_port}"
+        send_and_replay, f"http://127.0.0.1:{held_port}"
     )
     assert (received, repeated, replay, message) == (sent, sent, identity, "job")

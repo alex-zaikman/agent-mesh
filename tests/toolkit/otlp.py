@@ -21,6 +21,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
 from agentmesh.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
@@ -102,30 +104,48 @@ def log_records(batches: Sequence[Batch]) -> list[LogRecord]:
     ]
 
 
-def task_traces(batches: Sequence[Batch]) -> set[str]:
-    return {
-        span.trace_id.hex()
+def trace_spans(batches: Sequence[Batch], scope_name: str | None = None) -> list[Span]:
+    return [
+        span
         for batch in batches
         if isinstance(batch, ExportTraceServiceRequest)
         for resource in batch.resource_spans
         for scope in resource.scope_spans
+        if scope_name is None or scope.scope.name == scope_name
         for span in scope.spans
+    ]
+
+
+def task_traces(batches: Sequence[Batch]) -> set[str]:
+    return {
+        span.trace_id.hex()
+        for span in trace_spans(batches)
         if span.name == names.TASK_START
     }
 
 
-def deliveries(batches: Sequence[Batch], service: str) -> int:
-    return sum(
-        point.as_int
+def metrics_named(
+    batches: Sequence[Batch], name: str, service: str | None = None
+) -> list[Metric]:
+    return [
+        metric
         for batch in batches
         if isinstance(batch, ExportMetricsServiceRequest)
         for resource in batch.resource_metrics
-        if any(
+        if service is None
+        or any(
             attribute.key == names.SERVICE and attribute.value.string_value == service
             for attribute in resource.resource.attributes
         )
         for scope in resource.scope_metrics
         for metric in scope.metrics
-        if metric.name == names.DELIVERIES
+        if metric.name == name
+    ]
+
+
+def deliveries(batches: Sequence[Batch], service: str) -> int:
+    return sum(
+        point.as_int
+        for metric in metrics_named(batches, names.DELIVERIES, service)
         for point in metric.sum.data_points
     )

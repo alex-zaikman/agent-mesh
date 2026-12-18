@@ -55,14 +55,18 @@ async def test_redelivery_and_advisories(recording: Capture) -> None:
             recording.PROCESS_WORKER, receipt.trace_id, count=2
         )
         assert [s.attributes[names.ATTEMPT] for s in attempts] == [1, 2]
-        assert attempts[0].parent == attempts[1].parent
+        (send,) = recording.matching("send agent.worker", receipt.trace_id)
+        for attempt in attempts:
+            recording.assert_child(attempt, send)
         assert attempts[0].status.status_code == trace.StatusCode.ERROR
-        assert not attempts[0].events or all(
-            "do not export this" not in str(e.attributes) for e in attempts[0].events
-        )
+        assert attempts[1].status.status_code != trace.StatusCode.ERROR
+        recording.assert_absent("do not export this")
         first, retry = await worker.messages.get(), await worker.messages.get()
         assert (first.delivery_attempt, retry.delivery_attempt) == (1, 2)
-        await worker.reply(retry, Kind.RESULT, "ok")
+        original = MessageRef(
+            message_id=first.message_id, conversation_id=first.conversation_id
+        )
+        await worker.reply(original, Kind.RESULT, "ok")
         assert await owner.next() == "ok"
         (reply,) = recording.matching(recording.SEND_OWNER, receipt.trace_id)
         recording.assert_child(reply, attempts[1])
