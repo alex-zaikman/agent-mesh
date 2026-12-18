@@ -46,6 +46,8 @@ class Command:
 
 
 class Harness(BaseModel, ABC):
+    # The CLI's usual name on PATH, if it has one.
+    command: ClassVar[str | None] = None
     workspace_files: ClassVar[tuple[Path, ...]] = ()
     profile_dirs: ClassVar[tuple[tuple[str, str], ...]] = ()
     model_config = ConfigDict(

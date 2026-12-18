@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import sysconfig
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -62,6 +64,49 @@ class HarnessSpec:
 
 
 type RuntimeBuilder = Callable[[HarnessSpec], RuntimeFactory]
+
+# The console script that pyproject.toml installs for agentmesh.bridge.cli.
+SHIM_COMMAND = "agent-mesh-mcp"
+
+
+def installed_config(
+    harness: str,
+    home: Path,
+    *,
+    role: str,
+    env: Mapping[str, str] | None = None,
+    trust_workspace: bool = False,
+) -> HarnessConfig:
+    """Run the harness's CLI from PATH, with its workspace and state under home."""
+    command = load_harness(harness).command
+    if command is None:
+        raise ValueError(f"harness {harness!r} names no CLI; build a HarnessConfig")
+    home = home.resolve()
+    return HarnessConfig(
+        executable=_on_path(command),
+        shim=_installed_shim(),
+        role=role,
+        workspace=home / "work",
+        state_dir=home / "state",
+        env=dict(env or {}),
+        trust_workspace=trust_workspace,
+    )
+
+
+def _on_path(command: str) -> Path:
+    found = shutil.which(command)
+    if found is None:
+        raise FileNotFoundError(f"{command} is not on PATH")
+    return Path(found).resolve()
+
+
+def _installed_shim() -> Path:
+    shim = Path(sysconfig.get_path("scripts")) / SHIM_COMMAND
+    if not shim.is_file():
+        raise FileNotFoundError(
+            f"{SHIM_COMMAND} is missing; install agent-mesh-kit[mcp]"
+        )
+    return shim
 
 
 def prepare(
