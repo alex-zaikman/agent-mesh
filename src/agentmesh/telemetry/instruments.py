@@ -1,35 +1,30 @@
-"""Cache mesh metric instruments for the active provider."""
-
-from __future__ import annotations
-
-from functools import cache
+"""Use the installed meter's instrument registry."""
 
 from opentelemetry import metrics
 
 from agentmesh.telemetry import names
-
-# The API returns a deferred proxy before the host installs a provider.
-_PROXY_MODULE = "opentelemetry.metrics._internal"
+from agentmesh.telemetry.providers import pending_metrics
 
 
-def has_meter_provider() -> bool:
+def installed_meter() -> metrics.Meter | None:
     provider = metrics.get_meter_provider()
-    return (
-        not isinstance(provider, metrics.NoOpMeterProvider)
-        and type(provider).__module__ != _PROXY_MODULE
-    )
+    if pending_metrics(provider) or isinstance(provider, metrics.NoOpMeterProvider):
+        return None
+    return provider.get_meter(names.SCOPE)
 
 
-@cache
+def _meter() -> metrics.Meter:
+    # Creating proxy instruments per event would retain them until SDK setup.
+    return installed_meter() or metrics.NoOpMeter(names.SCOPE)
+
+
 def counter(name: str) -> metrics.Counter:
-    return metrics.get_meter(names.SCOPE).create_counter(name)
+    return _meter().create_counter(name)
 
 
-@cache
 def active(name: str) -> metrics.UpDownCounter:
-    return metrics.get_meter(names.SCOPE).create_up_down_counter(name)
+    return _meter().create_up_down_counter(name)
 
 
-@cache
 def duration(name: str) -> metrics.Histogram:
-    return metrics.get_meter(names.SCOPE).create_histogram(name, unit=names.SECONDS)
+    return _meter().create_histogram(name, unit=names.SECONDS)

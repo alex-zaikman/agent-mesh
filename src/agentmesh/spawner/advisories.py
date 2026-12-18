@@ -6,8 +6,8 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
-from functools import cache
-from weakref import WeakSet
+from functools import lru_cache
+from weakref import WeakSet, ref
 
 from opentelemetry import metrics
 
@@ -46,10 +46,12 @@ class Snapshot:
         self.values = values
 
 
-@cache
-def snapshots() -> WeakSet[Snapshot]:
+# A meter keeps only the first callback for each gauge. Never retain its provider.
+@lru_cache(maxsize=1)
+def snapshots(owner: ref[metrics.Meter]) -> WeakSet[Snapshot]:
     live: WeakSet[Snapshot] = WeakSet()
-    meter = metrics.get_meter(names.SCOPE)
+    meter = owner()
+    assert meter is not None
     for name in (names.PENDING, names.ACK_PENDING, names.MESSAGES, names.BYTES):
         meter.create_observable_gauge(
             name,
@@ -72,10 +74,12 @@ async def count(sub: Subscription) -> None:
             )
 
 
-async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
+async def observe(
+    url: str, directory: Directory, ready: asyncio.Event, live: WeakSet[Snapshot]
+) -> None:
     credential = directory.operator_credential()
     snapshot = Snapshot()
-    snapshots().add(snapshot)
+    live.add(snapshot)
     try:
         async with (
             connect(
@@ -102,7 +106,7 @@ async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
     except* BusError:
         logger.warning("JetStream metrics observer stopped")
     finally:
-        snapshots().discard(snapshot)
+        live.discard(snapshot)
         ready.set()
 
 
@@ -110,11 +114,12 @@ async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
 async def monitor(
     enabled: bool, url: str, directory: Directory
 ) -> AsyncGenerator[None]:
-    if not enabled or not instruments.has_meter_provider():
+    meter = instruments.installed_meter() if enabled else None
+    if meter is None:
         yield
         return
     ready = asyncio.Event()
-    task = asyncio.create_task(observe(url, directory, ready))
+    task = asyncio.create_task(observe(url, directory, ready, snapshots(ref(meter))))
     try:
         await ready.wait()
         yield

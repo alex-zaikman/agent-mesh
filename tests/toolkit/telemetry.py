@@ -25,8 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agentmesh.logs.events import MeshLogs
-from agentmesh.spawner.advisories import snapshots
-from agentmesh.telemetry import instruments, names
+from agentmesh.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
@@ -103,7 +102,6 @@ def recording(monkeypatch: pytest.MonkeyPatch) -> Generator[Capture]:
     logger.add_log_record_processor(SimpleLogRecordProcessor(capture.logs))
     # Global provider registration is write-once. Isolate API lookups per test.
     monkeypatch.setattr(trace, "get_tracer", tracer.get_tracer)
-    monkeypatch.setattr(api_metrics, "get_meter", meter.get_meter)
     monkeypatch.setattr(api_metrics, "get_meter_provider", lambda: meter)
     handler = LoggingHandler(logger_provider=logger)
     handler.addFilter(MeshLogs(names.SCOPE))
@@ -111,14 +109,9 @@ def recording(monkeypatch: pytest.MonkeyPatch) -> Generator[Capture]:
     log.addHandler(handler)
     old = log.level
     log.setLevel(logging.INFO)
-    cached = (instruments.counter, instruments.active, instruments.duration, snapshots)
-    for instrument in cached:
-        instrument.cache_clear()
     try:
         yield capture
     finally:
-        for instrument in cached:
-            instrument.cache_clear()
         log.removeHandler(handler)
         log.setLevel(old)
         tracer.shutdown()

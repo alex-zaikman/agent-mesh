@@ -22,10 +22,11 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-from agentmesh.database.connection import observe_engines
+from agentmesh.database.connection import EngineFactory
 from agentmesh.logs.routing import attach_exporter
 from agentmesh.settings.logs import LogSettings
 from agentmesh.telemetry import names
+from agentmesh.telemetry.providers import require_unconfigured
 
 MAX_SERIES = 256
 MAX_ATTRIBUTE_LENGTH = 256
@@ -88,16 +89,42 @@ class Connections:
         self.counter.add(value)
 
 
+class MeshTracerProvider(TracerProvider):
+    """Keep engine instrumentation and its parent spans on one provider."""
+
+    def __init__(self, resource: Resource, meter: MeterProvider) -> None:
+        super().__init__(
+            resource=resource,
+            span_limits=SpanLimits(max_attribute_length=MAX_ATTRIBUTE_LENGTH),
+            meter_provider=meter,
+        )
+        self.add_span_processor(MeshSpans(OTLPSpanExporter(), meter_provider=meter))
+        connections = Connections(meter.get_meter(names.DB_SCOPE))
+        tracer = self.get_tracer(names.DB_SCOPE)
+        self.mesh_engines = EngineFactory(
+            lambda engine: EngineTracer(tracer, engine, connections)
+        )
+
+
 def configure_telemetry(
     *, service_name: str, log_settings: LogSettings | None = None
 ) -> None:
-    """Install process providers with bounded OTLP/HTTP export."""
+    """Install process providers once, before starting workers.
+
+    Raises RuntimeError if the application already owns any provider.
+    """
+    require_unconfigured()
     chosen = log_settings or LogSettings()
     resource = Resource({names.SERVICE: service_name})
     meter = _configure_metrics(resource)
-    tracer = _configure_tracing(resource, meter)
+    tracer = MeshTracerProvider(resource, meter)
+    trace.set_tracer_provider(tracer)
+    if trace.get_tracer_provider() is not tracer:
+        tracer.shutdown()
+        meter.shutdown()
+        raise RuntimeError("Another host configured tracing during startup")
+    metrics.set_meter_provider(meter)
     _configure_logging(resource, meter, chosen.otlp_level)
-    _observe_database(meter, tracer)
 
 
 def _configure_metrics(resource: Resource) -> MeterProvider:
@@ -110,20 +137,7 @@ def _configure_metrics(resource: Resource) -> MeterProvider:
             ObservableGauge: MAX_SERIES,
         },
     )
-    meter = MeterProvider(resource=resource, metric_readers=[reader])
-    metrics.set_meter_provider(meter)
-    return meter
-
-
-def _configure_tracing(resource: Resource, meter: MeterProvider) -> TracerProvider:
-    tracer = TracerProvider(
-        resource=resource,
-        span_limits=SpanLimits(max_attribute_length=MAX_ATTRIBUTE_LENGTH),
-        meter_provider=meter,
-    )
-    tracer.add_span_processor(MeshSpans(OTLPSpanExporter(), meter_provider=meter))
-    trace.set_tracer_provider(tracer)
-    return tracer
+    return MeterProvider(resource=resource, metric_readers=[reader])
 
 
 def _configure_logging(resource: Resource, meter: MeterProvider, level: int) -> None:
@@ -137,12 +151,3 @@ def _configure_logging(resource: Resource, meter: MeterProvider, level: int) -> 
     )
     logs.set_logger_provider(logger)
     attach_exporter(LoggingHandler(logger_provider=logger), level)
-
-
-def _observe_database(meter: MeterProvider, tracer: TracerProvider) -> None:
-    connections = Connections(meter.get_meter(names.DB_SCOPE))
-    observe_engines(
-        lambda engine: EngineTracer(
-            tracer.get_tracer(names.DB_SCOPE), engine, connections
-        )
-    )
