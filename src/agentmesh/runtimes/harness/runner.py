@@ -56,28 +56,24 @@ async def _output(stream: asyncio.StreamReader) -> bytes:
 
 
 async def invoke(child: Child, data: bytes) -> bytes:
-    process = await child.spawn(
-        asyncio.subprocess.PIPE, asyncio.subprocess.PIPE, one_shot=True
-    )
-    assert process.stdin and process.stdout
-    reader = asyncio.create_task(_output(process.stdout))
+    process, stdout, stdin = await child.spawn_piped()
+    reader = asyncio.create_task(_output(stdout))
     try:
-        process.stdin.write(data)
-        process.stdin.close()
+        stdin.write(data)
+        stdin.close()
         output = await reader
-        await process.stdin.wait_closed()
+        await stdin.wait_closed()
         if await process.wait():
             raise ValueError("CLI exited unsuccessfully")
         return output
     finally:
 
         async def cleanup() -> None:
-            assert process.stdout
             if not reader.done():
                 reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
-            await asyncio.gather(drain(process.stdout), child.stop(process))
+            await asyncio.gather(drain(stdout), child.stop(process))
 
         await join_shutdown(asyncio.create_task(cleanup()))
 
@@ -112,10 +108,13 @@ class Runner:
         report: Report | None = None,
     ) -> None:
         self.launch = launch
-        if gate and launch.agent_telemetry_endpoint:
-            raise ValueError("app-server cannot export agent telemetry")
-        self.gate = gate
-        self.report = report
+        self.approval: tuple[Gate, Report] | None = None
+        if gate is not None:
+            if launch.agent_telemetry_endpoint:
+                raise ValueError("app-server cannot export agent telemetry")
+            if report is None:
+                raise ValueError("approval gate requires a reporter")
+            self.approval = gate, report
         self.command = command
         self.observer = observer
         self.path = state / "sessions.json"
@@ -148,7 +147,7 @@ class Runner:
         try:
             args = (
                 self.command.server_args
-                if self.gate
+                if self.approval
                 else self.command.arguments(previous)
             )
             if not args:
@@ -159,19 +158,17 @@ class Runner:
                 2,
                 cwd=self.launch.workspace,
                 group=True,
-                propagate=self.command.propagate and not self.gate,
-                telemetry_env=self.command.telemetry_env if not self.gate else None,
+                propagate=self.command.propagate and not self.approval,
+                telemetry_env=self.command.telemetry_env if not self.approval else None,
             )
-            if self.gate:
-                assert self.report
+            if self.approval:
                 session = await app_server(
                     child,
                     self.launch.workspace,
                     data,
                     previous,
                     delivery,
-                    self.gate,
-                    self.report,
+                    *self.approval,
                 )
             else:
                 output = await invoke(child, data)

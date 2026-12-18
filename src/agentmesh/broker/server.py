@@ -181,7 +181,8 @@ class RunningServer:
 
     async def wait_exited(self) -> int:
         """Wait for the owned process to exit."""
-        assert self._process is not None
+        if self._process is None:
+            raise RuntimeError("server handle does not own a process")
         return await self._process.wait()
 
 
@@ -235,8 +236,11 @@ async def _run_server(
     try:
         store = _store_dir(config, work)
         process = await _start_broker(config, work, store, extra, owner)
-        output = ServerOutput(process)
+        output = None
         try:
+            if process.stdout is None:
+                raise ServerStartError("missing server output pipe")
+            output = ServerOutput(process.stdout)
             if owner:
                 owner.record(process.pid)
             port = await _ready_port(process, output, config.ready_timeout)
@@ -275,7 +279,7 @@ async def _start_broker(
 
 async def _stop_broker(
     process: asyncio.subprocess.Process,
-    output: ServerOutput,
+    output: ServerOutput | None,
     owner: Ownership | None,
     timeout: float,
 ) -> None:
@@ -284,7 +288,8 @@ async def _stop_broker(
     finally:
         if owner and process.returncode is not None:
             owner.owner.unlink()
-        await output.close()
+        if output is not None:
+            await output.close()
 
 
 class ServerOutput:
@@ -295,15 +300,14 @@ class ServerOutput:
     without one: the process exited.
     """
 
-    def __init__(self, process: asyncio.subprocess.Process) -> None:
-        assert process.stdout is not None, "spawned with stdout=PIPE"
+    def __init__(self, stream: asyncio.StreamReader) -> None:
         self.tail: deque[str] = deque(maxlen=LOG_TAIL_LINES)
         self.port: asyncio.Future[int | None] = (
             asyncio.get_running_loop().create_future()
         )
         self.log = ServerLog()
         self._drain = asyncio.create_task(
-            self._read(process.stdout), context=without_request_context()
+            self._read(stream), context=without_request_context()
         )
 
     async def close(self) -> None:

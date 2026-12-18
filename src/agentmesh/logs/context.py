@@ -37,13 +37,13 @@ def current_delivery() -> DeliveryContext | None:
 
 
 @contextmanager
-def message_context(message: Received) -> Generator[None]:
+def message_context(message: Received) -> Generator[DeliveryContext]:
     delivery = DeliveryContext.model_validate(message, from_attributes=True)
     with (
         bind_trace(message.trace_id, message_id=message.id),
         _delivery.set(delivery),
     ):
-        yield
+        yield delivery
 
 
 _message: ContextVar[UUID | None] = ContextVar("message_id", default=None)

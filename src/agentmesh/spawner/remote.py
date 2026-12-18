@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 from agentmesh.bridge.client import connect
+from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.protocol import Received, Send, SendReceipt, Sent
 from agentmesh.contract.remote import (
     Assignment,
@@ -50,12 +51,14 @@ def binding(owner: str, contract: SpawnContract) -> Binding:
     return Binding(owner=owner, name=contract.name, requester=requester)
 
 
-def matches(send: Send, wake: Received) -> bool:
-    return (
+def reply_action(send: Send, wake: Received) -> MessageKind | None:
+    if (
         isinstance(send.action, str)
         and send.conversation_id == wake.conversation_id
         and send.in_reply_to == wake.id
-    )
+    ):
+        return send.action
+    return None
 
 
 class Proxy:
@@ -138,9 +141,11 @@ class Proxy:
                     and self.remaining(wake, consent=True)
                 ),
             )
-        if isinstance(request, Reply) and self.granted and matches(request.send, wake):
+        if isinstance(request, Reply) and self.granted:
             send = request.send
-            assert isinstance(send.action, str)
+            action = reply_action(send, wake)
+            if action is None:
+                return Result(ok=False)
             with bind_trace(wake.trace_id, message_id=wake.id):
                 async with connect(self.path) as client:
                     if self.remaining(wake):
@@ -151,7 +156,7 @@ class Proxy:
                             operation, asyncio.get_running_loop().create_future()
                         )
                         receipt = await client.reply(
-                            send.action,
+                            action,
                             send.payload,
                             parent=wake,
                             operation_id=send.operation_id,

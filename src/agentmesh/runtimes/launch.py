@@ -94,6 +94,17 @@ class Child:
             logger.warning("cannot start the child: errno %s", number)
             raise LaunchError(number) from None
 
+    async def spawn_piped(
+        self,
+    ) -> tuple[asyncio.subprocess.Process, asyncio.StreamReader, asyncio.StreamWriter]:
+        process = await self.spawn(
+            asyncio.subprocess.PIPE, asyncio.subprocess.PIPE, one_shot=True
+        )
+        if process.stdout is None or process.stdin is None:
+            await self.stop(process)
+            raise RuntimeError("child started without requested pipes")
+        return process, process.stdout, process.stdin
+
     def _request_environment(self, one_shot: bool) -> dict[str, str]:
         env = self._env.copy()
         env.pop(TRACE_ENV, None)

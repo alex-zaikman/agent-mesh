@@ -195,8 +195,10 @@ class ConnectionCallbacks:
             return
         notice = self._on_disconnect
         client = self._client
-        assert notice is not None, "disconnect callback installed without a caller"
-        assert client is not None, "disconnect before the connection was accepted"
+        if notice is None:
+            raise RuntimeError("disconnect callback installed without a caller")
+        if client is None:
+            raise ConnectionClosed("disconnect before the connection was accepted")
         if client.is_reconnecting:
             state = ConnectionState.RECONNECTING
         else:
@@ -308,7 +310,8 @@ async def _write_queued(client: nats.NATS) -> None:
 
 async def _until_written(client: nats.NATS, written: asyncio.Future[None]) -> None:
     queue = client._flush_queue
-    assert queue is not None, "flush before connect"
+    if queue is None:
+        raise ConnectionClosed("cannot flush before connecting")
     await queue.put(written)
     await written
 

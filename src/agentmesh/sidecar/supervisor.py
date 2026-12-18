@@ -10,6 +10,7 @@ from uuid import UUID
 
 from opentelemetry import trace
 
+from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import Generation, RuntimeFactory
 from agentmesh.sidecar.link import AgentLink
@@ -117,7 +118,8 @@ class Supervisor:
     ) -> None:
         """Start a successor only after the previous generation has settled."""
         while not self._stopped.is_set():
-            assert self._generation is not None
+            if self._generation is None:
+                raise LifecycleError("supervisor has no active generation")
             failure = await self._generation.run(
                 self._factory, path, link, ready, close_sessions, settings
             )

@@ -8,6 +8,7 @@ import os
 import re
 import signal
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,13 @@ from tests.toolkit.servers import hold_open, pinned
 
 
 class TestLocalServer:
+    async def test_wait_requires_process_ownership(
+        self, nats_server: RunningServer
+    ) -> None:
+        borrowed = replace(nats_server, _process=None)
+        with pytest.raises(RuntimeError, match="does not own"):
+            await borrowed.wait_exited()
+
     async def test_a_buffered_line_is_kept_when_the_wait_times_out(self) -> None:
         log = ServerLog()
         waiting = asyncio.create_task(log.until(0, ("Reloaded",), 0.2))
@@ -57,6 +65,7 @@ class TestLocalServer:
     ) -> None:
         greeting = await server_info(jetstream_server.port)
 
+        assert jetstream_server.store_dir is not None
         assert (greeting, jetstream_server.store_dir.is_dir()) == (
             ServerInfo(version=VERSION, host=HOST, jetstream=True),
             True,
@@ -124,6 +133,7 @@ class TestLocalServer:
                 async with local_server(pinned(port=held_port)):
                     pass
 
+        assert error.value.pid is not None
         assert not is_running(error.value.pid)
 
     async def test_missing_executable_fails_the_start(self, tmp_path: Path) -> None:
@@ -143,6 +153,7 @@ class TestLocalServer:
                 async with local_server(config):
                     pass
 
+        assert error.value.pid is not None
         assert not is_running(error.value.pid)
 
     async def test_listening_line_without_a_greeting_fails_the_start(
@@ -155,6 +166,7 @@ class TestLocalServer:
                 ):
                     pass
 
+        assert error.value.pid is not None
         assert not is_running(error.value.pid)
 
     async def test_server_ignoring_the_stop_signal_is_killed_and_its_store_removed(
@@ -168,6 +180,7 @@ class TestLocalServer:
             async with local_server(config) as server:
                 pass
 
+        assert server.store_dir is not None
         assert (is_running(server.pid), server.store_dir.exists()) == (False, False)
 
     async def test_forced_kill_is_logged_as_one_warning(
@@ -209,6 +222,7 @@ class TestLocalServer:
             async with local_server(pinned(jetstream=True)) as server:
                 os.kill(server.pid, signal.SIGKILL)
 
+        assert server.store_dir is not None
         assert not server.store_dir.exists()
 
     async def test_error_in_the_block_stops_the_server_and_passes_through(

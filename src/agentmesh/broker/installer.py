@@ -107,7 +107,8 @@ def unpack(archive: bytes, checksums: Checksums, destination: Path) -> None:
         if len(matches) != 1 or not matches[0].isreg():
             raise ValueError(f"expected one regular {BINARY_NAME}")
         stream = contents.extractfile(matches[0])
-        assert stream is not None
+        if stream is None:
+            raise ValueError(f"cannot read {BINARY_NAME} from archive")
         binary = stream.read()
     if hashlib.sha256(binary).hexdigest() != checksums.binary:
         raise ValueError("binary checksum mismatch")

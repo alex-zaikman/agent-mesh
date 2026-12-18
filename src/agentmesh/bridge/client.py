@@ -73,6 +73,8 @@ from agentmesh.settings.wire import WireSettings
 logger = logging.getLogger(__name__)
 
 
+_WRONG_FRAME = "sidecar replied with the wrong frame type"
+
 type ReplyType = type[Sent | Delivery | Managed | Decided | StateReply]
 
 
@@ -110,7 +112,7 @@ class PendingRequest:
             return
         refused_send = isinstance(reply, StorageRefused) and self.reply_type is Sent
         if not refused_send and not isinstance(reply, self.reply_type):
-            raise BridgeProtocolError("sidecar replied with the wrong frame type")
+            raise BridgeProtocolError(_WRONG_FRAME)
         if isinstance(reply, (StateReply, Decided, Managed)):
             self._validate_receipt(reply)
         if isinstance(reply, (Sent, StorageRefused)):
@@ -383,9 +385,9 @@ class BridgeClient:
                 operation_id=reply.operation_id,
             )
         if isinstance(reply, DurableDelivery):
-            assert reply_type is Delivery
             reply = Delivery(id=reply.id, message=reply.message)
-        assert isinstance(reply, reply_type)
+        if not isinstance(reply, reply_type):
+            raise BridgeProtocolError(_WRONG_FRAME)
         return reply
 
     async def _round_trip(

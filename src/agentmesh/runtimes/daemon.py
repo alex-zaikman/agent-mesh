@@ -147,9 +147,17 @@ class DaemonRuntime(Runtime):
     async def wait_closed(self) -> DaemonClosure:
         """Observe closure after cleanup without affecting the daemon."""
         await self._closing.wait()
-        assert self._shutdown is not None
-        await asyncio.shield(self._shutdown)
-        assert self._closure is not None
+        await asyncio.shield(self._shutdown_task())
+        return self._closure_reason()
+
+    def _shutdown_task(self) -> asyncio.Task[None]:
+        if self._shutdown is None:
+            raise LifecycleError("daemon shutdown has not started")
+        return self._shutdown
+
+    def _closure_reason(self) -> DaemonClosure:
+        if self._closure is None:
+            raise LifecycleError("daemon has no closure reason")
         return self._closure
 
     @property
@@ -185,7 +193,8 @@ class DaemonRuntime(Runtime):
         self, turn: int, data: bytes, receipt: asyncio.Event | None
     ) -> None:
         channel = self._channel
-        assert channel is not None
+        if channel is None:
+            raise LifecycleError(_WAKE_REJECTED)
         async with asyncio.timeout(self._wake_timeout):
             if self._status is not None:
                 raise ChannelError(_CHILD_EXITED)
@@ -258,8 +267,7 @@ class DaemonRuntime(Runtime):
         finally:
             self._active = None
         if operation.cancelled():
-            assert self._shutdown is not None
-            await self._finish_shutdown(self._shutdown)
+            await self._finish_shutdown(self._shutdown_task())
             self._raise_closed()
 
     async def _finish_shutdown(self, shutdown: asyncio.Task[None]) -> None:
@@ -280,12 +288,12 @@ class DaemonRuntime(Runtime):
         return self._shutdown
 
     def _raise_closed(self) -> None:
-        assert self._closure is not None
-        if self._closure.interrupted:
-            raise DaemonInterrupted(self._closure) from None
-        if self._closure.requested:
-            raise LifecycleError(str(self._closure)) from None
-        raise DaemonError(self._closure) from None
+        closure = self._closure_reason()
+        if closure.interrupted:
+            raise DaemonInterrupted(closure) from None
+        if closure.requested:
+            raise LifecycleError(str(closure)) from None
+        raise DaemonError(closure) from None
 
     async def _close(self, operation: asyncio.Task[None] | None) -> None:
         if operation is not None:
@@ -298,8 +306,7 @@ class DaemonRuntime(Runtime):
                 await self._child.stop(self._process)
             if self._exit is not None:
                 await self._exit
-        assert self._closure is not None
-        self._closure = replace(self._closure, status=self._status)
+        self._closure = replace(self._closure_reason(), status=self._status)
         if not self._closure.requested:
             logger.warning("daemon closed during %s", self._closure)
 

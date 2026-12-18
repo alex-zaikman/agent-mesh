@@ -125,7 +125,8 @@ async def command(
         return RelayExit.LAUNCH
     try:
         stdin = process.stdin
-        assert stdin is not None
+        if stdin is None:
+            return RelayExit.INPUT
         try:
             stdin.write(work.payload.encode())
             await stdin.drain()

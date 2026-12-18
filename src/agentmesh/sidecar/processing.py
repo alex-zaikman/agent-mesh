@@ -7,6 +7,7 @@ from time import time_ns
 
 from opentelemetry import trace
 
+from agentmesh.contract.errors import ProtocolError
 from agentmesh.logs.context import bind_message
 from agentmesh.sidecar.state import (
     DeliveryParent,
@@ -24,7 +25,8 @@ def delivery_parent(item: Incoming) -> trace.SpanContext:
         ctx = ot.extract(item.headers)
         if ctx.is_valid and ctx.trace_id == identity.int:
             return ctx
-    assert item._opening is not None
+    if item._opening is None:
+        raise ProtocolError("delivery has no verified trace parent")
     return item._opening.restore(identity)
 
 
@@ -51,10 +53,11 @@ class DeliveryScope(ExitStack):
         )
         self.span.set_attributes(attributes(message, names.PROCESS))
         self.span.set_attribute(names.ATTEMPT, item.attempt)
-        self.callback(self.finish)
+        self.callback(self.finish, item)
 
     def attach(self) -> None:
-        assert self.item and self.item._admission
+        if self.item is None or self.item._admission is None:
+            raise ProtocolError("delivery has no admission")
         admission = self.item._admission
         self.span.set_attribute(names.CONVERSATION, str(admission.branch))
         instruments.counter(names.DELIVERIES).add(1)
@@ -64,11 +67,10 @@ class DeliveryScope(ExitStack):
             self.value = DeliveryParent(self.generation, ot.saved())
             admission._delivery_parent = self.value
 
-    def finish(self) -> None:
-        assert self.item
+    def finish(self, item: Incoming) -> None:
         instruments.duration(names.DURATION).record((time_ns() - self.start) / 1e9)
         if not self.success:
             ot.error("handoff_failed")
-            admission = self.item._admission
+            admission = item._admission
             if admission and admission._delivery_parent is self.value:
                 admission._delivery_parent = None

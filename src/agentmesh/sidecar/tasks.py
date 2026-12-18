@@ -611,7 +611,10 @@ class Tasks:
                 task = prior.proposal()
             else:
                 # Only a trusted opener can resolve a destination without a task.
-                assert isinstance(request, Opening)
+                if not isinstance(request, Opening):
+                    return await self._refuse(
+                        request, contract, Reason.UNKNOWN, prior, started
+                    )
                 task = await self._new_task(request, contract, started)
                 if isinstance(task, Sent):
                     return task

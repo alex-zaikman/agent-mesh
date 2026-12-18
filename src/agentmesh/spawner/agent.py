@@ -312,9 +312,9 @@ class Launch:
                 )
                 if not wait[0]:
                     self.request_stop(self.operation)
-                    await self._join_service()
+                    await self._join_service(self._service)
                     return TimeoutError("agent startup timed out")
-                await self._join_service()
+                await self._join_service(self._service)
                 if self._disconnect_observed() or not self.stopped.is_set():
                     # Socket EOF can precede the broker's process exit notification.
                     # Let retirement establish broker health before reporting a sidecar loss.
@@ -359,7 +359,8 @@ class Launch:
         return failure
 
     async def _serve_socket(self, path: Path) -> None:
-        assert self._credential is not None
+        if self._credential is None:
+            raise LifecycleError("cannot serve an agent before credential issuance")
         credential = self._credential
         token = agent_owned.set(True)
         try:
@@ -395,9 +396,12 @@ class Launch:
         finally:
             agent_owned.reset(token)
 
-    async def _join_service(self) -> None:
-        service = self._service
-        assert service is not None
+    def _shutdown_deadline(self) -> float:
+        if self.deadline is None:
+            raise LifecycleError("agent shutdown has not started")
+        return self.deadline
+
+    async def _join_service(self, service: asyncio.Task[None]) -> None:
         stopping = asyncio.create_task(self.stopped.wait())
         try:
             await asyncio.wait((service, stopping), return_when=asyncio.FIRST_COMPLETED)
@@ -406,8 +410,7 @@ class Launch:
             with suppress(asyncio.CancelledError):
                 await stopping
         if not service.done():
-            assert self.deadline is not None
-            remaining = self.deadline - asyncio.get_running_loop().time()
+            remaining = self._shutdown_deadline() - asyncio.get_running_loop().time()
             await asyncio.wait((service,), timeout=max(0, remaining))
         if not service.done():
             service.add_done_callback(retrieve_failure)
@@ -421,8 +424,7 @@ class Launch:
         try:
             await asyncio.wait((stopping, closed), return_when=asyncio.FIRST_COMPLETED)
             if not self._transport_closed.is_set():
-                assert self.deadline is not None
-                async with asyncio.timeout_at(self.deadline):
+                async with asyncio.timeout_at(self._shutdown_deadline()):
                     await closed
         finally:
             stopping.cancel()

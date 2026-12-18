@@ -328,7 +328,7 @@ Check the team's work and return a result or blockers to the owner.
             lambda _: self.events.put_nowait(Retired(agent.launch_id))
         )
 
-    async def _launch(self) -> Agent:
+    async def _launch(self) -> tuple[Agent, Agent]:
         if self.requester and (
             self.requester._launch.stopped.is_set()
             or self.requester._launch.task.done()
@@ -348,7 +348,7 @@ Check the team's work and return a result or blockers to the owner.
                 raise ValueError("missing teammate")
             peer._launch.contract.send_subject(MANAGER)
         if self.agent and self.agent in self.team.members:
-            return self.agent
+            return self.requester, self.agent
         self.agent = await self.team.spawn(
             self.routes,
             display_name="Manager",
@@ -358,7 +358,7 @@ Check the team's work and return a result or blockers to the owner.
             can_manage_agents=self.policy,
         )
         self._watch(self.agent)
-        return self.agent
+        return self.requester, self.agent
 
     async def _start(self, event: Request) -> None:
         # A private channel may only become available on first owner input.
@@ -374,7 +374,7 @@ Check the team's work and return a result or blockers to the owner.
             )
             return
         try:
-            agent = await self._launch()
+            requester, agent = await self._launch()
         except Exception:  # noqa: BLE001 - report launch failure without leaking provider details
             self.busy = None
             await self._post(
@@ -382,10 +382,9 @@ Check the team's work and return a result or blockers to the owner.
                 Update("Could not start the manager. Check team configuration."),
             )
             return
-        assert self.requester
         try:
             sent = await self.mesh.start_task(
-                self.requester,
+                requester,
                 agent.name,
                 event.text,
                 operation_id=operation(event),

@@ -51,7 +51,8 @@ class Snapshot:
 def snapshots(owner: ref[metrics.Meter]) -> WeakSet[Snapshot]:
     live: WeakSet[Snapshot] = WeakSet()
     meter = owner()
-    assert meter is not None
+    if meter is None:
+        raise ReferenceError("telemetry meter released before gauge registration")
     for name in (names.PENDING, names.ACK_PENDING, names.MESSAGES, names.BYTES):
         meter.create_observable_gauge(
             name,

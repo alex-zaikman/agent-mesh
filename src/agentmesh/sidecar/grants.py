@@ -115,7 +115,8 @@ class Grants:
         self, sandbox: Sandbox, grant: Grant, expected: ProviderVersion | None = None
     ) -> None:
         request = sandbox.allocation.attach_request
-        assert request is not None
+        if request is None:
+            raise GrantDenied("missing attachment request")
         if sandbox.allocation.volume and expected is None:
             raise GrantDenied("missing provider identity")
         await self._wait(sandbox, request, grant.provider, expected)

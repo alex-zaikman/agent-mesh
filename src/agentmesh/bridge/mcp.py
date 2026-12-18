@@ -284,7 +284,8 @@ class Shim:
     def _reserve_state_call(self) -> None:
         # The stdio dispatcher owns the request task through response handoff.
         task = asyncio.current_task()
-        assert task is not None
+        if task is None:
+            raise RuntimeError("state call requires a request task")
         if len(self._state_calls) >= CALLS_PER_SECOND:
             raise StateError(Status.FULL)
         self._state_calls.add(task)
@@ -297,11 +298,12 @@ class Shim:
         return await (await self._connection()).manage(action, args)
 
     def _read(self) -> TeamView:
-        assert self._view is not None
-        try:
-            return TeamView.model_validate_json(self._view.read_bytes())
-        except OSError, ValidationError:
-            raise BridgeError("Team view unavailable.") from None
+        if self._view is not None:
+            try:
+                return TeamView.model_validate_json(self._view.read_bytes())
+            except OSError, ValidationError:
+                pass
+        raise BridgeError("Team view unavailable.")
 
     async def _participants(self, _: ToolArguments) -> Participants:
         view = self._read()

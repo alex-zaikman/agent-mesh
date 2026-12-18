@@ -63,7 +63,8 @@ async def run(server: Path, factory: OpenShell) -> None:
 
     async def receive(message: RootModel[int]) -> None:
         delivery = current_delivery()
-        assert delivery is not None
+        if delivery is None:
+            raise RuntimeError("handler requires an active delivery")
         events.put_nowait((message.root, delivery.message_id))
 
     @asynccontextmanager

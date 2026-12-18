@@ -46,7 +46,8 @@ async def _prepare(
     definitions: tuple[Bucket, ...],
     backends: dict[str, Backend],
 ) -> None:
-    assert server.store_dir is not None
+    if server.store_dir is None:
+        raise ContractError("state requires a JetStream store directory")
     c = directory.operator_credential()
     async with connect(
         server.url,

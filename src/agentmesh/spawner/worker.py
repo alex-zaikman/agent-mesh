@@ -48,7 +48,7 @@ from agentmesh.sidecar.management import Authority, ask
 from agentmesh.spawner.consent import WorkerConsent, ledger
 from agentmesh.spawner.harness import HarnessSpec, local_builder
 from agentmesh.spawner.paths import socket_path
-from agentmesh.spawner.remote import binding, matches
+from agentmesh.spawner.remote import binding, reply_action
 from agentmesh.spawner.transport import RemoteLink, RemoteUnavailable, Session, now
 
 
@@ -187,7 +187,7 @@ class Socket:
         wake = self.request.wake
         if isinstance(request, Ask):
             response = await ask(request, self.authority, wake, current)
-        elif matches(request, wake) and current():
+        elif reply_action(request, wake) is not None and current():
             result = await self.session.call(
                 Reply(assignment=self.request.assignment, send=request),
                 self.deadline - now(),

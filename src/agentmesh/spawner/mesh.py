@@ -459,12 +459,11 @@ async def open_mesh(
     status: int | None = None
     failure: BaseException | None = None
 
-    async def watch(server: RunningServer) -> None:
+    async def watch(server: RunningServer, mesh: Mesh) -> None:
         nonlocal status
         code = await server.wait_exited()
         if not closing_server:
             status = code
-            assert mesh is not None
             mesh._interrupt_owner()
 
     watcher: asyncio.Task[None] | None = None
@@ -494,7 +493,7 @@ async def open_mesh(
                 runtime_builder,
             )
             watcher = asyncio.create_task(
-                watch(server), context=without_request_context()
+                watch(server, mesh), context=without_request_context()
             )
             try:
                 yield mesh

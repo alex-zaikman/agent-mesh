@@ -174,16 +174,15 @@ class Session:
             return
         if self._idle:
             self._idle.cancel()
-        self._state_work = group.create_task(self._operate(request))
+        self._state_work = group.create_task(self._operate(request, self._state))
 
-    async def _operate(self, request: StateRequest) -> None:
-        assert self._state
+    async def _operate(self, request: StateRequest, state: StateSession) -> None:
         try:
             with bind_trace(new_trace_id()):
-                result = await self._state.execute(request)
+                result = await state.execute(request)
                 self._reply(reply(request, result))
-            if self._state.active:
-                timeout = self._state.auth.settings.state_idle_timeout
+            if state.active:
+                timeout = state.auth.settings.state_idle_timeout
                 self._idle = asyncio.get_running_loop().call_later(timeout, self.close)
         except OSError, BusError, ProtocolError, asyncio.QueueFull:
             self.close()
@@ -268,7 +267,8 @@ class Session:
     def _reply(
         self, response: StateReply | Decided | Managed | Sent | Failure | StorageRefused
     ) -> None:
-        assert response.id is not None
+        if response.id is None:
+            raise ProtocolError("missing reply ID")
         frame = encode_frame(response)
         self._replies.put((response.id, frame), len(frame))
         self._wake.set()

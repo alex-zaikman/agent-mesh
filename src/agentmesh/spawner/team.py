@@ -74,6 +74,11 @@ class Candidate:
     request: SpawnAgent | None = None
     depth: int = 0
 
+    def child_request(self) -> SpawnAgent:
+        if self.request is None:
+            raise LifecycleError("team member was not spawned by a manager")
+        return self.request
+
 
 @dataclass
 class Member:
@@ -82,8 +87,7 @@ class Member:
     authority: Authority
 
     def info(self) -> ChildInfo:
-        request = self.spec.request
-        assert request
+        request = self.spec.child_request()
         return ChildInfo(
             name=request.name,
             launch_id=self.agent.launch_id,
@@ -465,11 +469,10 @@ class Team:
                     raise RemoteUnavailable
                 auth.ready = True
             if reservation:
-                assert spec.request
                 await reservation.commit(
                     agent.launch_id,
                     contract,
-                    spec.request.lifetime,
+                    spec.child_request().lifetime,
                     Action.SPAWN in auth.actions,
                     partial(self._promote, member, reservation),
                 )

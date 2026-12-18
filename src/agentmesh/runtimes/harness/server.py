@@ -76,11 +76,8 @@ class Server:
 
 @asynccontextmanager
 async def connect(child: Child) -> AsyncGenerator[Server]:
-    process = await child.spawn(
-        asyncio.subprocess.PIPE, asyncio.subprocess.PIPE, one_shot=True
-    )
-    assert process.stdout and process.stdin
-    server = Server(process.stdout, process.stdin)
+    process, stdout, stdin = await child.spawn_piped()
+    server = Server(stdout, stdin)
     try:
         yield server
     finally:
