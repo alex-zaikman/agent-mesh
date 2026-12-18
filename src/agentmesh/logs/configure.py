@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import logging.config
-from typing import Any
+import logging
 
 from pythonjsonlogger.json import JsonFormatter
 
 from agentmesh.contract.trace import TRACE_ID_FIELD
 from agentmesh.logs.context import SPAN_ID_FIELD, ContextFilter
+from agentmesh.logs.routing import refresh_level
 from agentmesh.settings.logs import LogFormat, LogSettings
 
 # Stop at seconds so a line stays short enough to scan.
@@ -24,41 +24,25 @@ def configure(settings: LogSettings | None = None) -> None:
     emitting, and calling this again replaces the root handler.
     """
     chosen = LogSettings() if settings is None else settings
-    logging.config.dictConfig(
-        {
-            "version": 1,
-            # Leave loggers that imports already created able to emit.
-            "disable_existing_loggers": False,
-            "formatters": {"chosen": _formatter(chosen.format)},
-            "filters": {"context": {"()": ContextFilter}},
-            "handlers": {
-                "stderr": {
-                    "class": "logging.StreamHandler",
-                    "formatter": "chosen",
-                    "filters": ["context"],
-                    "stream": "ext://sys.stderr",
-                }
-            },
-            "root": {
-                "level": chosen.level,
-                "handlers": ["stderr"],
-            },
-        }
-    )
+    stderr = logging.StreamHandler()
+    stderr.setLevel(chosen.level)
+    stderr.setFormatter(_formatter(chosen.format))
+    stderr.addFilter(ContextFilter())
+    logging.basicConfig(level=chosen.level, handlers=[stderr], force=True)
+    refresh_level()
 
 
-def _formatter(style: LogFormat) -> dict[str, Any]:
+def _formatter(style: LogFormat) -> logging.Formatter:
     match style:
         case LogFormat.JSON:
-            return {
-                "()": JsonFormatter,
-                "fmt": LINE_FORMAT,
-                "datefmt": TIME_FORMAT,
-                "rename_fields": JSON_FIELDS,
-                "json_ensure_ascii": False,
-            }
+            return JsonFormatter(
+                fmt=LINE_FORMAT,
+                datefmt=TIME_FORMAT,
+                rename_fields=JSON_FIELDS,
+                json_ensure_ascii=False,
+            )
         case LogFormat.TEXT:
-            return {"()": ContextFormatter, "fmt": LINE_FORMAT, "datefmt": TIME_FORMAT}
+            return ContextFormatter(fmt=LINE_FORMAT, datefmt=TIME_FORMAT)
 
 
 class ContextFormatter(logging.Formatter):

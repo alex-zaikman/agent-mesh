@@ -31,8 +31,7 @@ from agentmesh.contract.storage import BLOCK_BYTES, MUTATIONS, STATE_TIMEOUT, Op
 from agentmesh.logs.context import trace_or_new
 from agentmesh.proc.tasks import run_blocking
 from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from agentmesh.telemetry import instruments, names
 
 logger = logging.getLogger(__name__)
 
@@ -204,7 +203,7 @@ class StateSession:
             else args.bucket
         )
         backend = self.auth.backends.get(bucket) if bucket else None
-        ot.counter(names.STATE).add(
+        instruments.counter(names.STATE).add(
             1,
             {
                 names.OPERATION: request.op,

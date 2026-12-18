@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-
 from opentelemetry import logs, metrics, trace
 from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
@@ -25,7 +23,8 @@ from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 from agentmesh.database.connection import observe_engines
-from agentmesh.logs.events import MeshLogs
+from agentmesh.logs.routing import attach_exporter
+from agentmesh.settings.logs import LogSettings
 from agentmesh.telemetry import names
 
 MAX_SERIES = 256
@@ -89,12 +88,15 @@ class Connections:
         self.counter.add(value)
 
 
-def configure_telemetry(*, service_name: str) -> None:
+def configure_telemetry(
+    *, service_name: str, log_settings: LogSettings | None = None
+) -> None:
     """Install process providers with bounded OTLP/HTTP export."""
+    chosen = log_settings or LogSettings()
     resource = Resource({names.SERVICE: service_name})
     meter = _configure_metrics(resource)
     tracer = _configure_tracing(resource, meter)
-    _configure_logging(resource, meter)
+    _configure_logging(resource, meter, chosen.otlp_level)
     _observe_database(meter, tracer)
 
 
@@ -124,7 +126,7 @@ def _configure_tracing(resource: Resource, meter: MeterProvider) -> TracerProvid
     return tracer
 
 
-def _configure_logging(resource: Resource, meter: MeterProvider) -> None:
+def _configure_logging(resource: Resource, meter: MeterProvider, level: int) -> None:
     logger = LoggerProvider(
         resource=resource,
         meter_provider=meter,
@@ -134,11 +136,7 @@ def _configure_logging(resource: Resource, meter: MeterProvider) -> None:
         BatchLogRecordProcessor(OTLPLogExporter(), meter_provider=meter)
     )
     logs.set_logger_provider(logger)
-    handler = LoggingHandler(logger_provider=logger)
-    handler.addFilter(MeshLogs(names.SCOPE))
-    mesh_logger = logging.getLogger(names.SCOPE)
-    mesh_logger.addHandler(handler)
-    mesh_logger.setLevel(logging.INFO)
+    attach_exporter(LoggingHandler(logger_provider=logger), level)
 
 
 def _observe_database(meter: MeterProvider, tracer: TracerProvider) -> None:

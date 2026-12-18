@@ -36,9 +36,9 @@ from agentmesh.contract.trace import new_trace_id
 from agentmesh.logs.context import bind_trace
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.management import ask, manage
+from agentmesh.sidecar.processing import DeliveryScope
 from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.storage import StateSession, reply
-from agentmesh.sidecar.tracing import DeliveryScope
 
 INVALID_FRAME = Failure(
     id=None, code=FailureCode.INVALID_REQUEST, detail="invalid request frame"

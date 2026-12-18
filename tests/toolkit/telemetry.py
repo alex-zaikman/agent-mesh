@@ -1,52 +1,41 @@
-"""Local OTLP peer and isolated recording providers."""
+"""Capture mesh signals from in-memory providers."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Generator
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Thread
+from typing import ClassVar
 from uuid import UUID
 
 import pytest
 from opentelemetry import metrics as api_metrics
 from opentelemetry import trace
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
-    ExportLogsServiceRequest,
-)
-from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
-    ExportMetricsServiceRequest,
-)
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-    ExportTraceServiceRequest,
-)
-from opentelemetry.sdk.logs import LoggerProvider, ReadableLogRecord
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
-    BatchLogRecordProcessor,
     InMemoryLogRecordExporter,
-    LogRecordExportResult,
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from agentmesh.logs.events import ExportEvent, MeshLogs
+from agentmesh.logs.events import MeshLogs
 from agentmesh.spawner.advisories import snapshots
-from agentmesh.spawner.telemetry import MeshSpans
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from agentmesh.telemetry import instruments, names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
 @dataclass
 class Capture:
+    # Pin customer-facing names independently of the production formatter.
+    PROCESS_WORKER: ClassVar[str] = "process agent.worker"
+    SEND_OWNER: ClassVar[str] = "send agent.owner"
+
     spans: InMemorySpanExporter = field(default_factory=InMemorySpanExporter)
     metrics: InMemoryMetricReader = field(default_factory=InMemoryMetricReader)
     logs: InMemoryLogRecordExporter = field(default_factory=InMemoryLogRecordExporter)
@@ -122,161 +111,16 @@ def recording(monkeypatch: pytest.MonkeyPatch) -> Generator[Capture]:
     log.addHandler(handler)
     old = log.level
     log.setLevel(logging.INFO)
-    instruments = (ot.counter, ot.active, ot.duration, snapshots)
-    for instrument in instruments:
+    cached = (instruments.counter, instruments.active, instruments.duration, snapshots)
+    for instrument in cached:
         instrument.cache_clear()
     try:
         yield capture
     finally:
-        for instrument in instruments:
+        for instrument in cached:
             instrument.cache_clear()
         log.removeHandler(handler)
         log.setLevel(old)
         tracer.shutdown()
         meter.shutdown()
         logger.shutdown()
-
-
-@dataclass
-class Receiver:
-    url: str
-    requests: list[tuple[str, bytes]] = field(default_factory=list)
-
-    def decode(
-        self,
-    ) -> list[
-        ExportTraceServiceRequest
-        | ExportMetricsServiceRequest
-        | ExportLogsServiceRequest
-    ]:
-        types = {
-            "traces": ExportTraceServiceRequest,
-            "metrics": ExportMetricsServiceRequest,
-            "logs": ExportLogsServiceRequest,
-        }
-        return [
-            types[path.split("/")[-1]].FromString(body) for path, body in self.requests
-        ]
-
-
-@contextmanager
-def receiver() -> Generator[Receiver]:
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            peer.requests.append(
-                (self.path, self.rfile.read(int(self.headers["Content-Length"])))
-            )
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-protobuf")
-            self.end_headers()
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        peer = Receiver(f"http://127.0.0.1:{server.server_port}")
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            yield peer
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-def check_example(output: str, shared: Receiver, logs: Receiver | None = None) -> None:
-    identity, exchange = output.splitlines()
-    assert exchange == "hello → HELLO"
-    paths = {path for path, _ in shared.requests}
-    expected = {"/ingest/v1/traces", "/ingest/v1/metrics"}
-    if logs:
-        assert {path for path, _ in logs.requests} == {"/separate/logs"}
-    else:
-        expected.add("/ingest/v1/logs")
-    assert paths == expected
-    batches = shared.decode() + (logs.decode() if logs else [])
-    spans = [
-        span
-        for b in batches
-        for r in getattr(b, "resource_spans", ())
-        for scope in r.scope_spans
-        for span in scope.spans
-    ]
-    records = [
-        log
-        for b in batches
-        for r in getattr(b, "resource_logs", ())
-        for scope in r.scope_logs
-        for log in scope.log_records
-    ]
-    delivery = [
-        metric
-        for b in batches
-        for r in getattr(b, "resource_metrics", ())
-        if any(
-            a.key == "service.name" and a.value.string_value == "review-team"
-            for a in r.resource.attributes
-        )
-        for scope in r.scope_metrics
-        for metric in scope.metrics
-        if metric.name == names.DELIVERIES
-    ]
-    assert any(
-        s.trace_id.hex() == identity and s.name == names.TASK_START for s in spans
-    )
-    assert any(log.trace_id.hex() == identity for log in records)
-    assert sum(point.as_int for m in delivery for point in m.sum.data_points) >= 2
-    print(
-        f"{identity} matched trace and log, {names.DELIVERIES} observed, paths {sorted(paths)}, split logs {logs is not None}"
-    )
-
-
-class Gate:
-    """Stop the exporter after it removes the first batch from its queue."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.started = Event()
-        self.release = Event()
-
-    def wait(self) -> None:
-        self.started.set()
-        if not self.release.wait(HUNG_TEST_GUARD):
-            raise TimeoutError
-
-
-class HeldSpans(Gate, InMemorySpanExporter):
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        self.wait()
-        return super().export(spans)
-
-
-class HeldLogs(Gate, InMemoryLogRecordExporter):
-    def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
-        self.wait()
-        return super().export(batch)
-
-
-@contextmanager
-def blocked_batches() -> Generator[tuple[Capture, Callable[[], None]]]:
-    spans, logs = HeldSpans(), HeldLogs()
-    capture = Capture(spans=spans, logs=logs)
-    meter = MeterProvider(metric_readers=[capture.metrics])
-    options = {"meter_provider": meter, "max_export_batch_size": 1, "max_queue_size": 4}
-    tracer = TracerProvider(meter_provider=meter)
-    logger = LoggerProvider(meter_provider=meter)
-    tracer.add_span_processor(MeshSpans(capture.spans, **options))
-    logger.add_log_record_processor(BatchLogRecordProcessor(capture.logs, **options))
-
-    def emit() -> None:
-        tracer.get_tracer(names.SCOPE).start_span(names.TASK_START).end()
-        logger.get_logger(names.SCOPE).emit(body=ExportEvent.MESH_OPENED.value)
-
-    try:
-        emit()
-        assert spans.started.wait(HUNG_TEST_GUARD)
-        assert logs.started.wait(HUNG_TEST_GUARD)
-        yield capture, emit
-    finally:
-        spans.release.set()
-        logs.release.set()
-        tracer.shutdown()
-        logger.shutdown()
-        meter.shutdown()

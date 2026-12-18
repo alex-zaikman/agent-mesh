@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Coroutine, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache, wraps
+from functools import wraps
 from secrets import randbits
 from uuid import UUID
 
-from opentelemetry import context, metrics, trace
+from opentelemetry import context, trace
 from opentelemetry.trace import (
     NonRecordingSpan,
     Span,
@@ -22,8 +22,6 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from agentmesh.contract.trace import BOUND_TRACE_KEY, FALLBACK_KEY, new_trace_id
 from agentmesh.telemetry import names
 
-# The API returns a deferred proxy before the host installs a provider.
-_PROXY_MODULE = "opentelemetry.metrics._internal"
 _propagator = TraceContextTextMapPropagator()
 
 
@@ -145,29 +143,6 @@ def trace_scope() -> Generator[UUID]:
     """Group trusted task openings under one trace."""
     with operation(names.GROUP):
         yield trace_id()
-
-
-def has_meter_provider() -> bool:
-    provider = metrics.get_meter_provider()
-    return (
-        not isinstance(provider, metrics.NoOpMeterProvider)
-        and type(provider).__module__ != _PROXY_MODULE
-    )
-
-
-@cache
-def counter(name: str) -> metrics.Counter:
-    return metrics.get_meter(names.SCOPE).create_counter(name)
-
-
-@cache
-def active(name: str) -> metrics.UpDownCounter:
-    return metrics.get_meter(names.SCOPE).create_up_down_counter(name)
-
-
-@cache
-def duration(name: str) -> metrics.Histogram:
-    return metrics.get_meter(names.SCOPE).create_histogram(name, unit=names.SECONDS)
 
 
 type AsyncOperation[**P, T] = Callable[P, Coroutine[object, object, T]]

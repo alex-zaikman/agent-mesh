@@ -35,6 +35,7 @@ from agentmesh.credentials.grants import GrantDenied
 from agentmesh.database.tasks import JournalUnavailable
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.publication import PublicationScope, sent
 from agentmesh.sidecar.state import (
     Duplicate,
     Incoming,
@@ -44,7 +45,6 @@ from agentmesh.sidecar.state import (
     envelope_digest,
 )
 from agentmesh.sidecar.tasks import Handoff, Outcome, Preparation, Tasks, request_id
-from agentmesh.sidecar.tracing import PublicationScope, sent
 from agentmesh.telemetry import context as ot
 
 logger = logging.getLogger(__name__)

@@ -26,8 +26,8 @@ from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.grants import ProfiledFactory
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.processing import DeliveryScope
 from agentmesh.sidecar.sandbox import DedicatedTurns, recover
-from agentmesh.sidecar.tracing import DeliveryScope
 
 
 @dataclass(frozen=True)

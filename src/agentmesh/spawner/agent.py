@@ -51,8 +51,7 @@ from agentmesh.spawner.errors import (
 from agentmesh.spawner.operations import Operation, agent_owned
 from agentmesh.spawner.paths import socket_path
 from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from agentmesh.telemetry import instruments, names
 
 logger = logging.getLogger(__name__)
 
@@ -216,11 +215,11 @@ class Launch:
     async def _run(self) -> None:
         self._log(ExportEvent.LAUNCH_STARTED.value, self.operation)
         self._started = perf_counter()
-        ot.active(names.LAUNCHES).add(1)
+        instruments.active(names.LAUNCHES).add(1)
         try:
             failure = await self._serve()
         finally:
-            ot.active(names.LAUNCHES).add(-1)
+            instruments.active(names.LAUNCHES).add(-1)
         operation = self._stop_operation or self.operation
         cleanup: CleanupUnconfirmed | None = None
         with self._launch_context(operation):
@@ -388,7 +387,9 @@ class Launch:
                     password=credential.password,
                     inbox_prefix=credential.inbox_prefix,
                 ) as supervisor:
-                    ot.duration(names.STARTUP).record(perf_counter() - self._started)
+                    instruments.duration(names.STARTUP).record(
+                        perf_counter() - self._started
+                    )
                     self.ready.set_result(supervisor)
                     await supervisor.wait_stopping()
         finally:

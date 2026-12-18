@@ -5,7 +5,8 @@ from opentelemetry.proto.trace.v1.trace_pb2 import Status
 from agentmesh.spawner.telemetry import MAX_SERIES
 from agentmesh.telemetry import names
 from tests.toolkit.otelhost import churn, failed_queries, run_host
-from tests.toolkit.telemetry import blocked_batches, receiver
+from tests.toolkit.otlp import receiver
+from tests.toolkit.pressure import blocked_batches
 
 
 def test_batch_pressure(monkeypatch):
@@ -16,7 +17,9 @@ def test_batch_pressure(monkeypatch):
         for signal in ("span", "log"):
             points = capture.points(f"otel.sdk.processor.{signal}.processed")
             dropped = sum(
-                p.value for p in points if p.attributes.get(names.ERROR) == "queue_full"
+                p.value
+                for p in points
+                if p.attributes and p.attributes.get(names.ERROR) == "queue_full"
             )
             assert dropped == 28
     assert len(capture.spans.get_finished_spans()) == 5

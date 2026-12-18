@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -15,44 +13,33 @@ from uuid import uuid7
 
 import pytest
 from opentelemetry import metrics, trace
+from opentelemetry.sdk.metrics import MeterProvider
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 
+from agentmesh.contract.protocol import SendReceipt
 from agentmesh.database.connection import open_engine
 from agentmesh.spawner import open_mesh
 from agentmesh.spawner.telemetry import MAX_SERIES, configure_telemetry
 from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from agentmesh.telemetry import instruments, names
 from tests.toolkit.meshes import Participant
-from tests.toolkit.processes import HUNG_TEST_GUARD
+from tests.toolkit.otlp import host_process
 from tests.toolkit.servers import pinned
 
 
-def run_host(work: Callable, endpoint: str):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
-    result = subprocess.run(
-        [sys.executable, "-m", __name__, work.__name__],
-        env=dict(
-            env,
-            OTEL_EXPORTER_OTLP_ENDPOINT=endpoint,
-            OTEL_EXPORTER_OTLP_TIMEOUT="1",
-            NO_PROXY="127.0.0.1",
-        ),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=HUNG_TEST_GUARD,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+def run_host[T](work: Callable[[], T], endpoint: str) -> T:
+    return json.loads(host_process(__name__, work.__name__, endpoint).stdout)
 
 
 def churn() -> None:
-    counter = ot.counter(names.SENT)
+    provider = metrics.get_meter_provider()
+    assert isinstance(provider, MeterProvider)
+    counter = instruments.counter(names.SENT)
     for turn in range(2):
         for i in range(MAX_SERIES * 2):
             counter.add(1, {names.SENDER: f"agent-{turn}-{i}"})
-        metrics.get_meter_provider().force_flush()
+        assert provider.force_flush()
 
 
 def failed_queries() -> list[str]:
@@ -81,6 +68,8 @@ async def exchange() -> list[str]:
         job = await owner.send("worker", "job", operation_id=operation)
         received = await worker.messages.get()
         replay = await owner.send("worker", "job", operation_id=operation)
+        assert isinstance(job, SendReceipt)
+        assert isinstance(replay, SendReceipt)
         return [
             str(job.trace_id),
             str(job.message_id),

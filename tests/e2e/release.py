@@ -11,8 +11,8 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
 from tests.paths import REPO_ROOT
+from tests.toolkit.otlp import check_example, receiver
 from tests.toolkit.release import artifacts, build_adapter, consumer
-from tests.toolkit.telemetry import check_example, receiver
 
 PYTHON = os.environ["RELEASE_PYTHON"]
 

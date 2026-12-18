@@ -20,8 +20,7 @@ from agentmesh.runtimes.harness.api import Command, Launch, TurnResult
 from agentmesh.runtimes.harness.native import Gate, Report, app_server
 from agentmesh.runtimes.launch import Child
 from agentmesh.runtimes.lifecycle import join_shutdown
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from agentmesh.telemetry import instruments, names
 
 logger = logging.getLogger(__name__)
 type Observer = Callable[[DeliveryContext, str], None]
@@ -92,7 +91,7 @@ def record_usage(agent: str, result: TurnResult) -> None:
     ):
         if value is not None:
             span.set_attribute(attribute, value)
-            ot.counter(names.TOKENS).add(
+            instruments.counter(names.TOKENS).add(
                 value, {names.AGENT: agent, names.DIRECTION: direction}
             )
     if result.cost is not None:

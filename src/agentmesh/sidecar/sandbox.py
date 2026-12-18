@@ -24,10 +24,10 @@ from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.grants import Grants
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.processing import DeliveryScope
 from agentmesh.sidecar.session import Session
 from agentmesh.sidecar.state import Incoming
 from agentmesh.sidecar.tasks import Handoff, Preparation
-from agentmesh.sidecar.tracing import DeliveryScope
 
 
 @asynccontextmanager

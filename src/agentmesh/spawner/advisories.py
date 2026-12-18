@@ -16,8 +16,7 @@ from agentmesh.bus import advisories
 from agentmesh.bus.client import Connection, Subscription, connect
 from agentmesh.bus.errors import BusError
 from agentmesh.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from agentmesh.telemetry import instruments, names
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +67,7 @@ def snapshots() -> WeakSet[Snapshot]:
 async def count(sub: Subscription) -> None:
     while True:
         if event := advisories.decode(await sub.next(None)):
-            ot.counter(names.ADVISORIES).add(
+            instruments.counter(names.ADVISORIES).add(
                 1, {names.EVENT: event.event, names.STREAM: event.stream}
             )
 
@@ -111,7 +110,7 @@ async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
 async def monitor(
     enabled: bool, url: str, directory: Directory
 ) -> AsyncGenerator[None]:
-    if not enabled or not ot.has_meter_provider():
+    if not enabled or not instruments.has_meter_provider():
         yield
         return
     ready = asyncio.Event()

@@ -99,6 +99,18 @@ Handlers can read `agentmesh.bridge.current_trace_id()`. To group multiple
 task openings in one trace, import `trace_scope` from `agentmesh.telemetry`
 and start the tasks inside `with trace_scope():`. Each task keeps its own ID.
 
+### Set log levels independently
+
+The host helper exports approved mesh events at `INFO` and above. Set
+`AGENTMESH_LOG_OTLP_LEVEL=WARNING` to reduce that volume. This also removes
+routine task events from log searches. Traces and metrics are unaffected.
+
+For local stderr, call `agentmesh.logs.configure.configure()`. It defaults
+to `WARNING` and JSON. Set `AGENTMESH_LOG_LEVEL=DEBUG` for local debugging
+or `AGENTMESH_LOG_FORMAT=text` for plain text. Neither changes OTLP output.
+Set these variables before startup. A host that owns its own logging
+handlers controls their levels directly.
+
 ### Choose a destination
 
 | Destination | Configuration |

@@ -1,0 +1,153 @@
+"""Format trusted task decisions for structured logs."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from time import perf_counter
+from uuid import UUID
+
+from agentmesh.contract.protocol import (
+    Delegation,
+    Reason,
+    Received,
+    Send,
+)
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.logs.events import ExportEvent
+from agentmesh.sidecar.state import (
+    Duplicate,
+    Incoming,
+    Opening,
+    Task,
+    operation_key,
+)
+from agentmesh.sidecar.tracing import task_scope
+from agentmesh.telemetry import context as ot
+
+
+@dataclass(frozen=True, slots=True)
+class TaskEvents:
+    logger: logging.Logger
+    clock: Callable[[], float]
+
+    def summary(self, task: Task) -> None:
+        with task_scope(task):
+            self.logger.info(
+                ExportEvent.TASK_SUMMARY.value,
+                extra={
+                    "task_id": str(task.id),
+                    "rule": task.rules.name,
+                    "sends": sum(s.published for s in task.sends.values()),
+                    "refusals": dict(task.refusals),
+                    "turns": len(task.deliveries),
+                    "remaining": task.budget.turns - len(task.deliveries),
+                    "retries": task.retries,
+                    "wakes": task.wakes,
+                    "elapsed": self.clock() - task.created,
+                },
+            )
+
+    def conversation(
+        self,
+        task: Task | None,
+        branch: UUID | None,
+        contract: SpawnContract,
+        request: Opening | Send,
+        outcome: str,
+        started: float,
+        *,
+        used: float | None = None,
+        limit: float | None = None,
+    ) -> None:
+        current = task.branches[branch] if task and branch else None
+        step = (
+            task.sends.get(operation_key(contract.name, request.operation_id))
+            if task
+            else None
+        )
+        rules = task.rules if task else None
+        if current:
+            rules = current.rules
+        if (
+            task
+            and isinstance(request, Send)
+            and isinstance(request.action, Delegation)
+        ):
+            rules = task.delegates.get(contract.name)
+        kind = rules.start if rules else None
+        if isinstance(request, Send) and isinstance(request.action, str):
+            kind = request.action
+        previous = current.current if current else None
+        if step and not isinstance(outcome, Reason):
+            # Matching ingress can advance the branch before the publisher returns.
+            previous = step.previous
+        self.logger.info(
+            ExportEvent.CONVERSATION_DECISION.value,
+            extra={
+                "task_id": str(task.id) if task else None,
+                "used": used,
+                "limit": limit,
+                "conversation_id": str(branch) if branch else None,
+                "operation_id": str(request.operation_id),
+                "envelope_id": str(step.message_id) if step else None,
+                "rule": rules.name if rules else None,
+                "previous": previous,
+                "kind": kind,
+                "outcome": outcome,
+                "duration": perf_counter() - started,
+            },
+        )
+
+    def delivery(
+        self,
+        task: Task | None,
+        item: Incoming,
+        decision: Received | Reason | Duplicate,
+        started: float,
+        *,
+        wake: bool,
+        reason: Reason | None,
+        used: float | None,
+        limit: float | None,
+    ) -> None:
+        if isinstance(decision, Received):
+            outcome = "admitted" if wake else "wait"
+            conversation = str(decision.conversation_id)
+        else:
+            outcome = decision
+            conversation = None
+        with (
+            ot.resume(task.opening.restore(task.trace_id))
+            if task and item._opening
+            else nullcontext()
+        ):
+            self.logger.info(
+                ExportEvent.DELIVERY_DECISION.value,
+                extra={
+                    "task_id": str(item.envelope.task_id),
+                    "envelope_id": str(item.envelope.id),
+                    "reason": reason,
+                    "kind": item.envelope.kind,
+                    "attempt": item.attempt,
+                    "conversation_id": conversation,
+                    "outcome": outcome,
+                    "turns": len(task.deliveries) if task else None,
+                    "used": used,
+                    "limit": limit,
+                    "duration": perf_counter() - started,
+                },
+            )
+
+    def wake(self, message: Received) -> None:
+        self.logger.info(
+            ExportEvent.RUNTIME_WAKE.value,
+            extra={
+                "task_id": str(message.task_id),
+                "conversation_id": str(message.conversation_id),
+                "envelope_id": str(message.id),
+                "attempt": message.delivery_attempt,
+            },
+        )
