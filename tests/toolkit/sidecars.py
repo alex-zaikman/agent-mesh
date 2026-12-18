@@ -267,7 +267,6 @@ async def opening_delivery(
         requester=sender.name,
         target=worker.name,
         payload="input",
-        trace_id=uuid7(),
         operation_id=uuid7(),
         budget=Budget(),
         conversation=presets.request_reply(),

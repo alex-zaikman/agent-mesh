@@ -42,10 +42,10 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject, target_subject
-from agentmesh.contract.trace import TRACE_ID_FIELD, new_trace_id
+from agentmesh.contract.trace import TRACE_ID_FIELD
 from agentmesh.credentials.grants import Grant
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
-from agentmesh.logs.context import bind_trace, current_trace_id, without_request_context
+from agentmesh.logs.context import without_request_context
 from agentmesh.logs.events import ExportEvent
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.management import Authority
@@ -58,7 +58,7 @@ from agentmesh.sidecar.state import (
     Task,
     operation_key,
 )
-from agentmesh.sidecar.tracing import PublicationScope, refusal
+from agentmesh.sidecar.tracing import PublicationScope, refusal, task_scope
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 
@@ -207,7 +207,7 @@ class Tasks:
         task = self._tasks.get(wake.task_id)
         if task and task.trace_id == wake.trace_id:
             return task.opening.restore(task.trace_id)
-        return trace.INVALID_SPAN_CONTEXT
+        return ot.Parent.unrecorded().restore(wake.trace_id)
 
     def remaining(self, key: UUID) -> float:
         task = self._tasks.get(key)
@@ -331,7 +331,7 @@ class Tasks:
         operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         """Start through the live requester's sidecar from the trusted host."""
-        with ot.operation(names.TASK_START, identity=current_trace_id()):
+        with ot.operation(names.TASK_START):
             request = Opening(
                 requester=requester,
                 target=target,
@@ -341,7 +341,6 @@ class Tasks:
                 delegates={} if delegates is None else delegates,
                 credential_profile=credential_profile,
                 operation_id=operation_id or uuid7(),
-                trace_id=current_trace_id() or new_trace_id(),
             )
             result = await self._publishers[requester][0](request)
             if isinstance(result, Failure):
@@ -376,7 +375,7 @@ class Tasks:
         self._next_expiry = min(self._next_expiry, task.deadline)
 
     def summary(self, task: Task) -> None:
-        with bind_trace(task.trace_id), ot.resume(task.opening.restore(task.trace_id)):
+        with task_scope(task):
             logger.info(
                 ExportEvent.TASK_SUMMARY.value,
                 extra={
@@ -501,10 +500,8 @@ class Tasks:
             code,
             parent=parent,
             publication=publication,
-        ) as refused_trace:
-            return await self._record_refusal(
-                request, contract, code, task, started, refused_trace
-            )
+        ):
+            return await self._record_refusal(request, contract, code, task, started)
 
     async def _record_refusal(
         self,
@@ -513,7 +510,6 @@ class Tasks:
         code: Reason,
         task: Task | None,
         started: float,
-        refused_trace: UUID,
     ) -> Sent:
         branch = _conversation_id(request)
         actions = ()
@@ -550,7 +546,7 @@ class Tasks:
             receipt=Refused(
                 code=code,
                 operation_id=request.operation_id,
-                trace_id=refused_trace,
+                trace_id=ot.trace_id(),
                 conversation_id=branch,
                 task_id=task_id,
                 actions=actions,
@@ -588,22 +584,15 @@ class Tasks:
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, prior, started
                     )
-                with (
-                    ot.resume(prior.opening.restore(prior.trace_id)),
-                    bind_trace(prior.trace_id),
-                ):
+                with task_scope(prior):
                     replay = await self._replay(prior, request, contract, intent)
-                if isinstance(replay, Reason):
-                    return await self._refuse(request, contract, replay, prior, started)
-                if replay:
-                    with (
-                        ot.resume(prior.opening.restore(prior.trace_id)),
-                        bind_trace(prior.trace_id),
-                    ):
+                    if replay and not isinstance(replay, Reason):
                         self._record(
                             prior, branch, contract, request, "replay", started
                         )
-                    return replay
+                        return replay
+                if isinstance(replay, Reason):
+                    return await self._refuse(request, contract, replay, prior, started)
                 task = prior.proposal()
             else:
                 # Only a trusted opener can resolve a destination without a task.
@@ -630,7 +619,7 @@ class Tasks:
                     opening=ot.saved()
                     if ot.current().is_valid
                     and ot.current().trace_id == request.trace_id.int
-                    else ot.Parent(ot.generated(), 0),
+                    else ot.Parent.unrecorded(),
                     id=operation,
                     trace_id=request.trace_id,
                     created=self._clock(),

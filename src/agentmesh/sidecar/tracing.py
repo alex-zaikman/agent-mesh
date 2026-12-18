@@ -4,7 +4,6 @@ from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from time import time_ns
-from uuid import UUID
 
 from opentelemetry import trace
 
@@ -13,7 +12,7 @@ from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.protocol import Reason, Send
 from agentmesh.contract.subjects import agent_recipient, covered
 from agentmesh.contract.trace import TRACEPARENT, TRACESTATE
-from agentmesh.logs.context import bind_trace, current_launch_id
+from agentmesh.logs.context import bind_message, current_launch_id
 from agentmesh.sidecar.state import (
     DeliveryParent,
     Incoming,
@@ -85,6 +84,13 @@ def _producer(target: str, parent: trace.SpanContext, *, start: int | None = Non
     )
 
 
+@contextmanager
+def task_scope(task: Task) -> Generator[None]:
+    """Resume a saved task without inheriting a caller's message ID."""
+    with bind_message(None), ot.resume(task.opening.restore(task.trace_id)):
+        yield
+
+
 class PublicationScope(ExitStack):
     def __init__(self, generation: object, roots: tuple[str, ...], limit: int):
         super().__init__()
@@ -105,7 +111,7 @@ class PublicationScope(ExitStack):
     def begin(self, task: Task, request: Send | Opening, result: Reserved) -> None:
         message = result.envelope
         parent = self._parent(task, request, message.sender)
-        self.enter_context(bind_trace(task.trace_id, message_id=message.id))
+        self.enter_context(bind_message(message.id))
         span = self.enter_context(
             _producer(message.target, parent.restore(task.trace_id), start=self.start)
         )
@@ -146,7 +152,7 @@ def refusal(
     *,
     parent: trace.SpanContext | None,
     publication: PublicationScope | None,
-) -> Generator[UUID]:
+) -> Generator[None]:
     """Reuse an active producer. Only authorized callers may see its trace."""
     with ExitStack() as scope:
         if publication is None:
@@ -164,9 +170,8 @@ def refusal(
                 ot.operation(names.REFUSAL, parent=trace.INVALID_SPAN_CONTEXT)
             )
             ot.error(code)
-        identity = UUID(int=ot.current().trace_id)
-        with bind_trace(identity):
-            yield identity
+        with bind_message(None):
+            yield
 
 
 class DeliveryScope(ExitStack):
@@ -181,7 +186,7 @@ class DeliveryScope(ExitStack):
     def begin(self, item: Incoming) -> None:
         self.item = item
         message = item.envelope
-        self.enter_context(bind_trace(message.trace_id, message_id=message.id))
+        self.enter_context(bind_message(message.id))
         self.span = self.enter_context(
             ot.operation(
                 names.messaging_span(names.PROCESS, message.target),

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -223,10 +223,7 @@ class Launch:
             ot.active(names.LAUNCHES).add(-1)
         operation = self._stop_operation or self.operation
         cleanup: CleanupUnconfirmed | None = None
-        with (
-            bind_trace(operation.trace_id),
-            log_identity(**self._identity(operation)),
-        ):
+        with self._launch_context(operation):
             try:
                 if self._retirement is None:
                     await self._retire()
@@ -287,14 +284,8 @@ class Launch:
             async with asyncio.timeout_at(startup_deadline):
                 try:
                     with (
-                        bind_trace(self.operation.trace_id),
-                        log_identity(**self._identity(self.operation)),
-                        ot.operation(
-                            names.LAUNCH,
-                            parent=self.operation.parent.restore(
-                                self.operation.trace_id
-                            ),
-                        ) as span,
+                        self._launch_context(self.operation),
+                        self.operation.span(names.LAUNCH) as span,
                     ):
                         span.set_attribute(names.LAUNCH_ID, str(self.operation.id))
                         self._issue = asyncio.create_task(self._provision())
@@ -437,17 +428,12 @@ class Launch:
             closed.cancel()
             await asyncio.gather(stopping, closed, return_exceptions=True)
         operation = self._stop_operation or self.operation
-        with (
-            bind_trace(operation.trace_id),
-            log_identity(**self._identity(operation)),
-        ):
+        with self._launch_context(operation):
             await self._retire()
 
     async def _retire(self) -> None:
         operation = self._stop_operation or self.operation
-        with ot.operation(
-            names.RETIRE, parent=operation.parent.restore(operation.trace_id)
-        ) as span:
+        with operation.span(names.RETIRE) as span:
             span.set_attribute(names.LAUNCH_ID, str(self.operation.id))
             await self._cleanup()
 
@@ -514,6 +500,11 @@ class Launch:
                     current_trace_id() or operation.trace_id,
                 )
             )
+
+    @contextmanager
+    def _launch_context(self, operation: Operation) -> Generator[None]:
+        with bind_trace(operation.trace_id), log_identity(**self._identity(operation)):
+            yield
 
     def _identity(self, operation: Operation) -> dict[str, str]:
         return {

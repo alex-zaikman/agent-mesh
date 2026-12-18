@@ -6,7 +6,6 @@ import asyncio
 import gc
 import sys
 import weakref
-from uuid import UUID
 
 import pytest
 from opentelemetry.trace import StatusCode
@@ -42,7 +41,6 @@ async def test_header_threshold_and_binding(recording, roots, offset):
             PublicationScope(object(), roots, 0) as scope,
         ):
             task = opening()
-            task.trace_id = UUID(int=ot.current().trace_id)
             producer = start.get_span_context()
             result = await owner.reserve(task, SOURCE, lambda: True)
             headers = (
@@ -80,7 +78,7 @@ async def test_retained_admissions_and_expiry(request, sdk):
         request.getfixturevalue("recording")
     now = 1.0
     generation = object()
-    with ot.trace_scope() as identity:
+    with ot.trace_scope():
         async with open_tasks(clock=lambda: now) as owner:
             parents = set()
             refs = []
@@ -90,7 +88,6 @@ async def test_retained_admissions_and_expiry(request, sdk):
                     PublicationScope(generation, (), 10000) as scope,
                 ):
                     task = opening()
-                    task.trace_id = identity
                     result = await owner.reserve(
                         task, SOURCE, lambda: True, publication=scope
                     )
@@ -135,9 +132,8 @@ async def test_retained_admissions_and_expiry(request, sdk):
 
 async def test_refusal_logs_the_receipt_trace(recording):
     async with open_tasks() as owner:
-        with ot.trace_scope() as identity:
+        with ot.trace_scope():
             task = opening()
-            task.trace_id = identity
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
         result = await owner.reserve(reply(parent, Kind.ACCEPT), WORKER, lambda: True)
@@ -153,9 +149,8 @@ async def test_refusal_logs_the_receipt_trace(recording):
 async def test_expiry_during_save_records_one_failed_send(recording, tmp_path):
     clock = LoopClock(lambda: 1.0)
     async with open_tasks(tmp_path, clock=clock) as owner:
-        with ot.trace_scope() as identity:
+        with ot.trace_scope():
             task = opening()
-            task.trace_id = identity
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
         with PublicationScope(object(), (), MAX_ENVELOPE_BYTES) as scope:
@@ -175,7 +170,6 @@ async def test_lost_authority_during_save_detaches_refusal(recording, tmp_path):
     async with open_tasks(tmp_path) as owner:
         with ot.trace_scope() as identity:
             task = opening()
-            task.trace_id = identity
             item = incoming(await reserve(owner, task))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
         connected = asyncio.Event()

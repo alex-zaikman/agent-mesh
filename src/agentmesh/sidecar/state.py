@@ -26,6 +26,7 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import AgentName, agent_subject
 from agentmesh.contract.team import ManagementResult
 from agentmesh.contract.trace import TraceId
+from agentmesh.logs.context import trace_or_new
 from agentmesh.telemetry.context import Parent
 
 # Limit repeated destinations in action snapshots passed through the environment.
@@ -48,7 +49,7 @@ class Opening(BaseModel):
     conversation: Conversation
     budget: Budget
     delegates: dict[AgentName, Conversation]
-    trace_id: TraceId
+    trace_id: TraceId = Field(default_factory=trace_or_new)
     operation_id: UUID
     payload: str
 

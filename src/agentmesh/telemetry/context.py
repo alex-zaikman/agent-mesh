@@ -1,5 +1,7 @@
 """Use the host provider or a non-recording context for identity-only work."""
 
+from __future__ import annotations
+
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,7 +19,7 @@ from opentelemetry.trace import (
 )
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from agentmesh.contract.trace import FALLBACK_KEY, new_trace_id
+from agentmesh.contract.trace import BOUND_TRACE_KEY, FALLBACK_KEY, new_trace_id
 from agentmesh.telemetry import names
 
 # The API returns a deferred proxy before the host installs a provider.
@@ -30,12 +32,24 @@ class Parent:
     span_id: int
     flags: int
 
+    @classmethod
+    def unrecorded(cls) -> Parent:
+        return cls(generated(), 0)
+
     def restore(self, identity: UUID) -> SpanContext:
         return SpanContext(identity.int, self.span_id, False, TraceFlags(self.flags))
 
 
 def current() -> SpanContext:
     return trace.get_current_span().get_span_context()
+
+
+def trace_id() -> UUID:
+    """Snapshot the identity of an active operation for a receipt or handoff."""
+    span = current()
+    if not span.is_valid:
+        raise RuntimeError("no active operation")
+    return UUID(int=span.trace_id)
 
 
 def saved() -> Parent:
@@ -82,12 +96,9 @@ def operation(
     *,
     parent: SpanContext | None = None,
     kind: SpanKind = SpanKind.INTERNAL,
-    identity: UUID | None = None,
     start: int | None = None,
 ) -> Generator[Span]:
-    base = current() if parent is None else parent
-    if identity and base.trace_id != identity.int:
-        base = SpanContext(identity.int, generated(), False, TraceFlags(0))
+    base = _ambient_parent() if parent is None else parent
     explicit = trace.set_span_in_context(NonRecordingSpan(base), context.Context())
     span = trace.get_tracer(names.SCOPE).start_span(
         name, context=explicit, kind=kind, start_time=start
@@ -99,19 +110,32 @@ def operation(
         span = NonRecordingSpan(
             SpanContext(identifier, generated(), False, TraceFlags(0))
         )
-    token = context.attach(context.set_value(FALLBACK_KEY, fallback))
+    with _active(span, fallback=fallback, end=True):
+        try:
+            yield span
+        except BaseException as exc:
+            error(type(exc).__name__)
+            raise
+
+
+def _ambient_parent() -> SpanContext:
+    base = current()
+    bound = context.get_value(BOUND_TRACE_KEY)
+    if isinstance(bound, UUID) and base.trace_id != bound.int:
+        return Parent.unrecorded().restore(bound)
+    return base
+
+
+@contextmanager
+def _active(span: Span, *, fallback: bool, end: bool) -> Generator[None]:
+    # The selected span supersedes any ID-only binding until this scope exits.
+    active = context.set_value(BOUND_TRACE_KEY, None)
+    token = context.attach(context.set_value(FALLBACK_KEY, fallback, active))
     try:
         with trace.use_span(
-            span,
-            end_on_exit=True,
-            record_exception=False,
-            set_status_on_exception=False,
+            span, end_on_exit=end, record_exception=False, set_status_on_exception=False
         ):
-            try:
-                yield span
-            except BaseException as exc:
-                error(type(exc).__name__)
-                raise
+            yield
     finally:
         context.detach(token)
 
@@ -120,7 +144,7 @@ def operation(
 def trace_scope() -> Generator[UUID]:
     """Group trusted task openings under one trace."""
     with operation(names.GROUP):
-        yield UUID(int=current().trace_id)
+        yield trace_id()
 
 
 def has_meter_provider() -> bool:
@@ -161,13 +185,5 @@ def instrument(name: str):
 @contextmanager
 def resume(parent: SpanContext) -> Generator[None]:
     # A saved opening can be synthetic. Only expose IDs of live SDK spans.
-    token = context.attach(context.set_value(FALLBACK_KEY, True))
-    try:
-        with trace.use_span(
-            NonRecordingSpan(parent),
-            record_exception=False,
-            set_status_on_exception=False,
-        ):
-            yield
-    finally:
-        context.detach(token)
+    with _active(NonRecordingSpan(parent), fallback=True, end=False):
+        yield

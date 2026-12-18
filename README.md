@@ -51,10 +51,13 @@ Enable durable delivery when work needs to survive a restart.
 
 ## Observe your agents
 
-Search local logs for a task’s `trace_id`, even with export off. In a trace
-viewer, follow a draft from writer to reviewer and inspect delivery times,
-retries and refusals. Several tasks can share a trace. Use `task_id` to
-distinguish them. Metrics show active tasks, delivery latency and reported
+The mesh carries `trace_id` through sends and replies automatically, even
+with export off. Search local logs by that ID or follow a draft from writer
+to reviewer in a trace viewer. To group several tasks, start them inside
+`with trace_scope():` from `agentmesh.telemetry`. Use `task_id` to distinguish
+them and inspect delivery times, retries and refusals.
+
+Metrics show active tasks, delivery latency and reported
 token usage. Set `jetstream_metrics=True` on `open_mesh` for backlog and
 delivery advisories.
 

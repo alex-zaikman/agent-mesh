@@ -366,20 +366,24 @@ class Shim:
                 "Tool call rate limit reached. Wait briefly before trying again."
             )
         await self._budget.acquire()
-        capture = ResponseTrace()
+        with response_trace.set(ResponseTrace()):
+            return await self._invoke(definition, params)
+
+    async def _invoke(
+        self, definition: ToolDefinition, params: CallToolRequestParams
+    ) -> CallToolResult:
         try:
-            with response_trace.set(capture):
-                result = await definition.invoke(params.arguments or {})
+            result = await definition.invoke(params.arguments or {})
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except StateError as error:
-            return _error(error.status.value, capture.identity)
+            return _error(error.status.value, response_trace.get())
         except RemoteFailure as error:
             return _remote_error(error)
         except SendUnconfirmed as error:
             return _error(
                 f"{error} Recover with the same operation ID {error.operation_id}.",
-                error.trace_id,
+                error,
             )
         except ProtocolError:
             return _error(
@@ -388,7 +392,7 @@ class Shim:
         except BridgeError as error:
             return _error(str(error))
 
-        return _success(result, capture.identity)
+        return _success(result)
 
     async def close(self) -> None:
         """Release the owned socket once the MCP server has stopped."""
@@ -435,23 +439,30 @@ async def receive_message(
         yield message
 
 
-def _success(result: BaseModel, identity: UUID | None) -> CallToolResult:
+def _trace_fields(
+    source: ResponseTrace | RemoteFailure | SendUnconfirmed | None,
+) -> dict[str, str]:
+    if source and source.trace_id:
+        return {TRACE_ID_FIELD: source.trace_id.hex}
+    return {}
+
+
+def _success(result: BaseModel) -> CallToolResult:
     data = result.model_dump(mode="json")
-    if identity:
-        data[TRACE_ID_FIELD] = identity.hex
+    data.update(_trace_fields(response_trace.get()))
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
         structured_content=data,
     )
 
 
-def _error(message: str, trace_id: UUID | None = None) -> CallToolResult:
+def _error(
+    message: str, source: ResponseTrace | RemoteFailure | SendUnconfirmed | None = None
+) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
         is_error=True,
-        structured_content={TRACE_ID_FIELD: trace_id.hex}
-        if trace_id is not None
-        else None,
+        structured_content=_trace_fields(source) or None,
     )
 
 
@@ -476,9 +487,9 @@ def _invalid_arguments(tool: Tool, error: ValidationError) -> CallToolResult:
 
 
 def _remote_error(error: RemoteFailure) -> CallToolResult:
-    code, trace_id = error.code, error.trace_id
+    code = error.code
     if code == FailureCode.INVALID_REQUEST and error.detail == WAIT_REQUIRES_IDLE:
-        return _error(WAIT_REQUIRES_IDLE, trace_id)
+        return _error(WAIT_REQUIRES_IDLE, error)
     match code:
         case FailureCode.SEND_REFUSED:
             hint = "Choose a permitted target."
@@ -488,7 +499,7 @@ def _remote_error(error: RemoteFailure) -> CallToolResult:
             hint = STORAGE_REFUSED
         case FailureCode.INTERNAL:
             hint = "Check that the sidecar is healthy before trying again."
-    return _error(f"Sidecar request failed ({code}). {hint}", trace_id)
+    return _error(f"Sidecar request failed ({code}). {hint}", error)
 
 
 async def serve(

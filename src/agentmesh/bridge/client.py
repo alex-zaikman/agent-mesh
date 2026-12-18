@@ -80,7 +80,7 @@ type ReplyType = type[Sent | Delivery | Managed | Decided | StateReply]
 class ResponseTrace:
     """Carry a checked receipt through a single tool invocation."""
 
-    identity: UUID | None = None
+    trace_id: UUID | None = None
 
 
 response_trace: ContextVar[ResponseTrace | None] = ContextVar(
@@ -88,9 +88,9 @@ response_trace: ContextVar[ResponseTrace | None] = ContextVar(
 )
 
 
-def _record_receipt(identity: UUID) -> None:
+def _record_receipt(reply: StateReply | Decided | Managed) -> None:
     if capture := response_trace.get():
-        capture.identity = identity
+        capture.trace_id = reply.trace_id
 
 
 @dataclass
@@ -141,6 +141,15 @@ class PendingRequest:
             and reply.operation_id != self.operation_id
         ):
             raise BridgeProtocolError("sidecar returned a different operation ID")
+
+
+def _delivery_trace(parent: Received | MessageRef | None) -> UUID | None:
+    """Only an exact delivery can establish an expected reply trace."""
+    if isinstance(parent, Received):
+        return parent.trace_id
+    if parent is not None and parent == current_delivery():
+        return current_trace_id()
+    return None
 
 
 def _reply_delay(request: Request) -> float:
@@ -245,14 +254,7 @@ class BridgeClient:
             conversation_id=parent.conversation_id,
             in_reply_to=parent.message_id,
         )
-        known = (
-            parent.trace_id
-            if isinstance(parent, Received)
-            else current_trace_id()
-            if parent == current_delivery()
-            else None
-        )
-        return (await self._exchange(request, Sent, known)).receipt
+        return (await self._exchange(request, Sent, parent=parent)).receipt
 
     async def state_request(self, op: Op, args: Arguments) -> Result:
         request = StateRequest(
@@ -268,7 +270,7 @@ class BridgeClient:
             and reply.result.handle != args.handle
         ):
             raise BridgeProtocolError("wrong state operation")
-        _record_receipt(reply.trace_id)
+        _record_receipt(reply)
         return reply.result
 
     async def request_approval(self, arguments: Proposal) -> Consent:
@@ -277,7 +279,7 @@ class BridgeClient:
             arguments=arguments,
         )
         reply = await self._exchange(request, Decided)
-        _record_receipt(reply.trace_id)
+        _record_receipt(reply)
         return reply.receipt
 
     async def manage(self, action: Action, arguments: ListAgents) -> ManagementResult:
@@ -288,7 +290,7 @@ class BridgeClient:
         )
         try:
             reply = await self._exchange(request, Managed)
-            _record_receipt(reply.trace_id)
+            _record_receipt(reply)
             return reply.receipt
         except BridgeError:
             if request.operation_id is None:
@@ -351,18 +353,27 @@ class BridgeClient:
         self,
         request: Request,
         reply_type: type[Result],
-        trace_id: UUID | None = None,
+        *,
+        parent: Received | MessageRef | None = None,
     ) -> Result:
         frame = encode_frame(request)
-        reply = await self._round_trip(request, frame, reply_type, trace_id)
+        pending = PendingRequest(
+            reply_type,
+            asyncio.get_running_loop().create_future(),
+            _delivery_trace(parent),
+            request.operation_id if not isinstance(request, Wait) else None,
+        )
+        reply = await self._round_trip(request, frame, pending)
         if isinstance(reply, BridgeError) and isinstance(request, Send):
             raise SendUnconfirmed(
-                type(reply)(str(reply)), trace_id, request.operation_id
+                type(reply)(str(reply)), pending.trace_id, request.operation_id
             )
         if isinstance(reply, BridgeError):
             raise type(reply)(str(reply))
         if isinstance(reply, Failure):
-            raise RemoteFailure(reply.code, reply.detail, reply.trace_id or trace_id)
+            raise RemoteFailure(
+                reply.code, reply.detail, reply.trace_id or pending.trace_id
+            )
         if isinstance(reply, StorageRefused):
             raise RemoteFailure(
                 FailureCode.STORAGE_REFUSED,
@@ -381,21 +392,15 @@ class BridgeClient:
         self,
         request: Request,
         frame: bytes,
-        reply_type: ReplyType,
-        trace_id: UUID | None,
+        pending: PendingRequest,
     ) -> Response | BridgeError:
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
             deadline = asyncio.get_running_loop().time() + self._settings.io_timeout
             async with asyncio.timeout_at(deadline), self._writes:
                 self._require_open()
-                outcome = asyncio.get_running_loop().create_future()
-                self._pending[request.id] = PendingRequest(
-                    reply_type,
-                    outcome,
-                    trace_id,
-                    request.operation_id if not isinstance(request, Wait) else None,
-                )
+                outcome = pending.outcome
+                self._pending[request.id] = pending
                 await self._write_frame(frame)
             async with asyncio.timeout_at(deadline + _reply_delay(request)):
                 return await asyncio.shield(outcome)

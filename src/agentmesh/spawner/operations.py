@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID, uuid7
 
+from opentelemetry.trace import Span
+
 from agentmesh.contract.trace import TRACE_ID_FIELD
-from agentmesh.logs.context import current_trace_id
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 
@@ -29,8 +31,12 @@ class Operation:
     def start(cls) -> Operation:
         """Inherit the caller's trace or start a new one."""
         operation_id = uuid7()
-        with ot.operation(names.GROUP, identity=current_trace_id()):
-            return cls(operation_id, UUID(int=ot.current().trace_id), ot.saved())
+        with ot.operation(names.GROUP):
+            return cls(operation_id, ot.trace_id(), ot.saved())
+
+    def span(self, name: str) -> AbstractContextManager[Span]:
+        """Resume this operation across a detached launch or retirement."""
+        return ot.operation(name, parent=self.parent.restore(self.trace_id))
 
     def annotate(self, error: BaseException) -> None:
         """Attach safe trace identifiers to a propagated error."""

@@ -102,7 +102,6 @@ def opening(budget: Budget | None = None) -> Opening:
         budget=budget or Budget(),
         delegates={},
         operation_id=uuid7(),
-        trace_id=uuid7(),
     )
 
 

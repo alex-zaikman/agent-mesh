@@ -68,4 +68,5 @@ class DeliveryContext(MessageRef):
 TRACE_ID_FIELD = "trace_id"
 TRACE_ENV = "AGENTMESH_TRACE_ID"
 
+BOUND_TRACE_KEY = "agentmesh.bound_trace"
 FALLBACK_KEY = "agentmesh.fallback"

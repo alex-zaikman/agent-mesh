@@ -642,7 +642,6 @@ class Team:
         with ot.operation(
             names.MANAGE,
             parent=self.tasks.opening_context(wake),
-            identity=wake.trace_id,
         ):
             denied = ManagementResult(
                 result=ManagementStatus.DENIED, operation_id=request.operation_id

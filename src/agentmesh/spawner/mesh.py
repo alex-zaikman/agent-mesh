@@ -53,7 +53,6 @@ from agentmesh.spawner.harness import (
 )
 from agentmesh.spawner.operations import Operation, agent_owned
 from agentmesh.spawner.storage import provision
-from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 
 
@@ -437,11 +436,7 @@ class Mesh:
 @asynccontextmanager
 async def _startup(operation: Operation):
     with ExitStack() as stack:
-        stack.enter_context(
-            ot.operation(
-                names.START, parent=operation.parent.restore(operation.trace_id)
-            )
-        )
+        stack.enter_context(operation.span(names.START))
         yield stack
 
 

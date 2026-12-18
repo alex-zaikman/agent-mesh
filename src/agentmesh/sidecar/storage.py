@@ -28,8 +28,7 @@ from agentmesh.contract.files import (
     unpack,
 )
 from agentmesh.contract.storage import BLOCK_BYTES, MUTATIONS, STATE_TIMEOUT, Op, Status
-from agentmesh.contract.trace import new_trace_id
-from agentmesh.logs.context import current_trace_id
+from agentmesh.logs.context import trace_or_new
 from agentmesh.proc.tasks import run_blocking
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.telemetry import context as ot
@@ -275,7 +274,7 @@ async def _open_resource(
 def reply(request: StateRequest, result: Result) -> StateReply:
     return StateReply(
         id=request.id,
-        trace_id=current_trace_id() or new_trace_id(),
+        trace_id=trace_or_new(),
         operation_id=request.operation_id,
         op=request.op,
         result=result,

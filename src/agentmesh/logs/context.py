@@ -14,6 +14,7 @@ from opentelemetry import trace
 
 from agentmesh.contract.protocol import Received
 from agentmesh.contract.trace import (
+    BOUND_TRACE_KEY,
     DELIVERY_ENV,
     FALLBACK_KEY,
     TRACE_ENV,
@@ -21,6 +22,7 @@ from agentmesh.contract.trace import (
     TRACEPARENT_ENV,
     WAKE_DELIVERY_FIELD,
     DeliveryContext,
+    new_trace_id,
     parse_trace_id,
 )
 
@@ -49,16 +51,26 @@ _identity: ContextVar[Mapping[str, str] | None] = ContextVar(
     "mesh_identity", default=None
 )
 
-_current: ContextVar[UUID | None] = ContextVar(TRACE_ID_FIELD, default=None)
-
 
 def current_trace_id() -> UUID | None:
     """Return the active request trace."""
-    bound = _current.get()
-    if bound is not None:
+    bound = otel.get_value(BOUND_TRACE_KEY)
+    if isinstance(bound, UUID):
         return bound
     context = trace.get_current_span().get_span_context()
     return UUID(int=context.trace_id) if context.is_valid else None
+
+
+def trace_or_new() -> UUID:
+    """Snapshot a trusted request, or start an independent identity at ingress."""
+    return current_trace_id() or new_trace_id()
+
+
+@contextmanager
+def bind_message(message_id: UUID | None) -> Generator[None]:
+    """Set the message independently of the active operation's trace."""
+    with _message.set(message_id):
+        yield
 
 
 @contextmanager
@@ -66,17 +78,21 @@ def bind_trace(
     value: UUID | None, *, message_id: UUID | None = None
 ) -> Generator[None]:
     """Bind a request scope and restore it in the same task on exit."""
-    with _current.set(value), _message.set(message_id):
-        yield
+    token = otel.attach(otel.set_value(BOUND_TRACE_KEY, value))
+    try:
+        with bind_message(message_id):
+            yield
+    finally:
+        otel.detach(token)
 
 
 def without_request_context() -> Context:
     """Copy host and launch context for a task shared by multiple requests."""
     context = copy_context()
-    context.run(_current.set, None)
     context.run(_message.set, None)
     context.run(_delivery.set, None)
-    context.run(otel.attach, trace.set_span_in_context(trace.INVALID_SPAN))
+    detached = otel.set_value(BOUND_TRACE_KEY, None)
+    context.run(otel.attach, trace.set_span_in_context(trace.INVALID_SPAN, detached))
     return context
 
 
@@ -122,7 +138,7 @@ def _runtime_trace(
 @contextmanager
 def log_identity(**fields: str) -> Generator[None]:
     """Associate launch metadata without shadowing the request scope."""
-    fields.pop(_current.name, None)
+    fields.pop(TRACE_ID_FIELD, None)
     fields.pop(_message.name, None)
     with _identity.set(fields):
         yield
@@ -141,7 +157,7 @@ class ContextFilter(logging.Filter):
         if message := _message.get():
             identifiers[_message.name] = str(message)
         if identifier := current_trace_id():
-            identifiers[_current.name] = identifier.hex
+            identifiers[TRACE_ID_FIELD] = identifier.hex
             span = trace.get_current_span()
             ctx = span.get_span_context()
             if (
