@@ -36,6 +36,13 @@ class TestExamples:
             "requester [thanks] blocked (closed)",
         ]
 
+    def test_review_team_publishes_only_through_the_reviewer(self) -> None:
+        assert run_example("review_team.py", "--draft", "Hello, Ada!") == (
+            "writer → publisher refused: permission\n"
+            "published: Hello, Ada!\n"
+            "reviewer: approved\n"
+        )
+
     def test_dev_team_prints_each_message_and_releases_the_approved_patch(
         self, tmp_path: Path
     ) -> None:

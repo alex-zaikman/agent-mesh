@@ -312,8 +312,10 @@ class Task(BaseModel):
             branch = self.branches[source]
             if isinstance(request.action, Delegation):
                 delivery = self.parent(request, contract.name)
-                if not delivery or contract.name not in self.delegates:
+                if not delivery:
                     return Reason.PERMISSION
+                if contract.name not in self.delegates:
+                    return Reason.GRANT
                 if any(
                     s.source == source
                     and s.parent == parent

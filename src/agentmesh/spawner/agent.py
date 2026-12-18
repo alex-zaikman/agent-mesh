@@ -52,6 +52,10 @@ from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
 
 logger = logging.getLogger(__name__)
 
+# Without an observer these would leave a stalled team unexplained. A turn
+# cut short by the launch's own stop is expected and stays quiet.
+UNOBSERVED_FAILURES = frozenset({NoticeKind.TURN_FAILED, NoticeKind.TURN_INTERRUPTED})
+
 
 @dataclass(frozen=True)
 class AgentNotice:
@@ -478,17 +482,24 @@ class Launch:
         }:
             self._retry_operation = None
             self._log(notice.kind.value, operation)
-        if self._observer is not None:
-            self._observer(
-                AgentNotice(
-                    self.mesh_id,
-                    self.contract.name,
-                    self.operation.id,
-                    notice,
-                    operation.id,
-                    current_correlation_id() or operation.correlation_id,
+        if self._observer is None:
+            if notice.kind in UNOBSERVED_FAILURES and not self.stopped.is_set():
+                self._log(
+                    f"{notice.kind} ({notice.reason})",
+                    operation,
+                    level=logging.WARNING,
                 )
+            return
+        self._observer(
+            AgentNotice(
+                self.mesh_id,
+                self.contract.name,
+                self.operation.id,
+                notice,
+                operation.id,
+                current_correlation_id() or operation.correlation_id,
             )
+        )
 
     def _identity(self, operation: Operation) -> dict[str, str]:
         return {

@@ -26,3 +26,32 @@ def first_record(logger: logging.Logger) -> Iterator[asyncio.Event]:
         yield gate.logged
     finally:
         logger.removeHandler(gate)
+
+
+LIBRARY_LOGGER = "agentmesh"
+
+
+class Queued(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: asyncio.Queue[logging.LogRecord] = asyncio.Queue()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.put_nowait(record)
+
+
+@contextlib.contextmanager
+def warnings() -> Iterator[asyncio.Queue[logging.LogRecord]]:
+    """Queue every warning the library logs while the block runs."""
+    handler = Queued()
+    logger = logging.getLogger(LIBRARY_LOGGER)
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+
+
+def summary(record: logging.LogRecord) -> tuple[str, str, bool]:
+    """Return the logger, the message, and whether a traceback is attached."""
+    return record.name, record.getMessage(), record.exc_info is not None

@@ -5,6 +5,8 @@ sidecar, and launches the agent. The one package that wires the others
 together.
 """
 
+from agentmesh.bridge.client import BridgeClient as BridgeClient
+from agentmesh.broker.installer import ready_server as ready_server
 from agentmesh.broker.server import ServerConfig as ServerConfig
 from agentmesh.contract import presets as presets
 from agentmesh.contract.conversation import Budget as Budget
