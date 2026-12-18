@@ -49,7 +49,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
-from agentmesh.logs.context import child_correlation
+from agentmesh.logs.context import child_trace
 from agentmesh.contract.relay import SOCKET_ENV
 assert all(find_spec(p) is None for p in ('agentmesh.credentials','agentmesh.bus','nats','openshell'))
 assert not Path('/tmp/unexpected').exists()
@@ -60,7 +60,7 @@ for detached in (False,True):
     subprocess.Popen(['/bin/sleep','300'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=detached)
 assert sys.argv[1:]==['a b', '', 'Δ', '$HOME']
 async def main():
-    with child_correlation(os.environ):
+    with child_trace(os.environ):
         async with connect(os.environ[SOCKET_ENV]) as client:
             data=sys.stdin.buffer.read().decode()
             print("isolated")

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 
 import nats
 from nats.aio.client import (
@@ -48,6 +49,9 @@ class Message:
     payload: bytes
     reply: str | None
     group: str | None = None
+    headers: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
 
 
 class CoreIngressClient(nats.NATS):
@@ -102,10 +106,22 @@ class Connection:
         self._client = client
 
     async def publish(
-        self, subject: str, payload: bytes = b"", *, reply: str | None = None
+        self,
+        subject: str,
+        payload: bytes = b"",
+        *,
+        reply: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         """Queue a message on `subject` without waiting for the server."""
-        await _call(self._client.publish(subject, payload, reply=_text(reply)))
+        await _call(
+            self._client.publish(
+                subject,
+                payload,
+                reply=_text(reply),
+                headers=dict(headers) if headers else None,
+            )
+        )
 
     async def flush(self) -> None:
         """Wait until the server has the commands queued before this call."""
@@ -401,7 +417,13 @@ def _drop_unsent(client: nats.NATS) -> None:
 
 def _message(msg: Msg, group: str | None = None) -> Message:
     reply = msg.reply if msg.reply else None
-    return Message(subject=msg.subject, payload=msg.data, reply=reply, group=group)
+    return Message(
+        subject=msg.subject,
+        payload=msg.data,
+        reply=reply,
+        group=group,
+        headers=MappingProxyType(msg.headers or {}),
+    )
 
 
 def _jetstream(connection: Connection, timeout: float) -> JetStreamContext:

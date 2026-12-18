@@ -59,12 +59,7 @@ class TestMCP:
             second = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "two"}))
             link = await peer.connection()
             requests = [await link.request(), await link.request()]
-            replies = {
-                request.payload: a_sent(
-                    id=request.id, correlation_id=request.correlation_id
-                )
-                for request in requests
-            }
+            replies = {request.payload: a_sent(id=request.id) for request in requests}
             assert len(peer.links) == 1
             await link.reply(replies["two"])
             await link.reply(replies["one"])
@@ -91,10 +86,9 @@ class TestMCP:
             assert request == Send(
                 **REPLY,
                 id=request.id,
-                correlation_id=request.correlation_id,
                 payload="draft",
             )
-            sent = a_sent(id=request.id, correlation_id=request.correlation_id)
+            sent = a_sent(id=request.id)
             await link.reply(sent)
             result = await send
             assert result.structured_content == sent.receipt.model_dump(mode="json")
@@ -130,7 +124,7 @@ class TestMCP:
                 code=Reason.KIND,
                 task_id=KNOWN_ID,
                 conversation_id=request.conversation_id,
-                correlation_id=request.correlation_id,
+                trace_id=KNOWN_ID,
                 operation_id=request.operation_id,
                 actions=(Action(kind=Kind.ANSWER, target="agent.worker"),),
             )
@@ -201,7 +195,10 @@ class TestMCP:
             request = await link.request()
             await link.reply(
                 StorageRefused(
-                    operation_id=KNOWN_ID, id=request.id, message_id=KNOWN_ID
+                    trace_id=KNOWN_ID,
+                    operation_id=KNOWN_ID,
+                    id=request.id,
+                    message_id=KNOWN_ID,
                 )
             )
             result = await call
@@ -304,7 +301,7 @@ async def test_json_escaped_payload_fits_decoded_bridge_frame(
         await link.reply(
             a_sent(
                 id=request.id,
-                correlation_id=request.correlation_id,
+                trace_id=KNOWN_ID,
                 operation_id=request.operation_id,
             )
         )

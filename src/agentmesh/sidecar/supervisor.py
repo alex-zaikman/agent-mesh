@@ -8,10 +8,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import UUID
 
+from opentelemetry import trace
+
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.generation import Generation, RuntimeFactory
 from agentmesh.sidecar.link import AgentLink
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,10 @@ class Supervisor:
 
     def report(self, notice: Notice) -> None:
         """Notify the trusted observer without letting it break dispatch."""
+        ot.counter(names.NOTICES).add(1, {names.NOTICE: notice.kind})
+        if notice.kind in (NoticeKind.TURN_INTERRUPTED, NoticeKind.TURN_FAILED):
+            ot.error(notice.kind)
+        trace.get_current_span().add_event(names.NOTICES, {names.NOTICE: notice.kind})
         if self._observer is None:
             logger.warning("Sidecar notice %s", notice)
             return

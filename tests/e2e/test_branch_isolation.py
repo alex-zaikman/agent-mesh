@@ -6,8 +6,9 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import Kind, MessageRef, Reason, Status, correlation
+from agentmesh.bridge import Kind, MessageRef, Reason, Status
 from agentmesh.contract.conversation import Action
+from agentmesh.logs.context import bind_trace
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import Budget, open_mesh, presets
 from tests.toolkit.conversations import assert_refused
@@ -25,10 +26,10 @@ class TestBranchIsolation:
         async with open_mesh(pinned(jetstream=durable)) as mesh:
             await left.spawn(mesh, "left", durable=durable, can_talk_to=["right"])
             await right.spawn(mesh, "right", durable=durable, can_talk_to=["left"])
-            with correlation(uuid7()):
+            with bind_trace(uuid7()):
                 first = await left.send("right", "draft", conversation=rules)
                 second = await right.send("left", "draft", conversation=rules)
-                assert first.correlation_id == second.correlation_id
+                assert first.trace_id == second.trace_id
                 assert first.task_id != second.task_id
                 at_right, at_left = (
                     await right.messages.get(),

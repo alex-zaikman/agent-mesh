@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from sqlite3 import Connection
 
@@ -11,6 +11,15 @@ from sqlalchemy import URL, Engine, create_engine, event, make_url
 from agentmesh.settings.database import DatabaseSettings
 
 type DatabaseTarget = str | URL | Engine
+
+
+_observe: Callable[[Engine], object] | None = None
+
+
+def observe_engines(callback: Callable[[Engine], object]) -> None:
+    """Observe subsequently created engines without touching borrowed pools."""
+    global _observe
+    _observe = callback
 
 
 def _enable_foreign_keys(connection: Connection, _record: object) -> None:
@@ -33,6 +42,8 @@ def open_engine(database: DatabaseTarget | None = None) -> Generator[Engine]:
     if engine.dialect.name == "sqlite":
         event.listen(engine, "connect", _enable_foreign_keys)
     try:
+        if _observe:
+            _observe(engine)
         yield engine
     finally:
         engine.dispose()

@@ -49,6 +49,27 @@ sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/agent-m
 the reviewer request changes or accept the draft and close the exchange.
 Enable durable delivery when work needs to survive a restart.
 
+## Observe your agents
+
+Search local logs for a task’s `trace_id`, even with export off. In a trace
+viewer, follow a draft from writer to reviewer and inspect delivery times,
+retries and refusals. Several tasks can share a trace. Use `task_id` to
+distinguish them. Metrics show active tasks, delivery latency and reported
+token usage. Set `jetstream_metrics=True` on `open_mesh` for backlog and
+delivery advisories.
+
+Install `agent-mesh-kit[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
+OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
+before opening the mesh. The [runnable example](https://github.com/alex-zaikman/agent-mesh/blob/codex/m26a-telemetry/examples/telemetry.py)
+prints a trace ID to find in both traces and logs.
+
+Send directly to [Grafana Cloud](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/)
+or [self-hosted SigNoz](https://signoz.io/docs/ingestion/self-hosted/overview/),
+or route through an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/)
+to your own storage. Your backend handles retention, queries and dashboards.
+Mesh telemetry excludes prompts, message bodies and credentials. Keep exporter
+secrets on the host. Agent-authored telemetry requires a separate opt-in endpoint.
+
 ## Explore the examples
 
 The base install runs Python agents. Install `agent-mesh-kit[mcp]` for

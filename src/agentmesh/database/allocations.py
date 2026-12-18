@@ -28,7 +28,7 @@ from sqlalchemy import (
 from agentmesh.credentials.grants import AuthBinding, Enrollment
 from agentmesh.database.connection import open_engine
 from agentmesh.database.tasks import finish
-from agentmesh.logs.context import current_correlation_id
+from agentmesh.logs.context import current_trace_id
 from agentmesh.runtimes.sandbox import (
     Allocation,
     AllocationMode,
@@ -51,7 +51,7 @@ allocations = Table(
     metadata,
     Column("name", Text, primary_key=True),
     Column("attempt", Uuid, nullable=False, unique=True),
-    Column("correlation_id", Uuid, index=True),
+    Column("trace_id", Uuid, index=True),
     Column(
         "mode",
         Enum(AllocationMode, create_constraint=True, values_callable=list),
@@ -201,7 +201,7 @@ class AllocationStore:
                 db.execute(
                     allocations.insert().values(
                         name=allocation.name,
-                        correlation_id=current_correlation_id(),
+                        trace_id=current_trace_id(),
                         **allocation.model_dump(exclude=SEPARATE_FIELDS),
                     )
                 )
@@ -267,6 +267,8 @@ def _locked_store(directory: Path, scope: Scope) -> Generator[AllocationStore]:
             URL.create("sqlite", database=str(directory / "allocations.sqlite"))
         ) as engine:
             metadata.create_all(engine)
+            with engine.connect() as connection:
+                connection.execute(select(allocations).limit(0))
             with engine.begin() as db:
                 saved = (
                     db.execute(

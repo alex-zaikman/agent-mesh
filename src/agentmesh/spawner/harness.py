@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 from agentmesh.contract.approval import APPROVAL_OPTION, APPROVAL_TOOL
 from agentmesh.contract.spawn import SpawnContract
@@ -27,6 +28,7 @@ from agentmesh.contract.team import (
     Action,
 )
 from agentmesh.runtimes.harness.api import Harness, Launch, load_harness
+from agentmesh.runtimes.harness.claude import ClaudeCode
 from agentmesh.runtimes.harness.codex import Codex
 from agentmesh.runtimes.harness.native import Gate, Report
 from agentmesh.runtimes.harness.runner import Observer, Runner
@@ -44,6 +46,7 @@ class HarnessConfig:
     env: Mapping[str, str]
     trust_workspace: bool = False
     native_approvals: bool = False
+    agent_telemetry_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,25 @@ def prepare(
             raise ValueError("options already supplied")
         provider = harness
     provider = type(provider).model_validate_json(provider.model_dump_json())
+    if config.agent_telemetry_endpoint is not None:
+        url = urlsplit(config.agent_telemetry_endpoint)
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("agent telemetry needs a credential-free HTTP endpoint")
+        if config.native_approvals or not isinstance(provider, (ClaudeCode, Codex)):
+            raise ValueError("unsupported agent telemetry endpoint for this harness")
+        for env, value in os.environ.items():
+            if (
+                env.startswith("OTEL_EXPORTER_")
+                and env.endswith("_ENDPOINT")
+                and urlsplit(value).netloc.lower() == url.netloc.lower()
+            ):
+                raise ValueError("use a separate agent telemetry endpoint")
     if not config.role.strip():
         raise ValueError("role required")
     return HarnessSpec(
@@ -185,6 +207,7 @@ def _launch(
         tuple(shim),
         tuple(tools),
         trust_workspace=config.trust_workspace,
+        agent_telemetry_endpoint=config.agent_telemetry_endpoint,
     )
 
 

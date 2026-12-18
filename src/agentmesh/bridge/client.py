@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid7
@@ -62,9 +63,8 @@ from agentmesh.contract.team import (
 from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
 from agentmesh.logs.context import (
-    correlation,
-    current_correlation_id,
     current_delivery,
+    current_trace_id,
     message_context,
     without_request_context,
 )
@@ -77,12 +77,29 @@ type ReplyType = type[Sent | Delivery | Managed | Decided | StateReply]
 
 
 @dataclass
+class ResponseTrace:
+    """Carry a checked receipt through a single tool invocation."""
+
+    identity: UUID | None = None
+
+
+response_trace: ContextVar[ResponseTrace | None] = ContextVar(
+    "response_trace", default=None
+)
+
+
+def _record_receipt(identity: UUID) -> None:
+    if capture := response_trace.get():
+        capture.identity = identity
+
+
+@dataclass
 class PendingRequest:
     """A dispatched request awaiting a matching reply."""
 
     reply_type: ReplyType
     outcome: asyncio.Future[Response | BridgeError]
-    correlation_id: UUID | None
+    trace_id: UUID | None
     operation_id: UUID | None
 
     def validate_reply(self, reply: Response) -> None:
@@ -106,18 +123,17 @@ class PendingRequest:
         else:
             operation_id = reply.receipt.operation_id
             kind = "approval" if isinstance(reply, Decided) else "management"
-        if (
-            reply.correlation_id != self.correlation_id
-            or operation_id != self.operation_id
-        ):
+        if operation_id != self.operation_id:
             raise BridgeProtocolError(f"wrong {kind} receipt")
 
     def _validate_send(self, reply: Sent | StorageRefused) -> None:
         if (
             isinstance(reply, Sent)
-            and reply.receipt.correlation_id != self.correlation_id
+            and isinstance(reply.receipt, SendReceipt)
+            and self.trace_id is not None
+            and reply.receipt.trace_id != self.trace_id
         ):
-            raise BridgeProtocolError("sidecar returned a different correlation ID")
+            raise BridgeProtocolError("sidecar returned a different trace ID")
         if (
             isinstance(reply, Sent) and reply.receipt.operation_id != self.operation_id
         ) or (
@@ -225,18 +241,22 @@ class BridgeClient:
             id=self._allocate_id(),
             action=action,
             payload=payload_text(payload),
-            correlation_id=current_correlation_id() or uuid7(),
             operation_id=operation_id or uuid7(),
             conversation_id=parent.conversation_id,
             in_reply_to=parent.message_id,
         )
-        with correlation(request.correlation_id):
-            return (await self._exchange(request, Sent)).receipt
+        known = (
+            parent.trace_id
+            if isinstance(parent, Received)
+            else current_trace_id()
+            if parent == current_delivery()
+            else None
+        )
+        return (await self._exchange(request, Sent, known)).receipt
 
     async def state_request(self, op: Op, args: Arguments) -> Result:
         request = StateRequest(
             id=self._allocate_id(),
-            correlation_id=current_correlation_id() or uuid7(),
             operation_id=uuid7(),
             op=op,
             arguments=args,
@@ -248,25 +268,28 @@ class BridgeClient:
             and reply.result.handle != args.handle
         ):
             raise BridgeProtocolError("wrong state operation")
+        _record_receipt(reply.trace_id)
         return reply.result
 
     async def request_approval(self, arguments: Proposal) -> Consent:
         request = Ask(
             id=self._allocate_id(),
-            correlation_id=current_correlation_id() or uuid7(),
             arguments=arguments,
         )
-        return (await self._exchange(request, Decided)).receipt
+        reply = await self._exchange(request, Decided)
+        _record_receipt(reply.trace_id)
+        return reply.receipt
 
     async def manage(self, action: Action, arguments: ListAgents) -> ManagementResult:
         request = Manage(
             id=self._allocate_id(),
-            correlation_id=current_correlation_id() or uuid7(),
             action=action,
             arguments=arguments,
         )
         try:
-            return (await self._exchange(request, Managed)).receipt
+            reply = await self._exchange(request, Managed)
+            _record_receipt(reply.trace_id)
+            return reply.receipt
         except BridgeError:
             if request.operation_id is None:
                 raise
@@ -328,23 +351,23 @@ class BridgeClient:
         self,
         request: Request,
         reply_type: type[Result],
+        trace_id: UUID | None = None,
     ) -> Result:
         frame = encode_frame(request)
-        correlation_id = None if isinstance(request, Wait) else request.correlation_id
-        reply = await self._round_trip(request, frame, reply_type, correlation_id)
+        reply = await self._round_trip(request, frame, reply_type, trace_id)
         if isinstance(reply, BridgeError) and isinstance(request, Send):
             raise SendUnconfirmed(
-                type(reply)(str(reply)), correlation_id, request.operation_id
+                type(reply)(str(reply)), trace_id, request.operation_id
             )
         if isinstance(reply, BridgeError):
             raise type(reply)(str(reply))
         if isinstance(reply, Failure):
-            raise RemoteFailure(reply.code, reply.detail, correlation_id)
+            raise RemoteFailure(reply.code, reply.detail, reply.trace_id or trace_id)
         if isinstance(reply, StorageRefused):
             raise RemoteFailure(
                 FailureCode.STORAGE_REFUSED,
                 STORAGE_REFUSED,
-                correlation_id,
+                reply.trace_id,
                 message_id=reply.message_id,
                 operation_id=reply.operation_id,
             )
@@ -359,7 +382,7 @@ class BridgeClient:
         request: Request,
         frame: bytes,
         reply_type: ReplyType,
-        correlation_id: UUID | None,
+        trace_id: UUID | None,
     ) -> Response | BridgeError:
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
@@ -370,7 +393,7 @@ class BridgeClient:
                 self._pending[request.id] = PendingRequest(
                     reply_type,
                     outcome,
-                    correlation_id,
+                    trace_id,
                     request.operation_id if not isinstance(request, Wait) else None,
                 )
                 await self._write_frame(frame)

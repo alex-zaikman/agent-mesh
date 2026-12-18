@@ -15,7 +15,8 @@ from agentmesh.broker.errors import NotIssued, ReloadRejected, Unconfirmed
 from agentmesh.broker.server import RunningServer, ServerLog
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.logs.context import ContextFilter, correlation, log_identity
+from agentmesh.contract.subjects import CONSUMER_ADVISORIES
+from agentmesh.logs.context import ContextFilter, bind_trace, log_identity
 from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
 from tests.broker.kit import Mesh, mesh_test, stage
 
@@ -43,6 +44,15 @@ def _idle_server() -> RunningServer:
 
 
 class TestDirectory:
+    @mesh_test(jetstream=True)
+    async def test_consumer_advisories_are_operator_only(self, mesh: Mesh) -> None:
+        worker = await mesh.issue(SpawnContract("worker", durable=True))
+        for subject in CONSUMER_ADVISORIES:
+            async with mesh.signed_in(worker) as agent:
+                assert await agent.refused_listen(subject)
+        async with mesh.signed_in(mesh.operator) as operator:
+            assert await operator.refused_listen("$JS.EVENT.ADVISORY.API")
+
     async def test_a_watch_that_finishes_as_the_deadline_fires_is_adopted(
         self,
     ) -> None:
@@ -317,7 +327,7 @@ class TestDirectory:
         origin = uuid7()
         async with stage() as mesh:
             with (
-                correlation(origin),
+                bind_trace(origin),
                 log_identity(operation_id="originating-issue"),
                 pytest.raises(Unconfirmed),
             ):
@@ -326,8 +336,6 @@ class TestDirectory:
         records = [
             record for record in caplog.records if record.name == directory_log.name
         ]
-        assert [
-            (item.msg, item.correlation_id, item.operation_id) for item in records
-        ] == [
-            ("Broker credential reload confirmed", str(origin), "originating-issue"),
+        assert [(item.msg, item.trace_id, item.operation_id) for item in records] == [
+            ("Broker credential reload confirmed", origin.hex, "originating-issue"),
         ]

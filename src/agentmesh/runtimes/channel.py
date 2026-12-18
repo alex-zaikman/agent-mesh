@@ -10,8 +10,8 @@ from enum import StrEnum
 from socket import MSG_PEEK, socket
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.trace import WAKE_CORRELATION_FIELD, WAKE_DELIVERY_FIELD
-from agentmesh.logs.context import current_correlation_id, current_delivery
+from agentmesh.contract.trace import WAKE_DELIVERY_FIELD, WAKE_TRACE_FIELD
+from agentmesh.logs.context import current_delivery, current_trace_id
 
 CHANNEL_CLOSED = "control channel closed"
 
@@ -31,7 +31,7 @@ class ChannelError(Exception):
 
 def encode_wake(turn: int, payload: str) -> bytes:
     """Encode a wake without exceeding the channel's byte budget."""
-    correlation_id = current_correlation_id()
+    trace_id = current_trace_id()
     delivery = current_delivery()
     if len(payload) <= MAX_ENVELOPE_BYTES:
         try:
@@ -46,8 +46,8 @@ def encode_wake(turn: int, payload: str) -> bytes:
                             if delivery
                             else {}
                         ),
-                        WAKE_CORRELATION_FIELD: str(correlation_id)
-                        if correlation_id is not None
+                        WAKE_TRACE_FIELD: trace_id.hex
+                        if trace_id is not None
                         else None,
                     },
                     ensure_ascii=False,

@@ -19,7 +19,8 @@ from agentmesh.bus.errors import ConnectionClosed
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.logs.context import correlation, without_request_context
+from agentmesh.contract.trace import new_trace_id
+from agentmesh.logs.context import bind_trace, without_request_context
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.runtimes.sandbox import SandboxFactory
@@ -213,7 +214,7 @@ class Lifetime:
         item = self._link.decode(message)
         if item is not None and not self._link.offer(item):
             envelope = item.envelope
-            with correlation(envelope.correlation_id, message_id=envelope.id):
+            with bind_trace(new_trace_id(), message_id=envelope.id):
                 self.supervisor.report(
                     Notice(NoticeKind.OVERFLOW, envelope.id, task_id=envelope.task_id)
                 )

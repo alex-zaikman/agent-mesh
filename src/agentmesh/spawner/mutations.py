@@ -53,7 +53,7 @@ class Reservation:
             mode="json",
             exclude={
                 "id": True,
-                "correlation_id": True,
+                "trace_id": True,
                 "arguments": {"delivery_attempt"},
             },
         )

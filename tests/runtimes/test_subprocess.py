@@ -13,11 +13,11 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
+from agentmesh.contract.trace import DELIVERY_ENV, TRACE_ENV
 from agentmesh.contract.wire import UnknownFields
 from agentmesh.logs.context import (
-    child_correlation,
-    correlation,
+    bind_trace,
+    child_trace,
     current_delivery,
     message_context,
 )
@@ -48,7 +48,7 @@ class TestSubprocessRuntime:
                     await runtime.wake("one")
                 await runtime.wake("two")
             first, second = program.invocations()
-            with child_correlation(first.env):
+            with child_trace(first.env):
                 assert current_delivery() == expected
             assert DELIVERY_ENV not in second.env
 
@@ -291,12 +291,12 @@ async def test_child_environment_tracks_each_turn_without_leaking(
         program.set_mode("echo")
         identifier = uuid7()
         async with SubprocessRuntime(
-            program.argv(), {CORRELATION_ENV: "stale"}, 5
+            program.argv(), {TRACE_ENV: "stale"}, 5
         ) as runtime:
-            with correlation(identifier):
+            with bind_trace(identifier):
                 await runtime.wake("first")
             await runtime.wake("second")
         scoped, independent = program.invocations()
-        assert (scoped.stdin, scoped.env[CORRELATION_ENV]) == ("first", str(identifier))
+        assert (scoped.stdin, scoped.env[TRACE_ENV]) == ("first", identifier.hex)
         assert independent.stdin == "second"
-        assert CORRELATION_ENV not in independent.env
+        assert TRACE_ENV not in independent.env

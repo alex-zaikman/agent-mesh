@@ -66,7 +66,8 @@ class ContextFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         line = super().format(record)
         fields = (
-            "correlation_id",
+            "trace_id",
+            "span_id",
             "message_id",
             "operation_id",
             "mesh_id",

@@ -12,6 +12,7 @@ from mcp.client.stdio import StdioServerParameters
 
 from tests.paths import REPO_ROOT
 from tests.toolkit.release import artifacts, build_adapter, consumer
+from tests.toolkit.telemetry import check_example, receiver
 
 PYTHON = os.environ["RELEASE_PYTHON"]
 
@@ -28,6 +29,7 @@ def test_base_exchange_and_recovery(pair: tuple[Path, Path]) -> None:
         base.verify(wheel)
         base.probe("""
 from importlib.util import find_spec
+assert find_spec('opentelemetry') and find_spec('opentelemetry.sdk') is None
 assert all(find_spec(name) is None for name in ('mcp','openshell','slack_sdk','psycopg','pytest'))
 """)
         hint = base.run("agent-mesh-mcp", "--socket", "unused", status=2)
@@ -42,6 +44,26 @@ assert all(find_spec(name) is None for name in ('mcp','openshell','slack_sdk','p
         assert server.is_relative_to(base.root)
         server.write_bytes(b"damaged")
         assert "agent-mesh setup" in base.run("agent-mesh", "demo", status=1).stderr
+
+
+def test_otel_without_mcp(pair: tuple[Path, Path]) -> None:
+    wheel, _ = pair
+    with consumer(PYTHON) as host, receiver() as shared, receiver() as logs:
+        host.install(f"{wheel}[otel]")
+        host.verify(wheel)
+        host.probe(
+            "from importlib.util import find_spec; assert find_spec('mcp') is None"
+        )
+        binary = host.stage_server()
+        example = REPO_ROOT / "examples/telemetry.py"
+        assert "examples/telemetry.py)" in (REPO_ROOT / "README.md").read_text()
+        for split in (False, True):
+            env = {"OTEL_EXPORTER_OTLP_ENDPOINT": shared.url + "/ingest"}
+            if split:
+                env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = logs.url + "/separate/logs"
+            result = host.run("python", "-I", str(example), str(binary), **env)
+            check_example(result.stdout, shared, logs if split else None)
+            shared.requests.clear()
 
 
 def test_same_schema_and_decoder_policy(pair: tuple[Path, Path]) -> None:

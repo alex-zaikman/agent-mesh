@@ -1,4 +1,4 @@
-"""Bind request correlation to the current execution context."""
+"""Bind request trace to the current execution context."""
 
 from __future__ import annotations
 
@@ -9,13 +9,18 @@ from contextvars import Context, ContextVar, copy_context
 from copy import copy
 from uuid import UUID
 
+from opentelemetry import context as otel
+from opentelemetry import trace
+
 from agentmesh.contract.protocol import Received
 from agentmesh.contract.trace import (
-    CORRELATION_ENV,
     DELIVERY_ENV,
-    WAKE_CORRELATION_FIELD,
+    FALLBACK_KEY,
+    TRACE_ENV,
     WAKE_DELIVERY_FIELD,
+    WAKE_TRACE_FIELD,
     DeliveryContext,
+    parse_trace_id,
 )
 
 _delivery: ContextVar[DeliveryContext | None] = ContextVar("delivery", default=None)
@@ -30,7 +35,7 @@ def current_delivery() -> DeliveryContext | None:
 def message_context(message: Received) -> Generator[None]:
     delivery = DeliveryContext.model_validate(message, from_attributes=True)
     with (
-        correlation(message.correlation_id, message_id=message.id),
+        bind_trace(message.trace_id, message_id=message.id),
         _delivery.set(delivery),
     ):
         yield
@@ -41,16 +46,20 @@ _identity: ContextVar[Mapping[str, str] | None] = ContextVar(
     "mesh_identity", default=None
 )
 
-_current: ContextVar[UUID | None] = ContextVar("correlation_id", default=None)
+_current: ContextVar[UUID | None] = ContextVar("trace_id", default=None)
 
 
-def current_correlation_id() -> UUID | None:
-    """Return the active request correlation."""
-    return _current.get()
+def current_trace_id() -> UUID | None:
+    """Return the active request trace."""
+    bound = _current.get()
+    if bound is not None:
+        return bound
+    context = trace.get_current_span().get_span_context()
+    return UUID(int=context.trace_id) if context.is_valid else None
 
 
 @contextmanager
-def correlation(
+def bind_trace(
     value: UUID | None, *, message_id: UUID | None = None
 ) -> Generator[None]:
     """Bind a request scope and restore it in the same task on exit."""
@@ -64,39 +73,42 @@ def without_request_context() -> Context:
     context.run(_current.set, None)
     context.run(_message.set, None)
     context.run(_delivery.set, None)
+    context.run(otel.attach, trace.set_span_in_context(trace.INVALID_SPAN))
     return context
 
 
 @contextmanager
-def child_correlation(environment: Mapping[str, str]) -> Generator[None]:
-    """Bind the correlation supplied to a one-shot child."""
-    value = environment.get(CORRELATION_ENV)
+def child_trace(environment: Mapping[str, str]) -> Generator[None]:
+    """Bind the trace supplied to a one-shot child."""
+    value = environment.get(TRACE_ENV)
+    if not value and (parent := environment.get("TRACEPARENT")):
+        value = parent.split("-")[1] if len(parent.split("-")) == 4 else None
     record = environment.get(DELIVERY_ENV)
     delivery = DeliveryContext.model_validate_json(record) if record else None
-    with _runtime_correlation(value, delivery):
+    with _runtime_trace(value, delivery):
         yield
 
 
 @contextmanager
-def wake_correlation(record: Mapping[str, object]) -> Generator[None]:
-    """Bind correlation from one decoded daemon wake."""
-    value = record[WAKE_CORRELATION_FIELD]
+def wake_trace(record: Mapping[str, object]) -> Generator[None]:
+    """Bind trace from one decoded daemon wake."""
+    value = record[WAKE_TRACE_FIELD]
     if value is not None and not isinstance(value, str):
-        raise ValueError("invalid wake correlation ID")
+        raise ValueError("invalid wake trace ID")
     data = record.get(WAKE_DELIVERY_FIELD)
     delivery = DeliveryContext.model_validate(data) if data is not None else None
-    with _runtime_correlation(value, delivery):
+    with _runtime_trace(value, delivery):
         yield
 
 
 @contextmanager
-def _runtime_correlation(
+def _runtime_trace(
     value: str | None, delivery: DeliveryContext | None
 ) -> Generator[None]:
     with (
         _delivery.set(delivery),
-        correlation(
-            UUID(value) if value is not None else None,
+        bind_trace(
+            parse_trace_id(value) if value is not None else None,
             message_id=delivery.message_id if delivery else None,
         ),
     ):
@@ -112,6 +124,10 @@ def log_identity(**fields: str) -> Generator[None]:
         yield
 
 
+def current_launch_id() -> str | None:
+    return (_identity.get() or {}).get("launch_id")
+
+
 class ContextFilter(logging.Filter):
     """Capture log context on the emitting task before formatting or queuing."""
 
@@ -119,9 +135,19 @@ class ContextFilter(logging.Filter):
         identity = _identity.get()
         identifiers = {
             variable.name: str(identifier)
-            for variable in (_current, _message)
+            for variable in (_message,)
             if (identifier := variable.get()) is not None
         }
+        if identifier := current_trace_id():
+            identifiers["trace_id"] = identifier.hex
+            span = trace.get_current_span()
+            ctx = span.get_span_context()
+            if (
+                ctx.trace_id == identifier.int
+                and ctx.is_valid
+                and not otel.get_value(FALLBACK_KEY)
+            ):
+                identifiers["span_id"] = trace.format_span_id(ctx.span_id)
         if not identity and not identifiers:
             return True
         enriched = copy(record)

@@ -43,6 +43,8 @@ from agentmesh.sidecar.state import (
     envelope_digest,
 )
 from agentmesh.sidecar.tasks import Handoff, Outcome, Preparation, Tasks, request_id
+from agentmesh.sidecar.tracing import PublicationScope, sent
+from agentmesh.telemetry import context as ot
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,7 @@ class AgentLink:
         stream: SidecarSettings | None = None,
         report: Callable[[Notice], None] | None = None,
     ) -> None:
+        self.generation = object()
         self._contract = contract
         self.group = contract.queue_group
         self.io_timeout = io_timeout
@@ -146,6 +149,7 @@ class AgentLink:
             self._outcome.set_result(decision)
 
     def retire(self) -> None:
+        self.generation = object()
         self.ready.clear()
         if self._contract.durable:
             self.discard()
@@ -177,6 +181,7 @@ class AgentLink:
         return Incoming(
             envelope=envelope,
             group=message.group,
+            headers=dict(message.headers),
             digest=envelope_digest(message.payload),
         )
 
@@ -296,6 +301,7 @@ class AgentLink:
         self._tasks.observe_wake(message)
 
     def discard(self) -> None:
+        self.generation = object()
         if self._inbox:
             self.settle(Settlement.LEAVE_PENDING)
         self._inbox.clear()
@@ -321,6 +327,18 @@ class AgentLink:
         self, request: Send | Opening, active: Callable[[], bool] | None = None
     ) -> Outcome:
         """Reserve a step before publication. Never repeat an uncertain publish."""
+        roots = self._stream.durable_roots if self._stream else ()
+        with PublicationScope(
+            self.generation, roots, self._bus.max_payload
+        ) as publication:
+            return await self._send(request, active, publication)
+
+    async def _send(
+        self,
+        request: Send | Opening,
+        active: Callable[[], bool] | None,
+        publication: PublicationScope,
+    ) -> Outcome:
         index = request_id(request)
         try:
             result = await self._tasks.reserve(
@@ -328,6 +346,7 @@ class AgentLink:
                 self._contract,
                 active or self._can_dispatch,
                 self._bus.max_payload,
+                publication,
             )
         except JournalUnavailable:
             return Failure(
@@ -362,7 +381,13 @@ class AgentLink:
             return result
         try:
             async with asyncio.timeout(self.io_timeout):
-                refused = await self._publish(result.envelope, result.payload)
+                refused = await self._publish(
+                    result.envelope, result.payload, publication.headers
+                )
+            if not refused:
+                sent(result.envelope)
+            else:
+                ot.error("storage_refused")
             return await self._tasks.confirm(
                 result.envelope, request, self._contract, refused
             )
@@ -373,14 +398,16 @@ class AgentLink:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, type(error).__name__)
             raise SendUnconfirmed(
                 BridgeClosed("broker confirmation lost"),
-                request.correlation_id,
+                result.envelope.trace_id,
                 request.operation_id,
             ) from error
 
-    async def _publish(self, envelope: Envelope, payload: bytes) -> bool:
+    async def _publish(
+        self, envelope: Envelope, payload: bytes, headers: dict[str, str]
+    ) -> bool:
         stream = self._stream
         if not stream or not covered(envelope.target, stream.durable_roots):
-            await self._bus.publish(envelope.target, payload)
+            await self._bus.publish(envelope.target, payload, headers=headers)
             await self._bus.flush()
             return False
         reply_to = str(envelope.in_reply_to) if envelope.in_reply_to else None
@@ -392,6 +419,7 @@ class AgentLink:
                 timeout=self.io_timeout,
                 message_id=str(envelope.id),
                 in_reply_to=reply_to,
+                headers=headers,
             )
         except Rejected as error:
             logger.warning(

@@ -18,7 +18,7 @@ from agentmesh.contract.team import (
     WAKE_OPTION,
     Action,
 )
-from agentmesh.logs.context import child_correlation
+from agentmesh.logs.context import child_trace
 from agentmesh.settings.wire import WireSettings
 
 
@@ -49,7 +49,7 @@ def main() -> None:
     except ValidationError:
         parser.exit(2, "Invalid agent-mesh wire settings.\n")
 
-    with child_correlation(os.environ):
+    with child_trace(os.environ):
         asyncio.run(
             serve(
                 args.socket,

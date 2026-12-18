@@ -15,6 +15,8 @@ from agentmesh.contract.team import (
     ManagementResult,
     ManagementStatus,
 )
+from agentmesh.contract.trace import new_trace_id
+from agentmesh.logs.context import bind_trace
 from agentmesh.sidecar.notices import Notice
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,7 @@ async def ask(
     wake: Received | None,
     current: Callable[[], bool],
 ) -> Decided:
+    identity = new_trace_id()
     proposal = request.arguments
     result = Verdict.UNAVAILABLE
     if (
@@ -71,12 +74,14 @@ async def ask(
         and authority.matches(proposal, wake)
         and current()
     ):
-        result = await authority.approve(proposal, wake, current)
+        identity = wake.trace_id
+        with bind_trace(identity):
+            result = await authority.approve(proposal, wake, current)
         if not current() or not authority.allows(wake.task_id):
             result = Verdict.UNAVAILABLE
     return Decided(
         id=request.id,
-        correlation_id=request.correlation_id,
+        trace_id=identity,
         receipt=Consent(operation_id=request.operation_id, result=result),
     )
 
@@ -87,6 +92,7 @@ async def manage(
     wake: Received | None,
     current: Callable[[], bool],
 ) -> Managed:
+    identity = new_trace_id()
     args = request.arguments
     result = ManagementResult(
         result=ManagementStatus.DENIED, operation_id=request.operation_id
@@ -98,16 +104,18 @@ async def manage(
         and authority.matches(args, wake)
         and request.action in authority.actions
     ):
-        result = await authority.handle(request, wake, current)
+        identity = wake.trace_id
+        with bind_trace(identity):
+            result = await authority.handle(request, wake, current)
     logger.info(
-        "management actor=%s action=%s task=%s operation=%s correlation=%s target=%s launch=%s result=%s",
+        "management actor=%s action=%s task=%s operation=%s trace=%s target=%s launch=%s result=%s",
         authority.launch_id if authority else None,
         request.action,
         wake.task_id if wake else None,
         request.operation_id,
-        request.correlation_id,
+        identity,
         getattr(args, "launch_id", None),
         result.launch_id,
         result.result,
     )
-    return Managed(id=request.id, correlation_id=request.correlation_id, receipt=result)
+    return Managed(id=request.id, trace_id=identity, receipt=result)

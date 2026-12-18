@@ -28,8 +28,12 @@ from agentmesh.contract.files import (
     unpack,
 )
 from agentmesh.contract.storage import BLOCK_BYTES, MUTATIONS, STATE_TIMEOUT, Op, Status
+from agentmesh.contract.trace import new_trace_id
+from agentmesh.logs.context import current_trace_id
 from agentmesh.proc.tasks import run_blocking
 from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +198,21 @@ class StateSession:
             result = Result(
                 status=Status.UNKNOWN if request.op in MUTATIONS else Status.UNAVAILABLE
             )
+        args = request.arguments
+        bucket = (
+            (self.active.bucket if self.active else None)
+            if isinstance(args, Handle)
+            else args.bucket
+        )
+        backend = self.auth.backends.get(bucket) if bucket else None
+        ot.counter(names.STATE).add(
+            1,
+            {
+                names.OPERATION: request.op,
+                names.OUTCOME: result.status,
+                names.STORE: backend.bucket.kind if backend else "unknown",
+            },
+        )
         if result.status not in (
             Status.OK,
             Status.IDLE,
@@ -256,7 +275,7 @@ async def _open_resource(
 def reply(request: StateRequest, result: Result) -> StateReply:
     return StateReply(
         id=request.id,
-        correlation_id=request.correlation_id,
+        trace_id=current_trace_id() or new_trace_id(),
         operation_id=request.operation_id,
         op=request.op,
         result=result,

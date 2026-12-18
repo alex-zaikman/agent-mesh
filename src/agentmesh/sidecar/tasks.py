@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -14,6 +14,7 @@ from pathlib import Path
 from time import perf_counter, time
 from uuid import UUID, uuid7
 
+from opentelemetry import trace
 from pydantic import BaseModel
 
 from agentmesh.bridge.errors import BridgeClosed, RemoteFailure, SendUnconfirmed
@@ -40,10 +41,11 @@ from agentmesh.contract.protocol import (
     StorageRefused,
 )
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import agent_subject
+from agentmesh.contract.subjects import agent_subject, target_subject
+from agentmesh.contract.trace import new_trace_id
 from agentmesh.credentials.grants import Grant
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
-from agentmesh.logs.context import current_correlation_id
+from agentmesh.logs.context import bind_trace, current_trace_id, without_request_context
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.notices import Notice, NoticeKind
@@ -55,6 +57,9 @@ from agentmesh.sidecar.state import (
     Task,
     operation_key,
 )
+from agentmesh.sidecar.tracing import PublicationScope, recipient
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -95,10 +100,10 @@ def request_id(request: Opening | Send) -> int:
     return request.id if isinstance(request, Send) else 0
 
 
-def _pending(request: Opening | Send) -> SendUnconfirmed:
+def _pending(request: Opening | Send, task: Task) -> SendUnconfirmed:
     return SendUnconfirmed(
         BridgeClosed("confirmation pending"),
-        request.correlation_id,
+        task.trace_id,
         request.operation_id,
     )
 
@@ -109,7 +114,7 @@ def _conversation_id(request: Opening | Send) -> UUID | None:
 
 def _intent(request: Opening | Send) -> str:
     """Ignore mapping order on replay, preserving choice order and payload text."""
-    exclude = {"id", "correlation_id"}
+    exclude = {"id", "trace_id"}
     if isinstance(request, Opening):
         if request.credential_profile is None:
             exclude.add("credential_profile")
@@ -172,6 +177,8 @@ class Tasks:
         async with self._lock:
             task = self._tasks.get(key)
             if task is not None and not task.expired(self._clock()):
+                if not task.sealed:
+                    ot.active(names.TASKS).add(-1)
                 task.sealed = True
                 self._dirty.add(key)
                 await self._save(task)
@@ -194,6 +201,12 @@ class Tasks:
                     except BaseException:
                         await self._undo(key, prior)
                         raise
+
+    def opening_context(self, wake: Received) -> trace.SpanContext:
+        task = self._tasks.get(wake.task_id)
+        if task and task.trace_id == wake.trace_id:
+            return task.opening.restore(task.trace_id)
+        return trace.INVALID_SPAN_CONTEXT
 
     def remaining(self, key: UUID) -> float:
         task = self._tasks.get(key)
@@ -317,34 +330,35 @@ class Tasks:
         operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         """Start through the live requester's sidecar from the trusted host."""
-        request = Opening(
-            requester=requester,
-            target=target,
-            payload=payload_text(payload),
-            conversation=conversation or self._default,
-            budget=self._budget.resolve(budget, self._ceiling),
-            delegates={} if delegates is None else delegates,
-            credential_profile=credential_profile,
-            operation_id=operation_id or uuid7(),
-            correlation_id=current_correlation_id() or uuid7(),
-        )
-        result = await self._publishers[requester][0](request)
-        if isinstance(result, Failure):
-            raise RemoteFailure(
-                result.code,
-                result.detail,
-                request.correlation_id,
-                operation_id=request.operation_id,
+        with ot.operation(names.TASK_START, identity=current_trace_id()):
+            request = Opening(
+                requester=requester,
+                target=target,
+                payload=payload_text(payload),
+                conversation=conversation or self._default,
+                budget=self._budget.resolve(budget, self._ceiling),
+                delegates={} if delegates is None else delegates,
+                credential_profile=credential_profile,
+                operation_id=operation_id or uuid7(),
+                trace_id=current_trace_id() or new_trace_id(),
             )
-        if isinstance(result, StorageRefused):
-            raise RemoteFailure(
-                FailureCode.STORAGE_REFUSED,
-                STORAGE_REFUSED,
-                request.correlation_id,
-                message_id=result.message_id,
-                operation_id=request.operation_id,
-            )
-        return result.receipt
+            result = await self._publishers[requester][0](request)
+            if isinstance(result, Failure):
+                raise RemoteFailure(
+                    result.code,
+                    result.detail,
+                    request.trace_id,
+                    operation_id=request.operation_id,
+                )
+            if isinstance(result, StorageRefused):
+                raise RemoteFailure(
+                    FailureCode.STORAGE_REFUSED,
+                    STORAGE_REFUSED,
+                    result.trace_id,
+                    message_id=result.message_id,
+                    operation_id=request.operation_id,
+                )
+            return result.receipt
 
     async def restore(self) -> None:
         for value in await finish(self._journal.read):
@@ -353,26 +367,29 @@ class Tasks:
         await self.prune()
 
     def _remember(self, task: Task) -> None:
+        if task.id not in self._tasks and not task.sealed:
+            ot.active(names.TASKS).add(1)
         self._tasks[task.id] = task
         self._dirty.discard(task.id)
         self._branches.update(dict.fromkeys(task.branches, task.id))
         self._next_expiry = min(self._next_expiry, task.deadline)
 
     def summary(self, task: Task) -> None:
-        logger.info(
-            "task summary",
-            extra={
-                "task_id": str(task.id),
-                "rule": task.rules.name,
-                "sends": sum(s.published for s in task.sends.values()),
-                "refusals": dict(task.refusals),
-                "turns": len(task.deliveries),
-                "remaining": task.budget.turns - len(task.deliveries),
-                "retries": task.retries,
-                "wakes": task.wakes,
-                "elapsed": self._clock() - task.created,
-            },
-        )
+        with bind_trace(task.trace_id), ot.resume(task.opening.restore(task.trace_id)):
+            logger.info(
+                "task summary",
+                extra={
+                    "task_id": str(task.id),
+                    "rule": task.rules.name,
+                    "sends": sum(s.published for s in task.sends.values()),
+                    "refusals": dict(task.refusals),
+                    "turns": len(task.deliveries),
+                    "remaining": task.budget.turns - len(task.deliveries),
+                    "retries": task.retries,
+                    "wakes": task.wakes,
+                    "elapsed": self._clock() - task.created,
+                },
+            )
 
     async def prune(self) -> None:
         now = self._clock()
@@ -381,6 +398,8 @@ class Tasks:
         for key, task in list(self._tasks.items()):
             if task.expired(now):
                 await finish(partial(self._journal.expire, key, *task.timing))
+                if not task.sealed:
+                    ot.active(names.TASKS).add(-1)
                 self.summary(task)
                 del self._tasks[key]
                 self._dirty.discard(key)
@@ -395,7 +414,7 @@ class Tasks:
             partial(
                 self._journal.write,
                 task.id,
-                task.correlation_id,
+                task.trace_id,
                 task.model_dump_json(),
             )
         )
@@ -423,7 +442,8 @@ class Tasks:
                 self._branches.pop(branch, None)
         else:
             await finish(partial(self._journal.remove, key))
-            self._tasks.pop(key, None)
+            if (removed_task := self._tasks.pop(key, None)) and not removed_task.sealed:
+                ot.active(names.TASKS).add(-1)
 
     async def _replay(
         self, task: Task, request: Opening | Send, contract: SpawnContract, intent: str
@@ -438,11 +458,12 @@ class Tasks:
             try:
                 await self._save(task)
             except JournalUnavailable as error:
-                raise _pending(request) from error
+                raise _pending(request, task) from error
         index = request_id(request)
         if existing.storage_refused:
             return StorageRefused(
                 id=index,
+                trace_id=task.trace_id,
                 operation_id=request.operation_id,
                 message_id=existing.message_id,
             )
@@ -450,7 +471,7 @@ class Tasks:
             return Sent(
                 id=index, receipt=task.receipt(request, contract, self._clock())
             )
-        raise _pending(request)
+        raise _pending(request, task)
 
     async def _refuse(
         self,
@@ -461,6 +482,41 @@ class Tasks:
         started: float,
     ) -> Sent:
         branch = _conversation_id(request)
+        target = _subject(request, contract, task)
+        if isinstance(request, Opening):
+            target = target_subject(request.target)
+        destination = target if not isinstance(target, Reason) else "subject"
+        entitled = (
+            task is not None
+            and isinstance(request, Send)
+            and task.parent(request, contract.name) is not None
+            and self._allows(contract.name, task.id, task)
+        )
+        parent = (
+            task.opening.restore(task.trace_id)
+            if entitled and task
+            else ot.current()
+            if isinstance(request, Opening)
+            else trace.INVALID_SPAN_CONTEXT
+        )
+        with ot.operation(
+            f"{names.SEND} {destination}", parent=parent, kind=trace.SpanKind.PRODUCER
+        ) as span:
+            refused_trace = UUID(int=ot.current().trace_id)
+            span.set_attribute(names.SYSTEM, "nats")
+            span.set_attribute(names.OPERATION, names.SEND)
+            span.set_attribute(names.DESTINATION, destination)
+            span.set_attribute(names.SENDER, contract.name)
+            span.set_attribute(names.RECIPIENT, recipient(destination) or destination)
+            ot.error(code)
+            ot.counter(names.REFUSALS).add(
+                1,
+                {
+                    names.SENDER: contract.name,
+                    names.RECIPIENT: recipient(destination) or "subject",
+                    names.ERROR: code,
+                },
+            )
         actions = ()
         task_id = None
         used = limit = None
@@ -495,7 +551,7 @@ class Tasks:
             receipt=Refused(
                 code=code,
                 operation_id=request.operation_id,
-                correlation_id=request.correlation_id,
+                trace_id=refused_trace,
                 conversation_id=branch,
                 task_id=task_id,
                 actions=actions,
@@ -510,6 +566,7 @@ class Tasks:
         contract: SpawnContract,
         active: Callable[[], bool],
         max_payload: int = MAX_ENVELOPE_BYTES,
+        publication: PublicationScope | None = None,
     ) -> Reserved | Outcome:
         started = perf_counter()
         branch = _conversation_id(request)
@@ -532,11 +589,21 @@ class Tasks:
                     return await self._refuse(
                         request, contract, Reason.EXPIRED, prior, started
                     )
-                replay = await self._replay(prior, request, contract, intent)
+                with (
+                    ot.resume(prior.opening.restore(prior.trace_id)),
+                    bind_trace(prior.trace_id),
+                ):
+                    replay = await self._replay(prior, request, contract, intent)
                 if isinstance(replay, Reason):
                     return await self._refuse(request, contract, replay, prior, started)
                 if replay:
-                    self._record(prior, branch, contract, request, "replay", started)
+                    with (
+                        ot.resume(prior.opening.restore(prior.trace_id)),
+                        bind_trace(prior.trace_id),
+                    ):
+                        self._record(
+                            prior, branch, contract, request, "replay", started
+                        )
                     return replay
                 task = prior.proposal()
             else:
@@ -561,8 +628,12 @@ class Tasks:
                             ),
                         )
                 task = Task(
+                    opening=ot.saved()
+                    if ot.current().is_valid
+                    and ot.current().trace_id == request.trace_id.int
+                    else ot.Parent(ot.generated(), 0),
                     id=operation,
-                    correlation_id=request.correlation_id,
+                    trace_id=request.trace_id,
                     created=self._clock(),
                     budget=request.budget,
                     rules=request.conversation,
@@ -578,6 +649,8 @@ class Tasks:
                 return await self._refuse(
                     request, contract, result, prior or task, started
                 )
+            if publication:
+                publication.begin(task, request, result)
             await self._save_proposal(task, prior)
             if not self._route(task, subject, contract.name) or not self._allows(
                 contract.name, task.id, task
@@ -660,7 +733,7 @@ class Tasks:
             if message.task_id not in self._tasks:
                 raise SendUnconfirmed(
                     BridgeClosed("task expired during publication"),
-                    request.correlation_id,
+                    message.trace_id,
                     message.operation_id,
                 )
             task = self._tasks[message.task_id]
@@ -681,7 +754,10 @@ class Tasks:
             await self._save(task)
             if refused:
                 return StorageRefused(
-                    id=index, message_id=message.id, operation_id=message.operation_id
+                    id=index,
+                    trace_id=message.trace_id,
+                    message_id=message.id,
+                    operation_id=message.operation_id,
                 )
             return Sent(
                 id=index, receipt=task.receipt(request, contract, self._clock())
@@ -732,22 +808,27 @@ class Tasks:
             else:
                 outcome = decision
                 conversation = None
-            logger.info(
-                "delivery decision",
-                extra={
-                    "task_id": str(item.envelope.task_id),
-                    "envelope_id": str(item.envelope.id),
-                    "reason": reason,
-                    "kind": item.envelope.kind,
-                    "attempt": item.attempt,
-                    "conversation_id": conversation,
-                    "outcome": outcome,
-                    "turns": len(task.deliveries) if task else None,
-                    "used": used,
-                    "limit": limit,
-                    "duration": perf_counter() - started,
-                },
-            )
+            with (
+                ot.resume(task.opening.restore(task.trace_id))
+                if task and item._opening
+                else nullcontext()
+            ):
+                logger.info(
+                    "delivery decision",
+                    extra={
+                        "task_id": str(item.envelope.task_id),
+                        "envelope_id": str(item.envelope.id),
+                        "reason": reason,
+                        "kind": item.envelope.kind,
+                        "attempt": item.attempt,
+                        "conversation_id": conversation,
+                        "outcome": outcome,
+                        "turns": len(task.deliveries) if task else None,
+                        "used": used,
+                        "limit": limit,
+                        "duration": perf_counter() - started,
+                    },
+                )
             if reason and report:
                 notice = Notice(
                     NoticeKind.BUDGET_EXHAUSTED,
@@ -813,6 +894,8 @@ class Tasks:
             prior.confirm(step)
             self._dirty.add(prior.id)
         refusal = prior.refusal(item, step, contract.name)
+        item._opening = prior.opening
+        item._header_digest = step.header_digest
         profile = step.credential_profile
         if refusal is None and profile is not None:
             approved = (
@@ -829,22 +912,27 @@ class Tasks:
             if prior.id in self._dirty:
                 await self._save(prior)
             return Preparation(prior.deadline - self._clock(), profile)
-        task = prior.proposal()
-        decision = refusal or task.admit(item, step, contract)
-        if decision == Reason.TURNS:
-            task.record_refusal(Reason.TURNS)
-        await self._save_proposal(task, prior)
-        if isinstance(decision, Received) and (
-            not self._allows(contract.name, task.id, task)
-            or not eligible()
-            or task.expired(self._clock())
-            or (handoff is not None and not handoff.start(decision))
+        with (
+            ot.resume(prior.opening.restore(prior.trace_id))
+            if ot.current().trace_id != prior.trace_id.int
+            else nullcontext()
         ):
-            await self._undo(task.id, prior)
-            if task.expired(self._clock()):
-                return Reason.EXPIRED
-            raise InterruptedError("handoff withdrawn")
-        return decision
+            task = prior.proposal()
+            decision = refusal or task.admit(item, step, contract)
+            if decision == Reason.TURNS:
+                task.record_refusal(Reason.TURNS)
+            await self._save_proposal(task, prior)
+            if isinstance(decision, Received) and (
+                not self._allows(contract.name, task.id, task)
+                or not eligible()
+                or task.expired(self._clock())
+                or (handoff is not None and not handoff.start(decision))
+            ):
+                await self._undo(task.id, prior)
+                if task.expired(self._clock()):
+                    return Reason.EXPIRED
+                raise InterruptedError("handoff withdrawn")
+            return decision
 
     def observe_wake(self, message: Received) -> None:
         task = self._tasks[message.task_id]
@@ -863,6 +951,8 @@ class Tasks:
     async def close(self) -> None:
         async with self._lock:
             for task in self._tasks.values():
+                if not task.sealed:
+                    ot.active(names.TASKS).add(-1)
                 self.summary(task)
                 if task.id in self._dirty:
                     await self._persist(task)
@@ -895,7 +985,9 @@ async def open_tasks(
             ceiling,
         )
         await owner.restore()
-        maintenance = asyncio.create_task(owner.maintain())
+        maintenance = asyncio.create_task(
+            owner.maintain(), context=without_request_context()
+        )
         try:
             yield owner
         finally:

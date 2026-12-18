@@ -27,7 +27,7 @@ from agentmesh.contract.protocol import Reason, Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.team import Action
 from agentmesh.contract.trace import DeliveryContext
-from agentmesh.logs.context import correlation, current_correlation_id, current_delivery
+from agentmesh.logs.context import bind_trace, current_delivery, current_trace_id
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import StartedRuntime
 from agentmesh.sidecar.notices import NoticeKind
@@ -182,7 +182,7 @@ Check the team's work and return a result or blockers to the owner.
         async def capture(text: str) -> None:
             context = current_delivery()
             if context and context.sender == MANAGER:
-                await self.events.put(Delivery(context, current_correlation_id(), text))
+                await self.events.put(Delivery(context, current_trace_id(), text))
 
         runtime = Lifecycle(capture)
         async with connect(socket) as self.client:
@@ -470,7 +470,7 @@ Check the team's work and return a result or blockers to the owner.
             return
         job.cutoff = max(event.order, job.cutoff)
         try:
-            with correlation(job.parent.trace):
+            with bind_trace(job.parent.trace):
                 sent = await self.client.reply(
                     kind,
                     event.text,

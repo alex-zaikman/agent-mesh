@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 
 from nats.aio.client import DEFAULT_FLUSH_TIMEOUT
 from nats.js import JetStreamContext
@@ -38,6 +40,7 @@ class Delivery:
     _ack: str
     attempt: int
     in_reply_to: str | None
+    headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     async def ack(self, *, timeout: float) -> None:
         """Tell the server this delivery is done."""
@@ -120,6 +123,7 @@ class Consumer:
             )
             raise Rejected(description or status)
         return Delivery(
+            headers=MappingProxyType(received.headers or {}),
             subject=received.subject,
             payload=received.data,
             sequence=received.metadata.sequence.stream,

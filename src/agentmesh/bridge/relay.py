@@ -23,7 +23,7 @@ from agentmesh.contract.relay import (
     Setup,
     Start,
 )
-from agentmesh.contract.trace import CORRELATION_ENV, DELIVERY_ENV
+from agentmesh.contract.trace import DELIVERY_ENV, TRACE_ENV
 
 GUEST_WORKSPACE = "/work"
 
@@ -107,7 +107,7 @@ async def command(
         ),
         SOCKET_ENV: path,
         DELIVERY_ENV: work.delivery.model_dump_json(),
-        CORRELATION_ENV: str(work.correlation_id),
+        TRACE_ENV: work.trace_id.hex,
     }
     try:
         process = await asyncio.create_subprocess_exec(

@@ -24,6 +24,7 @@ or use the demo’s `--nats-server` option for an offline installation.
 The base package supports local messaging, teams and JetStream state and
 files. The `mcp` extra provides `agent-mesh-mcp` and scripted harness
 integration. Install the [Acme adapter](examples/acme) separately.
+The `otel` extra exports traces, metrics and logs over OTLP/HTTP.
 The `slack` extra supports thread replies and owner decisions. Only
 authorized launches get the approval tool. Local tests use a Slack peer
 and separate remote worker processes with direct and leaf TLS connections

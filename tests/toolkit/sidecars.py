@@ -36,7 +36,7 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.wire import UnknownFields
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import bind_trace
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.durable import _deliver
 from agentmesh.sidecar.generation import RuntimeFactory
@@ -187,7 +187,7 @@ class Sidecars:
 
     async def publish(self, *messages: Work) -> None:
         for item in messages:
-            with correlation(item.correlation_id):
+            with bind_trace(item.trace_id):
                 item.receipt = await self.tasks.start_task(
                     "observer",
                     item.target,
@@ -267,7 +267,7 @@ async def opening_delivery(
         requester=sender.name,
         target=worker.name,
         payload="input",
-        correlation_id=uuid7(),
+        trace_id=uuid7(),
         operation_id=uuid7(),
         budget=Budget(),
         conversation=presets.request_reply(),

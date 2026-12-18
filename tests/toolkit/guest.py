@@ -62,7 +62,7 @@ async def admitted_work(payload: str) -> Start:
         return Start(
             challenge=uuid4(),
             delivery=DeliveryContext.model_validate(received, from_attributes=True),
-            correlation_id=message.correlation_id,
+            trace_id=message.trace_id,
             payload=payload,
         )
 

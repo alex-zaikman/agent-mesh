@@ -32,12 +32,14 @@ def local_database(path: Path) -> URL:
 def assert_turn_trace(
     store: Path, state: Path, receipt: SendReceipt, names: set[str]
 ) -> None:
-    """Follow the operator's correlation ID across both persistent stores."""
+    """Follow the operator's trace ID across both persistent stores."""
     (task_db,) = store.rglob("*.sqlite")
     (worker_db,) = state.glob("*.sqlite")
-    correlation = receipt.correlation_id
+    trace = receipt.trace_id
     with open_engine(local_database(task_db)) as engine, engine.connect() as db:
-        query = select(tasks.c.id).where(tasks.c.correlation_id == correlation)
+        query = select(tasks.c.id).where(
+            tasks.c.trace_id == trace, tasks.c.id == str(receipt.task_id)
+        )
         assert db.scalars(query).one() == str(receipt.task_id)
     with open_engine(local_database(worker_db)) as engine, engine.connect() as db:
         query = (
@@ -45,8 +47,8 @@ def assert_turn_trace(
             .join(GrantRecord, allocations.c.sandbox_id == GrantRecord.sandbox_id)
             .join(MutationRecord, MutationRecord.grant_id == GrantRecord.grant_id)
             .where(
-                allocations.c.correlation_id == correlation,
-                GrantRecord.correlation_id == correlation,
+                allocations.c.trace_id == trace,
+                GrantRecord.trace_id == trace,
                 GrantRecord.task_id == str(receipt.task_id),
             )
         )

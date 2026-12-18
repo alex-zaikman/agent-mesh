@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from uuid import UUID
 
 from agentmesh.broker.directory import Credential, Directory
@@ -21,8 +22,8 @@ from agentmesh.broker.server import RunningServer
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.context import (
-    correlation,
-    current_correlation_id,
+    bind_trace,
+    current_trace_id,
     log_identity,
     without_request_context,
 )
@@ -49,6 +50,8 @@ from agentmesh.spawner.errors import (
 from agentmesh.spawner.operations import Operation, agent_owned
 from agentmesh.spawner.paths import socket_path
 from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +65,7 @@ class AgentNotice:
     launch_id: UUID
     notice: Notice
     operation_id: UUID
-    correlation_id: UUID
+    trace_id: UUID
 
 
 class Agent:
@@ -211,11 +214,16 @@ class Launch:
 
     async def _run(self) -> None:
         self._log("launch started", self.operation)
-        failure = await self._serve()
+        self._started = perf_counter()
+        ot.active(names.LAUNCHES).add(1)
+        try:
+            failure = await self._serve()
+        finally:
+            ot.active(names.LAUNCHES).add(-1)
         operation = self._stop_operation or self.operation
         cleanup: CleanupUnconfirmed | None = None
         with (
-            correlation(operation.correlation_id),
+            bind_trace(operation.trace_id),
             log_identity(**self._identity(operation)),
         ):
             try:
@@ -253,7 +261,7 @@ class Launch:
             self._log("launch ended", operation)
         if failure is not None:
             failure.add_note(
-                f"launch_id={self.operation.id} correlation_id={self.operation.correlation_id}"
+                f"launch_id={self.operation.id} trace_id={self.operation.trace_id.hex}"
             )
         if cleanup is not None and failure is not None:
             raise ExceptionGroup("launch and cleanup failed", [failure, cleanup])
@@ -278,11 +286,18 @@ class Launch:
             async with asyncio.timeout_at(startup_deadline):
                 try:
                     with (
-                        correlation(self.operation.correlation_id),
+                        bind_trace(self.operation.trace_id),
                         log_identity(**self._identity(self.operation)),
+                        ot.operation(
+                            names.LAUNCH,
+                            parent=self.operation.parent.restore(
+                                self.operation.trace_id
+                            ),
+                        ) as span,
                     ):
+                        span.set_attribute(names.LAUNCH_ID, str(self.operation.id))
                         self._issue = asyncio.create_task(self._provision())
-                    await self._issue
+                        await self._issue
                 except Unconfirmed as error:
                     self._credential = error.credential
                     raise
@@ -358,7 +373,7 @@ class Launch:
         token = agent_owned.set(True)
         try:
             with (
-                correlation(None),
+                bind_trace(None),
                 log_identity(
                     mesh_id=str(self.mesh_id),
                     launch_id=str(self.operation.id),
@@ -381,6 +396,7 @@ class Launch:
                     password=credential.password,
                     inbox_prefix=credential.inbox_prefix,
                 ) as supervisor:
+                    ot.duration(names.STARTUP).record(perf_counter() - self._started)
                     self.ready.set_result(supervisor)
                     await supervisor.wait_stopping()
         finally:
@@ -421,12 +437,20 @@ class Launch:
             await asyncio.gather(stopping, closed, return_exceptions=True)
         operation = self._stop_operation or self.operation
         with (
-            correlation(operation.correlation_id),
+            bind_trace(operation.trace_id),
             log_identity(**self._identity(operation)),
         ):
             await self._retire()
 
     async def _retire(self) -> None:
+        operation = self._stop_operation or self.operation
+        with ot.operation(
+            names.RETIRE, parent=operation.parent.restore(operation.trace_id)
+        ) as span:
+            span.set_attribute(names.LAUNCH_ID, str(self.operation.id))
+            await self._cleanup()
+
+    async def _cleanup(self) -> None:
         credential = self._credential
         if credential is None or self._server.returncode is not None:
             return
@@ -486,7 +510,7 @@ class Launch:
                     self.operation.id,
                     notice,
                     operation.id,
-                    current_correlation_id() or operation.correlation_id,
+                    current_trace_id() or operation.trace_id,
                 )
             )
 

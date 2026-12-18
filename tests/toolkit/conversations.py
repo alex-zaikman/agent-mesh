@@ -102,7 +102,7 @@ def opening(budget: Budget | None = None) -> Opening:
         budget=budget or Budget(),
         delegates={},
         operation_id=uuid7(),
-        correlation_id=uuid7(),
+        trace_id=uuid7(),
     )
 
 
@@ -126,7 +126,6 @@ async def reserve(owner: Tasks, request: Opening | Send) -> Envelope:
 def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
     return Send(
         id=1,
-        correlation_id=uuid7(),
         payload="reply",
         operation_id=operation or uuid7(),
         conversation_id=parent.conversation_id,

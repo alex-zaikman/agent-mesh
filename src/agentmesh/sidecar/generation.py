@@ -27,6 +27,7 @@ from agentmesh.sidecar.grants import ProfiledFactory
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.sandbox import DedicatedTurns, recover
+from agentmesh.sidecar.tracing import DeliveryScope
 
 
 @dataclass(frozen=True)
@@ -255,38 +256,47 @@ class Generation:
         link: AgentLink,
         settings: SidecarSettings,
     ) -> None:
-        envelope = await link.claim(
-            lambda: self.can_dispatch() and not link.has_waiter(), wake=True
-        )
-        if envelope is None:
+        item = link.inbox
+        if item is None:
             return
-        link.wake = envelope
-        link.turn_active = True
-        loop = asyncio.get_running_loop()
-        if link.authority:
-            link.authority.wake = envelope
-            link.authority.deadline = loop.time() + settings.turn_timeout
-        stall = loop.call_later(
-            settings.turn_timeout + settings.shutdown_timeout, self._stop_stalled, link
-        )
-        try:
-            with message_context(envelope):
-                link.observe_wake(envelope)
-                success = await self._wake_scoped(
-                    runtime, envelope, settings.turn_timeout
-                )
-                link.settle(Settlement.ACK if success else Settlement.RETRY)
-        finally:
+        with DeliveryScope(link.generation) as delivery:
+            envelope = await link.claim(
+                lambda: self.can_dispatch() and not link.has_waiter(), wake=True
+            )
+            if envelope is None:
+                return
+            delivery.begin(item)
+            delivery.attach()
+            link.wake = envelope
+            link.turn_active = True
+            loop = asyncio.get_running_loop()
             if link.authority:
-                if link.authority.after_wake:
-                    self._report(link.authority.after_wake)
-                    link.authority.after_wake = None
-                link.authority.wake = None
-                link.authority.deadline = None
-            link.wake = None
-            link.turn_active = False
-            link.notify()
-            stall.cancel()
+                link.authority.wake = envelope
+                link.authority.deadline = loop.time() + settings.turn_timeout
+            stall = loop.call_later(
+                settings.turn_timeout + settings.shutdown_timeout,
+                self._stop_stalled,
+                link,
+            )
+            try:
+                with message_context(envelope):
+                    link.observe_wake(envelope)
+                    success = await self._wake_scoped(
+                        runtime, envelope, settings.turn_timeout
+                    )
+                    delivery.success = success
+                    link.settle(Settlement.ACK if success else Settlement.RETRY)
+            finally:
+                if link.authority:
+                    if link.authority.after_wake:
+                        self._report(link.authority.after_wake)
+                        link.authority.after_wake = None
+                    link.authority.wake = None
+                    link.authority.deadline = None
+                link.wake = None
+                link.turn_active = False
+                link.notify()
+                stall.cancel()
 
     async def _wake_scoped(
         self, runtime: Runtime, envelope: Received, timeout: float

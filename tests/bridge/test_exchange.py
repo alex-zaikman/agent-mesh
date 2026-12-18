@@ -1,4 +1,4 @@
-"""Deliveries, typed payloads, and correlation over a real sidecar socket."""
+"""Deliveries, typed payloads, and bind_trace over a real sidecar socket."""
 
 from __future__ import annotations
 
@@ -28,9 +28,10 @@ from agentmesh.contract.protocol import (
     Sent,
     Wait,
 )
-from agentmesh.logs.context import correlation, current_correlation_id, current_delivery
+from agentmesh.logs.context import bind_trace, current_delivery, current_trace_id
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.messages import (
+    KNOWN_ID,
     RECEIPT,
     REPLY,
     REPLY_OPTIONS,
@@ -59,7 +60,6 @@ class TestExchange:
             assert request == Send(
                 **REPLY,
                 id=request.id,
-                correlation_id=request.correlation_id,
                 payload=model.model_dump_json(),
             )
             message_id = uuid4()
@@ -69,7 +69,7 @@ class TestExchange:
                     receipt=SendReceipt(
                         **RECEIPT,
                         message_id=message_id,
-                        correlation_id=request.correlation_id,
+                        trace_id=KNOWN_ID,
                     ),
                 )
             )
@@ -79,7 +79,7 @@ class TestExchange:
             request = await link.request()
             assert request == Wait(id=request.id, timeout=30)
             delivered = received(
-                correlation_id=uuid4(),
+                trace_id=uuid4(),
                 sender="reviewer",
                 target="agent.author",
                 payload=model.model_dump_json(),
@@ -115,7 +115,7 @@ class TestExchange:
                     receipt=SendReceipt(
                         **RECEIPT,
                         message_id=second_id,
-                        correlation_id=second_request.correlation_id,
+                        trace_id=KNOWN_ID,
                     ),
                 )
             )
@@ -128,7 +128,7 @@ class TestExchange:
                     receipt=SendReceipt(
                         **RECEIPT,
                         message_id=first_id,
-                        correlation_id=first_request.correlation_id,
+                        trace_id=KNOWN_ID,
                     ),
                 )
             )
@@ -150,7 +150,7 @@ class TestExchange:
                     receipt=SendReceipt(
                         **{**RECEIPT, "operation_id": uuid4()},
                         message_id=uuid4(),
-                        correlation_id=request.correlation_id,
+                        trace_id=KNOWN_ID,
                     ),
                 )
             )
@@ -206,7 +206,7 @@ class TestExchange:
             with pytest.raises(ValidationError):
                 parse_payload(
                     received(
-                        correlation_id=uuid4(),
+                        trace_id=uuid4(),
                         sender="author",
                         target="agent.reviewer",
                         payload='{"text": 1}',
@@ -239,7 +239,7 @@ class TestExchange:
                 assert delivery.message_id == message.id
                 assert delivery.delivery_attempt == message.delivery_attempt
                 assert delivery.in_reply_to == message.in_reply_to
-                assert current_correlation_id() == message.correlation_id
+                assert current_trace_id() == message.trace_id
             await sent
             assert current_delivery() is None
 
@@ -249,19 +249,19 @@ async def test_receive_restores_the_outer_scope_after_cancellation(
     peer: SidecarPeer,
 ) -> None:
     outer = uuid4()
-    message = received(correlation_id=uuid4())
+    message = received(trace_id=uuid4())
     entered = asyncio.Event()
 
     async def receive(bridge: BridgeClient) -> UUID | None:
-        with correlation(outer):
+        with bind_trace(outer):
             try:
                 async with bridge.receive() as envelope:
                     assert envelope == message
-                    assert current_correlation_id() == message.correlation_id
+                    assert current_trace_id() == message.trace_id
                     entered.set()
                     await asyncio.Event().wait()
             except asyncio.CancelledError:
-                return current_correlation_id()
+                return current_trace_id()
         raise AssertionError("scoped receive was not cancelled")
 
     async with connect(peer.path) as bridge:
@@ -272,4 +272,4 @@ async def test_receive_restores_the_outer_scope_after_cancellation(
         await entered.wait()
         delivering.cancel()
         assert await delivering == outer
-        assert current_correlation_id() is None
+        assert current_trace_id() is None

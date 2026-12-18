@@ -46,7 +46,7 @@ class TestDaemonModel:
                             "count": turns,
                             "pid": pid,
                             "payload": payload,
-                            "correlation_id": None,
+                            "trace_id": None,
                         }
                         await daemon.command("accepted")
                         await daemon.command("done")

@@ -214,7 +214,6 @@ class WorkerGate:
                 ok=True,
                 sent=a_sent(
                     id=send.id,
-                    correlation_id=send.correlation_id,
                     operation_id=send.operation_id,
                 ),
             )

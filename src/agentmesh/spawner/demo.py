@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from pydantic import RootModel
 
-from agentmesh.bridge import Kind
+from agentmesh.bridge import Kind, SendReceipt
 from agentmesh.bridge.client import connect
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
@@ -22,7 +22,12 @@ from agentmesh.spawner import (
 )
 
 
-async def exchange(executable: Path, text: str) -> str:
+async def exchange(
+    executable: Path,
+    text: str,
+    *,
+    on_receipt: Callable[[SendReceipt], None] | None = None,
+) -> str:
     """Start two agents and return the worker's reply."""
     loop = asyncio.get_running_loop()
     answer: asyncio.Future[str] = loop.create_future()
@@ -59,6 +64,8 @@ async def exchange(executable: Path, text: str) -> str:
             )
             if isinstance(sent, Refused):
                 raise RuntimeError(f"Task refused ({sent.code})")  # noqa: TRY004 - domain refusal
+            if on_receipt:
+                on_receipt(sent)
             result = await answer
         await agent.stop()
         return result

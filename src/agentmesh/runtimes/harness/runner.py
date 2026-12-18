@@ -5,19 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from opentelemetry import trace
+
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.trace import WAKE_DELIVERY_FIELD, DeliveryContext
 from agentmesh.logs.context import current_delivery
 from agentmesh.proc.child import drain
-from agentmesh.runtimes.harness.api import Command, Launch
+from agentmesh.runtimes.harness.api import Command, Launch, TurnResult
 from agentmesh.runtimes.harness.native import Gate, Report, app_server
 from agentmesh.runtimes.launch import Child
 from agentmesh.runtimes.lifecycle import join_shutdown
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 logger = logging.getLogger(__name__)
 type Observer = Callable[[DeliveryContext, str], None]
@@ -79,6 +84,30 @@ async def invoke(child: Child, data: bytes) -> bytes:
         await join_shutdown(asyncio.create_task(cleanup()))
 
 
+def record_usage(agent: str, result: TurnResult) -> None:
+    span = trace.get_current_span()
+    if isinstance(result.usage, dict):
+        for direction, key, attribute in (
+            ("input", "input_tokens", names.INPUT),
+            ("output", "output_tokens", names.OUTPUT),
+            ("cached", "cached_input_tokens", names.CACHED),
+        ):
+            value = result.usage.get(key)
+            if direction == "cached" and value is None:
+                value = result.usage.get("cache_read_input_tokens")
+            if type(value) is int and 0 <= value < 2**63:
+                span.set_attribute(attribute, value)
+                ot.counter(names.TOKENS).add(
+                    value, {names.AGENT: agent, names.DIRECTION: direction}
+                )
+    if (
+        isinstance(result.cost, (float, int))
+        and 0 <= result.cost < 2**63
+        and math.isfinite(result.cost)
+    ):
+        span.set_attribute(names.COST, float(result.cost))
+
+
 class Runner:
     def __init__(
         self,
@@ -93,6 +122,8 @@ class Runner:
         report: Report | None = None,
     ) -> None:
         self.launch = launch
+        if gate and launch.agent_telemetry_endpoint:
+            raise ValueError("app-server cannot export agent telemetry")
         self.gate = gate
         self.report = report
         self.command = command
@@ -123,6 +154,7 @@ class Runner:
         if len(data) > MAX_FRAME_BYTES:
             raise ValueError("CLI input limit exceeded")
         data.decode()
+        result = None
         try:
             args = (
                 self.command.server_args
@@ -137,6 +169,8 @@ class Runner:
                 2,
                 cwd=self.launch.workspace,
                 group=True,
+                propagate=self.command.propagate and not self.gate,
+                telemetry_env=self.command.telemetry_env if not self.gate else None,
             )
             if self.gate:
                 assert self.report
@@ -151,7 +185,8 @@ class Runner:
                 )
             else:
                 output = await invoke(child, data)
-                session = self.command.read_session(output)
+                result = self.command.read_session(output)
+                session = result.session
             if (
                 not isinstance(session, str)
                 or not session.strip()
@@ -163,6 +198,8 @@ class Runner:
             if previous:
                 raise HarnessResumeError("session restoration failed") from None
             raise RuntimeError("harness turn failed") from None
+        if result is not None:
+            record_usage(self.launch.name, result)
         updated = self.sessions | {key: session}
         self._save(updated)
         self.sessions = updated

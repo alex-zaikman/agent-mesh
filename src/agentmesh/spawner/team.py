@@ -46,6 +46,8 @@ from agentmesh.spawner.operations import agent_owned
 from agentmesh.spawner.policy import HarnessProfile, ManagementPolicy
 from agentmesh.spawner.remote import Proxy, binding
 from agentmesh.spawner.transport import RemoteLink, RemoteUnavailable
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -637,59 +639,71 @@ class Team:
     async def _operate(
         self, name: str, request: Manage, wake: Received, current: Callable[[], bool]
     ) -> ManagementResult:
-        denied = ManagementResult(
-            result=ManagementStatus.DENIED, operation_id=request.operation_id
-        )
-        try:
-            async with asyncio.timeout(self.tasks.remaining(wake.task_id)), self._lock:
-                parent = next(
-                    (m for m in self._members.values() if m.agent.name == name), None
-                )
-                if (
-                    not parent
-                    or not self.tasks.remaining(wake.task_id)
-                    or not parent.spec.policy
-                    or not current()
-                    or not parent.authority.allows(wake.task_id)
-                    or request.action not in parent.authority.actions
-                ):
-                    return denied
-                children = {
-                    key: m
-                    for key, m in self._members.items()
-                    if m.spec.parent == parent.agent.launch_id
-                    and m.authority.task_id in (None, wake.task_id)
-                }
-                if request.action == Action.LIST:
-                    return ManagementResult(
-                        result=ManagementStatus.OK,
-                        children=tuple(
-                            sorted(
-                                (m.info() for m in children.values()),
-                                key=lambda c: c.name,
-                            )
-                        ),
-                    )
-                reservation = Reservation(
-                    self.tasks, parent.agent.launch_id, wake, request, current, name
-                )
-                if replay := await reservation.reserve(
-                    parent.spec.policy.max_creations
-                ):
-                    return replay
-                try:
-                    return await self._apply(
-                        parent, parent.spec.policy, children, reservation
-                    )
-                except ValueError, SendRefused, AgentNameInUse:
-                    return await reservation.finish(denied)
-        except ValueError, SendRefused:
-            return denied
-        except Exception:  # noqa: BLE001 - do not expose host failures
-            logger.warning("management interrupted operation=%s", request.operation_id)
-            return ManagementResult(
-                result=ManagementStatus.UNCONFIRMED, operation_id=request.operation_id
+        with ot.operation(
+            names.MANAGE,
+            parent=self.tasks.opening_context(wake),
+            identity=wake.trace_id,
+        ):
+            denied = ManagementResult(
+                result=ManagementStatus.DENIED, operation_id=request.operation_id
             )
+            try:
+                async with (
+                    asyncio.timeout(self.tasks.remaining(wake.task_id)),
+                    self._lock,
+                ):
+                    parent = next(
+                        (m for m in self._members.values() if m.agent.name == name),
+                        None,
+                    )
+                    if (
+                        not parent
+                        or not self.tasks.remaining(wake.task_id)
+                        or not parent.spec.policy
+                        or not current()
+                        or not parent.authority.allows(wake.task_id)
+                        or request.action not in parent.authority.actions
+                    ):
+                        return denied
+                    children = {
+                        key: m
+                        for key, m in self._members.items()
+                        if m.spec.parent == parent.agent.launch_id
+                        and m.authority.task_id in (None, wake.task_id)
+                    }
+                    if request.action == Action.LIST:
+                        return ManagementResult(
+                            result=ManagementStatus.OK,
+                            children=tuple(
+                                sorted(
+                                    (m.info() for m in children.values()),
+                                    key=lambda c: c.name,
+                                )
+                            ),
+                        )
+                    reservation = Reservation(
+                        self.tasks, parent.agent.launch_id, wake, request, current, name
+                    )
+                    if replay := await reservation.reserve(
+                        parent.spec.policy.max_creations
+                    ):
+                        return replay
+                    try:
+                        return await self._apply(
+                            parent, parent.spec.policy, children, reservation
+                        )
+                    except ValueError, SendRefused, AgentNameInUse:
+                        return await reservation.finish(denied)
+            except ValueError, SendRefused:
+                return denied
+            except Exception:  # noqa: BLE001 - do not expose host failures
+                logger.warning(
+                    "management interrupted operation=%s", request.operation_id
+                )
+                return ManagementResult(
+                    result=ManagementStatus.UNCONFIRMED,
+                    operation_id=request.operation_id,
+                )
 
     async def _apply(
         self,

@@ -1,0 +1,126 @@
+"""An optional outbound operator connection, independent of agent delivery."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
+from functools import cache
+from weakref import WeakSet
+
+from opentelemetry import metrics
+
+from agentmesh.broker.directory import Directory
+from agentmesh.bus import advisories
+from agentmesh.bus.client import Connection, Subscription, connect
+from agentmesh.bus.errors import BusError
+from agentmesh.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
+
+POLL_SECONDS = 5
+
+
+class Snapshot:
+    def __init__(self) -> None:
+        self.values: dict[str, list[metrics.Observation]] = {}
+
+    async def refresh(self, bus: Connection, directory: Directory) -> None:
+        messages, size = await advisories.stream_state(bus, POLL_SECONDS)
+        stream = {names.STREAM: MESH_STREAM}
+        values = {
+            names.MESSAGES: [metrics.Observation(messages, stream)],
+            names.BYTES: [metrics.Observation(size, stream)],
+            names.PENDING: [],
+            names.ACK_PENDING: [],
+        }
+        for subject, consumer in directory.consumer_pairs():
+            pending, ack, _ = await advisories.consumer_state(
+                bus, subject, consumer, POLL_SECONDS
+            )
+            attrs = {**stream, names.CONSUMER: consumer}
+            values[names.PENDING].append(metrics.Observation(pending, attrs))
+            values[names.ACK_PENDING].append(metrics.Observation(ack, attrs))
+        self.values = values
+
+
+@cache
+def snapshots() -> WeakSet[Snapshot]:
+    live: WeakSet[Snapshot] = WeakSet()
+    meter = metrics.get_meter(names.SCOPE)
+    for name in (names.PENDING, names.ACK_PENDING, names.MESSAGES, names.BYTES):
+        meter.create_observable_gauge(
+            name,
+            callbacks=[
+                lambda _, key=name: [
+                    sample
+                    for snapshot in live
+                    for sample in snapshot.values.get(key, ())
+                ]
+            ],
+        )
+    return live
+
+
+async def count(sub: Subscription) -> None:
+    while True:
+        if event := advisories.decode(await sub.next(None)):
+            ot.counter(names.ADVISORIES).add(
+                1, {names.EVENT: event.event, names.STREAM: event.stream}
+            )
+
+
+async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
+    credential = directory.operator_credential()
+    snapshot = Snapshot()
+    snapshots().add(snapshot)
+    try:
+        async with (
+            connect(
+                url,
+                user=credential.user,
+                password=credential.password,
+                inbox_prefix=credential.inbox_prefix,
+                bounded_close=True,
+            ) as bus,
+            asyncio.TaskGroup() as group,
+        ):
+            for subject in CONSUMER_ADVISORIES:
+                group.create_task(count(await bus.subscribe(subject)))
+            await bus.flush()
+            ready.set()
+            while True:
+                try:
+                    await snapshot.refresh(bus, directory)
+                except BusError:
+                    snapshot.values = {}
+                await asyncio.sleep(POLL_SECONDS)
+    except* BusError:
+        pass
+    finally:
+        snapshots().discard(snapshot)
+        ready.set()
+
+
+@asynccontextmanager
+async def monitor(
+    enabled: bool, url: str, directory: Directory
+) -> AsyncGenerator[None]:
+    provider = metrics.get_meter_provider()
+    # The API returns a deferred proxy until a host installs a provider.
+    if (
+        not enabled
+        or isinstance(provider, metrics.NoOpMeterProvider)
+        or type(provider).__module__ == "opentelemetry.metrics._internal"
+    ):
+        yield
+        return
+    ready = asyncio.Event()
+    task = asyncio.create_task(observe(url, directory, ready))
+    try:
+        await ready.wait()
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task

@@ -29,6 +29,7 @@ from agentmesh.contract.storage import (
     Store,
     tools,
 )
+from agentmesh.contract.trace import parse_trace_id
 from agentmesh.sidecar.storage import reply
 from agentmesh.spawner import Mesh
 from tests.toolkit.broker_relay import BrokerRelay
@@ -76,7 +77,9 @@ async def client(
 async def call(mcp: Client, op: Op, **arguments: Any) -> Result:
     response = await mcp.call_tool(op, arguments)
     assert not response.is_error, response.content
-    return Result.model_validate_json(json.dumps(response.structured_content))
+    fields = dict(response.structured_content)
+    assert parse_trace_id(fields.pop("trace_id"))
+    return Result.model_validate_json(json.dumps(fields))
 
 
 async def refused_publish(mesh: Mesh, name: str, subject: str) -> None:

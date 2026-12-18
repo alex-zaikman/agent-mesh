@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid7
@@ -34,6 +34,7 @@ from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.storage import Budget as StateBudget
 from agentmesh.sidecar.tasks import Tasks, open_tasks
+from agentmesh.spawner.advisories import monitor
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
 from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
@@ -51,6 +52,8 @@ from agentmesh.spawner.harness import (
 )
 from agentmesh.spawner.operations import Operation, agent_owned
 from agentmesh.spawner.storage import provision
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 
 class Mesh:
@@ -431,9 +434,21 @@ class Mesh:
 
 
 @asynccontextmanager
+async def _startup(operation: Operation):
+    with ExitStack() as stack:
+        stack.enter_context(
+            ot.operation(
+                names.START, parent=operation.parent.restore(operation.trace_id)
+            )
+        )
+        yield stack
+
+
+@asynccontextmanager
 async def open_mesh(
     config: ServerConfig,
     *,
+    jetstream_metrics: bool = False,
     settings: SidecarSettings | None = None,
     state: tuple[Bucket, ...] = (),
     runtime_builder: RuntimeBuilder = local_builder,
@@ -461,7 +476,9 @@ async def open_mesh(
     options = settings or SidecarSettings()
     try:
         async with (
+            _startup(operation) as startup,
             provision(config, state, options) as (server, directory, backends),
+            monitor(jetstream_metrics and config.jetstream, server.url, directory),
             open_tasks(
                 server.store_dir,
                 default_conversation=default_conversation,
@@ -469,6 +486,7 @@ async def open_mesh(
                 ceiling=ceiling,
             ) as tasks,
         ):
+            startup.close()
             operation.log("mesh opened", mesh_id=str(operation.id))
             mesh = Mesh(
                 server,

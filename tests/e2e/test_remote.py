@@ -173,6 +173,7 @@ async def test_remote_card_belongs_to_original_caller(
                 thread, Update(f"{status} recorded. Awaiting the caller's outcome.")
             )
             assert (await pending).structured_content == {
+                "trace_id": worker.trace_id.hex,
                 "operation_id": data["operation_id"],
                 "result": expected,
             }
@@ -184,6 +185,7 @@ async def test_remote_card_belongs_to_original_caller(
             )
             repeat = await client.call_tool(APPROVAL_TOOL, data)
             assert repeat.structured_content == {
+                "trace_id": worker.trace_id.hex,
                 "operation_id": data["operation_id"],
                 "result": "unavailable",
             }

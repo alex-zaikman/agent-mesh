@@ -12,7 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from agentmesh.bridge.client import connect
-from agentmesh.logs.context import current_delivery
+from agentmesh.logs.context import current_delivery, current_trace_id
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.spawner import (
     Kind,
@@ -40,8 +40,10 @@ async def respond(path: Path) -> AsyncGenerator[StartedRuntime]:
         async with connect(path) as client:
             receipt = await client.reply(Kind.RESULT, "verified")
             assert receipt.task_id == wake.task_id and hasattr(receipt, "message_id")
+            assert receipt.trace_id == current_trace_id()
             logger.info(
-                "replied task=%s branch=%s parent=%s operation=%s",
+                "replied trace=%s task=%s branch=%s parent=%s operation=%s",
+                receipt.trace_id.hex,
                 wake.task_id,
                 wake.conversation_id,
                 wake.message_id,
@@ -65,11 +67,13 @@ async def owner(link: RemoteLink) -> None:
         assert (
             result.task_id == opening.task_id
             and result.in_reply_to == opening.message_id
+            and manager.trace_id == opening.trace_id
         )
         assert result.kind == Kind.RESULT and await manager.turns.get() == "verified"
         await team.wait_remote(proxy, opening.message_id)
         logger.info(
-            "verified launch=%s task=%s branch=%s parent=%s hops=%s",
+            "verified trace=%s launch=%s task=%s branch=%s parent=%s hops=%s",
+            opening.trace_id.hex,
             proxy.launch_id,
             result.task_id,
             result.conversation_id,

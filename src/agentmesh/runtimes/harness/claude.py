@@ -59,4 +59,15 @@ class ClaudeCode(Harness):
         def arguments(previous: str | None) -> tuple[str, ...]:
             return tuple(args) + (("--resume", previous) if previous else ())
 
-        yield Command(arguments, result_session)
+        env = {}
+        if endpoint := launch.agent_telemetry_endpoint:
+            env = {
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_TRACES_EXPORTER": "otlp",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_METRICS_EXPORTER": "otlp",
+            }
+        yield Command(arguments, result_session, propagate=True, telemetry_env=env)

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
 from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.subjects import CONCRETE_SUBJECT, AgentName
+from agentmesh.contract.trace import TraceId
 from agentmesh.contract.wire import (
     Count,
     UnknownFields,
@@ -29,7 +30,7 @@ class Message[Branch](WireModel):
     """One message: who sent it, the subject it is for, and its text."""
 
     id: UUID = Field(default_factory=uuid7)
-    correlation_id: UUID
+    trace_id: TraceId
     sender: AgentName
     target: str
     payload: str

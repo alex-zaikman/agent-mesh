@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
 from agentmesh.credentials.grants import Grant, GrantDenied
-from agentmesh.logs.context import correlation, current_delivery, message_context
+from agentmesh.logs.context import current_delivery, message_context
 from agentmesh.runtimes.lifecycle import join_operation
 from agentmesh.runtimes.sandbox import (
     AllocationMode,
@@ -26,7 +26,8 @@ from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.session import Session
 from agentmesh.sidecar.state import Incoming
-from agentmesh.sidecar.tasks import Handoff
+from agentmesh.sidecar.tasks import Handoff, Preparation
+from agentmesh.sidecar.tracing import DeliveryScope
 
 
 @asynccontextmanager
@@ -138,13 +139,18 @@ class DedicatedTurns:
         item = self.link.inbox
         if item is None:
             return
-        with correlation(item.envelope.correlation_id, message_id=item.envelope.id):
-            await self._run_attempt(item)
+        with DeliveryScope(self.link.generation) as delivery:
+            window = await self.link.prepare()
+            if not window or not self.dispatching():
+                return
+            delivery.begin(item)
+            self._delivery = delivery
+            try:
+                await self._run_attempt(item, window)
+            finally:
+                self._delivery = None
 
-    async def _run_attempt(self, item: Incoming) -> None:
-        window = await self.link.prepare()
-        if not window or not self.dispatching():
-            return
+    async def _run_attempt(self, item: Incoming, window: Preparation) -> None:
         loop = asyncio.get_running_loop()
         self.deadline = min(
             loop.time() + min(window.remaining, self.settings.turn_timeout),
@@ -202,6 +208,8 @@ class DedicatedTurns:
                     await join_operation(self.draining)
                     self.draining = None
                 self.active = None
+            assert self._delivery
+            self._delivery.success = outcome == Settlement.ACK
             self.link.settle(outcome)
             self.link.turn_active = False
             self.link.notify()
@@ -248,7 +256,7 @@ class DedicatedTurns:
             start = Start(
                 challenge=uuid4(),
                 delivery=delivery,
-                correlation_id=wake.correlation_id,
+                trace_id=wake.trace_id,
                 payload=wake.payload,
             )
         if not self.live() or not sandbox.can_start():
@@ -270,6 +278,8 @@ class DedicatedTurns:
                 )
                 if wake is None:
                     raise InterruptedError("handoff refused")
+                assert self._delivery
+                self._delivery.attach()
                 with message_context(wake):
                     await self._run_session(sandbox, wake, *local, *remote)
 

@@ -16,7 +16,7 @@ from agentmesh.contract.files import Result, StateReply, pack
 from agentmesh.contract.storage import BLOCK_BYTES, Op, Status
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.mcpprocess import launch_shim
-from tests.toolkit.messages import REPLY_OPTIONS, a_sent
+from tests.toolkit.messages import KNOWN_ID, REPLY_OPTIONS, a_sent
 from tests.toolkit.processes import guard_process_test
 from tests.toolkit.storage import PausedSource, shim, state_reply
 
@@ -46,7 +46,7 @@ async def test_cancel_write_leaves_message_socket_usable(peer: SidecarPeer) -> N
         assert await state.reader.read() == b""
         response = a_sent(
             id=send.id,
-            correlation_id=send.correlation_id,
+            trace_id=KNOWN_ID,
             operation_id=send.operation_id,
         )
         await messaging.reply(response)
@@ -60,7 +60,7 @@ async def test_wrong_operation_receipt_is_unknown(peer: SidecarPeer) -> None:
     await link.reply(
         StateReply(
             id=request.id,
-            correlation_id=request.correlation_id,
+            trace_id=KNOWN_ID,
             operation_id=request.operation_id,
             op=Op.GET,
             result=Result(revision="1"),
@@ -80,13 +80,12 @@ async def test_mcp_rejects_incomplete_write_receipt(
         )
         link = await peer.connection()
         request = await link.request()
-        await link.reply(state_reply(request, result))
+        receipt = state_reply(request, result)
+        await link.reply(receipt)
         response = await pending
         assert response.is_error
         assert response.content[0].text == Status.UNKNOWN
-        assert response.structured_content == {
-            "correlation_id": str(request.correlation_id)
-        }
+        assert response.structured_content == {"trace_id": receipt.trace_id.hex}
 
 
 @guard_process_test
@@ -178,7 +177,7 @@ async def test_missing_socket_is_unavailable_before_dispatch(tmp_path: Path) -> 
         )
         assert response.is_error
         assert response.content[0].text == Status.UNAVAILABLE
-        assert response.structured_content["correlation_id"]
+        assert response.structured_content is None
     with pytest.raises(StateError, match=Status.UNAVAILABLE):
         await StateClient(path).put("data", "k", b"")
 

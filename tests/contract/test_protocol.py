@@ -70,7 +70,6 @@ class TestWireProtocol:
             pytest.param(
                 a_send(id=1, payload="hello"),
                 b'{"type":"send","id":1,'
-                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"in_reply_to":"01a258c6-89b3-7527-854f-558b3f537cf6",'
@@ -81,7 +80,7 @@ class TestWireProtocol:
                 a_sent(id=1, message_id=KNOWN_ID),
                 b'{"type":"sent","id":1,"receipt":{'
                 b'"message_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
-                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","status":"closed","actions":[]}}\n',
+                b'"trace_id":"01a258c689b37527854f558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","status":"closed","actions":[]}}\n',
                 id="sent",
             ),
             pytest.param(
@@ -102,7 +101,7 @@ class TestWireProtocol:
                 ),
                 b'{"type":"delivery","id":2,"message":{'
                 b'"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
-                b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","sender":"worker-1",'
+                b'"trace_id":"01a258c689b37527854f558b3f537cf6","sender":"worker-1",'
                 b'"target":"agent.coordinator","payload":"hi","hops":1,"task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":null,"kind":"request","done":false,"delivery_attempt":1,"actions":[],"status":"waiting"}}\n',
                 id="delivery",
             ),
@@ -112,7 +111,7 @@ class TestWireProtocol:
                     code=FailureCode.SEND_REFUSED,
                     detail="'coordinator' may not send to 'agent.worker-2'",
                 ),
-                b'{"type":"failure","id":1,"code":"send_refused",'
+                b'{"trace_id":null,"type":"failure","id":1,"code":"send_refused",'
                 b"\"detail\":\"'coordinator' may not send to 'agent.worker-2'\"}\n",
                 id="failure",
             ),
@@ -470,3 +469,12 @@ class TestWireProtocol:
     ) -> None:
         with pytest.raises(ProtocolError):
             decode_request(wire_line(a_send(), **changes), UnknownFields.IGNORE)
+
+
+@pytest.mark.parametrize("field", ["trace_id", "span_id", "traceparent"])
+def test_request_cannot_supply_a_parent(field):
+    original = a_send()
+    data = wire_line(original, **{field: KNOWN_ID.hex})
+    with pytest.raises(ProtocolError):
+        decode_request(data)
+    assert decode_request(data, UnknownFields.IGNORE) == original

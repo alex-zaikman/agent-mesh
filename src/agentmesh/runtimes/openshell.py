@@ -35,6 +35,7 @@ from agentmesh.runtimes.sandbox import (
     UnresolvedAllocation,
 )
 from agentmesh.settings.credentials import OpenShellSettings
+from agentmesh.telemetry.context import inject
 
 if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
@@ -250,7 +251,7 @@ class OpenShellSandbox(StoredSandbox):
         self.submitted = True
         try:
             response = await runtime.stub.CreateSandbox(
-                request, timeout=runtime.timeout
+                request, metadata=tuple(inject().items()), timeout=runtime.timeout
             )
         except AioRpcError as error:
             if rejected(error):
@@ -344,6 +345,7 @@ class OpenShellSandbox(StoredSandbox):
                 pb.GetSandboxRequest(
                     workspace_scope=self.runtime.workspace, name=row.name
                 ),
+                metadata=tuple(inject().items()),
                 timeout=self.runtime.timeout,
             )
         except AioRpcError as error:
@@ -389,7 +391,9 @@ class OpenShellSandbox(StoredSandbox):
         if remaining <= 0:
             raise TimeoutError
         self.stream = Interactive(
-            self.runtime.stub.ExecSandboxInteractive(timeout=remaining)
+            self.runtime.stub.ExecSandboxInteractive(
+                metadata=tuple(inject().items()), timeout=remaining
+            )
         )
         await self.stream.prepare(
             request, Setup(argv=self.runtime.argv, challenge=uuid4())
@@ -444,6 +448,7 @@ class OpenShellSandbox(StoredSandbox):
                     name=self.allocation.name,
                     request_id=str(token),
                 ),
+                metadata=tuple(inject().items()),
                 timeout=self.runtime.timeout,
             )
             await self._verify(response.sandbox)
@@ -484,6 +489,7 @@ class OpenShellSandbox(StoredSandbox):
                     name=row.name,
                     request_id=str(token),
                 ),
+                metadata=tuple(inject().items()),
                 timeout=self.runtime.timeout,
             )
             absent = response.outcome == pb.DELETION_OUTCOME_ALREADY_ABSENT

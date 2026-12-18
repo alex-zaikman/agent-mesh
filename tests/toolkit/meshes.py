@@ -42,7 +42,7 @@ def assert_delivery_notice(
 ) -> None:
     notice = event.notice
     assert notice.kind == kind
-    assert event.correlation_id == receipt.correlation_id
+    assert event.trace_id == receipt.trace_id
     assert notice.envelope_id == receipt.message_id
     assert notice.task_id == receipt.task_id
     assert notice.operation_id == receipt.operation_id

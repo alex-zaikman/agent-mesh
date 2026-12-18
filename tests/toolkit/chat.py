@@ -15,7 +15,7 @@ from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.contract.approval import APPROVAL_OPTION
 from agentmesh.contract.team import WAKE_OPTION, Action, ManagementStatus, SpawnAgent
 from agentmesh.contract.trace import DeliveryContext
-from agentmesh.logs.context import current_delivery
+from agentmesh.logs.context import current_delivery, current_trace_id
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.spawner import (
     Budget,
@@ -99,6 +99,7 @@ class Participant:
         self.path = path
 
         async def receive(text: str) -> None:
+            self.trace_id = current_trace_id()
             self.messages.put_nowait(current_delivery())
             self.turns.put_nowait(text)
             await self.release.wait()

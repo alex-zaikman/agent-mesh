@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from aiolimiter import AsyncLimiter
 from anyio import CancelScope, current_time
@@ -23,13 +23,12 @@ from mcp.types import (
     CallToolResult,
     ListToolsResult,
     PaginatedRequestParams,
-    RequestParamsMeta,
     TextContent,
     Tool,
 )
 from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
-from agentmesh.bridge.client import BridgeClient
+from agentmesh.bridge.client import BridgeClient, ResponseTrace, response_trace
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_input, mcp_output
 from agentmesh.bridge.storage import StateClient, StateError
@@ -64,8 +63,6 @@ from agentmesh.contract.team import (
 )
 from agentmesh.contract.trace import MessageRef
 from agentmesh.logs.context import (
-    correlation,
-    current_correlation_id,
     current_delivery,
     message_context,
 )
@@ -73,7 +70,6 @@ from agentmesh.settings.wire import WireSettings
 
 CALLS_PER_SECOND = 20
 STDOUT_DRAIN_GRACE = 0.25
-CORRELATION_META = "agentmesh/correlation_id"
 
 
 class ToolArguments(BaseModel):
@@ -126,6 +122,16 @@ class ToolDefinition:
     invoke: Callable[[dict[str, object]], Awaitable[BaseModel]]
 
 
+def _output_schema(model: type[BaseModel]) -> dict:
+    schema = model.model_json_schema(mode="serialization")
+    if model in (Consent, ManagementResult, Result):
+        schema["properties"]["trace_id"] = {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+        }
+    return schema
+
+
 def _define[Arguments: BaseModel, Result: BaseModel](
     name: str,
     description: str,
@@ -141,7 +147,7 @@ def _define[Arguments: BaseModel, Result: BaseModel](
             name=name,
             description=description,
             input_schema=arguments.model_json_schema(),
-            output_schema=result.model_json_schema(mode="serialization"),
+            output_schema=_output_schema(result),
         ),
         invoke,
     )
@@ -270,7 +276,7 @@ class Shim:
                 name=op.value,
                 description="Shared state on this launch. Bytes use base64, revisions use decimal strings. Do not retry an unknown mutation.",
                 input_schema=schema,
-                output_schema=Result.model_json_schema(mode="serialization"),
+                output_schema=_output_schema(Result),
             ),
             invoke,
         )
@@ -360,33 +366,20 @@ class Shim:
                 "Tool call rate limit reached. Wait briefly before trying again."
             )
         await self._budget.acquire()
+        capture = ResponseTrace()
         try:
-            identifier = _call_correlation(params.meta)
-        except TypeError, ValueError:
-            return _error("Invalid mesh correlation metadata.")
-        if identifier is None and params.name in Op:
-            identifier = uuid7()
-        return await self._invoke(definition, params.arguments or {}, identifier)
-
-    async def _invoke(
-        self,
-        definition: ToolDefinition,
-        arguments: dict[str, object],
-        identifier: UUID | None,
-    ) -> CallToolResult:
-        try:
-            with correlation(identifier):
-                result = await definition.invoke(arguments)
+            with response_trace.set(capture):
+                result = await definition.invoke(params.arguments or {})
         except ValidationError as error:
             return _invalid_arguments(definition.schema, error)
         except StateError as error:
-            return _error(error.status.value, identifier)
+            return _error(error.status.value, capture.identity)
         except RemoteFailure as error:
             return _remote_error(error)
         except SendUnconfirmed as error:
             return _error(
                 f"{error} Recover with the same operation ID {error.operation_id}.",
-                error.correlation_id,
+                error.trace_id,
             )
         except ProtocolError:
             return _error(
@@ -395,7 +388,7 @@ class Shim:
         except BridgeError as error:
             return _error(str(error))
 
-        return _success(result)
+        return _success(result, capture.identity)
 
     async def close(self) -> None:
         """Release the owned socket once the MCP server has stopped."""
@@ -404,23 +397,10 @@ class Shim:
             await self._client.close()
 
 
-def _call_correlation(meta: RequestParamsMeta | None) -> UUID | None:
-    if meta is None or CORRELATION_META not in meta:
-        return current_correlation_id()
-    value = meta[CORRELATION_META]
-    if not isinstance(value, str):
-        raise TypeError("correlation metadata must be a UUID string")
-    return UUID(value)
-
-
 async def call_tool(
     client: Client, name: str, arguments: dict[str, object] | None = None
 ) -> CallToolResult:
-    """Send the current turn context as MCP host metadata."""
-    identifier = current_correlation_id()
-    meta: RequestParamsMeta = {}
-    if identifier is not None:
-        meta[CORRELATION_META] = str(identifier)
+    """Supply a delivery reference when the caller omits it."""
     parent = current_delivery()
     # Never mix caller-supplied IDs with the active delivery.
     if (
@@ -434,7 +414,7 @@ async def call_tool(
             "conversation_id": str(parent.conversation_id),
             "in_reply_to": str(parent.message_id),
         }
-    return await client.call_tool(name, arguments, meta=meta or None)
+    return await client.call_tool(name, arguments)
 
 
 @asynccontextmanager
@@ -455,21 +435,21 @@ async def receive_message(
         yield message
 
 
-def _success(result: BaseModel) -> CallToolResult:
+def _success(result: BaseModel, identity: UUID | None) -> CallToolResult:
     data = result.model_dump(mode="json")
+    if identity:
+        data["trace_id"] = identity.hex
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
         structured_content=data,
     )
 
 
-def _error(message: str, correlation_id: UUID | None = None) -> CallToolResult:
+def _error(message: str, trace_id: UUID | None = None) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
         is_error=True,
-        structured_content={"correlation_id": str(correlation_id)}
-        if correlation_id is not None
-        else None,
+        structured_content={"trace_id": trace_id.hex} if trace_id is not None else None,
     )
 
 
@@ -494,9 +474,9 @@ def _invalid_arguments(tool: Tool, error: ValidationError) -> CallToolResult:
 
 
 def _remote_error(error: RemoteFailure) -> CallToolResult:
-    code, correlation_id = error.code, error.correlation_id
+    code, trace_id = error.code, error.trace_id
     if code == FailureCode.INVALID_REQUEST and error.detail == WAIT_REQUIRES_IDLE:
-        return _error(WAIT_REQUIRES_IDLE, correlation_id)
+        return _error(WAIT_REQUIRES_IDLE, trace_id)
     match code:
         case FailureCode.SEND_REFUSED:
             hint = "Choose a permitted target."
@@ -506,7 +486,7 @@ def _remote_error(error: RemoteFailure) -> CallToolResult:
             hint = STORAGE_REFUSED
         case FailureCode.INTERNAL:
             hint = "Check that the sidecar is healthy before trying again."
-    return _error(f"Sidecar request failed ({code}). {hint}", correlation_id)
+    return _error(f"Sidecar request failed ({code}). {hint}", trace_id)
 
 
 async def serve(

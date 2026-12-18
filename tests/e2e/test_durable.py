@@ -11,14 +11,14 @@ from uuid import uuid7
 import pytest
 from mcp import Client
 
-from agentmesh.bridge import Kind, MessageRef, Reason, correlation
+from agentmesh.bridge import Kind, MessageRef, Reason
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
 from agentmesh.bus.errors import Rejected
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import FailureCode
-from agentmesh.logs.context import current_correlation_id, current_delivery
+from agentmesh.logs.context import bind_trace, current_delivery, current_trace_id
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import (
     NoticeKind,
@@ -45,7 +45,7 @@ class TestDurable:
         async with open_mesh(config) as mesh:
             agent = await requester.spawn(mesh, "requester", can_talk_to=["peer"])
             await peer.spawn(mesh, "peer", can_talk_to=["requester"])
-            with correlation(trace):
+            with bind_trace(trace):
                 first = await requester.send("peer", "first")
                 second = await requester.send("peer", "second")
                 assert [await peer.next(), await peer.next()] == ["first", "second"]
@@ -170,7 +170,7 @@ class TestDurable:
 
         async def fail(text: str) -> None:
             if text == "retry":
-                attempts.put_nowait((current_delivery(), current_correlation_id()))
+                attempts.put_nowait((current_delivery(), current_trace_id()))
                 raise RuntimeError("interrupted after effect")
 
         worker = Participant(fail)
@@ -184,7 +184,7 @@ class TestDurable:
             for attempt in [1, 2]:
                 context, trace = await attempts.get()
                 assert context.message_id == receipt.message_id
-                assert trace == receipt.correlation_id
+                assert trace == receipt.trace_id
                 assert context.delivery_attempt == attempt
             events = [(await worker.notices.get()).notice for _ in range(3)]
             assert [e.kind for e in events] == [

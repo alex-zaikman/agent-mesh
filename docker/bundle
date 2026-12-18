@@ -22,7 +22,9 @@ install_bridge() {
     local modules=(__init__ client errors relay)
     local dependencies=(--locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy)
     if [[ $backend == microvm ]]; then
-        modules+=(cli mcp stdio vsock)
+        modules+=(cli mcp stdio storage vsock)
+        mkdir -p "$site/agentmesh/proc"
+        cp "$package/proc/"{__init__,tasks}.py "$site/agentmesh/proc/"
         dependencies+=(--extra mcp)
     fi
 

@@ -40,7 +40,7 @@ class TestEnvelope:
 
         assert encode_envelope(envelope) == (
             b'{"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
-            b'"correlation_id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
+            b'"trace_id":"01a258c689b37527854f558b3f537cf6",'
             b'"sender":"coordinator","target":"agent.worker-1",'
             b'"payload":"hello","hops":0,"task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":null,"in_reply_to":null,"kind":"request","done":false}'
         )

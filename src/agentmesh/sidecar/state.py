@@ -7,7 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 from uuid import UUID, uuid7
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from agentmesh.contract.conversation import (
     MAX_KIND_LENGTH,
@@ -25,6 +25,8 @@ from agentmesh.contract.protocol import Delegation, Reason, Received, Send, Send
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import AgentName, agent_subject
 from agentmesh.contract.team import ManagementResult
+from agentmesh.contract.trace import TraceId
+from agentmesh.telemetry.context import Parent
 
 # Limit repeated destinations in action snapshots passed through the environment.
 MAX_ROUTE_LENGTH = 1024
@@ -46,7 +48,7 @@ class Opening(BaseModel):
     conversation: Conversation
     budget: Budget
     delegates: dict[AgentName, Conversation]
-    correlation_id: UUID
+    trace_id: TraceId
     operation_id: UUID
     payload: str
 
@@ -69,6 +71,7 @@ class Publication(BaseModel):
     """Keep digests instead of the message body."""
 
     credential_profile: str | None = None
+    header_digest: str | None = None
     message_id: UUID
     sender: str
     subject: str
@@ -138,7 +141,14 @@ class Branch(BaseModel):
                 del self.parents[role]
 
 
+@dataclass(frozen=True, slots=True)
+class DeliveryParent:
+    generation: object
+    parent: Parent
+
+
 class Admission(BaseModel):
+    _delivery_parent: DeliveryParent | None = PrivateAttr(default=None)
     branch: UUID
     consumer: str | None
     sequence: int | None
@@ -149,6 +159,10 @@ class Admission(BaseModel):
 
 
 class Incoming(BaseModel):
+    headers: dict[str, str] = Field(default_factory=dict)
+    _admission: Admission | None = PrivateAttr(default=None)
+    _opening: Parent | None = PrivateAttr(default=None)
+    _header_digest: str | None = PrivateAttr(default=None)
     envelope: Envelope
     digest: str
     group: str | None = None
@@ -178,11 +192,12 @@ class MutationRecord(BaseModel, frozen=True):
 
 
 class Task(BaseModel):
+    opening: Parent
     mutations: dict[str, MutationRecord] = Field(default_factory=dict)
     bindings: dict[str, UUID] = Field(default_factory=dict)
     sealed: bool = False
     id: UUID
-    correlation_id: UUID
+    trace_id: TraceId
     created: float
     budget: Budget
     rules: Conversation
@@ -348,7 +363,7 @@ class Task(BaseModel):
             task_id=self.id,
             operation_id=request.operation_id,
             conversation_id=branch_id,
-            correlation_id=request.correlation_id,
+            trace_id=self.trace_id,
             sender=contract.name,
             target=subject,
             payload=request.payload,
@@ -419,7 +434,7 @@ class Task(BaseModel):
             status, actions = Status.EXHAUSTED, ()
         return SendReceipt(
             message_id=step.message_id,
-            correlation_id=request.correlation_id,
+            trace_id=self.trace_id,
             operation_id=request.operation_id,
             task_id=self.id,
             conversation_id=step.branch,
@@ -521,6 +536,7 @@ class Task(BaseModel):
             message_id=message.id,
             hops=message.hops,
         )
+        item._admission = self.deliveries[key]
         role = branch.role(worker)
         if role and branch.latest == message.id:
             branch.parents[role] = message.id

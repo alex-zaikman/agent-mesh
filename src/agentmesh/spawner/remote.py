@@ -24,7 +24,7 @@ from agentmesh.contract.remote import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import name_token
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import bind_trace
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import StartedRuntime
 from agentmesh.sidecar.management import Authority
@@ -141,7 +141,7 @@ class Proxy:
         if isinstance(request, Reply) and self.granted and matches(request.send, wake):
             send = request.send
             assert isinstance(send.action, str)
-            with correlation(send.correlation_id, message_id=wake.id):
+            with bind_trace(wake.trace_id, message_id=wake.id):
                 async with connect(self.path) as client:
                     if self.remaining(wake):
                         operation = send.operation_id

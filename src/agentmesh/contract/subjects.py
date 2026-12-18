@@ -136,3 +136,9 @@ def _text(value: object) -> str:
     if not isinstance(value, str):
         raise ContractError(f"{value!r} is not a string")
     return value
+
+
+CONSUMER_ADVISORIES = tuple(
+    f"$JS.EVENT.ADVISORY.CONSUMER.{event}.*.*"
+    for event in ("MAX_DELIVERIES", "MSG_NAKED", "MSG_TERMINATED")
+)

@@ -11,9 +11,9 @@ import sys
 from typing import BinaryIO
 
 from agentmesh.logs.context import (
-    current_correlation_id,
     current_delivery,
-    wake_correlation,
+    current_trace_id,
+    wake_trace,
 )
 from agentmesh.runtimes.channel import Record
 
@@ -39,7 +39,7 @@ class Peer:
             raise ValueError("invalid wake")
         self.turn = request["id"]
         self.turns += 1
-        with wake_correlation(request):
+        with wake_trace(request):
             delivery = current_delivery()
             self.report(
                 "turn",
@@ -48,8 +48,8 @@ class Peer:
                 pid=os.getpid(),
                 payload=request["payload"],
                 **({"delivery": delivery.model_dump(mode="json")} if delivery else {}),
-                correlation_id=str(identifier)
-                if (identifier := current_correlation_id()) is not None
+                trace_id=identifier.hex
+                if (identifier := current_trace_id()) is not None
                 else None,
             )
 

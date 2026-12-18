@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import Field, field_validator
 
 from agentmesh.contract.protocol import FRAME_END, encode_line
-from agentmesh.contract.trace import DeliveryContext
+from agentmesh.contract.trace import DeliveryContext, TraceId
 from agentmesh.contract.wire import WireModel
 
 SOCKET_ENV = "AGENTMESH_SOCKET"
@@ -72,7 +72,7 @@ class Setup(WireModel):
 class Start(WireModel):
     challenge: UUID
     delivery: DeliveryContext
-    correlation_id: UUID
+    trace_id: TraceId
     payload: str
 
     @property

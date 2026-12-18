@@ -144,14 +144,14 @@ class TestTasks:
             restored = root.model_copy(
                 update={
                     "delegates": dict(reversed(grants.items())),
-                    "correlation_id": uuid7(),
+                    "trace_id": uuid7(),
                 }
             )
             replay = await owner.reserve(restored, SOURCE, lambda: True)
             assert isinstance(replay.receipt, SendReceipt)
-            assert (replay.receipt.message_id, replay.receipt.correlation_id) == (
+            assert (replay.receipt.message_id, replay.receipt.trace_id) == (
                 message.id,
-                restored.correlation_id,
+                root.trace_id,
             )
             result = await reserve(owner, reply(parent, Kind.RESULT))
             delivered = await owner.admit(
@@ -400,14 +400,13 @@ class TestTasks:
             assert (
                 await owner.admit(incoming(message), SOURCE, lambda: True, wake=False)
             ).id == message.id
-            trace = uuid7()
-            retry = update.model_copy(update={"id": 2, "correlation_id": trace})
+            retry = update.model_copy(update={"id": 2})
             result = await owner.reserve(retry, WORKER, lambda: True)
             assert (
                 result.id,
                 result.receipt.message_id,
-                result.receipt.correlation_id,
-            ) == (2, message.id, trace)
+                result.receipt.trace_id,
+            ) == (2, message.id, message.trace_id)
             assert (await reserve(owner, reply(parent, "result"))).hops == 2
         assert all(
             b"confidential" not in f.read_bytes() for f in tmp_path.rglob("*.sqlite")

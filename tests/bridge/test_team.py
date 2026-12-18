@@ -8,11 +8,12 @@ from mcp import Client
 
 from agentmesh.bridge.mcp import call_tool, receive_message
 from agentmesh.contract.protocol import Send, Wait
-from agentmesh.contract.trace import CORRELATION_ENV
-from agentmesh.logs.context import correlation, current_correlation_id
+from agentmesh.contract.trace import TRACE_ENV
+from agentmesh.logs.context import bind_trace, current_trace_id
 from tests.toolkit.bridgepeer import sidecar_peer
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.messages import (
+    KNOWN_ID,
     MCP_REPLY,
     REPLY,
     a_delivery,
@@ -59,14 +60,13 @@ class TestTeamHandoff:
                 assert request == Send(
                     **REPLY,
                     id=request.id,
-                    correlation_id=request.correlation_id,
                     payload=draft,
                 )
-                receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
+                receipt = a_sent(id=request.id)
                 await author_link.reply(receipt)
                 incoming = received(
                     id=receipt.receipt.message_id,
-                    correlation_id=receipt.receipt.correlation_id,
+                    trace_id=receipt.receipt.trace_id,
                     sender="author",
                     target="agent.reviewer",
                     payload=request.payload,
@@ -87,15 +87,12 @@ class TestTeamHandoff:
                 assert request == Send(
                     **REPLY,
                     id=request.id,
-                    correlation_id=request.correlation_id,
                     payload="draft",
                 )
                 await reviewer_link.reply(a_failure(id=request.id))
                 refused_result = await refused
                 assert refused_result.is_error
-                assert refused_result.structured_content == {
-                    "correlation_id": str(request.correlation_id)
-                }
+                assert refused_result.structured_content is None
 
                 follow_up = author_peer.task(
                     author.call_tool(
@@ -108,15 +105,12 @@ class TestTeamHandoff:
                 assert request == Send(
                     **REPLY,
                     id=request.id,
-                    correlation_id=request.correlation_id,
                     payload="checking in",
                 )
                 await author_link.close()
                 uncertain = await follow_up
                 assert uncertain.is_error
-                assert uncertain.structured_content == {
-                    "correlation_id": str(request.correlation_id)
-                }
+                assert uncertain.structured_content is None
                 assert (
                     "Recover with the same operation ID 01a258c6-89b3-7527-854f-558b3f537cf6."
                     in uncertain.content[0].text
@@ -127,7 +121,7 @@ class TestTeamHandoff:
                 waiting = await author_reconnect.request()
                 assert waiting == Wait(id=waiting.id, timeout=5)
                 answer = "Review complete. The example is correct."
-                with correlation(incoming.correlation_id):
+                with bind_trace(incoming.trace_id):
                     final_send = reviewer_peer.task(
                         call_tool(
                             reviewer,
@@ -140,14 +134,13 @@ class TestTeamHandoff:
                 assert request == Send(
                     **REPLY,
                     id=request.id,
-                    correlation_id=incoming.correlation_id,
                     payload=answer,
                 )
-                receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
+                receipt = a_sent(id=request.id)
                 await reviewer_link.reply(receipt)
                 done = received(
                     id=receipt.receipt.message_id,
-                    correlation_id=receipt.receipt.correlation_id,
+                    trace_id=receipt.receipt.trace_id,
                     sender="reviewer",
                     target="agent.author",
                     payload=request.payload,
@@ -169,7 +162,7 @@ class TestTeamHandoff:
 async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
     async with sidecar_peer() as peer, Client(shim_parameters(peer.path)) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        assert "correlation_id" not in tools[SEND].input_schema["properties"]
+        assert "trace_id" not in tools[SEND].input_schema["properties"]
         incoming = received(id=uuid7(), conversation_id=uuid7())
 
         async def reply() -> None:
@@ -191,7 +184,7 @@ async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
                     {"action": "result", "payload": "received"},
                 )
                 assert not result.is_error
-            assert current_correlation_id() is None
+            assert current_trace_id() is None
 
         processing = peer.task(reply())
         link = await peer.connection()
@@ -199,15 +192,14 @@ async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
         await link.reply(a_delivery(id=wait.id, message=incoming))
         sent = await link.request()
         assert isinstance(sent, Send)
-        assert (sent.correlation_id, sent.conversation_id, sent.in_reply_to) == (
-            incoming.correlation_id,
+        assert (sent.conversation_id, sent.in_reply_to) == (
             incoming.conversation_id,
             incoming.id,
         )
         await link.reply(
             a_sent(
                 id=sent.id,
-                correlation_id=sent.correlation_id,
+                trace_id=KNOWN_ID,
                 operation_id=sent.operation_id,
             )
         )
@@ -226,8 +218,8 @@ async def test_mcp_host_scopes_tool_calls_to_the_active_delivery() -> None:
         )
         new_send = await link.request()
         assert isinstance(new_send, Send)
-        assert new_send.correlation_id != incoming.correlation_id
-        await link.reply(a_sent(id=new_send.id, correlation_id=new_send.correlation_id))
+        assert "trace_id" not in new_send.model_dump()
+        await link.reply(a_sent(id=new_send.id))
         assert not (await independent).is_error
 
 
@@ -236,14 +228,12 @@ async def test_stdio_shim_inherits_managed_child_scope() -> None:
     identifier = uuid7()
     async with (
         sidecar_peer() as peer,
-        Client(
-            shim_parameters(peer.path, env={CORRELATION_ENV: str(identifier)})
-        ) as client,
+        Client(shim_parameters(peer.path, env={TRACE_ENV: identifier.hex})) as client,
     ):
         sending = peer.task(client.call_tool(SEND, {**MCP_REPLY, "payload": "reply"}))
         link = await peer.connection()
         sent = await link.request()
         assert isinstance(sent, Send)
-        assert sent.correlation_id == identifier
-        await link.reply(a_sent(id=sent.id, correlation_id=identifier))
+        assert "trace_id" not in sent.model_dump()
+        await link.reply(a_sent(id=sent.id, trace_id=identifier))
         assert not (await sending).is_error
