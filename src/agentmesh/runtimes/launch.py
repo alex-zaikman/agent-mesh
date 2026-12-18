@@ -10,13 +10,43 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 
-from agentmesh.contract.trace import DELIVERY_ENV, TRACE_ENV
+from agentmesh.contract.trace import (
+    DELIVERY_ENV,
+    TRACE_ENV,
+    TRACEPARENT_ENV,
+    TRACESTATE_ENV,
+)
 from agentmesh.logs.context import current_delivery, current_trace_id
 from agentmesh.proc.child import spawn, stop
 from agentmesh.runtimes.errors import LaunchError
 from agentmesh.telemetry.context import inject
 
 logger = logging.getLogger(__name__)
+
+
+CLAUDE_TELEMETRY = "CLAUDE_CODE_ENABLE_TELEMETRY"
+CLAUDE_ENHANCED_PREFIX = "CLAUDE_CODE_ENHANCED_TELEMETRY"
+_HOST_TELEMETRY_PREFIXES = (
+    "OTEL_",
+    CLAUDE_TELEMETRY,
+    CLAUDE_ENHANCED_PREFIX,
+    TRACEPARENT_ENV,
+    TRACESTATE_ENV,
+)
+
+
+def _child_environment(
+    env: Mapping[str, str], telemetry_env: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Only the harness may opt a child into its own exporter."""
+    child = {
+        key: value
+        for key, value in env.items()
+        if not key.upper().startswith(_HOST_TELEMETRY_PREFIXES)
+    }
+    if telemetry_env:
+        child.update(telemetry_env)
+    return child
 
 
 class Child:
@@ -41,39 +71,14 @@ class Child:
         self._cwd = cwd
         self._argv = tuple(argv)
         self._propagate = propagate
-        self._env = {
-            key: value
-            for key, value in env.items()
-            if not key.upper().startswith(
-                (
-                    "OTEL_",
-                    "CLAUDE_CODE_ENABLE_TELEMETRY",
-                    "CLAUDE_CODE_ENHANCED_TELEMETRY",
-                    "TRACEPARENT",
-                    "TRACESTATE",
-                )
-            )
-        }
-        if telemetry_env:
-            self._env.update(telemetry_env)
+        self._env = _child_environment(env, telemetry_env)
         self._stop_timeout = stop_timeout
 
     async def spawn(
         self, stdin: int, stdout: int, *, one_shot: bool = False
     ) -> asyncio.subprocess.Process:
         """Launch a child using caller-owned stdio."""
-        env = self._env.copy()
-        env.pop(TRACE_ENV, None)
-        env.pop(DELIVERY_ENV, None)
-        if one_shot and (delivery := current_delivery()) is not None:
-            env[DELIVERY_ENV] = delivery.model_dump_json()
-        trace_id = current_trace_id() if one_shot else None
-        if trace_id is not None:
-            headers = inject() if self._propagate else {}
-            if headers:
-                env.update({key.upper(): value for key, value in headers.items()})
-            else:
-                env[TRACE_ENV] = trace_id.hex
+        env = self._request_environment(one_shot)
         try:
             return await spawn(
                 self._argv,
@@ -88,6 +93,21 @@ class Child:
             number = error_number(error)
             logger.warning("cannot start the child: errno %s", number)
             raise LaunchError(number) from None
+
+    def _request_environment(self, one_shot: bool) -> dict[str, str]:
+        env = self._env.copy()
+        env.pop(TRACE_ENV, None)
+        env.pop(DELIVERY_ENV, None)
+        if one_shot and (delivery := current_delivery()) is not None:
+            env[DELIVERY_ENV] = delivery.model_dump_json()
+        trace_id = current_trace_id() if one_shot else None
+        if trace_id is not None:
+            headers = inject() if self._propagate else {}
+            if headers:
+                env.update({key.upper(): value for key, value in headers.items()})
+            else:
+                env[TRACE_ENV] = trace_id.hex
+        return env
 
     async def stop(self, process: asyncio.subprocess.Process) -> None:
         """Stop and reap a child started with this configuration."""

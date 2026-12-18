@@ -24,6 +24,10 @@ from tests.toolkit.streams import consumer_state, issued_connection
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 
+# Pin the names customers query independently of the production formatter.
+PROCESS_WORKER = "process agent.worker"
+SEND_OWNER = "send agent.owner"
+
 
 @pytest.mark.parametrize("durable", [False, True])
 async def test_delegation_and_replay(recording, durable):
@@ -55,7 +59,7 @@ async def test_delegation_and_replay(recording, durable):
         assert initial.trace_id == job.trace_id == reply.trace_id == identity
         (opening,) = recording.matching(names.TASK_START, identity)
         (send,) = recording.matching("send agent.worker", identity)
-        (delivery,) = await recording.ended("process agent.worker", identity)
+        (delivery,) = await recording.ended(PROCESS_WORKER, identity)
         manager_turns = await recording.ended("process agent.manager", identity, 2)
         first, second = recording.matching("send agent.manager", identity)
         chain = [
@@ -113,21 +117,21 @@ async def test_wait_reverse_after_257_tasks(recording, durable):
                 )
             if durable:
                 await consumer_state(mesh, handle, len(refs), 0)
-            await recording.ended("process agent.worker", count=len(refs))
+            await recording.ended(PROCESS_WORKER, count=len(refs))
         assert worker.turns.empty()
         for identity, reference in (refs[-1], refs[0]):
-            (delivery,) = recording.matching("process agent.worker", identity)
+            (delivery,) = recording.matching(PROCESS_WORKER, identity)
             reply = await worker.reply(reference, Kind.RESULT, "done")
             assert await owner.next() == "done"
             assert reply.trace_id == identity
-            (span,) = recording.matching("send agent.owner", identity)
+            (span,) = recording.matching(SEND_OWNER, identity)
             assert span.parent.span_id == delivery.context.span_id
         await handle.stop()
         await worker.spawn(mesh, "worker", durable=durable, can_talk_to=["owner"])
         identity, reference = refs[1]
         await worker.reply(reference, Kind.RESULT, "new")
         assert await owner.next() == "new"
-        (span,) = recording.matching("send agent.owner", identity)
+        (span,) = recording.matching(SEND_OWNER, identity)
         (opening,) = recording.matching(names.TASK_START, identity)
         assert span.parent.span_id == opening.context.span_id
 
@@ -150,7 +154,7 @@ async def test_redelivery_and_advisories(recording):
         await owner.spawn(mesh, "owner", can_talk_to=["worker"])
         await worker.spawn(mesh, "worker", can_talk_to=["owner"])
         receipt = await owner.send("worker", "job")
-        attempts = await recording.ended("process agent.worker", count=2)
+        attempts = await recording.ended(PROCESS_WORKER, count=2)
         assert [s.attributes[names.ATTEMPT] for s in attempts] == [1, 2]
         assert attempts[0].parent == attempts[1].parent
         assert attempts[0].status.status_code == trace.StatusCode.ERROR
@@ -159,7 +163,7 @@ async def test_redelivery_and_advisories(recording):
         )
         await worker.reply(await worker.messages.get(), Kind.RESULT, "ok")
         assert await owner.next() == "ok"
-        (reply,) = recording.matching("send agent.owner", receipt.trace_id)
+        (reply,) = recording.matching(SEND_OWNER, receipt.trace_id)
         assert reply.parent.span_id == attempts[1].context.span_id
         while not recording.points(names.PENDING):
             await asyncio.sleep(0.05)
@@ -188,7 +192,7 @@ async def test_harness_isolation(recording, tmp_path, adapter):
             SpawnContract("worker", ["owner"]), harness=adapter, config=config
         )
         receipt = await owner.send("worker", "job")
-        (span,) = await recording.ended("process agent.worker", receipt.trace_id)
+        (span,) = await recording.ended(PROCESS_WORKER, receipt.trace_id)
         env = json.loads((config.workspace / "telemetry.json").read_text())
         assert not any(k.startswith("OTEL_EXPORTER_") for k in env)
         if adapter == "cursor":
@@ -214,7 +218,7 @@ async def test_acknowledged_reply_after_cold_restart(recording, tmp_path):
             receipt = await owner.send("worker", "original")
             message = (await peer.reply()).message
             await consumer_state(mesh, handle, 1, 0)
-        await recording.ended("process agent.worker", receipt.trace_id)
+        await recording.ended(PROCESS_WORKER, receipt.trace_id)
     async with open_mesh(config) as mesh, asyncio.timeout(HUNG_TEST_GUARD):
         await owner.spawn(mesh, "owner", can_talk_to=["worker"])
         await worker.spawn(mesh, "worker", can_talk_to=["owner"])
@@ -223,7 +227,7 @@ async def test_acknowledged_reply_after_cold_restart(recording, tmp_path):
         assert reply.trace_id == receipt.trace_id
         assert await owner.next() == "ok"
         (opening,) = recording.matching(names.TASK_START, receipt.trace_id)
-        (send,) = recording.matching("send agent.owner", receipt.trace_id)
+        (send,) = recording.matching(SEND_OWNER, receipt.trace_id)
         assert send.parent.span_id == opening.context.span_id
 
 
@@ -240,7 +244,7 @@ async def test_launch_and_denial_are_isolated(recording):
         assert sum(p.value for p in recording.points(names.REFUSALS)) == 1
         receipt = await owner.send("worker", "ok")
         assert receipt.trace_id not in (setup, denied.trace_id)
-        await recording.ended("process agent.worker", receipt.trace_id)
+        await recording.ended(PROCESS_WORKER, receipt.trace_id)
 
 
 async def test_exhaustion_and_termination(recording):
@@ -293,7 +297,7 @@ async def test_agent_endpoint(tmp_path, adapter, recording):
             return
         await mesh.spawn_harness(contract, harness=adapter, config=config)
         job = await owner.send("worker", "job")
-        await recording.ended("process agent.worker", job.trace_id)
+        await recording.ended(PROCESS_WORKER, job.trace_id)
         env = json.loads((config.workspace / "telemetry.json").read_text())
         assert env["TRACEPARENT"].split("-")[1] == job.trace_id.hex
         if adapter == "claude":

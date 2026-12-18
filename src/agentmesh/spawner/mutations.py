@@ -17,6 +17,7 @@ from agentmesh.contract.team import (
     SpawnAgent,
     StopAgent,
 )
+from agentmesh.contract.trace import TRACE_ID_FIELD
 from agentmesh.sidecar.state import MutationRecord, Task
 from agentmesh.sidecar.tasks import Tasks
 
@@ -53,7 +54,7 @@ class Reservation:
             mode="json",
             exclude={
                 "id": True,
-                "trace_id": True,
+                TRACE_ID_FIELD: True,
                 "arguments": {"delivery_attempt"},
             },
         )

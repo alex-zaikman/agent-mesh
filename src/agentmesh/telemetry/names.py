@@ -1,6 +1,11 @@
 """Shared mesh signal names and permitted attributes."""
 
 SCOPE = "agentmesh"
+DB_SCOPE = f"{SCOPE}.database"
+DB_SYSTEM = "db.system"
+DB_SYSTEM_NAME = "db.system.name"
+DB_CONNECTIONS = "db.client.connection.count"
+SERVICE = "service.name"
 TASK_START = "Mesh.start_task"
 GROUP = "agentmesh.scope"
 START = "open_mesh"
@@ -12,6 +17,8 @@ DETACH = "agentmesh.grant.detach"
 SEND = "send"
 REFUSAL = "agentmesh.send.refusal"
 PROCESS = "process"
+NATS = "nats"
+SUBJECT = "subject"
 SYSTEM = "messaging.system.name"
 DESTINATION = "messaging.destination.name"
 OPERATION = "messaging.operation.name"
@@ -54,3 +61,7 @@ SECONDS = "s"
 STREAM = "agentmesh.jetstream.stream"
 CONSUMER = "agentmesh.jetstream.consumer"
 EVENT = "agentmesh.jetstream.event"
+
+
+def messaging_span(operation: str, destination: str) -> str:
+    return f"{operation} {destination}"

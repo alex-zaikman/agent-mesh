@@ -37,6 +37,8 @@ TraceId = Annotated[
 ]
 TRACEPARENT = "traceparent"
 TRACESTATE = "tracestate"
+TRACEPARENT_ENV = TRACEPARENT.upper()
+TRACESTATE_ENV = TRACESTATE.upper()
 DELIVERY_ENV = "AGENTMESH_DELIVERY"
 WAKE_DELIVERY_FIELD = "delivery"
 
@@ -63,7 +65,7 @@ class DeliveryContext(MessageRef):
     in_reply_to: UUID | None
 
 
-WAKE_TRACE_FIELD = "trace_id"
+TRACE_ID_FIELD = "trace_id"
 TRACE_ENV = "AGENTMESH_TRACE_ID"
 
 FALLBACK_KEY = "agentmesh.fallback"

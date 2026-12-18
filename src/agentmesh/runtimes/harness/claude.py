@@ -17,6 +17,7 @@ from agentmesh.runtimes.harness.api import (
     ModelName,
     result_session,
 )
+from agentmesh.runtimes.launch import CLAUDE_ENHANCED_PREFIX, CLAUDE_TELEMETRY
 
 
 class ClaudeCode(Harness):
@@ -62,8 +63,8 @@ class ClaudeCode(Harness):
         env = {}
         if endpoint := launch.agent_telemetry_endpoint:
             env = {
-                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
-                "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+                CLAUDE_TELEMETRY: "1",
+                f"{CLAUDE_ENHANCED_PREFIX}_BETA": "1",
                 "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
                 "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
                 "OTEL_TRACES_EXPORTER": "otlp",

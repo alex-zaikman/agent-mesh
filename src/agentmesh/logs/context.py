@@ -17,11 +17,14 @@ from agentmesh.contract.trace import (
     DELIVERY_ENV,
     FALLBACK_KEY,
     TRACE_ENV,
+    TRACE_ID_FIELD,
+    TRACEPARENT_ENV,
     WAKE_DELIVERY_FIELD,
-    WAKE_TRACE_FIELD,
     DeliveryContext,
     parse_trace_id,
 )
+
+SPAN_ID_FIELD = "span_id"
 
 _delivery: ContextVar[DeliveryContext | None] = ContextVar("delivery", default=None)
 
@@ -46,7 +49,7 @@ _identity: ContextVar[Mapping[str, str] | None] = ContextVar(
     "mesh_identity", default=None
 )
 
-_current: ContextVar[UUID | None] = ContextVar("trace_id", default=None)
+_current: ContextVar[UUID | None] = ContextVar(TRACE_ID_FIELD, default=None)
 
 
 def current_trace_id() -> UUID | None:
@@ -81,8 +84,9 @@ def without_request_context() -> Context:
 def child_trace(environment: Mapping[str, str]) -> Generator[None]:
     """Bind the trace supplied to a one-shot child."""
     value = environment.get(TRACE_ENV)
-    if not value and (parent := environment.get("TRACEPARENT")):
-        value = parent.split("-")[1] if len(parent.split("-")) == 4 else None
+    if not value and (parent := environment.get(TRACEPARENT_ENV)):
+        parts = parent.split("-")
+        value = parts[1] if len(parts) == 4 else None
     record = environment.get(DELIVERY_ENV)
     delivery = DeliveryContext.model_validate_json(record) if record else None
     with _runtime_trace(value, delivery):
@@ -92,7 +96,7 @@ def child_trace(environment: Mapping[str, str]) -> Generator[None]:
 @contextmanager
 def wake_trace(record: Mapping[str, object]) -> Generator[None]:
     """Bind trace from one decoded daemon wake."""
-    value = record[WAKE_TRACE_FIELD]
+    value = record[TRACE_ID_FIELD]
     if value is not None and not isinstance(value, str):
         raise ValueError("invalid wake trace ID")
     data = record.get(WAKE_DELIVERY_FIELD)
@@ -133,13 +137,11 @@ class ContextFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
         identity = _identity.get()
-        identifiers = {
-            variable.name: str(identifier)
-            for variable in (_message,)
-            if (identifier := variable.get()) is not None
-        }
+        identifiers = {}
+        if message := _message.get():
+            identifiers[_message.name] = str(message)
         if identifier := current_trace_id():
-            identifiers["trace_id"] = identifier.hex
+            identifiers[_current.name] = identifier.hex
             span = trace.get_current_span()
             ctx = span.get_span_context()
             if (
@@ -147,7 +149,7 @@ class ContextFilter(logging.Filter):
                 and ctx.is_valid
                 and not otel.get_value(FALLBACK_KEY)
             ):
-                identifiers["span_id"] = trace.format_span_id(ctx.span_id)
+                identifiers[SPAN_ID_FIELD] = trace.format_span_id(ctx.span_id)
         if not identity and not identifiers:
             return True
         enriched = copy(record)

@@ -27,6 +27,7 @@ from agentmesh.logs.context import (
     log_identity,
     without_request_context,
 )
+from agentmesh.logs.events import ExportEvent
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.sandbox import UnresolvedAllocation
@@ -213,7 +214,7 @@ class Launch:
             self._service.cancel()
 
     async def _run(self) -> None:
-        self._log("launch started", self.operation)
+        self._log(ExportEvent.LAUNCH_STARTED.value, self.operation)
         self._started = perf_counter()
         ot.active(names.LAUNCHES).add(1)
         try:
@@ -256,9 +257,9 @@ class Launch:
         if cleanup is not None or (
             failure is not None and not isinstance(failure, MeshClosed)
         ):
-            self._log("launch failed", operation, level=logging.WARNING)
+            self._log(ExportEvent.LAUNCH_FAILED.value, operation, level=logging.WARNING)
         else:
-            self._log("launch ended", operation)
+            self._log(ExportEvent.LAUNCH_ENDED.value, operation)
         if failure is not None:
             failure.add_note(
                 f"launch_id={self.operation.id} trace_id={self.operation.trace_id.hex}"

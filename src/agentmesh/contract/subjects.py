@@ -72,6 +72,13 @@ def agent_subject(name: str) -> str:
     return _in_agent_space(name_token(name))
 
 
+def agent_recipient(subject: str) -> str | None:
+    prefix, _, name = subject.partition(SEPARATOR)
+    if prefix == AGENT_PREFIX and name and SEPARATOR not in name:
+        return name
+    return None
+
+
 def subject_pattern(entry: str) -> str:
     """Return `entry` if it is a subject pattern a contract may hold."""
     return _require(

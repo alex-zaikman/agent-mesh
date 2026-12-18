@@ -24,6 +24,7 @@ from agentmesh.contract.storage import RIGHTS, Bucket, tools
 from agentmesh.contract.subjects import covered, matches
 from agentmesh.contract.team import TeamView
 from agentmesh.logs.context import without_request_context
+from agentmesh.logs.events import ExportEvent
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.harness.api import Harness
 from agentmesh.runtimes.harness.runner import Observer, atomic_write
@@ -458,7 +459,7 @@ async def open_mesh(
 ) -> AsyncGenerator[Mesh]:
     """Run a local mesh. By default workers may clarify and update before a final result."""
     operation = Operation.start()
-    operation.log("mesh opening", mesh_id=str(operation.id))
+    operation.log(ExportEvent.MESH_OPENING.value, mesh_id=str(operation.id))
     closing_server = False
     status: int | None = None
     failure: BaseException | None = None
@@ -487,7 +488,7 @@ async def open_mesh(
             ) as tasks,
         ):
             startup.close()
-            operation.log("mesh opened", mesh_id=str(operation.id))
+            operation.log(ExportEvent.MESH_OPENED.value, mesh_id=str(operation.id))
             mesh = Mesh(
                 server,
                 operation,
@@ -528,7 +529,7 @@ async def open_mesh(
         if mesh is not None:
             mesh._views.cleanup()
             await mesh._collect_reload()
-        operation.log("mesh ended", mesh_id=str(operation.id))
+        operation.log(ExportEvent.MESH_ENDED.value, mesh_id=str(operation.id))
     if mesh is not None:
         failure = mesh._external_failures(failure)
     if status is not None:

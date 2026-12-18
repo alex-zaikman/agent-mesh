@@ -61,7 +61,7 @@ from agentmesh.contract.team import (
     Participants,
     TeamView,
 )
-from agentmesh.contract.trace import MessageRef
+from agentmesh.contract.trace import TRACE_ID_FIELD, MessageRef
 from agentmesh.logs.context import (
     current_delivery,
     message_context,
@@ -125,7 +125,7 @@ class ToolDefinition:
 def _output_schema(model: type[BaseModel]) -> dict:
     schema = model.model_json_schema(mode="serialization")
     if model in (Consent, ManagementResult, Result):
-        schema["properties"]["trace_id"] = {
+        schema["properties"][TRACE_ID_FIELD] = {
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
         }
@@ -438,7 +438,7 @@ async def receive_message(
 def _success(result: BaseModel, identity: UUID | None) -> CallToolResult:
     data = result.model_dump(mode="json")
     if identity:
-        data["trace_id"] = identity.hex
+        data[TRACE_ID_FIELD] = identity.hex
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
         structured_content=data,
@@ -449,7 +449,9 @@ def _error(message: str, trace_id: UUID | None = None) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
         is_error=True,
-        structured_content={"trace_id": trace_id.hex} if trace_id is not None else None,
+        structured_content={TRACE_ID_FIELD: trace_id.hex}
+        if trace_id is not None
+        else None,
     )
 
 

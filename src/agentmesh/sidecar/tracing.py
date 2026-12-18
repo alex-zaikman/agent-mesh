@@ -1,16 +1,17 @@
 """Bind trusted publication and admission state to short messaging spans."""
 
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Generator, Mapping
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from time import time_ns
+from uuid import UUID
 
 from opentelemetry import trace
 
 from agentmesh.bus.streams import header_size, publication_headers
 from agentmesh.contract.envelope import Envelope, Message
-from agentmesh.contract.protocol import Send
-from agentmesh.contract.subjects import AGENT_PREFIX, SEPARATOR, covered
+from agentmesh.contract.protocol import Reason, Send
+from agentmesh.contract.subjects import agent_recipient, covered
 from agentmesh.contract.trace import TRACEPARENT, TRACESTATE
 from agentmesh.logs.context import bind_trace, current_launch_id
 from agentmesh.sidecar.state import (
@@ -25,20 +26,27 @@ from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 
 
-def recipient(subject: str) -> str | None:
-    prefix, _, name = subject.partition(SEPARATOR)
-    if prefix == AGENT_PREFIX and name and SEPARATOR not in name:
-        return name
-    return None
+def _route_attributes(sender: str, target: str, operation: str) -> dict[str, str]:
+    return {
+        names.SYSTEM: names.NATS,
+        names.OPERATION: operation,
+        names.DESTINATION: target,
+        names.SENDER: sender,
+        names.RECIPIENT: agent_recipient(target) or target,
+    }
+
+
+def _route_labels(sender: str, target: str) -> dict[str, str]:
+    # Arbitrary subjects must not become metric dimensions.
+    return {
+        names.SENDER: sender,
+        names.RECIPIENT: agent_recipient(target) or names.SUBJECT,
+    }
 
 
 def attributes(message: Message, operation: str) -> dict[str, str | int]:
     fields: dict[str, str | int] = {
-        names.SYSTEM: "nats",
-        names.OPERATION: operation,
-        names.DESTINATION: message.target,
-        names.SENDER: message.sender,
-        names.RECIPIENT: recipient(message.target) or message.target,
+        **_route_attributes(message.sender, message.target, operation),
         names.KIND: message.kind,
         names.MESSAGE: str(message.id),
         names.TASK: str(message.task_id),
@@ -68,6 +76,15 @@ def delivery_parent(item: Incoming) -> trace.SpanContext:
     return item._opening.restore(identity)
 
 
+def _producer(target: str, parent: trace.SpanContext, *, start: int | None = None):
+    return ot.operation(
+        names.messaging_span(names.SEND, target),
+        parent=parent,
+        kind=trace.SpanKind.PRODUCER,
+        start=start,
+    )
+
+
 class PublicationScope(ExitStack):
     def __init__(self, generation: object, roots: tuple[str, ...], limit: int):
         super().__init__()
@@ -77,50 +94,79 @@ class PublicationScope(ExitStack):
         self.limit = limit
         self.headers: dict[str, str] = {}
 
-    def begin(self, task: Task, request: Send | Opening, result: Reserved) -> None:
-        message = result.envelope
-        parent = task.opening
+    def _parent(self, task: Task, request: Send | Opening, sender: str) -> ot.Parent:
         if isinstance(request, Send):
-            admission = task.parent(request, message.sender)
+            admission = task.parent(request, sender)
             saved = admission._delivery_parent if admission else None
             if saved and saved.generation is self.generation:
-                parent = saved.parent
+                return saved.parent
+        return task.opening
+
+    def begin(self, task: Task, request: Send | Opening, result: Reserved) -> None:
+        message = result.envelope
+        parent = self._parent(task, request, message.sender)
         self.enter_context(bind_trace(task.trace_id, message_id=message.id))
         span = self.enter_context(
-            ot.operation(
-                f"{names.SEND} {message.target}",
-                parent=parent.restore(task.trace_id),
-                kind=trace.SpanKind.PRODUCER,
-                start=self.start,
-            )
+            _producer(message.target, parent.restore(task.trace_id), start=self.start)
         )
         span.set_attributes(attributes(message, names.SEND))
+        self.headers = self._headers(result)
+        if self.headers:
+            step = task.sends[operation_key(message.sender, message.operation_id)]
+            step.header_digest = fingerprint(self.headers)
+
+    def _headers(self, result: Reserved) -> dict[str, str]:
         headers = ot.inject()
-        if headers:
-            mandatory = (
-                publication_headers(
-                    str(message.id),
-                    str(message.in_reply_to) if message.in_reply_to else None,
-                )
-                if covered(message.target, self.roots)
-                else {}
+        if not headers:
+            return {}
+        message = result.envelope
+        if covered(message.target, self.roots):
+            mandatory = publication_headers(
+                str(message.id),
+                str(message.in_reply_to) if message.in_reply_to else None,
             )
-            if len(result.payload) + header_size(mandatory | headers) <= self.limit:
-                self.headers = headers
-                task.sends[
-                    operation_key(message.sender, message.operation_id)
-                ].header_digest = fingerprint(headers)
+        else:
+            mandatory = {}
+        if len(result.payload) + header_size(mandatory | headers) > self.limit:
+            return {}
+        return headers
 
 
 def sent(message: Envelope) -> None:
     ot.counter(names.SENT).add(
-        1,
-        {
-            names.SENDER: message.sender,
-            names.RECIPIENT: recipient(message.target) or "subject",
-            names.KIND: message.kind,
-        },
+        1, {**_route_labels(message.sender, message.target), names.KIND: message.kind}
     )
+
+
+@contextmanager
+def refusal(
+    sender: str,
+    target: str,
+    code: Reason,
+    *,
+    parent: trace.SpanContext | None,
+    publication: PublicationScope | None,
+) -> Generator[UUID]:
+    """Reuse an active producer. Only authorized callers may see its trace."""
+    with ExitStack() as scope:
+        if publication is None:
+            span = scope.enter_context(
+                _producer(target, parent or trace.INVALID_SPAN_CONTEXT)
+            )
+            span.set_attributes(_route_attributes(sender, target, names.SEND))
+        ot.error(code)
+        ot.counter(names.REFUSALS).add(
+            1, {**_route_labels(sender, target), names.ERROR: code}
+        )
+        # Authority can lapse while the reservation is being saved.
+        if publication is not None and parent is None:
+            scope.enter_context(
+                ot.operation(names.REFUSAL, parent=trace.INVALID_SPAN_CONTEXT)
+            )
+            ot.error(code)
+        identity = UUID(int=ot.current().trace_id)
+        with bind_trace(identity):
+            yield identity
 
 
 class DeliveryScope(ExitStack):
@@ -138,7 +184,7 @@ class DeliveryScope(ExitStack):
         self.enter_context(bind_trace(message.trace_id, message_id=message.id))
         self.span = self.enter_context(
             ot.operation(
-                f"{names.PROCESS} {message.target}",
+                names.messaging_span(names.PROCESS, message.target),
                 parent=delivery_parent(item),
                 kind=trace.SpanKind.CONSUMER,
                 start=self.start,

@@ -10,7 +10,7 @@ from enum import StrEnum
 from socket import MSG_PEEK, socket
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.trace import WAKE_DELIVERY_FIELD, WAKE_TRACE_FIELD
+from agentmesh.contract.trace import TRACE_ID_FIELD, WAKE_DELIVERY_FIELD
 from agentmesh.logs.context import current_delivery, current_trace_id
 
 CHANNEL_CLOSED = "control channel closed"
@@ -46,9 +46,7 @@ def encode_wake(turn: int, payload: str) -> bytes:
                             if delivery
                             else {}
                         ),
-                        WAKE_TRACE_FIELD: trace_id.hex
-                        if trace_id is not None
-                        else None,
+                        TRACE_ID_FIELD: trace_id.hex if trace_id is not None else None,
                     },
                     ensure_ascii=False,
                     separators=(",", ":"),

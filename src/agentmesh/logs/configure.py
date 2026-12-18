@@ -7,7 +7,8 @@ from typing import Any
 
 from pythonjsonlogger.json import JsonFormatter
 
-from agentmesh.logs.context import ContextFilter
+from agentmesh.contract.trace import TRACE_ID_FIELD
+from agentmesh.logs.context import SPAN_ID_FIELD, ContextFilter
 from agentmesh.settings.logs import LogFormat, LogSettings
 
 # Stop at seconds so a line stays short enough to scan.
@@ -66,8 +67,8 @@ class ContextFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         line = super().format(record)
         fields = (
-            "trace_id",
-            "span_id",
+            TRACE_ID_FIELD,
+            SPAN_ID_FIELD,
             "message_id",
             "operation_id",
             "mesh_id",

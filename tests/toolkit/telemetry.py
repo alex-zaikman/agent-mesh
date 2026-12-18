@@ -35,8 +35,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from agentmesh.logs.events import ExportEvent, MeshLogs
 from agentmesh.spawner.advisories import snapshots
-from agentmesh.spawner.telemetry import MeshLogs, MeshSpans
+from agentmesh.spawner.telemetry import MeshSpans
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
@@ -97,7 +98,7 @@ def recording(monkeypatch) -> Generator[Capture]:
     monkeypatch.setattr(api_metrics, "get_meter", meter.get_meter)
     monkeypatch.setattr(api_metrics, "get_meter_provider", lambda: meter)
     handler = LoggingHandler(logger_provider=logger)
-    handler.addFilter(MeshLogs())
+    handler.addFilter(MeshLogs(names.SCOPE))
     log = logging.getLogger(names.SCOPE)
     log.addHandler(handler)
     old = log.level
@@ -237,7 +238,7 @@ def blocked_batches():
 
     def emit():
         tracer.get_tracer(names.SCOPE).start_span(names.TASK_START).end()
-        logger.get_logger(names.SCOPE).emit(body="mesh opened")
+        logger.get_logger(names.SCOPE).emit(body=ExportEvent.MESH_OPENED.value)
 
     try:
         emit()

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -42,10 +42,11 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject, target_subject
-from agentmesh.contract.trace import new_trace_id
+from agentmesh.contract.trace import TRACE_ID_FIELD, new_trace_id
 from agentmesh.credentials.grants import Grant
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import bind_trace, current_trace_id, without_request_context
+from agentmesh.logs.events import ExportEvent
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.notices import Notice, NoticeKind
@@ -57,7 +58,7 @@ from agentmesh.sidecar.state import (
     Task,
     operation_key,
 )
-from agentmesh.sidecar.tracing import PublicationScope, recipient
+from agentmesh.sidecar.tracing import PublicationScope, refusal
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 
@@ -114,7 +115,7 @@ def _conversation_id(request: Opening | Send) -> UUID | None:
 
 def _intent(request: Opening | Send) -> str:
     """Ignore mapping order on replay, preserving choice order and payload text."""
-    exclude = {"id", "trace_id"}
+    exclude = {"id", TRACE_ID_FIELD}
     if isinstance(request, Opening):
         if request.credential_profile is None:
             exclude.add("credential_profile")
@@ -377,7 +378,7 @@ class Tasks:
     def summary(self, task: Task) -> None:
         with bind_trace(task.trace_id), ot.resume(task.opening.restore(task.trace_id)):
             logger.info(
-                "task summary",
+                ExportEvent.TASK_SUMMARY.value,
                 extra={
                     "task_id": str(task.id),
                     "rule": task.rules.name,
@@ -485,51 +486,22 @@ class Tasks:
         target = _subject(request, contract, task)
         if isinstance(request, Opening):
             target = target_subject(request.target)
-        destination = target if not isinstance(target, Reason) else "subject"
-        entitled = (
+            parent = ot.current()
+        elif (
             task is not None
-            and isinstance(request, Send)
             and task.parent(request, contract.name) is not None
             and self._allows(contract.name, task.id, task)
-        )
-        with ExitStack() as scope:
-            if publication is None:
-                parent = trace.INVALID_SPAN_CONTEXT
-                if isinstance(request, Opening):
-                    parent = ot.current()
-                elif entitled and task:
-                    parent = task.opening.restore(task.trace_id)
-                span = scope.enter_context(
-                    ot.operation(
-                        f"{names.SEND} {destination}",
-                        parent=parent,
-                        kind=trace.SpanKind.PRODUCER,
-                    )
-                )
-                span.set_attribute(names.SYSTEM, "nats")
-                span.set_attribute(names.OPERATION, names.SEND)
-                span.set_attribute(names.DESTINATION, destination)
-                span.set_attribute(names.SENDER, contract.name)
-                span.set_attribute(
-                    names.RECIPIENT, recipient(destination) or destination
-                )
-            ot.error(code)
-            ot.counter(names.REFUSALS).add(
-                1,
-                {
-                    names.SENDER: contract.name,
-                    names.RECIPIENT: recipient(destination) or "subject",
-                    names.ERROR: code,
-                },
-            )
-            # A sender can lose authority while its reservation is being saved.
-            if publication and isinstance(request, Send) and not entitled:
-                scope.enter_context(
-                    ot.operation(names.REFUSAL, parent=trace.INVALID_SPAN_CONTEXT)
-                )
-                ot.error(code)
-            refused_trace = UUID(int=ot.current().trace_id)
-            scope.enter_context(bind_trace(refused_trace))
+        ):
+            parent = task.opening.restore(task.trace_id)
+        else:
+            parent = None
+        with refusal(
+            contract.name,
+            names.SUBJECT if isinstance(target, Reason) else target,
+            code,
+            parent=parent,
+            publication=publication,
+        ) as refused_trace:
             return await self._record_refusal(
                 request, contract, code, task, started, refused_trace
             )
@@ -731,7 +703,7 @@ class Tasks:
             # Matching ingress can advance the branch before the publisher returns.
             previous = step.previous
         logger.info(
-            "conversation decision",
+            ExportEvent.CONVERSATION_DECISION.value,
             extra={
                 "task_id": str(task.id) if task else None,
                 "used": used,
@@ -841,7 +813,7 @@ class Tasks:
                 else nullcontext()
             ):
                 logger.info(
-                    "delivery decision",
+                    ExportEvent.DELIVERY_DECISION.value,
                     extra={
                         "task_id": str(item.envelope.task_id),
                         "envelope_id": str(item.envelope.id),
@@ -966,7 +938,7 @@ class Tasks:
         task.wakes += 1
         self._dirty.add(task.id)
         logger.info(
-            "runtime wake",
+            ExportEvent.RUNTIME_WAKE.value,
             extra={
                 "task_id": str(task.id),
                 "conversation_id": str(message.conversation_id),

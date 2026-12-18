@@ -20,6 +20,8 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from agentmesh.contract.trace import FALLBACK_KEY, new_trace_id
 from agentmesh.telemetry import names
 
+# The API returns a deferred proxy before the host installs a provider.
+_PROXY_MODULE = "opentelemetry.metrics._internal"
 _propagator = TraceContextTextMapPropagator()
 
 
@@ -119,6 +121,14 @@ def trace_scope() -> Generator[UUID]:
     """Group trusted task openings under one trace."""
     with operation(names.GROUP):
         yield UUID(int=current().trace_id)
+
+
+def has_meter_provider() -> bool:
+    provider = metrics.get_meter_provider()
+    return (
+        not isinstance(provider, metrics.NoOpMeterProvider)
+        and type(provider).__module__ != _PROXY_MODULE
+    )
 
 
 @cache

@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID, uuid7
 
+from agentmesh.contract.trace import TRACE_ID_FIELD
 from agentmesh.logs.context import current_trace_id
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
@@ -38,7 +39,7 @@ class Operation:
     def fields(self) -> dict[str, str]:
         return {
             "operation_id": str(self.id),
-            "trace_id": self.trace_id.hex,
+            TRACE_ID_FIELD: self.trace_id.hex,
         }
 
     def log(self, event: str, **identity: str) -> None:

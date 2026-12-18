@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from uuid import UUID
 
 from opentelemetry import logs, metrics, trace
 from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
@@ -26,99 +25,57 @@ from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 from agentmesh.database.connection import observe_engines
+from agentmesh.logs.events import MeshLogs
 from agentmesh.telemetry import names
 
 MAX_SERIES = 256
 MAX_ATTRIBUTE_LENGTH = 256
-DB_SCOPE = "agentmesh.database"
-SAFE_EVENTS = frozenset(
-    {
-        "conversation decision",
-        "task summary",
-        "runtime wake",
-        "delivery decision",
-        "launch started",
-        "launch ended",
-        "launch failed",
-        "mesh opened",
-        "mesh opening",
-        "mesh ended",
+
+
+def _database_span(span: ReadableSpan) -> ReadableSpan:
+    """Drop statement text, exception details and connection identifiers."""
+    attrs = span.attributes or {}
+    vendor = attrs.get(names.DB_SYSTEM) or attrs.get(names.DB_SYSTEM_NAME)
+    operation = span.name.split(" ", 1)[0].upper()
+    if operation not in (
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "CREATE",
+        "DROP",
+        "PRAGMA",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+    ):
+        operation = "SQL"
+    safe = {
+        names.DB_SYSTEM: str(vendor) if vendor in ("postgresql", "sqlite") else "other"
     }
-)
-
-
-class MeshLogs(logging.Filter):
-    """Translate only known event names and typed mesh fields."""
-
-    def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
-        event = record.msg
-        if event == "%s" and isinstance(record.args, tuple) and len(record.args) == 1:
-            event = record.args[0]
-        if not isinstance(event, str) or event not in SAFE_EVENTS:
-            return False
-        clean = logging.LogRecord(names.SCOPE, record.levelno, "", 0, event, (), None)
-        for key in (
-            "task_id",
-            "operation_id",
-            "message_id",
-            "launch_id",
-            "attempt",
-            "turns",
-            "retries",
-            "wakes",
-        ):
-            value = vars(record).get(key)
-            if key.endswith("_id") and isinstance(value, (UUID, str)):
-                try:
-                    setattr(clean, key, str(UUID(str(value))))
-                except ValueError:
-                    continue
-            elif isinstance(value, int):
-                setattr(clean, key, value)
-        return clean
+    if span.status.status_code == trace.StatusCode.ERROR:
+        safe[names.ERROR] = "database"
+    return ReadableSpan(
+        operation,
+        context=span.context,
+        parent=span.parent,
+        resource=span.resource,
+        attributes=safe,
+        kind=span.kind,
+        status=trace.Status(span.status.status_code),
+        start_time=span.start_time,
+        end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
+    )
 
 
 class MeshSpans(BatchSpanProcessor):
     def on_end(self, span: ReadableSpan) -> None:
         scope = span.instrumentation_scope
-        if not scope or scope.name not in (names.SCOPE, DB_SCOPE):
+        if not scope or scope.name not in (names.SCOPE, names.DB_SCOPE):
             return
-        if scope.name == DB_SCOPE:
-            attrs = span.attributes or {}
-            vendor = attrs.get("db.system") or attrs.get("db.system.name")
-            operation = span.name.split(" ", 1)[0].upper()
-            if operation not in (
-                "SELECT",
-                "INSERT",
-                "UPDATE",
-                "DELETE",
-                "CREATE",
-                "DROP",
-                "PRAGMA",
-                "BEGIN",
-                "COMMIT",
-                "ROLLBACK",
-            ):
-                operation = "SQL"
-            safe = {
-                "db.system": str(vendor)
-                if vendor in ("postgresql", "sqlite")
-                else "other"
-            }
-            if span.status.status_code == trace.StatusCode.ERROR:
-                safe[names.ERROR] = "database"
-            span = ReadableSpan(
-                operation,
-                context=span.context,
-                parent=span.parent,
-                resource=span.resource,
-                attributes=safe,
-                kind=span.kind,
-                status=trace.Status(span.status.status_code),
-                start_time=span.start_time,
-                end_time=span.end_time,
-                instrumentation_scope=scope,
-            )
+        if scope.name == names.DB_SCOPE:
+            span = _database_span(span)
         super().on_end(span)
 
 
@@ -126,7 +83,7 @@ class Connections:
     """Discard pool names, which can include host and database identifiers."""
 
     def __init__(self, meter: metrics.Meter):
-        self.counter = meter.create_up_down_counter("db.client.connection.count")
+        self.counter = meter.create_up_down_counter(names.DB_CONNECTIONS)
 
     def add(self, value: int, attributes: dict[str, str]) -> None:
         self.counter.add(value)
@@ -134,7 +91,14 @@ class Connections:
 
 def configure_telemetry(*, service_name: str) -> None:
     """Install process providers with bounded OTLP/HTTP export."""
-    resource = Resource({"service.name": service_name})
+    resource = Resource({names.SERVICE: service_name})
+    meter = _configure_metrics(resource)
+    tracer = _configure_tracing(resource, meter)
+    _configure_logging(resource, meter)
+    _observe_database(meter, tracer)
+
+
+def _configure_metrics(resource: Resource) -> MeterProvider:
     reader = PeriodicExportingMetricReader(
         OTLPMetricExporter(),
         cardinality_limits={
@@ -146,6 +110,10 @@ def configure_telemetry(*, service_name: str) -> None:
     )
     meter = MeterProvider(resource=resource, metric_readers=[reader])
     metrics.set_meter_provider(meter)
+    return meter
+
+
+def _configure_tracing(resource: Resource, meter: MeterProvider) -> TracerProvider:
     tracer = TracerProvider(
         resource=resource,
         span_limits=SpanLimits(max_attribute_length=MAX_ATTRIBUTE_LENGTH),
@@ -153,6 +121,10 @@ def configure_telemetry(*, service_name: str) -> None:
     )
     tracer.add_span_processor(MeshSpans(OTLPSpanExporter(), meter_provider=meter))
     trace.set_tracer_provider(tracer)
+    return tracer
+
+
+def _configure_logging(resource: Resource, meter: MeterProvider) -> None:
     logger = LoggerProvider(
         resource=resource,
         meter_provider=meter,
@@ -163,11 +135,16 @@ def configure_telemetry(*, service_name: str) -> None:
     )
     logs.set_logger_provider(logger)
     handler = LoggingHandler(logger_provider=logger)
-    handler.addFilter(MeshLogs())
+    handler.addFilter(MeshLogs(names.SCOPE))
     mesh_logger = logging.getLogger(names.SCOPE)
     mesh_logger.addHandler(handler)
     mesh_logger.setLevel(logging.INFO)
-    connections = Connections(meter.get_meter(DB_SCOPE))
+
+
+def _observe_database(meter: MeterProvider, tracer: TracerProvider) -> None:
+    connections = Connections(meter.get_meter(names.DB_SCOPE))
     observe_engines(
-        lambda engine: EngineTracer(tracer.get_tracer(DB_SCOPE), engine, connections)
+        lambda engine: EngineTracer(
+            tracer.get_tracer(names.DB_SCOPE), engine, connections
+        )
     )

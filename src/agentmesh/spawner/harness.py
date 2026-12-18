@@ -85,25 +85,7 @@ def prepare(
             raise ValueError("options already supplied")
         provider = harness
     provider = type(provider).model_validate_json(provider.model_dump_json())
-    if config.agent_telemetry_endpoint is not None:
-        url = urlsplit(config.agent_telemetry_endpoint)
-        if (
-            url.scheme not in ("http", "https")
-            or not url.hostname
-            or url.username is not None
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("agent telemetry needs a credential-free HTTP endpoint")
-        if config.native_approvals or not isinstance(provider, (ClaudeCode, Codex)):
-            raise ValueError("unsupported agent telemetry endpoint for this harness")
-        for env, value in os.environ.items():
-            if (
-                env.startswith("OTEL_EXPORTER_")
-                and env.endswith("_ENDPOINT")
-                and urlsplit(value).netloc.lower() == url.netloc.lower()
-            ):
-                raise ValueError("use a separate agent telemetry endpoint")
+    _validate_telemetry(config, provider)
     if not config.role.strip():
         raise ValueError("role required")
     return HarnessSpec(
@@ -116,6 +98,29 @@ def prepare(
         authority,
         fresh,
     )
+
+
+def _validate_telemetry(config: HarnessConfig, provider: Harness) -> None:
+    if config.agent_telemetry_endpoint is None:
+        return
+    url = urlsplit(config.agent_telemetry_endpoint)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("agent telemetry needs a credential-free HTTP endpoint")
+    if config.native_approvals or not isinstance(provider, (ClaudeCode, Codex)):
+        raise ValueError("unsupported agent telemetry endpoint for this harness")
+    for env, value in os.environ.items():
+        if (
+            env.startswith("OTEL_EXPORTER_")
+            and env.endswith("_ENDPOINT")
+            and urlsplit(value).netloc.lower() == url.netloc.lower()
+        ):
+            raise ValueError("use a separate agent telemetry endpoint")
 
 
 def _validate_executables(spec: HarnessSpec) -> None:

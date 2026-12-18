@@ -111,13 +111,7 @@ async def observe(url: str, directory: Directory, ready: asyncio.Event) -> None:
 async def monitor(
     enabled: bool, url: str, directory: Directory
 ) -> AsyncGenerator[None]:
-    provider = metrics.get_meter_provider()
-    # The API returns a deferred proxy until a host installs a provider.
-    if (
-        not enabled
-        or isinstance(provider, metrics.NoOpMeterProvider)
-        or type(provider).__module__ == "opentelemetry.metrics._internal"
-    ):
+    if not enabled or not ot.has_meter_provider():
         yield
         return
     ready = asyncio.Event()
