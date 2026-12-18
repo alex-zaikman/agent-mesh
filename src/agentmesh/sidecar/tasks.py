@@ -110,6 +110,11 @@ def _conversation_id(request: Opening | Send) -> UUID | None:
     return request.conversation_id if isinstance(request, Send) else None
 
 
+def _deactivate(task: Task) -> None:
+    if not task.sealed:
+        instruments.active(names.TASKS).add(-1)
+
+
 type MessageObserver = Callable[[str, Received], None]
 
 
@@ -145,8 +150,7 @@ class Tasks:
         async with self._lock:
             task = self._tasks.get(key)
             if task is not None and not task.expired(self._clock()):
-                if not task.sealed:
-                    instruments.active(names.TASKS).add(-1)
+                _deactivate(task)
                 task.sealed = True
                 self._dirty.add(key)
                 await self._save(task)
@@ -348,8 +352,7 @@ class Tasks:
         for key, task in list(self._tasks.items()):
             if task.expired(now):
                 await finish(partial(self._journal.expire, key, *task.timing))
-                if not task.sealed:
-                    instruments.active(names.TASKS).add(-1)
+                _deactivate(task)
                 self._events.summary(task)
                 del self._tasks[key]
                 self._dirty.discard(key)
@@ -392,8 +395,8 @@ class Tasks:
                 self._branches.pop(branch, None)
         else:
             await finish(partial(self._journal.remove, key))
-            if (removed_task := self._tasks.pop(key, None)) and not removed_task.sealed:
-                instruments.active(names.TASKS).add(-1)
+            if removed_task := self._tasks.pop(key, None):
+                _deactivate(removed_task)
 
     async def _replay(
         self, task: Task, request: Opening | Send, contract: SpawnContract, intent: str
@@ -811,9 +814,9 @@ class Tasks:
     async def close(self) -> None:
         async with self._lock:
             for task in self._tasks.values():
-                if not task.sealed:
-                    instruments.active(names.TASKS).add(-1)
+                _deactivate(task)
                 self._events.summary(task)
+            for task in self._tasks.values():
                 if task.id in self._dirty:
                     await self._persist(task)
 

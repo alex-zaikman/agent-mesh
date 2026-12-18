@@ -38,6 +38,10 @@ class Operation:
         """Resume this operation across a detached launch or retirement."""
         return ot.operation(name, parent=self.parent.restore(self.trace_id))
 
+    def resume(self) -> AbstractContextManager[None]:
+        """Restore this operation for logs emitted outside its span."""
+        return ot.resume(self.parent.restore(self.trace_id))
+
     def annotate(self, error: BaseException) -> None:
         """Attach safe trace identifiers to a propagated error."""
         error.add_note(f"operation_id={self.id} trace_id={self.trace_id.hex}")
@@ -50,8 +54,5 @@ class Operation:
 
     def log(self, event: str, **identity: str) -> None:
         """Log an operation with IDs that also appear in outcomes."""
-        logger.info(
-            "%s",
-            event,
-            extra={**self.fields(), **identity},
-        )
+        with self.resume():
+            logger.info("%s", event, extra={**self.fields(), **identity})

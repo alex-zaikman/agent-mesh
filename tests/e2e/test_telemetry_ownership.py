@@ -1,5 +1,6 @@
 """One telemetry configuration must own the whole exchange."""
 
+import json
 from uuid import UUID
 
 import pytest
@@ -46,3 +47,34 @@ def test_application_provider_prevents_partial_setup(signal: str) -> None:
     with receiver() as peer:
         host_process(reconfigure.__name__, signal, peer.url)
     assert not peer.requests
+
+
+def test_invalid_batch_configuration_can_be_corrected_in_process() -> None:
+    with receiver() as peer:
+        host_process(reconfigure.__name__, "retry", peer.url)
+    assert peer.paths == {"/v1/traces", "/v1/logs", "/v1/metrics"}
+    assert metrics_named(peer.decode(), names.SENT, service="corrected")
+
+
+def test_lifecycle_logs_export_the_local_operation_trace() -> None:
+    with receiver() as peer:
+        result = host_process(reconfigure.__name__, "lifecycle", peer.url)
+    events = {
+        ExportEvent.MESH_OPENING,
+        ExportEvent.MESH_OPENED,
+        ExportEvent.MESH_ENDED,
+        ExportEvent.LAUNCH_STARTED,
+        ExportEvent.LAUNCH_ENDED,
+    }
+    local = [
+        (entry["message"], entry["trace_id"])
+        for entry in map(json.loads, result.stderr.splitlines())
+        if entry["message"] in events
+    ]
+    exported = [
+        (record.body.string_value, record.trace_id.hex())
+        for record in log_records(peer.decode())
+        if record.body.string_value in events
+    ]
+    assert {event for event, _ in local} == events
+    assert sorted(exported) == sorted(local)

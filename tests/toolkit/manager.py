@@ -20,6 +20,7 @@ from agentmesh.spawner import (
     HarnessProfile,
     Kind,
     Manager,
+    Mesh,
     open_mesh,
     serve_worker,
 )
@@ -74,7 +75,9 @@ class Provider:
             if item.get("role") == "user" and item["content"][0]["text"].startswith("{")
         )
         delivery = json.loads(prompt)["delivery"]
-        events = [{"type": "response.created", "response": {"id": "resp_1"}}]
+        events: list[dict[str, object]] = [
+            {"type": "response.created", "response": {"id": "resp_1"}}
+        ]
         if step := next(self.steps):
             call = {"type": "function_call", "call_id": str(uuid4()), **step(delivery)}
             events.append({"type": "response.output_item.done", "item": call})
@@ -196,6 +199,20 @@ async def remote_exercise(
             team.chat.incoming.put_nowait(None)
 
 
+def native_manager(mesh: Mesh, chat: LocalChat, config: HarnessConfig) -> Manager:
+    profile = HarnessProfile(
+        harness="codex", configure=lambda _: config, accepts=lambda _: False
+    )
+    return Manager(
+        mesh,
+        chat,
+        "owner",
+        config,
+        profiles={"test": profile},
+        workers=frozenset({"worker"}),
+    )
+
+
 async def run(modes: tuple[bool, bool] | None = None) -> None:
     binary = shutil.which("codex")
     if not binary:
@@ -236,18 +253,8 @@ async def run(modes: tuple[bool, bool] | None = None) -> None:
             if modes:
                 await remote_exercise(root, config, modes)
                 return
-            profile = HarnessProfile(
-                harness="codex", configure=lambda _: config, accepts=lambda _: False
-            )
             chat = LocalChat()
-            host = Manager(
-                mesh,
-                chat,
-                "owner",
-                config,
-                profiles={"test": profile},
-                workers=frozenset({"worker"}),
-            )
+            host = native_manager(mesh, chat, config)
             async with asyncio.TaskGroup() as group, asyncio.timeout(30):
                 group.create_task(host.run())
                 await exercise(chat, config.workspace / "sample.txt")

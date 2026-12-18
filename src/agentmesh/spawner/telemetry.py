@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
+from typing import Protocol
+
 from opentelemetry import logs, metrics, trace
 from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
@@ -98,7 +102,6 @@ class MeshTracerProvider(TracerProvider):
             span_limits=SpanLimits(max_attribute_length=MAX_ATTRIBUTE_LENGTH),
             meter_provider=meter,
         )
-        self.add_span_processor(MeshSpans(OTLPSpanExporter(), meter_provider=meter))
         connections = Connections(meter.get_meter(names.DB_SCOPE))
         tracer = self.get_tracer(names.DB_SCOPE)
         self.mesh_engines = EngineFactory(
@@ -116,38 +119,74 @@ def configure_telemetry(
     require_unconfigured()
     chosen = log_settings or LogSettings()
     resource = Resource({names.SERVICE: service_name})
-    meter = _configure_metrics(resource)
+    # Process providers can only be registered once. Build all three first.
+    with ExitStack() as startup:
+        meter = _configure_metrics(resource, startup)
+        tracer = _configure_tracing(resource, meter, startup)
+        logger = _configure_logging(resource, meter, startup)
+        handler = LoggingHandler(logger_provider=logger)
+        startup.callback(handler.close)
+        trace.set_tracer_provider(tracer)
+        if trace.get_tracer_provider() is not tracer:
+            raise RuntimeError("Another host configured tracing during startup")
+        metrics.set_meter_provider(meter)
+        logs.set_logger_provider(logger)
+        attach_exporter(handler, chosen.otlp_level)
+        startup.pop_all()
+
+
+class _Resource(Protocol):
+    def shutdown(self) -> None: ...
+
+
+@contextmanager
+def _pending[T: _Resource](resource: T) -> Generator[T]:
+    """Release a resource if its SDK owner fails to take it."""
+    try:
+        yield resource
+    except BaseException:
+        resource.shutdown()
+        raise
+
+
+def _configure_metrics(resource: Resource, startup: ExitStack) -> MeterProvider:
+    with _pending(OTLPMetricExporter()) as exporter:
+        reader = PeriodicExportingMetricReader(
+            exporter,
+            cardinality_limits={
+                Counter: MAX_SERIES,
+                Histogram: MAX_SERIES,
+                UpDownCounter: MAX_SERIES,
+                ObservableGauge: MAX_SERIES,
+            },
+        )
+    with _pending(reader):
+        meter = MeterProvider(resource=resource, metric_readers=[reader])
+    startup.callback(meter.shutdown)
+    return meter
+
+
+def _configure_tracing(
+    resource: Resource, meter: MeterProvider, startup: ExitStack
+) -> MeshTracerProvider:
     tracer = MeshTracerProvider(resource, meter)
-    trace.set_tracer_provider(tracer)
-    if trace.get_tracer_provider() is not tracer:
-        tracer.shutdown()
-        meter.shutdown()
-        raise RuntimeError("Another host configured tracing during startup")
-    metrics.set_meter_provider(meter)
-    _configure_logging(resource, meter, chosen.otlp_level)
+    startup.callback(tracer.shutdown)
+    with _pending(OTLPSpanExporter()) as exporter:
+        tracer.add_span_processor(MeshSpans(exporter, meter_provider=meter))
+    return tracer
 
 
-def _configure_metrics(resource: Resource) -> MeterProvider:
-    reader = PeriodicExportingMetricReader(
-        OTLPMetricExporter(),
-        cardinality_limits={
-            Counter: MAX_SERIES,
-            Histogram: MAX_SERIES,
-            UpDownCounter: MAX_SERIES,
-            ObservableGauge: MAX_SERIES,
-        },
-    )
-    return MeterProvider(resource=resource, metric_readers=[reader])
-
-
-def _configure_logging(resource: Resource, meter: MeterProvider, level: int) -> None:
+def _configure_logging(
+    resource: Resource, meter: MeterProvider, startup: ExitStack
+) -> LoggerProvider:
     logger = LoggerProvider(
         resource=resource,
         meter_provider=meter,
         log_record_limits=LogRecordLimits(max_attribute_length=MAX_ATTRIBUTE_LENGTH),
     )
-    logger.add_log_record_processor(
-        BatchLogRecordProcessor(OTLPLogExporter(), meter_provider=meter)
-    )
-    logs.set_logger_provider(logger)
-    attach_exporter(LoggingHandler(logger_provider=logger), level)
+    startup.callback(logger.shutdown)
+    with _pending(OTLPLogExporter()) as exporter:
+        logger.add_log_record_processor(
+            BatchLogRecordProcessor(exporter, meter_provider=meter)
+        )
+    return logger

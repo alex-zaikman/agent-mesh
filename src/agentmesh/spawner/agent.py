@@ -520,4 +520,5 @@ class Launch:
     def _log(
         self, event: str, operation: Operation, *, level: int = logging.INFO
     ) -> None:
-        logger.log(level, "%s", event, extra=self._identity(operation))
+        with operation.resume():
+            logger.log(level, "%s", event, extra=self._identity(operation))

@@ -14,7 +14,10 @@ from opentelemetry import trace
 from agentmesh.contract.protocol import Refused
 from agentmesh.spawner import SpawnContract, open_mesh
 from agentmesh.telemetry import names, trace_scope
+from tests.toolkit.chat import LocalChat, card
+from tests.toolkit.faults import file_spec
 from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.manager import native_manager
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
 
 pytest_plugins = ["tests.toolkit.telemetry"]
+AGENT_ENDPOINT = "http://127.0.0.1:51980"
 
 
 @pytest.mark.parametrize("adapter", ["codex", "claude", "cursor"])
@@ -84,35 +88,41 @@ async def test_launch_and_denial_are_isolated(recording: Capture) -> None:
         await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
 
 
-@pytest.mark.parametrize("adapter", ["claude", "codex", "cursor", "app-server"])
+@pytest.mark.parametrize(("adapter", "native"), [("cursor", False), ("codex", True)])
+async def test_unsupported_agent_endpoint_is_rejected(
+    tmp_path: Path, adapter: str, native: bool
+) -> None:
+    config = replace(
+        Harnesses(tmp_path).config("worker"),
+        agent_telemetry_endpoint=AGENT_ENDPOINT,
+        native_approvals=native,
+    )
+    async with open_mesh(pinned()) as mesh:
+        with pytest.raises(ValueError, match="unsupported agent telemetry"):
+            await mesh.spawn_harness(
+                SpawnContract("worker", ["owner"]), harness=adapter, config=config
+            )
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex"])
 async def test_agent_endpoint(tmp_path: Path, adapter: str, recording: Capture) -> None:
     config = Harnesses(tmp_path).config("worker")
-    endpoint = "http://127.0.0.1:51980"
     config = replace(
         config,
-        agent_telemetry_endpoint=endpoint,
-        native_approvals=adapter == "app-server",
+        agent_telemetry_endpoint=AGENT_ENDPOINT,
         env={"CAPTURE_TELEMETRY": "1"},
     )
     async with open_mesh(pinned()) as mesh, asyncio.timeout(HUNG_TEST_GUARD):
         owner = Participant()
         await owner.spawn(mesh, "owner", durable=False, can_talk_to=["worker"])
         contract = SpawnContract("worker", ["owner"])
-        if adapter in ("cursor", "app-server"):
-            with pytest.raises(ValueError, match="unsupported agent telemetry"):
-                await mesh.spawn_harness(
-                    contract,
-                    harness="codex" if adapter == "app-server" else adapter,
-                    config=config,
-                )
-            return
         await mesh.spawn_harness(contract, harness=adapter, config=config)
         job = await owner.send("worker", "job")
         await recording.ended(recording.PROCESS_WORKER, job.trace_id)
         env = json.loads((config.workspace / "telemetry.json").read_text())
         assert env["TRACEPARENT"].split("-")[1] == job.trace_id.hex
         if adapter == "claude":
-            assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == endpoint
+            assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == AGENT_ENDPOINT
             assert env["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
             assert env["OTEL_EXPORTER_OTLP_PROTOCOL"] == "http/protobuf"
             assert all(
@@ -123,6 +133,42 @@ async def test_agent_endpoint(tmp_path: Path, adapter: str, recording: Capture) 
             assert "--ignore-user-config" in env["arguments"]
             for signal in ("logs", "traces"):
                 assert any(
-                    f"{endpoint}/v1/{signal}" in arg and 'protocol="binary"' in arg
+                    f"{AGENT_ENDPOINT}/v1/{signal}" in arg
+                    and 'protocol="binary"' in arg
                     for arg in env["arguments"]
                 )
+
+
+async def test_native_codex_child_gets_only_the_current_trace(
+    recording: Capture, tmp_path: Path
+) -> None:
+    config = replace(
+        file_spec(Harnesses(tmp_path)).config,
+        env={
+            "CAPTURE_TELEMETRY": "1",
+            "TRACEPARENT": "stale",
+            "TRACESTATE": "vendor=stale",
+            "AGENTMESH_TRACE_ID": "a" * 32,
+            "OTEL_EXPORTER_OTLP_HEADERS": "secret",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://host",
+        },
+    )
+    chat = LocalChat()
+    async with (
+        open_mesh(pinned()) as mesh,
+        asyncio.timeout(HUNG_TEST_GUARD),
+        asyncio.TaskGroup() as group,
+    ):
+        host = native_manager(mesh, chat, config)
+        group.create_task(host.run())
+        chat.send("create sample.txt")
+        chat.incoming.put_nowait(await card(chat, approve=True))
+        (span,) = await recording.ended("process agent.manager")
+        chat.incoming.put_nowait(None)
+        assert span.status.status_code != trace.StatusCode.ERROR
+        assert (config.workspace / "sample.txt").read_bytes() == b"hello\n"
+        assert span.context is not None
+        env = json.loads((config.workspace / "telemetry.json").read_text())
+        assert env == {
+            "AGENTMESH_TRACE_ID": trace.format_trace_id(span.context.trace_id)
+        }

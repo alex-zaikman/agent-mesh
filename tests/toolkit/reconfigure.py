@@ -1,11 +1,14 @@
 """Exercise a real mesh after an attempt to replace its OTLP destination."""
 
+import logging
 import os
 import sys
 
 import pytest
 from opentelemetry import logs, metrics, trace
 
+from agentmesh.logs.configure import configure
+from agentmesh.settings.logs import LogFormat, LogSettings
 from agentmesh.spawner.telemetry import configure_telemetry
 from tests.toolkit.otelhost import send_and_replay
 
@@ -22,6 +25,15 @@ def providers() -> tuple[
 
 def exercise(owner: str) -> None:
     match owner:
+        case "retry":
+            os.environ["OTEL_BLRP_MAX_QUEUE_SIZE"] = "256"
+            with pytest.raises(ValueError, match="max_export_batch_size"):
+                configure_telemetry(service_name="invalid")
+            del os.environ["OTEL_BLRP_MAX_QUEUE_SIZE"]
+            configure_telemetry(service_name="corrected")
+        case "lifecycle":
+            configure(LogSettings(level=logging.INFO, format=LogFormat.JSON))
+            configure_telemetry(service_name="lifecycle")
         case "logs":
             logs.set_logger_provider(logs.NoOpLoggerProvider())
         case "metrics":

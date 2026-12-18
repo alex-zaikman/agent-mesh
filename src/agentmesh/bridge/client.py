@@ -57,7 +57,7 @@ from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
 from agentmesh.logs.context import (
     current_delivery,
-    current_trace_id,
+    delivery_trace,
     message_context,
     without_request_context,
 )
@@ -81,15 +81,6 @@ response_trace: ContextVar[ResponseTrace | None] = ContextVar(
 def _record_receipt(reply: StateReply | Decided | Managed) -> None:
     if capture := response_trace.get():
         capture.trace_id = reply.trace_id
-
-
-def _delivery_trace(parent: Received | MessageRef | None) -> UUID | None:
-    """Only an exact delivery can establish an expected reply trace."""
-    if isinstance(parent, Received):
-        return parent.trace_id
-    if parent is not None and parent == current_delivery():
-        return current_trace_id()
-    return None
 
 
 class BridgeClient:
@@ -286,7 +277,7 @@ class BridgeClient:
         pending = PendingRequest(
             reply_type,
             asyncio.get_running_loop().create_future(),
-            _delivery_trace(parent),
+            delivery_trace(parent),
             request.operation_id if not isinstance(request, Wait) else None,
         )
         reply = await self._round_trip(request, frame, pending)

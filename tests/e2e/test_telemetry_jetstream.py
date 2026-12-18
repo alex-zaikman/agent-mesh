@@ -164,3 +164,33 @@ async def test_gauges_follow_shared_consumer_grants(recording: Capture) -> None:
         assert not recording.points(names.ACK_PENDING)
         assert [p.value for p in recording.points(names.MESSAGES)] == [0]
         assert [p.value for p in recording.points(names.BYTES)] == [0]
+
+
+async def test_gauges_distinguish_waiting_and_unacknowledged_messages(
+    recording: Capture,
+) -> None:
+    owner = Participant()
+    async with (
+        asyncio.timeout(HUNG_TEST_GUARD),
+        open_mesh(pinned(jetstream=True)) as mesh,
+        controlled_polls(mesh) as polls,
+        manual_consumer(mesh, "reader") as consumer,
+    ):
+        await owner.spawn(mesh, "owner", durable=False, can_talk_to=["reader"])
+        await owner.send("reader", "job")
+        await polls.refresh()
+        assert [p.value for p in recording.points(names.MESSAGES)] == [1]
+        (size,) = recording.points(names.BYTES)
+        assert size.value > 0
+        assert [p.value for p in recording.points(names.PENDING)] == [1]
+        assert [p.value for p in recording.points(names.ACK_PENDING)] == [0]
+
+        delivery = await consumer.next(0)
+        await polls.refresh()
+        assert [p.value for p in recording.points(names.PENDING)] == [0]
+        assert [p.value for p in recording.points(names.ACK_PENDING)] == [1]
+
+        await delivery.ack(timeout=HUNG_TEST_GUARD)
+        await polls.refresh()
+        assert [p.value for p in recording.points(names.PENDING)] == [0]
+        assert [p.value for p in recording.points(names.ACK_PENDING)] == [0]
