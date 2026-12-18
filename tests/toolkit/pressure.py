@@ -67,8 +67,9 @@ def blocked_batches() -> Generator[tuple[Capture, Callable[[], None]]]:
 
     try:
         emit()
-        assert spans.started.wait(HUNG_TEST_GUARD)
-        assert logs.started.wait(HUNG_TEST_GUARD)
+        for exporter in (spans, logs):
+            if not exporter.started.wait(HUNG_TEST_GUARD):
+                raise TimeoutError(f"{type(exporter).__name__} did not start")
         yield capture, emit
     finally:
         spans.release.set()

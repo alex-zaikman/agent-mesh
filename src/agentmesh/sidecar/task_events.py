@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from uuid import UUID
 
+from agentmesh.contract.conversation import Conversation, MessageKind
 from agentmesh.contract.protocol import (
     Delegation,
     Reason,
@@ -18,6 +19,7 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.events import ExportEvent
 from agentmesh.sidecar.state import (
+    Branch,
     Duplicate,
     Incoming,
     Opening,
@@ -26,6 +28,18 @@ from agentmesh.sidecar.state import (
 )
 from agentmesh.sidecar.tracing import task_scope
 from agentmesh.telemetry import context as ot
+
+
+def _decision_rule(
+    task: Task | None, branch: Branch | None, sender: str, request: Opening | Send
+) -> tuple[Conversation | None, MessageKind | None]:
+    rules = branch.rules if branch else task.rules if task else None
+    match request:
+        case Send(action=Delegation()) if task:
+            rules = task.delegates.get(sender)
+        case Send(action=str() as kind):
+            return rules, kind
+    return rules, rules.start if rules else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,18 +82,7 @@ class TaskEvents:
             if task
             else None
         )
-        rules = task.rules if task else None
-        if current:
-            rules = current.rules
-        if (
-            task
-            and isinstance(request, Send)
-            and isinstance(request.action, Delegation)
-        ):
-            rules = task.delegates.get(contract.name)
-        kind = rules.start if rules else None
-        if isinstance(request, Send) and isinstance(request.action, str):
-            kind = request.action
+        rules, kind = _decision_rule(task, current, contract.name, request)
         previous = current.current if current else None
         if step and not isinstance(outcome, Reason):
             # Matching ingress can advance the branch before the publisher returns.

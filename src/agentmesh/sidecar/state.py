@@ -10,31 +10,22 @@ from uuid import UUID, uuid7
 from pydantic import BaseModel, Field, PrivateAttr
 
 from agentmesh.contract.conversation import (
-    MAX_KIND_LENGTH,
     Action,
     Budget,
     Conversation,
-    CustomKind,
     MessageKind,
     Role,
     Status,
 )
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, encode_envelope
-from agentmesh.contract.errors import ProtocolError, SendRefused
-from agentmesh.contract.protocol import Delegation, Reason, Received, Send, SendReceipt
+from agentmesh.contract.envelope import Envelope
+from agentmesh.contract.errors import SendRefused
+from agentmesh.contract.protocol import Reason, Received, Send, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import AgentName, agent_subject
 from agentmesh.contract.team import ManagementResult
 from agentmesh.contract.trace import TraceId
 from agentmesh.logs.context import trace_or_new
 from agentmesh.telemetry.context import Parent
-
-# Limit repeated destinations in action snapshots passed through the environment.
-MAX_ROUTE_LENGTH = 1024
-WAKE_CONTEXT_ALLOWANCE = 256
-MAX_ACTION_OVERHEAD = (
-    len(Action(kind=CustomKind("x" * MAX_KIND_LENGTH), target="").model_dump_json()) + 1
-)  # Separator between actions.
 
 
 class Duplicate(StrEnum):
@@ -314,107 +305,6 @@ class Task(BaseModel):
         if request.action not in decision.kinds:
             return Reason.KIND
         return None
-
-    def reserve(
-        self,
-        request: Opening | Send,
-        contract: SpawnContract,
-        subject: str,
-        intent: str,
-        max_payload: int,
-    ) -> Reserved | Reason:
-        parent = branch_id = source = None
-        destination = contract.subject
-        rules = self.rules
-        hops = 0
-        kind = rules.start
-        if isinstance(request, Send):
-            source = request.conversation_id
-            parent = request.in_reply_to
-            branch = self.branches[source]
-            if isinstance(request.action, Delegation):
-                delivery = self.parent(request, contract.name)
-                if not delivery or contract.name not in self.delegates:
-                    return Reason.PERMISSION
-                if any(
-                    s.source == source
-                    and s.parent == parent
-                    and s.subject == subject
-                    and s.branch is None
-                    for s in self.sends.values()
-                ):
-                    return Reason.CONFLICT
-                rules = self.delegates[contract.name]
-                kind = rules.start
-                hops = delivery.hops + 1
-            else:
-                if reason := self.authorize(request, contract):
-                    return reason
-                kind = request.action
-                rules = branch.rules
-                branch_id = source
-                hops = branch.hops + 1
-                recipient = (
-                    Role.RESPONDER
-                    if contract.name == branch.requester
-                    else Role.REQUESTER
-                )
-                destination = branch.target(recipient)
-        if subject == contract.subject and not rules.one_way:
-            return Reason.SELF
-        if not self.allows_depth(hops):
-            return Reason.HOPS
-        if self.turns_exhausted:
-            return Reason.TURNS
-        message = Envelope(
-            task_id=self.id,
-            operation_id=request.operation_id,
-            conversation_id=branch_id,
-            trace_id=self.trace_id,
-            sender=contract.name,
-            target=subject,
-            payload=request.payload,
-            kind=kind,
-            done=kind in rules.end,
-            hops=hops,
-            in_reply_to=parent,
-        )
-        encoded = encode_envelope(message)
-        # Bound even the largest recipient projection before dispatch. All names are ASCII.
-        if (
-            len(subject) > MAX_ROUTE_LENGTH
-            or len(contract.subject) > MAX_ROUTE_LENGTH
-            or len(encoded) > max_payload
-        ):
-            raise ProtocolError("message exceeds route limits")
-        # Progress can unlock a larger action list when this parent is redelivered.
-        overhead = WAKE_CONTEXT_ALLOWANCE
-        if not message.done:
-            choices = max(
-                len(options) for row in rules.rules.values() for options in row.values()
-            )
-            overhead += choices * (len(destination) + MAX_ACTION_OVERHEAD)
-        if len(encoded) + overhead > MAX_ENVELOPE_BYTES:
-            raise ProtocolError("message exceeds delivery limits")
-        self.sends[operation_key(contract.name, request.operation_id)] = Publication(
-            credential_profile=request.credential_profile
-            if isinstance(request, Opening)
-            else None,
-            message_id=message.id,
-            sender=contract.name,
-            subject=subject,
-            digest=envelope_digest(encoded),
-            intent=intent,
-            kind=kind,
-            hops=hops,
-            parent=parent,
-            branch=branch_id,
-            source=source,
-            previous=self.branches[source].current if source else None,
-        )
-        if branch_id:
-            self.branches[branch_id].pending = request.operation_id
-        return Reserved(message, encoded)
 
     def confirm(self, step: Publication) -> None:
         if not step.published:

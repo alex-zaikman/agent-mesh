@@ -12,6 +12,7 @@ from contextlib import (
 )
 from pathlib import Path
 from socket import MSG_PEEK
+from typing import Never
 from uuid import uuid7
 
 import pytest
@@ -64,7 +65,8 @@ async def pooled_attempt(
     settings: SidecarSettings,
 ) -> AsyncGenerator[Received | None]:
     """Hold an admitted worker until failure while other pulls reach the pool."""
-    assert worker.queue_group
+    if not worker.queue_group:
+        raise ValueError("pooled delivery requires a queue group")
     link = AgentLink(
         worker,
         bus,
@@ -197,7 +199,8 @@ class Sidecars:
                     item.payload,
                     conversation=presets.notification(),
                 )
-                assert isinstance(receipt, SendReceipt)
+                if not isinstance(receipt, SendReceipt):
+                    raise TypeError(f"observer publication refused: {receipt.code}")
                 item.receipt = receipt
 
 
@@ -219,7 +222,8 @@ class WirePeer:
         await self.send(
             (a_wait() if timeout is None else a_wait(timeout=timeout)), a_wait(id=2)
         )
-        assert await self.reply() == pending_failure(2)
+        if await self.reply() != pending_failure(2):
+            raise RuntimeError("sidecar did not reject the concurrent wait")
 
     async def raw(self, data: bytes) -> None:
         """Submit bytes without validation."""
@@ -232,8 +236,10 @@ class WirePeer:
 
     async def delivery(self) -> Received:
         response = await self.reply()
-        assert isinstance(response, (Delivery, DurableDelivery))
-        assert response.message is not None
+        if not isinstance(response, (Delivery, DurableDelivery)):
+            raise TypeError(f"expected delivery, got {response.type}")
+        if response.message is None:
+            raise ValueError("empty delivery")
         return response.message
 
     def has_eof(self) -> bool:
@@ -250,7 +256,8 @@ class WirePeer:
         """Pause incoming reads and observe the first unread bytes."""
         socket = self.writer.get_extra_info("socket")
         transport = self.writer.transport
-        assert isinstance(transport, asyncio.ReadTransport)
+        if not isinstance(transport, asyncio.ReadTransport):
+            raise TypeError("peer requires a readable transport")
         return pause_stream_reads(transport, socket.fileno())
 
 
@@ -266,8 +273,8 @@ async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
             await writer.wait_closed()
 
 
-async def unused_publisher(request: Opening) -> None:
-    raise AssertionError("no outbound publication expected")
+async def unused_publisher(request: Opening) -> Never:
+    pytest.fail("no outbound publication expected")
 
 
 async def opening_delivery(
@@ -286,7 +293,8 @@ async def opening_delivery(
         delegates={},
     )
     reserved = await owner.reserve(request, sender, lambda: True)
-    assert isinstance(reserved, Reserved)
+    if not isinstance(reserved, Reserved):
+        raise TypeError("opening reservation failed")
     message = reserved.envelope
     return Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
 
@@ -295,5 +303,6 @@ async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
     """Admit a request before exercising the single-connection broker peer."""
     item = await opening_delivery(owner, worker)
     parent = await owner.admit(item, worker, lambda: True, wake=False)
-    assert isinstance(parent, Received)
+    if not isinstance(parent, Received):
+        raise TypeError("opening admission failed")
     return parent

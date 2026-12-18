@@ -34,12 +34,14 @@ def run_host[T](work: Callable[[], T], endpoint: str) -> T:
 
 def churn() -> None:
     provider = metrics.get_meter_provider()
-    assert isinstance(provider, MeterProvider)
+    if not isinstance(provider, MeterProvider):
+        raise TypeError("metric churn requires an SDK meter provider")
     counter = instruments.counter(names.SENT)
     for turn in range(2):
         for i in range(MAX_SERIES * 2):
             counter.add(1, {names.SENDER: f"agent-{turn}-{i}"})
-        assert provider.force_flush()
+        if not provider.force_flush():
+            raise TimeoutError("metric export did not finish")
 
 
 def failed_queries() -> list[str]:
@@ -66,10 +68,12 @@ async def exchange() -> list[str]:
         await worker.spawn(mesh, "worker", durable=False)
         operation = uuid7()
         job = await owner.send("worker", "job", operation_id=operation)
+        if not isinstance(job, SendReceipt):
+            raise TypeError("opening was refused")
         received = await worker.messages.get()
         replay = await owner.send("worker", "job", operation_id=operation)
-        assert isinstance(job, SendReceipt)
-        assert isinstance(replay, SendReceipt)
+        if not isinstance(replay, SendReceipt):
+            raise TypeError("replay was refused")
         return [
             str(job.trace_id),
             str(job.message_id),

@@ -262,21 +262,7 @@ class AgentLink:
             self.withdraw(item)
             if isinstance(decision, Received):
                 return decision
-            if handoff and handoff.grant and isinstance(decision, Reason):
-                # The dedicated owner settles only once revocation has finished.
-                raise GrantDenied("profiled delivery refused")
-            if decision == Reason.PERMISSION:
-                self._notice(NoticeKind.TURN_FAILED, item.envelope, decision)
-            if decision == Duplicate.COPY:
-                self.settle(Settlement.ACK)
-            elif decision == Duplicate.STALE:
-                # A late ACK would settle the newer worker's attempt too.
-                self.settle(Settlement.LEAVE_PENDING)
-            elif decision == Reason.SELF and item.group:
-                # A different member of the shared consumer may accept this job.
-                self.settle(Settlement.RETRY)
-            else:
-                self.settle(Settlement.TERM)
+            self._settle_rejection(item, decision, handoff)
             return None
         except JournalUnavailable:
             logger.warning(
@@ -297,6 +283,25 @@ class AgentLink:
         finally:
             self._claiming = False
             self.notify()
+
+    def _settle_rejection(
+        self, item: Incoming, decision: Reason | Duplicate, handoff: Handoff | None
+    ) -> None:
+        if handoff and handoff.grant and isinstance(decision, Reason):
+            # The dedicated owner settles only once revocation has finished.
+            raise GrantDenied("profiled delivery refused")
+        if decision == Reason.PERMISSION:
+            self._notice(NoticeKind.TURN_FAILED, item.envelope, decision)
+        match decision:
+            case Duplicate.COPY:
+                self.settle(Settlement.ACK)
+            case Duplicate.STALE:
+                # A late ACK would settle the newer worker's attempt too.
+                self.settle(Settlement.LEAVE_PENDING)
+            case Reason.SELF if item.group:
+                self.settle(Settlement.RETRY)
+            case _:
+                self.settle(Settlement.TERM)
 
     def observe_wake(self, message: Received) -> None:
         self._tasks.observe_wake(message)
@@ -360,31 +365,38 @@ class AgentLink:
                 detail="invalid target or payload",
             )
         if not isinstance(result, Reserved):
-            if (
-                isinstance(result, Sent)
-                and isinstance(result.receipt, Refused)
-                and self._report
-                and not (self.authority and self.authority.after_wake)
-                and result.receipt.code
-                in (Reason.TURNS, Reason.HOPS, Reason.EXPIRED, Reason.EXHAUSTED)
-            ):
-                self._report(
-                    Notice(
-                        NoticeKind.BUDGET_EXHAUSTED,
-                        reason=result.receipt.code,
-                        used=result.receipt.used,
-                        limit=result.receipt.limit,
-                        task_id=result.receipt.task_id,
-                        conversation_id=result.receipt.conversation_id,
-                        operation_id=request.operation_id,
-                    )
-                )
+            if isinstance(result, Sent) and isinstance(result.receipt, Refused):
+                self._report_budget(result.receipt)
             return result
+        return await self._publish_reserved(request, result, publication.headers)
+
+    def _report_budget(self, receipt: Refused) -> None:
+        if not self._report or (self.authority and self.authority.after_wake):
+            return
+        if receipt.code in (
+            Reason.TURNS,
+            Reason.HOPS,
+            Reason.EXPIRED,
+            Reason.EXHAUSTED,
+        ):
+            self._report(
+                Notice(
+                    NoticeKind.BUDGET_EXHAUSTED,
+                    reason=receipt.code,
+                    used=receipt.used,
+                    limit=receipt.limit,
+                    task_id=receipt.task_id,
+                    conversation_id=receipt.conversation_id,
+                    operation_id=receipt.operation_id,
+                )
+            )
+
+    async def _publish_reserved(
+        self, request: Send | Opening, result: Reserved, headers: dict[str, str]
+    ) -> Outcome:
         try:
             async with asyncio.timeout(self.io_timeout):
-                refused = await self._publish(
-                    result.envelope, result.payload, publication.headers
-                )
+                refused = await self._publish(result.envelope, result.payload, headers)
             if not refused:
                 sent(result.envelope)
             else:

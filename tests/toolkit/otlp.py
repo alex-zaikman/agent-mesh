@@ -34,7 +34,7 @@ def host_process(
     module: str, argument: str, endpoint: str
 ) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-m", module, argument],
         env=dict(
             env,
@@ -42,19 +42,21 @@ def host_process(
             OTEL_EXPORTER_OTLP_TIMEOUT="1",
             NO_PROXY="127.0.0.1",
         ),
-        check=False,
+        check=True,
         capture_output=True,
         text=True,
         timeout=HUNG_TEST_GUARD,
     )
-    assert result.returncode == 0, result.stderr
-    return result
 
 
 @dataclass
 class Receiver:
     url: str
     requests: list[tuple[str, bytes]] = field(default_factory=list)
+
+    @property
+    def paths(self) -> set[str]:
+        return {path for path, _ in self.requests}
 
     def decode(self) -> list[Batch]:
         types = {
@@ -100,42 +102,30 @@ def log_records(batches: Sequence[Batch]) -> list[LogRecord]:
     ]
 
 
-def check_example(output: str, shared: Receiver, logs: Receiver | None = None) -> None:
-    identity, exchange = output.splitlines()
-    assert exchange == "hello → HELLO"
-    paths = {path for path, _ in shared.requests}
-    expected = {"/ingest/v1/traces", "/ingest/v1/metrics"}
-    if logs:
-        assert {path for path, _ in logs.requests} == {"/separate/logs"}
-    else:
-        expected.add("/ingest/v1/logs")
-    assert paths == expected
-    batches = shared.decode() + (logs.decode() if logs else [])
-    spans = [
-        span
-        for b in batches
-        for r in getattr(b, "resource_spans", ())
-        for scope in r.scope_spans
+def task_traces(batches: Sequence[Batch]) -> set[str]:
+    return {
+        span.trace_id.hex()
+        for batch in batches
+        if isinstance(batch, ExportTraceServiceRequest)
+        for resource in batch.resource_spans
+        for scope in resource.scope_spans
         for span in scope.spans
-    ]
-    records = log_records(batches)
-    delivery = [
-        metric
-        for b in batches
-        for r in getattr(b, "resource_metrics", ())
+        if span.name == names.TASK_START
+    }
+
+
+def deliveries(batches: Sequence[Batch], service: str) -> int:
+    return sum(
+        point.as_int
+        for batch in batches
+        if isinstance(batch, ExportMetricsServiceRequest)
+        for resource in batch.resource_metrics
         if any(
-            a.key == "service.name" and a.value.string_value == "review-team"
-            for a in r.resource.attributes
+            attribute.key == names.SERVICE and attribute.value.string_value == service
+            for attribute in resource.resource.attributes
         )
-        for scope in r.scope_metrics
+        for scope in resource.scope_metrics
         for metric in scope.metrics
         if metric.name == names.DELIVERIES
-    ]
-    assert any(
-        s.trace_id.hex() == identity and s.name == names.TASK_START for s in spans
-    )
-    assert any(log.trace_id.hex() == identity for log in records)
-    assert sum(point.as_int for m in delivery for point in m.sum.data_points) >= 2
-    print(
-        f"{identity} matched trace and log, {names.DELIVERIES} observed, paths {sorted(paths)}, split logs {logs is not None}"
+        for point in metric.sum.data_points
     )

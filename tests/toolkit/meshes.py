@@ -61,7 +61,8 @@ async def hold_task_commit(mesh: Mesh) -> AsyncGenerator[asyncio.Event]:
     @event.listens_for(engine, "commit")
     def pause(_connection: object) -> None:
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(HUNG_TEST_GUARD)
+        if not release.wait(HUNG_TEST_GUARD):
+            raise TimeoutError("journal commit was not released")
 
     try:
         yield entered
@@ -125,7 +126,8 @@ class Participant:
 
         async def invoke(message: RootModel[str]) -> None:
             delivery = current_delivery()
-            assert delivery is not None
+            if delivery is None:
+                raise RuntimeError("participant received a turn without a delivery")
             self.messages.put_nowait(delivery)
             self.turns.put_nowait(message.root)
             if self.handle is not None:

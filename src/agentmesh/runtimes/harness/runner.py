@@ -143,53 +143,60 @@ class Runner:
         if len(data) > MAX_FRAME_BYTES:
             raise ValueError("CLI input limit exceeded")
         data.decode()
-        result = None
         try:
-            args = (
-                self.command.server_args
-                if self.approval
-                else self.command.arguments(previous)
-            )
-            if not args:
-                raise ValueError("missing harness driver")
-            child = Child(
-                (str(self.launch.executable), *args),
-                self.launch.env,
-                2,
-                cwd=self.launch.workspace,
-                group=True,
-                propagate=self.command.propagate and not self.approval,
-                telemetry_env=self.command.telemetry_env if not self.approval else None,
-            )
-            if self.approval:
-                session = await app_server(
-                    child,
-                    self.launch.workspace,
-                    data,
-                    previous,
-                    delivery,
-                    *self.approval,
-                )
-            else:
-                output = await invoke(child, data)
-                result = self.command.read_session(output)
-                session = result.session
-            if (
-                not isinstance(session, str)
-                or not session.strip()
-                or session.startswith("-")
-                or (previous and previous != session)
-            ):
-                raise ValueError("invalid CLI session")
+            result = await self._invoke(delivery, data, previous)
+            self._validate_session(result.session, previous)
         except Exception:  # noqa: BLE001 - isolate provider and observer failures
             if previous:
                 raise HarnessResumeError("session restoration failed") from None
             raise RuntimeError("harness turn failed") from None
-        if result is not None:
+        if self.approval is None:
             record_usage(self.launch.name, result)
-        updated = self.sessions | {key: session}
+        updated = self.sessions | {key: result.session}
         self._save(updated)
         self.sessions = updated
+        self._notify(delivery, payload)
+
+    def _child(self, previous: str | None) -> Child:
+        args = (
+            self.command.server_args
+            if self.approval
+            else self.command.arguments(previous)
+        )
+        if not args:
+            raise ValueError("missing harness driver")
+        return Child(
+            (str(self.launch.executable), *args),
+            self.launch.env,
+            2,
+            cwd=self.launch.workspace,
+            group=True,
+            propagate=self.command.propagate and not self.approval,
+            telemetry_env=self.command.telemetry_env if not self.approval else None,
+        )
+
+    async def _invoke(
+        self, delivery: DeliveryContext, data: bytes, previous: str | None
+    ) -> TurnResult:
+        child = self._child(previous)
+        if self.approval is None:
+            return self.command.read_session(await invoke(child, data))
+        session = await app_server(
+            child, self.launch.workspace, data, previous, delivery, *self.approval
+        )
+        return TurnResult(session, {})
+
+    @staticmethod
+    def _validate_session(session: str, previous: str | None) -> None:
+        if (
+            not isinstance(session, str)
+            or not session.strip()
+            or session.startswith("-")
+            or (previous and previous != session)
+        ):
+            raise ValueError("invalid CLI session")
+
+    def _notify(self, delivery: DeliveryContext, payload: str) -> None:
         if self.observer:
             try:
                 self.observer(delivery, payload)

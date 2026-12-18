@@ -11,7 +11,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
 from tests.paths import REPO_ROOT
-from tests.toolkit.otlp import check_example, receiver
+from tests.toolkit.otlp import deliveries, log_records, receiver, task_traces
 from tests.toolkit.release import artifacts, build_adapter, consumer
 
 PYTHON = os.environ["RELEASE_PYTHON"]
@@ -46,7 +46,26 @@ assert all(find_spec(name) is None for name in ('mcp','openshell','slack_sdk','p
         assert "agent-mesh setup" in base.run("agent-mesh", "demo", status=1).stderr
 
 
-def test_otel_without_mcp(pair: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize(
+    ("split", "shared_paths", "log_paths"),
+    [
+        pytest.param(
+            False,
+            {"/ingest/v1/traces", "/ingest/v1/metrics", "/ingest/v1/logs"},
+            set(),
+            id="shared",
+        ),
+        pytest.param(
+            True,
+            {"/ingest/v1/traces", "/ingest/v1/metrics"},
+            {"/separate/logs"},
+            id="split",
+        ),
+    ],
+)
+def test_otel_without_mcp(
+    pair: tuple[Path, Path], split: bool, shared_paths: set[str], log_paths: set[str]
+) -> None:
     wheel, _ = pair
     with consumer(PYTHON) as host, receiver() as shared, receiver() as logs:
         host.install(f"{wheel}[otel]")
@@ -57,13 +76,20 @@ def test_otel_without_mcp(pair: tuple[Path, Path]) -> None:
         binary = host.stage_server()
         example = REPO_ROOT / "examples/telemetry.py"
         assert "examples/telemetry.py)" in (REPO_ROOT / "README.md").read_text()
-        for split in (False, True):
-            env = {"OTEL_EXPORTER_OTLP_ENDPOINT": shared.url + "/ingest"}
-            if split:
-                env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = logs.url + "/separate/logs"
-            result = host.run("python", "-I", str(example), str(binary), **env)
-            check_example(result.stdout, shared, logs if split else None)
-            shared.requests.clear()
+        env = {"OTEL_EXPORTER_OTLP_ENDPOINT": shared.url + "/ingest"}
+        if split:
+            env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = logs.url + "/separate/logs"
+        result = host.run("python", "-I", str(example), str(binary), **env)
+        identity, exchange = result.stdout.splitlines()
+        assert exchange == "hello → HELLO"
+        assert (shared.paths, logs.paths) == (shared_paths, log_paths)
+        batches = shared.decode() + logs.decode()
+        assert identity in task_traces(batches)
+        assert identity in {log.trace_id.hex() for log in log_records(batches)}
+        assert deliveries(batches, "review-team") >= 2
+        print(
+            f"{identity} matched trace and log, deliveries observed, paths {sorted(shared.paths | logs.paths)}"
+        )
 
 
 def test_same_schema_and_decoder_policy(pair: tuple[Path, Path]) -> None:

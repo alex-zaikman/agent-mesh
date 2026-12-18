@@ -87,7 +87,8 @@ class Capture:
         )
         numbers = []
         for point in points:
-            assert isinstance(point, NumberDataPoint)
+            if not isinstance(point, NumberDataPoint):
+                raise TypeError(f"{name} is not a numeric metric")
             numbers.append(point)
         return numbers
 

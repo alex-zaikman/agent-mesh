@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from hashlib import sha256
 from pathlib import Path
 from time import perf_counter, time
 from uuid import UUID, uuid7
@@ -23,13 +21,10 @@ from agentmesh.contract.conversation import (
     DEFAULT_CEILING,
     Budget,
     Conversation,
-    Status,
 )
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, Envelope, payload_text
-from agentmesh.contract.errors import SendRefused
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
-    Delegation,
     Failure,
     FailureCode,
     Reason,
@@ -42,7 +37,6 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject, target_subject
-from agentmesh.contract.trace import TRACE_ID_FIELD
 from agentmesh.credentials.grants import Grant
 from agentmesh.database.tasks import Journal, JournalUnavailable, finish, open_journal
 from agentmesh.logs.context import without_request_context
@@ -50,6 +44,7 @@ from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.publication import PublicationScope, refusal
+from agentmesh.sidecar.reservation import reserve_publication, send_intent, send_subject
 from agentmesh.sidecar.state import (
     Duplicate,
     Incoming,
@@ -60,6 +55,7 @@ from agentmesh.sidecar.state import (
 )
 from agentmesh.sidecar.task_events import TaskEvents
 from agentmesh.sidecar.tracing import task_scope
+from agentmesh.sidecar.usage import BudgetUsage
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import instruments, names
 
@@ -114,43 +110,6 @@ def _conversation_id(request: Opening | Send) -> UUID | None:
     return request.conversation_id if isinstance(request, Send) else None
 
 
-def _intent(request: Opening | Send) -> str:
-    """Ignore mapping order on replay, preserving choice order and payload text."""
-    exclude = {"id", TRACE_ID_FIELD}
-    if isinstance(request, Opening):
-        if request.credential_profile is None:
-            exclude.add("credential_profile")
-        fields = request.model_dump(mode="json", exclude=exclude)
-        data = json.dumps(fields, sort_keys=True, ensure_ascii=False)
-    else:
-        data = request.model_dump_json(exclude=exclude)
-    return sha256(data.encode()).hexdigest()
-
-
-def _subject(
-    request: Opening | Send, contract: SpawnContract, task: Task | None
-) -> str | Reason:
-    """Recheck the caller and destination even when replaying a receipt."""
-    if isinstance(request, Opening):
-        target = request.target
-    else:
-        if task is None:
-            return Reason.UNKNOWN
-        branch = task.branches[request.conversation_id]
-        role = branch.role(contract.name)
-        if role is None:
-            return Reason.UNKNOWN
-        target = (
-            request.action.delegate_to
-            if isinstance(request.action, Delegation)
-            else branch.target(role)
-        )
-    try:
-        return contract.send_subject(target)
-    except SendRefused:
-        return Reason.PERMISSION
-
-
 class Tasks:
     def __init__(
         self,
@@ -165,6 +124,7 @@ class Tasks:
         self._journal = journal
         self._clock = clock
         self._events = TaskEvents(logger, clock)
+        self._usage = BudgetUsage(clock)
         self._default = default
         self._budget = Budget().resolve(budget, ceiling)
         self._ceiling = ceiling
@@ -467,7 +427,7 @@ class Tasks:
         started: float,
         publication: PublicationScope | None = None,
     ) -> Sent:
-        target = _subject(request, contract, task)
+        target = send_subject(request, contract, task)
         if isinstance(request, Opening):
             target = target_subject(request.target)
             parent = ot.current()
@@ -511,16 +471,7 @@ class Tasks:
                 task_id = task.id
                 if code != Reason.EXPIRED:
                     _, actions = task.snapshot(current, contract, request.in_reply_to)
-                if code == Reason.EXHAUSTED and not isinstance(
-                    request.action, Delegation
-                ):
-                    used, limit = current.exhausted_usage(request.action)
-                if code == Reason.TURNS:
-                    used, limit = task.turn_usage
-                if code == Reason.HOPS:
-                    used, limit = task.hop_usage(current)
-                if code == Reason.EXPIRED:
-                    used, limit = self._elapsed(task.timing)
+                used, limit = self._usage.refusal(task, request, code)
             if task.id in self._tasks:
                 await self._save(task)
         self._events.conversation(
@@ -570,6 +521,36 @@ class Tasks:
             delegates=request.delegates,
         )
 
+    async def _proposal(
+        self,
+        prior: Task | None,
+        request: Opening | Send,
+        contract: SpawnContract,
+        intent: str,
+        started: float,
+    ) -> Task | Outcome:
+        if prior is None:
+            if isinstance(request, Opening):
+                return await self._new_task(request, contract, started)
+            return await self._refuse(request, contract, Reason.UNKNOWN, None, started)
+        if prior.expired(self._clock()):
+            return await self._refuse(request, contract, Reason.EXPIRED, prior, started)
+        with task_scope(prior):
+            replay = await self._replay(prior, request, contract, intent)
+            if replay is not None and not isinstance(replay, Reason):
+                self._events.conversation(
+                    prior,
+                    _conversation_id(request),
+                    contract,
+                    request,
+                    "replay",
+                    started,
+                )
+                return replay
+        if isinstance(replay, Reason):
+            return await self._refuse(request, contract, replay, prior, started)
+        return prior.proposal()
+
     async def reserve(
         self,
         request: Opening | Send,
@@ -581,7 +562,7 @@ class Tasks:
         started = perf_counter()
         branch = _conversation_id(request)
         operation = request.operation_id
-        intent = _intent(request)
+        intent = send_intent(request)
         async with self._lock:
             key = self._branches.get(branch) if branch else operation
             prior = self._tasks.get(key) if key else None
@@ -591,64 +572,57 @@ class Tasks:
                 return await self._refuse(
                     request, contract, Reason.PERMISSION, prior, started
                 )
-            subject = _subject(request, contract, prior)
+            subject = send_subject(request, contract, prior)
             if isinstance(subject, Reason):
                 return await self._refuse(request, contract, subject, prior, started)
-            if prior:
-                if prior.expired(self._clock()):
-                    return await self._refuse(
-                        request, contract, Reason.EXPIRED, prior, started
-                    )
-                with task_scope(prior):
-                    replay = await self._replay(prior, request, contract, intent)
-                    if replay and not isinstance(replay, Reason):
-                        self._events.conversation(
-                            prior, branch, contract, request, "replay", started
-                        )
-                        return replay
-                if isinstance(replay, Reason):
-                    return await self._refuse(request, contract, replay, prior, started)
-                task = prior.proposal()
-            else:
-                # Only a trusted opener can resolve a destination without a task.
-                if not isinstance(request, Opening):
-                    return await self._refuse(
-                        request, contract, Reason.UNKNOWN, prior, started
-                    )
-                task = await self._new_task(request, contract, started)
-                if isinstance(task, Sent):
-                    return task
-
+            task = await self._proposal(prior, request, contract, intent, started)
+            if not isinstance(task, Task):
+                return task
             if not self._route(task, subject, contract.name):
                 return await self._refuse(
                     request, contract, Reason.PERMISSION, prior, started
                 )
-            result = task.reserve(request, contract, subject, intent, max_payload)
+            result = reserve_publication(
+                task, request, contract, subject, intent, max_payload
+            )
             if isinstance(result, Reason):
                 return await self._refuse(
                     request, contract, result, prior or task, started
                 )
             if publication:
                 publication.begin(task, request, result)
-            await self._save_proposal(task, prior)
-            if not self._route(task, subject, contract.name) or not self._allows(
-                contract.name, task.id, task
-            ):
-                await self._undo(task.id, prior)
+            denial = await self._commit_reservation(
+                task, prior, result.envelope, active
+            )
+            if denial is not None:
                 return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started, publication
-                )
-            if not active() or task.expired(self._clock()):
-                await self._undo(task.id, prior)
-                if not active():
-                    raise BridgeClosed("requester stopped")
-                return await self._refuse(
-                    request, contract, Reason.EXPIRED, prior, started, publication
+                    request, contract, denial, prior, started, publication
                 )
             self._events.conversation(
                 task, branch, contract, request, "reserved", started
             )
             return result
+
+    async def _commit_reservation(
+        self,
+        task: Task,
+        prior: Task | None,
+        message: Envelope,
+        active: Callable[[], bool],
+    ) -> Reason | None:
+        """Rollback if the route or caller lost authority during the journal write."""
+        await self._save_proposal(task, prior)
+        if not self._route(task, message.target, message.sender) or not self._allows(
+            message.sender, task.id, task
+        ):
+            await self._undo(task.id, prior)
+            return Reason.PERMISSION
+        if not active() or task.expired(self._clock()):
+            await self._undo(task.id, prior)
+            if not active():
+                raise BridgeClosed("requester stopped")
+            return Reason.EXPIRED
+        return None
 
     async def confirm(
         self,
@@ -717,7 +691,7 @@ class Tasks:
                 if isinstance(decision, Preparation):
                     return decision
                 task = self._tasks[task.id]
-                reason, used, limit = self._admission_usage(task, decision)
+                reason, used, limit = self._usage.admission(task, decision)
             else:
                 timing = (
                     task.timing
@@ -728,7 +702,7 @@ class Tasks:
                 )
                 if timing:
                     decision = reason = Reason.EXPIRED
-                    used, limit = self._elapsed(timing)
+                    used, limit = self._usage.elapsed(timing)
                 else:
                     decision = Reason.UNKNOWN
                     reason = used = limit = None
@@ -760,35 +734,6 @@ class Tasks:
                 else:
                     report(notice)
             return decision
-
-    def _elapsed(self, timing: tuple[float, float]) -> tuple[float, float]:
-        created, timeout = timing
-        return self._clock() - created, timeout
-
-    def _admission_usage(
-        self, task: Task, decision: Received | Reason | Duplicate
-    ) -> tuple[Reason | None, float, float]:
-        if decision == Reason.EXPIRED:
-            return Reason.EXPIRED, *self._elapsed(task.timing)
-        # A child result closes its branch but can spend the last shared turn.
-        if (
-            isinstance(decision, Received)
-            and task.turns_exhausted
-            and not any(
-                delivery.branch == decision.conversation_id and delivery.hops == 0
-                for delivery in task.deliveries.values()
-            )
-        ):
-            return Reason.TURNS, *task.turn_usage
-        if isinstance(decision, Received) and decision.status == Status.EXHAUSTED:
-            branch = task.branches[decision.conversation_id]
-            if not task.allows_depth(branch.hops + 1):
-                return Reason.HOPS, *task.hop_usage(branch)
-            if not task.turns_exhausted:
-                return Reason.EXHAUSTED, *branch.exhausted_usage()
-            decision = Reason.TURNS
-        reason = Reason.TURNS if decision == Reason.TURNS else None
-        return reason, *task.turn_usage
 
     async def _admit(
         self,

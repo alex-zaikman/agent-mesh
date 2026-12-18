@@ -7,7 +7,7 @@ import io
 import json
 import threading
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
+from nats.js.kv import KeyValue
 
 from agentmesh.bridge.storage import StateClient
 from agentmesh.contract.files import Lease, Result, StateReply, StateRequest
@@ -29,7 +30,7 @@ from agentmesh.contract.storage import (
     Store,
     tools,
 )
-from agentmesh.contract.trace import parse_trace_id
+from agentmesh.contract.trace import TRACE_ID_FIELD, parse_trace_id
 from agentmesh.sidecar.storage import reply
 from agentmesh.spawner import Mesh
 from tests.toolkit.broker_relay import BrokerRelay
@@ -52,7 +53,8 @@ GRANTS = (
 
 
 def state_reply(request: Request, result: Result) -> StateReply:
-    assert isinstance(request, StateRequest)
+    if not isinstance(request, StateRequest):
+        raise TypeError("expected a state request")
     return reply(request, result)
 
 
@@ -76,9 +78,10 @@ async def client(
 
 async def call(mcp: Client, op: Op, **arguments: Any) -> Result:
     response = await mcp.call_tool(op, arguments)
-    assert not response.is_error, response.content
+    if response.is_error or response.structured_content is None:
+        raise RuntimeError(f"{op} returned no state result: {response.content}")
     fields = dict(response.structured_content)
-    assert parse_trace_id(fields.pop("trace_id"))
+    parse_trace_id(fields.pop(TRACE_ID_FIELD))
     return Result.model_validate_json(json.dumps(fields))
 
 
@@ -89,7 +92,8 @@ async def refused_publish(mesh: Mesh, name: str, subject: str) -> None:
         await connection.publish(subject)
         await connection.flush()
         line = await server.log.until(start, ("Publish Violation",), HUNG_TEST_GUARD)
-        assert line and subject in line
+        if not line or subject not in line:
+            raise RuntimeError(f"missing publish violation for {subject}")
 
 
 async def observe_expiry(mesh: Mesh) -> None:
@@ -133,6 +137,19 @@ async def retained_messages(mesh: Mesh) -> int:
         return (await store.js.stream_info(store.bucket.stream)).state.messages
 
 
+async def _write_updates(kv: KeyValue, watcher: KeyValue.KeyWatcher) -> tuple[int, int]:
+    block = b"x" * BLOCK_BYTES
+    received = 0
+    revision = 0
+    for _ in range(32):
+        revision = await kv.put("job", block)
+        entry = await watcher.updates()
+        if not isinstance(entry, KeyValue.Entry) or entry.value is None:
+            raise ValueError("expected a job value from the ordered consumer")
+        received += len(entry.value)
+    return received, revision
+
+
 async def reset_consumer(mesh: Mesh) -> tuple[int, int]:
     """Trigger the pinned ordered consumer's reset while reading real broker data."""
     async with mesh._backends["data"].open() as store, asyncio.timeout(HUNG_TEST_GUARD):
@@ -140,21 +157,21 @@ async def reset_consumer(mesh: Mesh) -> tuple[int, int]:
         watcher = await kv.watch("job")
         try:
             await watcher.updates()
-            block = b"x" * BLOCK_BYTES
-            received = 0
-            for _ in range(32):
-                revision = await kv.put("job", block)
-                received += len((await watcher.updates()).value)
+            before, revision = await _write_updates(kv, watcher)
+            subscription = watcher._sub
+            if subscription is None:
+                raise RuntimeError("watcher has no subscription")
             # nats-py exposes no public ordered-consumer reset trigger.
-            await watcher._sub._sub._jsi.reset_ordered_consumer(revision + 1)
+            await subscription._sub._jsi.reset_ordered_consumer(revision + 1)
             while (
-                await watcher._sub.consumer_info()
+                await subscription.consumer_info()
             ).config.opt_start_seq != revision + 1:
                 await asyncio.sleep(0)
-            for _ in range(32):
-                await kv.put("job", block)
-                received += len((await watcher.updates()).value)
-            return received, (await kv.get("job")).revision
+            after, _ = await _write_updates(kv, watcher)
+            latest = (await kv.get("job")).revision
+            if latest is None:
+                raise ValueError("missing job revision")
+            return before + after, latest
         finally:
             await watcher.stop()
 
@@ -162,7 +179,7 @@ async def reset_consumer(mesh: Mesh) -> tuple[int, int]:
 @asynccontextmanager
 async def expire_during_conflict(
     mesh: Mesh, relay: BrokerRelay, operation: Coroutine[Any, Any, Lease]
-) -> AsyncIterator[asyncio.Task[Lease]]:
+) -> AsyncGenerator[asyncio.Task[Lease]]:
     """Delay nats-py's conflict lookup until the broker has expired the key."""
     relay.hold_request = f"$JS.API.STREAM.MSG.GET.{BUCKETS[1].stream}".encode()
     relay.release.clear()
@@ -188,7 +205,7 @@ class PausedSource(io.BytesIO):
         self.started = asyncio.Event()
         self.resume = threading.Event()
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1, /) -> bytes:
         self.loop.call_soon_threadsafe(self.started.set)
         if not self.resume.wait(HUNG_TEST_GUARD):
             raise TimeoutError
