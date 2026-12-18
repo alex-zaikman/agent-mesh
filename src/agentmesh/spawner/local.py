@@ -18,15 +18,23 @@ logger = logging.getLogger(__name__)
 type Turn = Coroutine[object, object, None]
 type TextHandler = Callable[[str], Turn] | Callable[[str, BridgeClient], Turn]
 
+# Keyword-only options, such as those `functools.partial` binds, are not a
+# request for the bridge.
+_POSITIONAL = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
+
 
 def on_text(handler: TextHandler) -> LocalFactory:
     """Spawn an agent that awaits `handler` with the text of each message.
 
-    A handler with a second parameter also gets the agent's bridge, so it can
-    reply or delegate.
+    A handler with a second positional parameter also gets the agent's bridge,
+    so it can reply or delegate.
     """
     require_async_handler(handler)
-    wants_bridge = len(inspect.signature(handler).parameters) > 1
+    parameters = inspect.signature(handler).parameters.values()
+    wants_bridge = sum(p.kind in _POSITIONAL for p in parameters) > 1
 
     @asynccontextmanager
     async def start(socket: Path) -> AsyncGenerator[StartedRuntime]:

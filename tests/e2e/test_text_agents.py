@@ -6,6 +6,7 @@ import asyncio
 import logging
 import shutil
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,21 @@ async def test_a_failing_observer_is_logged_and_delivery_continues(
         "still here",
         ["message observer failed"],
     )
+
+
+async def test_a_handler_with_bound_keyword_options_still_gets_only_the_text() -> None:
+    texts: asyncio.Queue[str] = asyncio.Queue()
+
+    async def take(text: str, *, prefix: str) -> None:
+        texts.put_nowait(prefix + text)
+
+    async with open_mesh(pinned()) as mesh:
+        source = await mesh.spawn(SpawnContract("source", ["sink"]), on_text(idle))
+        await mesh.spawn(SpawnContract("sink"), on_text(partial(take, prefix="got ")))
+        await mesh.start_task(
+            source, "sink", "this", conversation=presets.notification()
+        )
+        assert await texts.get() == "got this"
 
 
 async def fail(_text: str) -> None:
