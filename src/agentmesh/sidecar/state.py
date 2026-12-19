@@ -275,6 +275,10 @@ class Task(BaseModel):
         )
 
     def parent(self, request: Send, sender: str) -> Admission | None:
+        # Past deliveries survive a queue group changing responders.
+        branch = self.branches.get(request.conversation_id)
+        if branch is None or branch.role(sender) is None:
+            return None
         return next(
             (
                 d

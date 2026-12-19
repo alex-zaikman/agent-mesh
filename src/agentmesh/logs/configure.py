@@ -8,6 +8,7 @@ from pythonjsonlogger.json import JsonFormatter
 
 from agentmesh.contract.trace import TRACE_ID_FIELD
 from agentmesh.logs.context import SPAN_ID_FIELD, ContextFilter
+from agentmesh.logs.events import ExportField
 from agentmesh.logs.routing import refresh_level
 from agentmesh.settings.logs import LogFormat, LogSettings
 
@@ -53,10 +54,10 @@ class ContextFormatter(logging.Formatter):
         fields = (
             TRACE_ID_FIELD,
             SPAN_ID_FIELD,
-            "message_id",
-            "operation_id",
+            ExportField.MESSAGE_ID.value,
+            ExportField.OPERATION_ID.value,
             "mesh_id",
-            "launch_id",
+            ExportField.LAUNCH_ID.value,
             "agent_name",
         )
         suffix = "".join(

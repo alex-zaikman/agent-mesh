@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tomllib
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,11 +29,19 @@ if TYPE_CHECKING:
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 AGENT_ENDPOINT = "http://127.0.0.1:51980"
+W3C_PARENT = "00-{trace_id}-{span_id}-{flags:02x}"
 
 
-@pytest.mark.parametrize("adapter", ["codex", "claude", "cursor"])
+@pytest.mark.parametrize(
+    ("adapter", "carrier", "pattern"),
+    [
+        ("codex", "TRACEPARENT", W3C_PARENT),
+        ("claude", "TRACEPARENT", W3C_PARENT),
+        ("cursor", "AGENTMESH_TRACE_ID", "{trace_id}"),
+    ],
+)
 async def test_harness_isolation(
-    recording: Capture, tmp_path: Path, adapter: str
+    recording: Capture, tmp_path: Path, adapter: str, carrier: str, pattern: str
 ) -> None:
     config = Harnesses(tmp_path).config("worker")
     config = replace(
@@ -52,15 +62,16 @@ async def test_harness_isolation(
         receipt = await owner.send("worker", "job")
         (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
         env = json.loads((config.workspace / "telemetry.json").read_text())
-        assert not any(k.startswith("OTEL_EXPORTER_") for k in env)
-        if adapter == "cursor":
-            assert env["AGENTMESH_TRACE_ID"] == receipt.trace_id.hex
-        else:
-            assert span.context is not None
-            assert env["TRACEPARENT"].split("-")[1:3] == [
-                receipt.trace_id.hex,
-                trace.format_span_id(span.context.span_id),
-            ]
+        assert span.context is not None
+        arguments = env.pop("arguments")
+        assert not any(arg.startswith("otel.") for arg in arguments)
+        assert env == {
+            carrier: pattern.format(
+                trace_id=receipt.trace_id.hex,
+                span_id=trace.format_span_id(span.context.span_id),
+                flags=span.context.trace_flags,
+            ),
+        }
         assert span.attributes[names.INPUT] == 17
         assert span.attributes[names.OUTPUT] == 6
         tokens = recording.points(names.TOKENS)
@@ -110,7 +121,7 @@ async def test_agent_endpoint(tmp_path: Path, adapter: str, recording: Capture) 
     config = replace(
         config,
         agent_telemetry_endpoint=AGENT_ENDPOINT,
-        env={"CAPTURE_TELEMETRY": "1"},
+        env={"CAPTURE_TELEMETRY": "1", "OTEL_LOG_USER_PROMPTS": "1"},
     )
     async with open_mesh(pinned()) as mesh, asyncio.timeout(HUNG_TEST_GUARD):
         owner = Participant()
@@ -120,23 +131,35 @@ async def test_agent_endpoint(tmp_path: Path, adapter: str, recording: Capture) 
         job = await owner.send("worker", "job")
         await recording.ended(recording.PROCESS_WORKER, job.trace_id)
         env = json.loads((config.workspace / "telemetry.json").read_text())
-        assert env["TRACEPARENT"].split("-")[1] == job.trace_id.hex
+        args = env.pop("arguments")
+        assert env.pop("TRACEPARENT").split("-")[1] == job.trace_id.hex
         if adapter == "claude":
-            assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == AGENT_ENDPOINT
-            assert env["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
-            assert env["OTEL_EXPORTER_OTLP_PROTOCOL"] == "http/protobuf"
-            assert all(
-                env[f"OTEL_{signal}_EXPORTER"] == "otlp"
-                for signal in ("LOGS", "METRICS", "TRACES")
-            )
+            assert env == {
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": AGENT_ENDPOINT,
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_METRICS_EXPORTER": "otlp",
+                "OTEL_TRACES_EXPORTER": "otlp",
+            }
         else:
-            assert "--ignore-user-config" in env["arguments"]
-            for signal in ("logs", "traces"):
-                assert any(
-                    f"{AGENT_ENDPOINT}/v1/{signal}" in arg
-                    and 'protocol="binary"' in arg
-                    for arg in env["arguments"]
-                )
+            assert not env
+            assert "--ignore-user-config" in args
+            overrides = (
+                value
+                for flag, value in pairwise(args)
+                if flag == "-c" and value.startswith("otel.")
+            )
+            assert tomllib.loads("\n".join(overrides))["otel"] == {
+                key: {
+                    "otlp-http": {
+                        "endpoint": f"{AGENT_ENDPOINT}/v1/{signal}",
+                        "protocol": "binary",
+                    }
+                }
+                for key, signal in (("exporter", "logs"), ("trace_exporter", "traces"))
+            }
 
 
 async def test_native_codex_child_gets_only_the_current_trace(

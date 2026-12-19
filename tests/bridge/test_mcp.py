@@ -93,8 +93,10 @@ class TestMCP:
             result = await send
             assert result.structured_content == sent.receipt.model_dump(mode="json")
             assert json.loads(result.content[0].text) == result.structured_content
-            Draft202012Validator(tools[0].output_schema).validate(
-                result.structured_content
+            receipts = Draft202012Validator(tools[0].output_schema)
+            receipts.validate(result.structured_content)
+            assert not receipts.is_valid(
+                {**result.structured_content, "trace_id": "0" * 32}
             )
 
             wait = peer.task(client.call_tool(WAIT, {"timeout": 0}))
@@ -106,9 +108,10 @@ class TestMCP:
             assert result.structured_content == {
                 "message": delivery.message.model_dump(mode="json")
             }
-            Draft202012Validator(tools[1].output_schema).validate(
-                result.structured_content
-            )
+            deliveries = Draft202012Validator(tools[1].output_schema)
+            deliveries.validate(result.structured_content)
+            invalid = {**result.structured_content["message"], "trace_id": "malformed"}
+            assert not deliveries.is_valid({"message": invalid})
 
     @guard_process_test
     async def test_refusal_is_a_structured_tool_result_with_remaining_actions(

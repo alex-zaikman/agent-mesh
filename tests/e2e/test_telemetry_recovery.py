@@ -1,14 +1,17 @@
 """A queued request survives complete replacement of the broker and host."""
 
+from __future__ import annotations
+
 from pathlib import Path
 from uuid import uuid7
 
 from agentmesh.bridge import Status
 from agentmesh.contract.protocol import SendReceipt
+from agentmesh.logs.events import ExportEvent
 from agentmesh.telemetry import names
 from tests.toolkit import offline
 from tests.toolkit.exported import assert_child, message_span, total
-from tests.toolkit.otlp import host_process, receiver
+from tests.toolkit.otlp import host_process, log_records, receiver
 
 
 def test_offline_request_resumes_in_a_new_process(tmp_path: Path) -> None:
@@ -46,3 +49,18 @@ def test_offline_request_resumes_in_a_new_process(tmp_path: Path) -> None:
     assert total(batches, names.DELIVERIES) == 2
     for peer in (first, second):
         assert all(payload.encode() not in body.lower() for _, body in peer.requests)
+
+
+def test_summary_after_api_only_publication_keeps_only_trace(tmp_path: Path) -> None:
+    with receiver() as peer:
+        sent = host_process(
+            offline.__name__, "publish_unconfigured", peer.url, str(tmp_path), "job"
+        )
+        host_process(offline.__name__, "resume", peer.url, str(tmp_path))
+    receipt = SendReceipt.model_validate_json(sent.stdout)
+    summaries = [
+        (record.trace_id, record.span_id)
+        for record in log_records(peer.decode())
+        if record.body.string_value == ExportEvent.TASK_SUMMARY
+    ]
+    assert summaries == [(receipt.trace_id.bytes, b"")]

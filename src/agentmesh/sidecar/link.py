@@ -33,6 +33,7 @@ from agentmesh.contract.subjects import MESH_STREAM, covered
 from agentmesh.contract.wire import UnknownFields
 from agentmesh.credentials.grants import GrantDenied
 from agentmesh.database.tasks import JournalUnavailable
+from agentmesh.logs.events import ExportField
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
 from agentmesh.sidecar.publication import PublicationScope, sent
@@ -269,7 +270,7 @@ class AgentLink:
                 "Delivery %s while task store unavailable",
                 "deferred" if item.consumer else "dropped",
                 extra={
-                    "task_id": str(item.envelope.task_id),
+                    ExportField.TASK_ID.value: str(item.envelope.task_id),
                     "envelope_id": str(item.envelope.id),
                 },
             )

@@ -27,7 +27,7 @@ from agentmesh.logs.context import (
     log_identity,
     without_request_context,
 )
-from agentmesh.logs.events import ExportEvent
+from agentmesh.logs.events import ExportEvent, ExportField
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.sandbox import UnresolvedAllocation
@@ -524,7 +524,7 @@ class Launch:
         return {
             "mesh_id": str(self.mesh_id),
             "agent_name": self.contract.name,
-            "launch_id": str(self.operation.id),
+            ExportField.LAUNCH_ID.value: str(self.operation.id),
             **operation.fields(),
         }
 

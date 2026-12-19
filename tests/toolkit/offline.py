@@ -47,10 +47,11 @@ async def resume(store: Path) -> Completed:
 
 
 if __name__ == "__main__":
-    configure_telemetry(service_name="offline")
+    if sys.argv[1] != "publish_unconfigured":
+        configure_telemetry(service_name="offline")
     store = Path(sys.argv[2])
     match sys.argv[1]:
-        case "publish":
+        case "publish" | "publish_unconfigured":
             print(asyncio.run(publish(store, sys.argv[3])).model_dump_json())
         case "resume":
             print(asyncio.run(resume(store)).model_dump_json())

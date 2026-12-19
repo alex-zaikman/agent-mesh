@@ -6,7 +6,13 @@ from secrets import token_bytes
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, PlainSerializer
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    PlainSerializer,
+    WithJsonSchema,
+)
 
 from agentmesh.contract.conversation import Actions, MessageKind, Status
 from agentmesh.contract.subjects import AgentName
@@ -33,6 +39,14 @@ def new_trace_id() -> UUID:
 TraceId = Annotated[
     UUID,
     BeforeValidator(parse_trace_id),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "not": {"const": UUID(int=0).hex},
+        },
+        mode="serialization",
+    ),
     PlainSerializer(lambda value: value.hex, return_type=str, when_used="json"),
 ]
 TRACEPARENT = "traceparent"

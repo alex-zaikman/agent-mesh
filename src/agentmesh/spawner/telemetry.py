@@ -12,7 +12,7 @@ from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExp
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.instrumentation.sqlalchemy.engine import EngineTracer
-from opentelemetry.sdk.logs import LoggerProvider, LogRecordLimits
+from opentelemetry.sdk.logs import LoggerProvider, LogRecordLimits, ReadWriteLogRecord
 from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import (
     Counter,
@@ -22,13 +22,16 @@ from opentelemetry.sdk.metrics import (
     UpDownCounter,
 )
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.metrics.view import DropAggregation, View
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+from agentmesh.contract.trace import FALLBACK_KEY
 from agentmesh.database.connection import EngineFactory
 from agentmesh.logs.routing import attach_exporter
 from agentmesh.settings.logs import LogSettings
+from agentmesh.spawner.receivers import host_receivers
 from agentmesh.telemetry import names
 from agentmesh.telemetry.providers import require_unconfigured
 
@@ -83,6 +86,14 @@ class MeshSpans(BatchSpanProcessor):
         super().on_end(span)
 
 
+class MeshLogProcessor(BatchLogRecordProcessor):
+    def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+        record = log_record.log_record
+        if record.context.get(FALLBACK_KEY):
+            record.span_id = trace.INVALID_SPAN_ID
+        super().on_emit(log_record)
+
+
 class Connections:
     """Discard pool names, which can include host and database identifiers."""
 
@@ -102,6 +113,7 @@ class MeshTracerProvider(TracerProvider):
             span_limits=SpanLimits(max_attribute_length=MAX_ATTRIBUTE_LENGTH),
             meter_provider=meter,
         )
+        self.mesh_receivers = host_receivers()
         connections = Connections(meter.get_meter(names.DB_SCOPE))
         tracer = self.get_tracer(names.DB_SCOPE)
         self.mesh_engines = EngineFactory(
@@ -161,7 +173,16 @@ def _configure_metrics(resource: Resource, startup: ExitStack) -> MeterProvider:
             },
         )
     with _pending(reader):
-        meter = MeterProvider(resource=resource, metric_readers=[reader])
+        meter = MeterProvider(
+            resource=resource,
+            metric_readers=[reader],
+            views=[
+                View(instrument_name="*", aggregation=DropAggregation()),
+                View(meter_name=names.SCOPE),
+                View(meter_name=names.DB_SCOPE),
+                View(meter_name=names.SDK_SCOPE),
+            ],
+        )
     startup.callback(meter.shutdown)
     return meter
 
@@ -187,6 +208,6 @@ def _configure_logging(
     startup.callback(logger.shutdown)
     with _pending(OTLPLogExporter()) as exporter:
         logger.add_log_record_processor(
-            BatchLogRecordProcessor(exporter, meter_provider=meter)
+            MeshLogProcessor(exporter, meter_provider=meter)
         )
     return logger

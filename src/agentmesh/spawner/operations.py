@@ -11,6 +11,7 @@ from uuid import UUID, uuid7
 from opentelemetry.trace import Span
 
 from agentmesh.contract.trace import TRACE_ID_FIELD
+from agentmesh.logs.events import ExportField
 from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 
@@ -48,7 +49,7 @@ class Operation:
 
     def fields(self) -> dict[str, str]:
         return {
-            "operation_id": str(self.id),
+            ExportField.OPERATION_ID.value: str(self.id),
             TRACE_ID_FIELD: self.trace_id.hex,
         }
 

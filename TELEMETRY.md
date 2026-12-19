@@ -213,6 +213,10 @@ Use these native signals to investigate changes in the panels.
 | Why was a send refused? | Group `agentmesh.refusals` by `error.type`. Inspect the failed send and its destination in the trace. |
 | Which agents use the most tokens? | Group `agentmesh.tokens` by `agentmesh.agent` and `agentmesh.direction`. Check the delivery span for reported `agentmesh.turn.cost_usd`. Missing measurements mean unknown usage. Cached tokens can overlap input tokens. |
 
+JetStream gauges add up matching stream and consumer names across live
+meshes in the same host process. Use separate processes with distinct
+service names when you need per-mesh totals.
+
 ## Troubleshooting
 
 - **No data.** Verify the host can reach the OTLP/HTTP receiver. Grafana's
@@ -224,4 +228,6 @@ Use these native signals to investigate changes in the panels.
 - **No message text.** Mesh telemetry excludes prompts, message bodies and
   credentials. Agent-authored telemetry is a separate opt-in for supported
   harnesses. Give it a separate receiver and review its contents and access
-  policy independently.
+  policy independently. The host checks receiver names, literal loopback
+  addresses and ports locally. Make sure DNS aliases and proxies also route
+  agent data to a separate destination.

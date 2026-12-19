@@ -26,7 +26,14 @@ from mcp.types import (
     TextContent,
     Tool,
 )
-from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    TypeAdapter,
+    ValidationError,
+)
 
 from agentmesh.bridge.client import BridgeClient, ResponseTrace, response_trace
 from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
@@ -61,7 +68,7 @@ from agentmesh.contract.team import (
     Participants,
     TeamView,
 )
-from agentmesh.contract.trace import TRACE_ID_FIELD, MessageRef
+from agentmesh.contract.trace import TRACE_ID_FIELD, MessageRef, TraceId
 from agentmesh.logs.context import (
     current_delivery,
     message_context,
@@ -125,10 +132,9 @@ class ToolDefinition:
 def _output_schema(model: type[BaseModel]) -> dict:
     schema = model.model_json_schema(mode="serialization")
     if model in (Consent, ManagementResult, Result):
-        schema["properties"][TRACE_ID_FIELD] = {
-            "type": "string",
-            "pattern": "^[0-9a-f]{32}$",
-        }
+        schema["properties"][TRACE_ID_FIELD] = TypeAdapter(TraceId).json_schema(
+            mode="serialization"
+        )
     return schema
 
 

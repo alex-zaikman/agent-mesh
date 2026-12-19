@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from jsonschema import Draft202012Validator
 from mcp import Client
 
 from agentmesh.bridge import Kind
@@ -68,6 +69,17 @@ async def test_wrong_operation_receipt_is_unknown(peer: SidecarPeer) -> None:
     )
     with pytest.raises(StateError, match=Status.UNKNOWN):
         await pending
+
+
+@guard_process_test
+async def test_state_schema_rejects_zero_trace_ids(peer: SidecarPeer) -> None:
+    async with Client(shim(peer.path)) as client:
+        tools = (await client.list_tools()).tools
+        put = next(tool for tool in tools if tool.name == Op.PUT)
+        schema = Draft202012Validator(put.output_schema)
+        result = Result(revision="1").model_dump(mode="json")
+        schema.validate({**result, "trace_id": KNOWN_ID.hex})
+        assert not schema.is_valid({**result, "trace_id": "0" * 32})
 
 
 @pytest.mark.parametrize("result", [Result(), Result(status=Status.IDLE)])

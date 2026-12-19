@@ -26,6 +26,7 @@ from agentmesh.contract.trace import (
     new_trace_id,
     parse_trace_id,
 )
+from agentmesh.logs.events import ExportField
 
 SPAN_ID_FIELD = "span_id"
 
@@ -64,7 +65,9 @@ def message_context(message: Received) -> Generator[DeliveryContext]:
         yield delivery
 
 
-_message: ContextVar[UUID | None] = ContextVar("message_id", default=None)
+_message: ContextVar[UUID | None] = ContextVar(
+    ExportField.MESSAGE_ID.value, default=None
+)
 _identity: ContextVar[Mapping[str, str] | None] = ContextVar(
     "mesh_identity", default=None
 )
@@ -161,7 +164,7 @@ def log_identity(**fields: str) -> Generator[None]:
 
 
 def current_launch_id() -> str | None:
-    return (_identity.get() or {}).get("launch_id")
+    return (_identity.get() or {}).get(ExportField.LAUNCH_ID.value)
 
 
 class ContextFilter(logging.Filter):

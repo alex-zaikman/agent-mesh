@@ -17,7 +17,7 @@ from agentmesh.contract.protocol import (
     Send,
 )
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.logs.events import ExportEvent
+from agentmesh.logs.events import ExportEvent, ExportField
 from agentmesh.sidecar.state import (
     Branch,
     Duplicate,
@@ -52,14 +52,14 @@ class TaskEvents:
             self.logger.info(
                 ExportEvent.TASK_SUMMARY.value,
                 extra={
-                    "task_id": str(task.id),
+                    ExportField.TASK_ID.value: str(task.id),
                     "rule": task.rules.name,
                     "sends": sum(s.published for s in task.sends.values()),
                     "refusals": dict(task.refusals),
-                    "turns": len(task.deliveries),
+                    ExportField.TURNS.value: len(task.deliveries),
                     "remaining": task.budget.turns - len(task.deliveries),
-                    "retries": task.retries,
-                    "wakes": task.wakes,
+                    ExportField.RETRIES.value: task.retries,
+                    ExportField.WAKES.value: task.wakes,
                     "elapsed": self.clock() - task.created,
                 },
             )
@@ -90,11 +90,11 @@ class TaskEvents:
         self.logger.info(
             ExportEvent.CONVERSATION_DECISION.value,
             extra={
-                "task_id": str(task.id) if task else None,
+                ExportField.TASK_ID.value: str(task.id) if task else None,
                 "used": used,
                 "limit": limit,
                 "conversation_id": str(branch) if branch else None,
-                "operation_id": str(request.operation_id),
+                ExportField.OPERATION_ID.value: str(request.operation_id),
                 "envelope_id": str(step.message_id) if step else None,
                 "rule": rules.name if rules else None,
                 "previous": previous,
@@ -130,14 +130,14 @@ class TaskEvents:
             self.logger.info(
                 ExportEvent.DELIVERY_DECISION.value,
                 extra={
-                    "task_id": str(item.envelope.task_id),
+                    ExportField.TASK_ID.value: str(item.envelope.task_id),
                     "envelope_id": str(item.envelope.id),
                     "reason": reason,
                     "kind": item.envelope.kind,
-                    "attempt": item.attempt,
+                    ExportField.ATTEMPT.value: item.attempt,
                     "conversation_id": conversation,
                     "outcome": outcome,
-                    "turns": len(task.deliveries) if task else None,
+                    ExportField.TURNS.value: len(task.deliveries) if task else None,
                     "used": used,
                     "limit": limit,
                     "duration": perf_counter() - started,
@@ -148,9 +148,9 @@ class TaskEvents:
         self.logger.info(
             ExportEvent.RUNTIME_WAKE.value,
             extra={
-                "task_id": str(message.task_id),
+                ExportField.TASK_ID.value: str(message.task_id),
                 "conversation_id": str(message.conversation_id),
                 "envelope_id": str(message.id),
-                "attempt": message.delivery_attempt,
+                ExportField.ATTEMPT.value: message.delivery_attempt,
             },
         )

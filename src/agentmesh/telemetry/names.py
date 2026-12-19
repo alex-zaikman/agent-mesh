@@ -2,6 +2,7 @@
 
 SCOPE = "agentmesh"
 DB_SCOPE = f"{SCOPE}.database"
+SDK_SCOPE = "opentelemetry-sdk"
 DB_SYSTEM = "db.system"
 DB_SYSTEM_NAME = "db.system.name"
 DB_CONNECTIONS = "db.client.connection.count"

@@ -25,6 +25,7 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoi
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON
 from opentelemetry.util.types import Attributes
 
 from agentmesh.contract.subjects import ConsumerEvent
@@ -149,6 +150,23 @@ class Capture:
                 raise TypeError(f"{name} is not a numeric metric")
             numbers.append(point)
         return numbers
+
+
+@pytest.fixture(params=[None, False, True], ids=["api-only", "unsampled", "sampled"])
+def sampling_without_export(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[bool | None]:
+    """Use the API alone or a real SDK without processors or exporters."""
+    sampled = request.param
+    if sampled is None:
+        yield None
+        return
+    tracer = TracerProvider(sampler=ALWAYS_ON if sampled else ALWAYS_OFF)
+    monkeypatch.setattr(trace, "get_tracer", tracer.get_tracer)
+    try:
+        yield sampled
+    finally:
+        tracer.shutdown()
 
 
 @pytest.fixture

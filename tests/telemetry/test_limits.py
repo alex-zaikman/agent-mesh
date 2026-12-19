@@ -1,10 +1,12 @@
 """Observe loss under backpressure and aggregation under agent churn."""
 
+from __future__ import annotations
+
 import pytest
 
 from agentmesh.spawner.telemetry import MAX_SERIES
 from agentmesh.telemetry import names
-from tests.toolkit.otelhost import churn, run_host
+from tests.toolkit.otelhost import churn, mixed_metrics, run_host
 from tests.toolkit.otlp import metrics_named, receiver
 from tests.toolkit.pressure import QUEUE_CAPACITY, blocked_batches
 
@@ -56,3 +58,13 @@ def test_agent_churn_plateaus() -> None:
         overflow_by_total[ordinary + overflow] = overflow
     for total in (first, second):
         assert overflow_by_total[total] == total - MAX_SERIES
+
+
+def test_export_keeps_mesh_and_sdk_metrics_only() -> None:
+    with receiver() as peer:
+        application_metric, payload = run_host(mixed_metrics, peer.url)
+    batches = peer.decode()
+    assert metrics_named(batches, names.SENT)
+    assert metrics_named(batches, "otel.sdk.processor.span.processed")
+    assert not metrics_named(batches, application_metric)
+    assert all(payload.encode() not in body for _, body in peer.requests)

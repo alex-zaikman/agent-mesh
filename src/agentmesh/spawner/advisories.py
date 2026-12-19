@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections import Counter
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from weakref import WeakSet, ref
@@ -24,27 +25,40 @@ POLL_SECONDS = 5
 type WaitForPoll = Callable[[float], Awaitable[None]]
 
 
+type Readings = dict[str, dict[str | None, int]]
+
+
 class Snapshot:
     def __init__(self) -> None:
-        self.values: dict[str, list[metrics.Observation]] = {}
+        self.values: Readings = {}
 
     async def refresh(self, bus: Connection, directory: Directory) -> None:
         messages, size = await advisories.stream_state(bus, POLL_SECONDS)
-        stream = {names.STREAM: MESH_STREAM}
-        values = {
-            names.MESSAGES: [metrics.Observation(messages, stream)],
-            names.BYTES: [metrics.Observation(size, stream)],
-            names.PENDING: [],
-            names.ACK_PENDING: [],
+        values: Readings = {
+            names.MESSAGES: {None: messages},
+            names.BYTES: {None: size},
+            names.PENDING: {},
+            names.ACK_PENDING: {},
         }
         for subject, consumer in directory.consumer_pairs():
             pending, ack, _ = await advisories.consumer_state(
                 bus, subject, consumer, POLL_SECONDS
             )
-            attrs = {**stream, names.CONSUMER: consumer}
-            values[names.PENDING].append(metrics.Observation(pending, attrs))
-            values[names.ACK_PENDING].append(metrics.Observation(ack, attrs))
+            values[names.PENDING][consumer] = pending
+            values[names.ACK_PENDING][consumer] = ack
         self.values = values
+
+
+def _totals(live: WeakSet[Snapshot], key: str) -> Iterator[metrics.Observation]:
+    # Last-value gauges need one observation per label set across all meshes.
+    totals: Counter[str | None] = Counter()
+    for snapshot in live:
+        totals.update(snapshot.values.get(key, {}))
+    for consumer, value in totals.items():
+        labels = {names.STREAM: MESH_STREAM}
+        if consumer is not None:
+            labels[names.CONSUMER] = consumer
+        yield metrics.Observation(value, labels)
 
 
 # A meter keeps only the first callback for each gauge. Never retain its provider.
@@ -57,13 +71,7 @@ def snapshots(owner: ref[metrics.Meter]) -> WeakSet[Snapshot]:
     for name in (names.PENDING, names.ACK_PENDING, names.MESSAGES, names.BYTES):
         meter.create_observable_gauge(
             name,
-            callbacks=[
-                lambda _, key=name: [
-                    sample
-                    for snapshot in live
-                    for sample in snapshot.values.get(key, ())
-                ]
-            ],
+            callbacks=[lambda _, key=name: _totals(live, key)],
         )
     return live
 

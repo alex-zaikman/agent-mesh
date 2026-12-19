@@ -18,6 +18,19 @@ class ExportEvent(StrEnum):
     MESH_ENDED = "mesh ended"
 
 
+class ExportField(StrEnum):
+    """Only these structured fields may cross the export boundary."""
+
+    TASK_ID = "task_id"
+    OPERATION_ID = "operation_id"
+    MESSAGE_ID = "message_id"
+    LAUNCH_ID = "launch_id"
+    ATTEMPT = "attempt"
+    TURNS = "turns"
+    RETRIES = "retries"
+    WAKES = "wakes"
+
+
 class MeshLogs(logging.Filter):
     """Translate only known event names and typed mesh fields."""
 
@@ -28,16 +41,8 @@ class MeshLogs(logging.Filter):
         if not isinstance(event, str) or event not in ExportEvent:
             return False
         clean = logging.LogRecord(self.name, record.levelno, "", 0, event, (), None)
-        for key in (
-            "task_id",
-            "operation_id",
-            "message_id",
-            "launch_id",
-            "attempt",
-            "turns",
-            "retries",
-            "wakes",
-        ):
+        for field in ExportField:
+            key = field.value
             value = vars(record).get(key)
             if key.endswith("_id") and isinstance(value, (UUID, str)):
                 try:

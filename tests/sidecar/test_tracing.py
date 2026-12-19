@@ -91,15 +91,13 @@ async def test_header_threshold_and_binding(
             )
 
 
-@pytest.mark.parametrize("sdk", [False, True])
 async def test_retained_admissions_and_expiry(
-    request: pytest.FixtureRequest, sdk: bool
+    sampling_without_export: bool | None,
 ) -> None:
-    if sdk:
-        request.getfixturevalue("recording")
+    sdk = sampling_without_export is not None
     now = 1.0
     generation = LinkGeneration()
-    with ot.trace_scope():
+    with ot.trace_scope() as identity:
         async with open_tasks(clock=lambda: now) as owner:
             parents = set()
             refs = []
@@ -109,11 +107,19 @@ async def test_retained_admissions_and_expiry(
                     PublicationScope(generation, (), MAX_ENVELOPE_BYTES) as scope,
                 ):
                     task = opening()
+                    opening_span = ot.current()
                     result = await owner.reserve(
                         task, SOURCE, lambda: True, publication=scope
                     )
                     assert isinstance(result, Reserved)
+                    assert result.envelope.trace_id == identity
                     assert bool(scope.headers) == sdk
+                    if sdk:
+                        sent = ot.extract(scope.headers)
+                        assert sent.trace_id == identity.int
+                        assert sent.span_id != opening_span.span_id
+                        assert sent.span_id == ot.current().span_id
+                        assert sent.trace_flags.sampled is sampling_without_export
                 item = incoming(result.envelope)
                 item.headers = scope.headers
                 await owner.admit(item, WORKER, lambda: True, wake=True)
@@ -122,6 +128,7 @@ async def test_retained_admissions_and_expiry(
                 with DeliveryScope(generation) as delivery:
                     delivery.begin(item)
                     delivery.attach()
+                    processed = ot.current()
                     delivery.success = True
                 parents.add(retained.opening.span_id)
                 (admission,) = retained.deliveries.values()
@@ -129,6 +136,10 @@ async def test_retained_admissions_and_expiry(
                 value = admission._delivery_parent
                 assert (value is not None) == sdk
                 if value:
+                    assert value.generation is generation
+                    assert processed.span_id != opening_span.span_id
+                    assert value.parent.restore(identity) == processed
+                    assert processed.trace_flags.sampled is sampling_without_export
                     print(
                         "bytes for delivery and parent slots",
                         sys.getsizeof(value) + sys.getsizeof(value.parent),

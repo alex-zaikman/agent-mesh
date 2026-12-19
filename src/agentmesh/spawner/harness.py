@@ -36,6 +36,7 @@ from agentmesh.runtimes.harness.native import Gate, Report
 from agentmesh.runtimes.harness.runner import Observer, Runner
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import LocalFactory, RuntimeFactory, StartedRuntime
+from agentmesh.spawner.receivers import require_separate_receiver
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -159,13 +160,7 @@ def _validate_telemetry(config: HarnessConfig, provider: Harness) -> None:
         raise ValueError("agent telemetry needs a credential-free HTTP endpoint")
     if config.native_approvals or not isinstance(provider, (ClaudeCode, Codex)):
         raise ValueError("unsupported agent telemetry endpoint for this harness")
-    for env, value in os.environ.items():
-        if (
-            env.startswith("OTEL_EXPORTER_")
-            and env.endswith("_ENDPOINT")
-            and urlsplit(value).netloc.lower() == url.netloc.lower()
-        ):
-            raise ValueError("use a separate agent telemetry endpoint")
+    require_separate_receiver(url)
 
 
 def _validate_executables(spec: HarnessSpec) -> None:

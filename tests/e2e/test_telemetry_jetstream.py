@@ -194,3 +194,30 @@ async def test_gauges_distinguish_waiting_and_unacknowledged_messages(
         await polls.refresh()
         assert [p.value for p in recording.points(names.PENDING)] == [0]
         assert [p.value for p in recording.points(names.ACK_PENDING)] == [0]
+
+
+async def test_gauges_total_only_live_meshes(recording: Capture) -> None:
+    async with (
+        asyncio.timeout(HUNG_TEST_GUARD),
+        open_mesh(pinned(jetstream=True)) as first,
+        controlled_polls(first) as first_polls,
+        manual_consumer(first, "reader"),
+    ):
+        async with (
+            open_mesh(pinned(jetstream=True)) as second,
+            controlled_polls(second) as second_polls,
+            manual_consumer(second, "reader"),
+        ):
+            for mesh, polls, count in (
+                (first, first_polls, 1),
+                (second, second_polls, 2),
+            ):
+                owner = Participant()
+                await owner.spawn(mesh, "owner", durable=False, can_talk_to=["reader"])
+                for _ in range(count):
+                    await owner.send("reader", "job")
+                await polls.refresh()
+            assert [p.value for p in recording.points(names.PENDING)] == [3]
+            assert [p.value for p in recording.points(names.MESSAGES)] == [3]
+        assert [p.value for p in recording.points(names.PENDING)] == [1]
+        assert [p.value for p in recording.points(names.MESSAGES)] == [1]

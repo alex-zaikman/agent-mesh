@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -30,6 +31,15 @@ from tests.toolkit.servers import pinned
 
 def run_host[T](work: Callable[[], T], endpoint: str) -> T:
     return json.loads(host_process(__name__, work.__name__, endpoint).stdout)
+
+
+def mixed_metrics() -> list[str]:
+    name = "application.calls"
+    payload = f"private-{uuid7()}"
+    metrics.get_meter("application").create_counter(name).add(1, {"payload": payload})
+    with ot.operation("host"):
+        sent(an_envelope())
+    return [name, payload]
 
 
 def churn() -> list[int]:
@@ -95,6 +105,8 @@ def send_and_replay() -> list[str]:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == mixed_metrics.__name__:
+        os.environ["OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED"] = "true"
     configure_telemetry(service_name="test-host")
-    work = {fn.__name__: fn for fn in (churn, queries, send_and_replay)}
+    work = {fn.__name__: fn for fn in (churn, mixed_metrics, queries, send_and_replay)}
     print(json.dumps(work[sys.argv[1]]()))

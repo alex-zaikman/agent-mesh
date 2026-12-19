@@ -231,8 +231,9 @@ class TestConversations:
             "queue_group": "pool",
         }
         first = await b.spawn(mesh, "one", **options)
-        await a.send(route, "draft", conversation=presets.review())
-        await b.reply(await b.messages.get(), Kind.RESULT, "initial")
+        opened = await a.send(route, "draft", conversation=presets.review())
+        original = await b.messages.get()
+        await b.reply(original, Kind.RESULT, "initial")
         draft = await a.messages.get()
         await first.stop()
         await c.spawn(mesh, "two", **options)
@@ -250,6 +251,11 @@ class TestConversations:
         assert (await a.reply(draft, Kind.REVISION, "again")).code == Reason.KIND
         await a.reply(draft, Kind.ACCEPT, "done")
         assert (await c.messages.get()).status == Status.CLOSED
+
+        await b.spawn(mesh, "one", **options)
+        refused = await b.reply(original, Kind.RESULT, "late")
+        assert refused.code == Reason.UNKNOWN
+        assert refused.trace_id != opened.trace_id
 
     async def test_invalid_delegate_is_rejected_before_opening_work(
         self, mesh: Mesh

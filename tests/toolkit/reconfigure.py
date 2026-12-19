@@ -3,13 +3,19 @@
 import logging
 import os
 import sys
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from opentelemetry import logs, metrics, trace
 
 from agentmesh.logs.configure import configure
 from agentmesh.settings.logs import LogFormat, LogSettings
+from agentmesh.spawner import SpawnContract
+from agentmesh.spawner.harness import prepare
 from agentmesh.spawner.telemetry import configure_telemetry
+from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.otelhost import send_and_replay
 
 
@@ -42,7 +48,23 @@ def exercise(owner: str) -> None:
             trace.set_tracer_provider(trace.NoOpTracerProvider())
         case endpoint:
             configure_telemetry(service_name="original")
-            os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint
+            key = "OTEL_EXPORTER_OTLP_ENDPOINT"
+            original_url = os.environ[key]
+            os.environ[key] = endpoint
+            with TemporaryDirectory() as root:
+                config = replace(
+                    Harnesses(Path(root)).config("worker"),
+                    agent_telemetry_endpoint=original_url,
+                )
+                with pytest.raises(ValueError, match="separate agent telemetry"):
+                    prepare(
+                        SpawnContract("worker", ["owner"]),
+                        "codex",
+                        config,
+                        None,
+                        None,
+                        None,
+                    )
     original = providers()
     with pytest.raises(RuntimeError):
         configure_telemetry(service_name="replacement")
