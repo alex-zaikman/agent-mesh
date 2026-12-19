@@ -68,13 +68,23 @@ def leftover_skills(harness: str, home: Path) -> tuple[Path, ...]:
     primary = installed_skill(harness, home).with_name(LEFTOVER)
     match harness:
         case "codex":
-            extras = (member_work(home) / ".codex" / "skills" / LEFTOVER,)
+            extras = (
+                member_work(home) / ".agents" / "skills" / LEFTOVER,
+                member_work(home) / ".codex" / "skills" / LEFTOVER,
+                member_home(home) / ".codex" / "skills" / LEFTOVER,
+            )
         case "claude":
             extras = (member_work(home) / ".claude" / "skills" / LEFTOVER,)
         case "cursor":
             extras = (
                 member_work(home) / ".agents" / "skills" / LEFTOVER,
+                member_work(home) / ".claude" / "skills" / LEFTOVER,
+                member_work(home) / ".codex" / "skills" / LEFTOVER,
                 member_work(home) / ".grok" / "skills" / LEFTOVER,
+                member_home(home) / ".cursor" / "skills" / LEFTOVER,
+                member_home(home) / ".agents" / "skills" / LEFTOVER,
+                member_home(home) / ".claude" / "skills" / LEFTOVER,
+                member_home(home) / ".codex" / "skills" / LEFTOVER,
                 member_home(home) / ".grok" / "skills" / LEFTOVER,
                 member_home(home) / ".cursor" / "skills-cursor" / LEFTOVER,
             )
