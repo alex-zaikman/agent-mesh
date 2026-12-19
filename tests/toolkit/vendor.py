@@ -180,13 +180,6 @@ async def main() -> None:
                 action="result",
                 payload=wake["payload"][::-1],
             )
-        elif team and role == "review":
-            receipt = await call(
-                "send_message",
-                **parent,
-                action="result",
-                payload=f"ok: {wake['payload']}",
-            )
         elif role.startswith("ask:"):
             peer = role.removeprefix("ask:")
             asked = await client.call_tool(

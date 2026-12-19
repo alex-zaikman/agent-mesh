@@ -26,6 +26,7 @@ from agentmesh.contract.protocol import Received, Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import name_token
 from agentmesh.contract.trace import DeliveryContext, MessageRef
+from agentmesh.database.tasks import JOURNAL_DIRECTORY
 from agentmesh.logs.context import current_delivery, message_context
 from agentmesh.runtimes.handler import require_async_handler
 from agentmesh.settings.sidecar import SidecarSettings
@@ -363,8 +364,8 @@ class Team:
         seen: set[str] = set()
         for name in self._declared:
             self._require_name(name)
-            if name == OWNER:
-                raise AskError(f"reserved name {OWNER}")
+            if name in (OWNER, JOURNAL_DIRECTORY):
+                raise AskError(f"reserved name {name}")
             if name in seen:
                 raise AskError(f"duplicate agent name {name}")
             seen.add(name)

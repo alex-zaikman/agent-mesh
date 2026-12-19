@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from agentmesh import AskError, Team, ask, claude, codex, cursor
+from agentmesh.database.tasks import JOURNAL_DIRECTORY
 from agentmesh.runtimes.harness.claude import ClaudeCode
 from agentmesh.runtimes.harness.codex import Codex
 from agentmesh.runtimes.harness.cursor import Cursor
@@ -110,6 +111,15 @@ class TestTeamHarness:
         team.add("developer", member)
         with pytest.raises(AskError, match=f"{command} is not on PATH"):
             await team.ask(REVERSE)
+
+    async def test_harness_named_for_the_journal_directory_fails_at_start(
+        self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scripted_clis(tmp_path, monkeypatch, Codex.command)
+        team = Team("echo")
+        team.add(JOURNAL_DIRECTORY, codex("echo"))
+        with pytest.raises(AskError, match=JOURNAL_DIRECTORY):
+            await team.ask("hello")
 
     async def test_harness_entry_result_is_the_host_reply(
         self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -535,6 +535,24 @@ asyncio.run(main())
         finally:
             await team.close()
 
+    async def test_connect_peers_wires_an_ask_edge(self, managed_broker: Path) -> None:
+        team = Team("factory")
+
+        async def lead(task: str) -> str:
+            return await ask("developer", task)
+
+        async def developer(task: str) -> str:
+            return task[::-1]
+
+        team.add("lead", lead)
+        team.add("developer", developer)
+        team.connect(peers=["lead", "developer"])
+        team.entry("lead")
+        try:
+            assert await team.ask("drawer") == "reward"
+        finally:
+            await team.close()
+
     def test_positional_peers_on_add_fail(self) -> None:
         team = Team("factory")
         with pytest.raises(TypeError):
