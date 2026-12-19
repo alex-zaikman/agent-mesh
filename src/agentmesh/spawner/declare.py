@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import shutil
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -26,11 +26,13 @@ from agentmesh.contract.protocol import Received, Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import name_token
 from agentmesh.contract.trace import DeliveryContext, MessageRef
+from agentmesh.database.tasks import JOURNAL_DIRECTORY
 from agentmesh.logs.context import current_delivery, message_context
 from agentmesh.runtimes.handler import require_async_handler
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import NoticeKind
 from agentmesh.spawner.agent import Agent, AgentNotice
+from agentmesh.spawner.harness import installed_config
 from agentmesh.spawner.local import on_text
 from agentmesh.spawner.manager import OWNER
 from agentmesh.spawner.mesh import Mesh, open_mesh
@@ -38,6 +40,17 @@ from agentmesh.spawner.mesh import Mesh, open_mesh
 type Grants = Literal["connected", "explicit"]
 type Handler = Callable[[str], Coroutine[object, object, str | None]]
 type Parent = DeliveryContext | Received | MessageRef
+type HarnessName = Literal["codex", "claude", "cursor"]
+
+PROVIDER_KEYS = (
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CURSOR_API_KEY",
+    "GROK_BUILD_API_KEY",
+)
+ASK_APPENDIX = "Hand work on with MCP ask."
+RESULT_APPENDIX = "Finish by send_message result to the requester."
 
 _CURRENT: ContextVar[Turn | None] = ContextVar("team_turn", default=None)
 _RUNNING: WeakSet[Team] = WeakSet()
@@ -49,10 +62,20 @@ class AskError(Exception):
     """A team ask failed and named its cause."""
 
 
+@dataclass(frozen=True)
+class HarnessMember:
+    """A declared Codex, Claude, or Cursor team member."""
+
+    harness: HarnessName
+    prompt: str
+    env: Mapping[str, str] | None = None
+
+
 @dataclass
 class Member:
     name: str
-    handler: Handler
+    handler: Handler | None
+    spec: HarnessMember | None = None
     peers: set[str] = field(default_factory=set)
 
 
@@ -74,6 +97,8 @@ class Team:
         transcript: bool = False,
         grants: Grants = "connected",
         clock: Callable[[], float] = time,
+        home: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         if grants not in ("connected", "explicit"):
             raise AskError(f"unknown grants {grants!r}")
@@ -81,6 +106,8 @@ class Team:
         self.transcript = transcript
         self.grants = grants
         self._clock = clock
+        self._home = None if home is None else Path(home)
+        self._env = dict(env or {})
         self._members: dict[str, Member] = {}
         self._declared: list[str] = []
         self._mentioned: set[str] = set()
@@ -98,14 +125,16 @@ class Team:
         self._idle.set()
         self._host_task: UUID | None = None
         self._store: Path | None = None
+        self._owned_store = True
         self._shutdown: asyncio.Task[None] | None = None
         _RUNNING.add(self)
 
-    def agent(self, *peers: str) -> Callable[[Handler], Handler]:
+    def agent(self, *, peers: Sequence[str] = ()) -> Callable[[Handler], Handler]:
         """Register the decorated function and undirected edges to `peers`."""
+        names = _peer_names(peers)
 
         def register(handler: Handler) -> Handler:
-            self.add(handler.__name__, handler, *peers)
+            self.add(handler.__name__, handler, peers=names)
             return handler
 
         return register
@@ -115,18 +144,32 @@ class Team:
         self._entry = marked if isinstance(marked, str) else marked.__name__
         return marked
 
-    def add(self, name: str, handler: Handler, *peers: str) -> None:
-        """Register `handler` as `name` without a decorator."""
-        require_async_handler(handler)
-        self._declared.append(name)
-        self._mentioned.update(peers)
-        if name not in self._members:
-            self._members[name] = Member(name, handler, set(peers))
+    def add(
+        self,
+        name: str,
+        handler_or_spec: Handler | HarnessMember,
+        *,
+        peers: Sequence[str] = (),
+    ) -> None:
+        """Register a Python handler or harness member as `name`."""
+        names = _peer_names(peers)
+        if isinstance(handler_or_spec, HarnessMember):
+            spec: HarnessMember | None = handler_or_spec
+            handler: Handler | None = None
         else:
-            self._members[name].peers.update(peers)
+            spec = None
+            handler = handler_or_spec
+            require_async_handler(handler)
+        self._declared.append(name)
+        self._mentioned.update(names)
+        if name not in self._members:
+            self._members[name] = Member(name, handler, spec, set(names))
+        else:
+            self._members[name].peers.update(names)
 
-    def connect(self, *names: str) -> None:
+    def connect(self, *, peers: Sequence[str]) -> None:
         """Wire undirected edges among already registered agents."""
+        names = _peer_names(peers)
         if len(names) < 2:
             raise AskError("connect needs at least two agents")
         self._mentioned.update(names)
@@ -222,8 +265,9 @@ class Team:
         self._asking = False
         if stack is not None:
             await stack.aclose()
-        if store is not None:
+        if store is not None and self._owned_store:
             shutil.rmtree(store, ignore_errors=True)
+        self._owned_store = True
 
     async def __aenter__(self) -> Self:
         await self._ensure_started()
@@ -240,7 +284,13 @@ class Team:
             executable = ready_server()
         except RuntimeError as error:
             raise AskError(str(error)) from error
-        store = Path(mkdtemp(prefix="team-"))
+        if self._home is None:
+            store = Path(mkdtemp(prefix="team-"))
+            owned = True
+        else:
+            store = self._home
+            store.mkdir(mode=0o700, parents=True, exist_ok=True)
+            owned = False
         stack = AsyncExitStack()
         try:
             mesh = await stack.enter_async_context(
@@ -264,19 +314,40 @@ class Team:
                 peers = set(member.peers)
                 if member.name == entry:
                     peers.add(OWNER)
-                await mesh.spawn(
-                    SpawnContract(member.name, sorted(peers)),
-                    on_text(self._member_turn(member)),
+                contract = SpawnContract(member.name, sorted(peers))
+                if member.spec is None:
+                    await mesh.spawn(
+                        contract,
+                        on_text(self._member_turn(member)),
+                        on_notice=self._notice,
+                    )
+                    continue
+                try:
+                    config = installed_config(
+                        member.spec.harness,
+                        store / member.name,
+                        role=_role(member),
+                        env=_provider_env(self._env, member.spec.env),
+                        trust_workspace=member.spec.harness == "cursor",
+                    )
+                except FileNotFoundError as error:
+                    raise AskError(str(error)) from error
+                await mesh.spawn_harness(
+                    contract,
+                    harness=member.spec.harness,
+                    config=config,
                     on_notice=self._notice,
                 )
         except BaseException:
             await stack.aclose()
-            shutil.rmtree(store, ignore_errors=True)
+            if owned:
+                shutil.rmtree(store, ignore_errors=True)
             raise
         self._stack = stack
         self._mesh = mesh
         self._owner = owner
         self._store = store
+        self._owned_store = owned
         self._shutdown = asyncio.create_task(self._close_on_loop_shutdown())
         atexit.unregister(_close_running)
         atexit.register(_close_running)
@@ -293,8 +364,8 @@ class Team:
         seen: set[str] = set()
         for name in self._declared:
             self._require_name(name)
-            if name == OWNER:
-                raise AskError(f"reserved name {OWNER}")
+            if name in (OWNER, JOURNAL_DIRECTORY):
+                raise AskError(f"reserved name {name}")
             if name in seen:
                 raise AskError(f"duplicate agent name {name}")
             seen.add(name)
@@ -411,8 +482,11 @@ class Team:
     ) -> list[Received]:
         state = Turn(self, bridge, delivery, [])
         token = _CURRENT.set(state)
+        handler = member.handler
+        if handler is None:
+            raise AskError("harness members have no python turn")
         try:
-            result = await member.handler(text)
+            result = await handler(text)
             if result is None:
                 return list(state.stashed)
             if not isinstance(result, str):
@@ -485,6 +559,46 @@ async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
         if message.in_reply_to == sent.message_id:
             return message.payload
         state.stashed.append(message)
+
+
+def codex(prompt: str, *, env: Mapping[str, str] | None = None) -> HarnessMember:
+    """Declare a Codex team member."""
+    return HarnessMember("codex", prompt, env)
+
+
+def claude(prompt: str, *, env: Mapping[str, str] | None = None) -> HarnessMember:
+    """Declare a Claude team member."""
+    return HarnessMember("claude", prompt, env)
+
+
+def cursor(prompt: str, *, env: Mapping[str, str] | None = None) -> HarnessMember:
+    """Declare a Cursor team member."""
+    return HarnessMember("cursor", prompt, env)
+
+
+def _peer_names(peers: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(peers, str):
+        raise AskError("peers must be a sequence of names")
+    return tuple(peers)
+
+
+def _provider_env(
+    team: Mapping[str, str], member: Mapping[str, str] | None
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for source in (team, member or {}):
+        for key in PROVIDER_KEYS:
+            if key in source:
+                merged[key] = source[key]
+    return merged
+
+
+def _role(member: Member) -> str:
+    spec = member.spec
+    if spec is None:
+        raise AskError("python members have no harness role")
+    peers = ", ".join(sorted(member.peers)) if member.peers else "none"
+    return f"{spec.prompt}\nPeers: {peers}.\n{ASK_APPENDIX}\n{RESULT_APPENDIX}"
 
 
 def _close_running() -> None:

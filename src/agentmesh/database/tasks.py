@@ -15,6 +15,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from agentmesh.database.connection import open_engine
 from agentmesh.proc.tasks import run_blocking
 
+JOURNAL_DIRECTORY = "mesh-tasks"
+
 metadata = MetaData()
 tasks = Table(
     "tasks",
@@ -83,7 +85,7 @@ async def finish[T](operation: Callable[[], T]) -> T:
 @asynccontextmanager
 async def open_journal(store: Path | None) -> AsyncGenerator[Journal]:
     with TemporaryDirectory() as scratch:
-        directory = (store or Path(scratch)) / "mesh-tasks"
+        directory = (store or Path(scratch)) / JOURNAL_DIRECTORY
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         url = URL.create("sqlite", database=str(directory / "journal.sqlite"))
         with open_engine(url) as engine:
