@@ -26,7 +26,10 @@ async def main() -> None:
     team.add("developer", developer, "lead", "reviewer")
     team.add("reviewer", reviewer, "lead", "developer")
     team.entry("lead")
-    print(await team.ask("reverse a string"))
+    try:
+        print(await team.ask("reverse a string"))
+    finally:
+        await team.close()
 
 
 asyncio.run(main())

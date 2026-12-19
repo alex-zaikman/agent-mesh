@@ -13,23 +13,37 @@ from tests.toolkit.servers import pinned
 _DIRECTORY_MAIN = "main.py"
 
 
-def run_example(
-    filename: str,
-    *arguments: str,
-    env: dict[str, str] | None = None,
-    timeout: float = HUNG_TEST_GUARD,
-) -> str:
+def example_command(filename: str, *arguments: str) -> list[str]:
+    """Build the argv for a shipped example, adding the broker only when needed."""
     script = REPO_ROOT / "examples" / filename
     command = [sys.executable, str(script)]
     if script.name != _DIRECTORY_MAIN:
         command.append(str(pinned().executable))
     command.extend(arguments)
-    result = subprocess.run(
-        command,
+    return command
+
+
+def run_example_result(
+    filename: str,
+    *arguments: str,
+    env: dict[str, str] | None = None,
+    timeout: float = HUNG_TEST_GUARD,
+) -> subprocess.CompletedProcess[str]:
+    """Run a shipped example and return the completed process, including stderr."""
+    return subprocess.run(
+        example_command(filename, *arguments),
         capture_output=True,
         text=True,
         check=True,
         env=os.environ | (env or {}),
         timeout=timeout,
     )
-    return result.stdout
+
+
+def run_example(
+    filename: str,
+    *arguments: str,
+    env: dict[str, str] | None = None,
+    timeout: float = HUNG_TEST_GUARD,
+) -> str:
+    return run_example_result(filename, *arguments, env=env, timeout=timeout).stdout
