@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.paths import REPO_ROOT
 from tests.toolkit.examples import run_example
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.vendor import (
@@ -17,6 +18,9 @@ from tests.toolkit.vendor import (
     REVISED_PATCH,
     SHIPPED,
 )
+
+TEAM_ASK_REPLY = "ok: gnirts a esrever"
+TEAM_ECHO_REPLY = "hello"
 
 
 class TestExamples:
@@ -104,3 +108,28 @@ class TestExamples:
                 "Check that the CLI can reach its provider with --pass-env.\n"
             ),
         )
+
+    def test_team_ask_example_prints_the_reviewed_reply(
+        self, managed_broker: Path
+    ) -> None:
+        output = run_example("team_ask/main.py")
+        readme = (REPO_ROOT / "examples/team_ask/README.md").read_text()
+        assert TEAM_ASK_REPLY in output
+        assert "Team ask" in readme
+        assert TEAM_ASK_REPLY in readme
+
+    def test_team_echo_example_prints_hello(self, managed_broker: Path) -> None:
+        output = run_example("team_echo/main.py")
+        readme = (REPO_ROOT / "examples/team_echo/README.md").read_text()
+        assert output == f"{TEAM_ECHO_REPLY}\n"
+        assert "Team echo" in readme
+        assert TEAM_ECHO_REPLY in readme
+
+    def test_team_add_example_prints_the_reviewed_reply(
+        self, managed_broker: Path
+    ) -> None:
+        output = run_example("team_add/main.py")
+        readme = (REPO_ROOT / "examples/team_add/README.md").read_text()
+        assert TEAM_ASK_REPLY in output
+        assert "Team add" in readme
+        assert TEAM_ASK_REPLY in readme
