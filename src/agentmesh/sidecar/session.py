@@ -339,6 +339,7 @@ class Session:
             if message is None:
                 return False
             scope.begin(item)
+            self._link.observe_delivery(message)
         if (
             message is None
             and pending.accepts_message()

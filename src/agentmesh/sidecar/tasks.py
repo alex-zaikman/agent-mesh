@@ -800,12 +800,16 @@ class Tasks:
                 raise InterruptedError("handoff withdrawn")
             return decision
 
-    def observe_wake(self, recipient: str, message: Received) -> None:
+    def observe_delivery(self, recipient: str, message: Received) -> None:
+        """Notify the host observer of a claimed delivery without counting a wake."""
         if self._on_message:
             try:
                 self._on_message(recipient, message)
             except Exception:  # noqa: BLE001 - an observer cannot stop delivery
                 logger.warning("message observer failed")
+
+    def observe_wake(self, recipient: str, message: Received) -> None:
+        self.observe_delivery(recipient, message)
         task = self._tasks[message.task_id]
         task.wakes += 1
         self._dirty.add(task.id)
