@@ -19,4 +19,5 @@ pytest_plugins = [
     "tests.toolkit.daemons",
     "tests.toolkit.clients",
     "tests.toolkit.streams",
+    "tests.toolkit.managed",
 ]
