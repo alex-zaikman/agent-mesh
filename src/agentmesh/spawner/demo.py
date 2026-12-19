@@ -3,23 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from pathlib import Path
 
-from pydantic import RootModel
-
 from agentmesh.bridge import Kind, SendReceipt
-from agentmesh.bridge.client import connect
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.spawner import (
-    Refused,
-    ServerConfig,
-    SpawnContract,
-    StartedRuntime,
-    open_mesh,
-    presets,
-)
+from agentmesh.bridge.client import BridgeClient
+from agentmesh.broker.server import ServerConfig
+from agentmesh.contract import presets
+from agentmesh.contract.protocol import Refused
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.spawner.local import on_text
+from agentmesh.spawner.mesh import open_mesh
 
 
 async def exchange(
@@ -29,38 +23,22 @@ async def exchange(
     on_receipt: Callable[[SendReceipt], None] | None = None,
 ) -> str:
     """Start two agents and return the worker's reply."""
-    loop = asyncio.get_running_loop()
-    answer: asyncio.Future[str] = loop.create_future()
+    answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     requester = SpawnContract("requester", can_talk_to=("worker",))
     worker = SpawnContract("worker", can_talk_to=(requester.name,))
 
-    async def accept_reply(message: RootModel[str]) -> None:
-        answer.set_result(message.root)
+    async def accept_reply(reply: str) -> None:
+        answer.set_result(reply)
 
-    @asynccontextmanager
-    async def start_requester(path: Path) -> AsyncGenerator[StartedRuntime]:
-        async with InProcessRuntime(RootModel[str], accept_reply) as runtime:
-            yield StartedRuntime(runtime)
-
-    @asynccontextmanager
-    async def start_worker(path: Path) -> AsyncGenerator[StartedRuntime]:
-        async with connect(path) as bridge:
-
-            async def reply(message: RootModel[str]) -> None:
-                await bridge.reply(Kind.RESULT, RootModel(message.root.upper()))
-
-            async with InProcessRuntime(RootModel[str], reply) as runtime:
-                yield StartedRuntime(runtime)
+    async def shout(request: str, bridge: BridgeClient) -> None:
+        await bridge.reply(Kind.RESULT, request.upper())
 
     async with open_mesh(ServerConfig(executable=executable)) as mesh:
         async with asyncio.timeout(10):
-            agent = await mesh.spawn(worker, start_worker)
-            source = await mesh.spawn(requester, start_requester)
+            agent = await mesh.spawn(worker, on_text(shout))
+            source = await mesh.spawn(requester, on_text(accept_reply))
             sent = await mesh.start_task(
-                source,
-                worker.name,
-                RootModel(text),
-                conversation=presets.request_reply(),
+                source, worker.name, text, conversation=presets.request_reply()
             )
             if isinstance(sent, Refused):
                 raise RuntimeError(f"Task refused ({sent.code})")  # noqa: TRY004 - domain refusal

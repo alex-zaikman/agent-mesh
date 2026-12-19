@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/be78764877855f16ce5a7a9d4611f277cc97aab5/assets/chip-middleman.png" width="112" align="right" alt="Chip Middleman, a little computer in a crooked tie">
+<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/372061a71e5019c18c6ec0d009b10798bd1a9920/assets/chip-middleman.png" width="112" align="right" alt="Chip Middleman, a little computer in a crooked tie">
 
 # agent-mesh
 
@@ -45,11 +45,13 @@ publisher = SpawnContract("publisher")
 ```
 
 If the writer tries to send a draft straight to the publisher, the
-sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONVERSATIONS.md) let
+sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONVERSATIONS.md) let
 the reviewer request changes or accept the draft and close the exchange.
 Enable durable delivery when work needs to survive a restart.
-The [dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
-runs this pattern with a Codex developer and a Claude Code reviewer.
+The [review team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/review_team.py)
+runs this pattern with three Python functions, and the
+[dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
+with a Codex developer and a Claude Code reviewer.
 
 ## Observe your agents
 
@@ -78,12 +80,12 @@ on the host. Agent-authored telemetry requires separate opt-in.
 The base install runs Python agents. Install `agent-mesh-kit[mcp]` for
 the `agent-mesh-mcp` command or `agent-mesh-kit[slack]` for Slack integration.
 
-- Read the [two-agent exchange](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/src/agentmesh/spawner/demo.py) or
-  [send your own message](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/examples/request_reply.py).
-- See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/examples/team.py).
-- Meet [Chip Middleman](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/examples/manager.py), the Slack manager
+- Read the [two-agent exchange](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/src/agentmesh/spawner/demo.py) or
+  [send your own message](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/request_reply.py).
+- See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/team.py).
+- Meet [Chip Middleman](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py), the Slack manager
   pictured above. He brings questions, approvals and results back to
-  the original thread. [Get his avatar](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/assets/chip-middleman.png).
-- On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONTRIBUTING.md#microvm-setup).
+  the original thread. [Get his avatar](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/assets/chip-middleman.png).
+- On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#microvm-setup).
 
-[Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/LICENSE)
+[Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/LICENSE)

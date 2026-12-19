@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from sqlalchemy import URL
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +25,8 @@ type State = Literal["unclaimed", "active", "revoking"]
 
 
 class TestMutationJournal:
+    # Each example opens SQLite files, so wall-clock time is not the property.
+    @settings(deadline=None)
     @given(
         st.lists(st.tuples(st.sampled_from(list(Action)), st.booleans()), max_size=16)
     )

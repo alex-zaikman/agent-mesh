@@ -282,7 +282,7 @@ class TestDurable:
             denied = await source.delegate(
                 await source.messages.get(), "news.local", "denied"
             )
-            assert denied.code == Reason.PERMISSION
+            assert denied.code == Reason.GRANT
             root = await source.send(
                 "source", "publish", delegates={"source": presets.notification()}
             )

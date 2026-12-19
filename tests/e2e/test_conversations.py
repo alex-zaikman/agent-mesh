@@ -152,6 +152,19 @@ class TestConversations:
             await a.send("worker", "marker")
             assert [await b.next() for _ in range(3)] == ["work", "second", "marker"]
 
+    async def test_a_grant_does_not_widen_who_the_holder_may_talk_to(
+        self, mesh: Mesh
+    ) -> None:
+        a, b, c = Participant(), Participant(), Participant()
+        await a.spawn(mesh, "owner", durable=False, can_talk_to=["worker"])
+        await b.spawn(mesh, "worker", durable=False, can_talk_to=["owner"])
+        await c.spawn(mesh, "stranger", durable=False)
+        await a.send("worker", "work", delegates={"worker": presets.notification()})
+
+        refused = await b.delegate(await b.messages.get(), "stranger", "leak")
+
+        assert refused.code == Reason.PERMISSION
+
     async def test_only_assigned_worker_can_approve_on_shared_trace(
         self, mesh: Mesh
     ) -> None:
@@ -183,7 +196,7 @@ class TestConversations:
             (),
             None,
         )
-        assert (await b.delegate(parent, "owner", "no")).code == Reason.PERMISSION
+        assert (await b.delegate(parent, "owner", "no")).code == Reason.GRANT
         denied = await b.reply(parent, Kind.RESULT, "unknown")
         assert denied.actions == parent.actions
         await b.reply(parent, approve, "ok")

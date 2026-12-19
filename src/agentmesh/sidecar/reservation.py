@@ -88,8 +88,10 @@ def _delegate(
 ) -> Route | Reason:
     delivery = task.parent(request, contract.name)
     rules = task.delegates.get(contract.name)
-    if not delivery or not rules:
+    if not delivery:
         return Reason.PERMISSION
+    if rules is None:
+        return Reason.GRANT
     if any(
         step.source == request.conversation_id
         and step.parent == request.in_reply_to

@@ -5,15 +5,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import subprocess
+from importlib.metadata import version
 from pathlib import Path
 
 from agentmesh.broker.errors import ServerStartError
 from agentmesh.broker.installer import install, managed_path, ready_server
 from agentmesh.spawner.demo import exchange
 
+# The distribution name in pyproject.toml; the import package is `agentmesh`.
+DISTRIBUTION = "agent-mesh-kit"
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {version(DISTRIBUTION)}"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("setup", help="install or verify the pinned nats-server")
     demo = commands.add_parser("demo", help="exchange a local message")
