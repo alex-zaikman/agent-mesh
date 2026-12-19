@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import logging
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
@@ -31,8 +30,6 @@ from agentmesh.spawner.agent import Agent, AgentNotice
 from agentmesh.spawner.local import on_text
 from agentmesh.spawner.manager import OWNER
 from agentmesh.spawner.mesh import Mesh, open_mesh
-
-logger = logging.getLogger(__name__)
 
 type Grants = Literal["connected", "explicit"]
 type Handler = Callable[[str], Coroutine[object, object, str | None]]
