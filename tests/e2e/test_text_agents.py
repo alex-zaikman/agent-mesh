@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 from opentelemetry import trace
 
+from agentmesh.bridge.client import BridgeClient
 from agentmesh.spawner import (
     AgentNotice,
     Kind,
@@ -56,6 +57,56 @@ async def test_text_agent_gets_the_text_and_the_observer_sees_the_delivery() -> 
             "hello sink",
             [("source", "sink", Kind.NOTICE, "hello sink")],
         )
+
+
+async def test_observer_sees_a_wait_claimed_delivery_once_without_counting_a_wake(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[tuple[str, str, str, str]] = []
+    answered: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    def observe(recipient: str, message: Received) -> None:
+        seen.append((message.sender, recipient, message.kind, message.payload))
+
+    async def ask_worker(text: str, bridge: BridgeClient) -> None:
+        await bridge.delegate("worker", text)
+        reply = await bridge.wait()
+        answered.set_result("" if reply is None else reply.payload)
+
+    async def reverse(text: str, bridge: BridgeClient) -> None:
+        await bridge.reply(Kind.RESULT, text[::-1])
+
+    with caplog.at_level(logging.INFO, logger=TASK_LOGGER):
+        async with open_mesh(pinned(), on_message=observe) as mesh:
+            source = await mesh.spawn(
+                SpawnContract("source", ["requester"]), on_text(idle)
+            )
+            await mesh.spawn(
+                SpawnContract("requester", ["worker"]), on_text(ask_worker)
+            )
+            await mesh.spawn(SpawnContract("worker", ["requester"]), on_text(reverse))
+            await mesh.start_task(
+                source,
+                "requester",
+                "drawer",
+                conversation=presets.request_reply(),
+                delegates={"requester": presets.request_reply()},
+            )
+            reply = await answered
+
+        summary = [record for record in caplog.records if record.msg == "task summary"][
+            -1
+        ]
+
+    assert (reply, seen, summary.wakes) == (
+        "reward",
+        [
+            ("source", "requester", Kind.REQUEST, "drawer"),
+            ("requester", "worker", Kind.REQUEST, "drawer"),
+            ("worker", "requester", Kind.RESULT, "reward"),
+        ],
+        2,
+    )
 
 
 async def test_a_failing_observer_is_logged_and_delivery_continues(

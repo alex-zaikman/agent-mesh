@@ -304,6 +304,9 @@ class AgentLink:
             case _:
                 self.settle(Settlement.TERM)
 
+    def observe_delivery(self, message: Received) -> None:
+        self._tasks.observe_delivery(self._contract.name, message)
+
     def observe_wake(self, message: Received) -> None:
         self._tasks.observe_wake(self._contract.name, message)
 

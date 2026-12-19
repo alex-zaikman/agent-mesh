@@ -458,7 +458,7 @@ async def open_mesh(
 ) -> AsyncGenerator[Mesh]:
     """Run a local mesh. By default workers may clarify and update before a final result.
 
-    on_message sees each message as a local agent is woken for it, with the
+    on_message sees each claimed delivery, including a wait claim, with the
     recipient's name. It runs on the trusted side and cannot change delivery.
     """
     operation = Operation.start()
