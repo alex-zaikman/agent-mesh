@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import sysconfig
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -35,6 +35,7 @@ from agentmesh.contract.team import (
 from agentmesh.runtimes.harness.api import Harness, Launch, load_harness
 from agentmesh.runtimes.harness.claude import ClaudeCode
 from agentmesh.runtimes.harness.codex import Codex
+from agentmesh.runtimes.harness.cursor import Cursor
 from agentmesh.runtimes.harness.native import Gate, Report
 from agentmesh.runtimes.harness.runner import Observer, Runner
 from agentmesh.runtimes.lifecycle import Lifecycle
@@ -53,6 +54,7 @@ class HarnessConfig:
     trust_workspace: bool = False
     native_approvals: bool = False
     agent_telemetry_endpoint: str | None = None
+    skills: tuple[Path, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,7 @@ def installed_config(
     role: str,
     env: Mapping[str, str] | None = None,
     trust_workspace: bool = False,
+    skills: tuple[Path, ...] | None = None,
 ) -> HarnessConfig:
     """Run the harness's CLI from PATH, with its workspace and state under home."""
     command = load_harness(harness).command
@@ -98,6 +101,7 @@ def installed_config(
         state_dir=home / "state",
         env=dict(env or {}),
         trust_workspace=trust_workspace,
+        skills=skills,
     )
 
 
@@ -267,13 +271,60 @@ def _launch(
         tuple(tools),
         trust_workspace=config.trust_workspace,
         agent_telemetry_endpoint=config.agent_telemetry_endpoint,
+        skills=bool(config.skills),
     )
+
+
+def install_skills(
+    provider: Harness, home: Path, workspace: Path, skills: Sequence[Path]
+) -> None:
+    """Copy declared skills into the CLI discovery path and clear leftovers."""
+    primary, extras = _discovery(provider, home, workspace)
+    _replace_skills(primary, skills)
+    for directory in extras:
+        _replace_skills(directory, ())
+
+
+def _discovery(
+    provider: Harness, home: Path, workspace: Path
+) -> tuple[Path, tuple[Path, ...]]:
+    if isinstance(provider, Codex):
+        return home / ".agents" / "skills", (
+            workspace / ".agents" / "skills",
+            workspace / ".codex" / "skills",
+            home / ".codex" / "skills",
+        )
+    if isinstance(provider, ClaudeCode):
+        return home / ".claude" / "skills", (workspace / ".claude" / "skills",)
+    if isinstance(provider, Cursor):
+        return workspace / ".cursor" / "skills", (
+            workspace / ".agents" / "skills",
+            workspace / ".claude" / "skills",
+            workspace / ".codex" / "skills",
+            home / ".cursor" / "skills",
+            home / ".agents" / "skills",
+            home / ".claude" / "skills",
+            home / ".codex" / "skills",
+        )
+    raise ValueError(f"harness {type(provider).__name__} has no skill discovery paths")
+
+
+def _replace_skills(destination: Path, skills: Sequence[Path]) -> None:
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(mode=0o700, parents=True)
+    for skill in skills:
+        shutil.copytree(skill, destination / skill.name)
 
 
 def local_builder(spec: HarnessSpec) -> LocalFactory:
     _validate_executables(spec)
     config = spec.config
     env = _environment(spec)
+    if config.skills is not None:
+        install_skills(
+            spec.provider, Path(env["HOME"]), config.workspace, config.skills
+        )
     cls = type(spec.provider)
     settings = spec.provider.model_dump_json()
     catalog = state_tools(spec.contract.state)

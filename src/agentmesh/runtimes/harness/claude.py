@@ -45,7 +45,7 @@ class ClaudeCode(Harness):
             "--system-prompt-snapshot",
             "off",
             "--tools",
-            "",
+            "Skill" if launch.skills else "",
         ]
         for key, value in self.model_dump(exclude_none=True).items():
             args.extend(("--" + key.replace("_", "-"), str(value)))
