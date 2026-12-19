@@ -112,8 +112,9 @@ describes each package and the dependency rules between them, which
 ### Agent Skills
 
 The repository ships coding-agent skills from
-[alex-zaikman/skills](https://github.com/alex-zaikman/skills), pinned in
-`skills-lock.json`. They live in `.agents/skills/` (Codex), and
+[alex-zaikman/skills](https://github.com/alex-zaikman/skills) and
+[alex-zaikman/agent-knowledge-base](https://github.com/alex-zaikman/agent-knowledge-base),
+pinned in `skills-lock.json`. They live in `.agents/skills/` (Codex), and
 `.claude/skills/` links to them (Claude Code). They also hold the code and
 test conventions this project follows. A fresh clone already contains them;
 to restore, check, or update them:
@@ -125,7 +126,7 @@ npx skills update    # update, then review and commit the diff
 ```
 
 Do not edit files under `.agents/skills/` here. Propose skill changes in
-[alex-zaikman/skills](https://github.com/alex-zaikman/skills).
+the source repository named for that skill in `skills-lock.json`.
 
 ## Design Invariants
 

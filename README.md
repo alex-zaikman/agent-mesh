@@ -5,6 +5,8 @@
 Run a team of AI agents on your machine and decide **who can message whom**.
 Write agents as Python handlers, run them as subprocesses, or connect MCP
 clients. A trusted sidecar checks every send against the rules you set.
+Approved plans and the reasons behind the code live in
+[knowledge](https://github.com/alex-zaikman/knowledge).
 
 ## Try two agents locally
 
