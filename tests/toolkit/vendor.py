@@ -83,6 +83,18 @@ def wait_for_worker() -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
 
 
+async def ask_peer(
+    client: Client, peer: str, payload: str, parent: dict[str, str]
+) -> str:
+    asked = await client.call_tool("ask", {"peer": peer, "payload": payload, **parent})
+    if asked.is_error:
+        detail = asked.content[0].text if asked.content else "ask failed"
+        Path("ask-error").write_text(detail)
+        raise RuntimeError(detail)
+    assert asked.structured_content is not None
+    return str(asked.structured_content["payload"])
+
+
 async def main() -> None:
     if sys.argv[1:] == ["mcp", "enable", "mesh"]:
         assert "mesh" in json.loads(Path(".cursor/mcp.json").read_text())["mcpServers"]
@@ -173,12 +185,28 @@ async def main() -> None:
             await call("list_destinations")
         if os.environ.get(PLAY_ENV) == DEV_TEAM:
             receipt = await dev_team(call, delivery, current, parent)
-        elif team and role == "reverse":
+        elif team and role in ("reverse", "You reverse the task."):
             receipt = await call(
                 "send_message",
                 **parent,
                 action="result",
                 payload=wake["payload"][::-1],
+            )
+        elif team and role in ("review", "You review the result."):
+            receipt = await call(
+                "send_message",
+                **parent,
+                action="result",
+                payload=f"ok: {wake['payload']}",
+            )
+        elif team and role == "You lead.":
+            written = await ask_peer(client, "developer", wake["payload"], parent)
+            reviewed = await ask_peer(client, "reviewer", written, parent)
+            receipt = await call(
+                "send_message",
+                **parent,
+                action="result",
+                payload=reviewed,
             )
         elif role.startswith("ask:"):
             peer = role.removeprefix("ask:")
