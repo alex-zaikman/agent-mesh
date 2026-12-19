@@ -102,6 +102,10 @@ class Mesh:
         """Return the identity of this mesh lifetime."""
         return self._operation.id
 
+    def remaining(self, task_id: UUID) -> float:
+        """Return seconds left on `task_id`, or 0 if the task is gone."""
+        return self._tasks.remaining(task_id)
+
     async def start_task(
         self,
         requester: Agent,

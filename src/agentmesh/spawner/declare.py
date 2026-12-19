@@ -16,7 +16,7 @@ from agentmesh.bridge.client import BridgeClient
 from agentmesh.broker.installer import ready_server
 from agentmesh.broker.server import ServerConfig
 from agentmesh.contract import presets
-from agentmesh.contract.conversation import Budget, Conversation, Kind
+from agentmesh.contract.conversation import DEFAULT_CEILING, Budget, Conversation, Kind
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import Received, Refused, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
@@ -37,6 +37,8 @@ type Parent = DeliveryContext | Received | MessageRef
 
 _CURRENT: ContextVar[Turn | None] = ContextVar("team_turn", default=None)
 _RUNNING: WeakSet[Team] = WeakSet()
+# Wait slices let a peer failure surface without cancelling an in-flight wait.
+_WAIT_SLICE = 0.05
 
 
 class AskError(Exception):
@@ -85,6 +87,10 @@ class Team:
         self._failures: dict[UUID, tuple[str, str]] = {}
         self._causes: dict[UUID, AskError] = {}
         self._failed = asyncio.Event()
+        self._turns = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._host_task: UUID | None = None
         _RUNNING.add(self)
 
     def agent(self, *peers: str) -> Callable[[Handler], Handler]:
@@ -138,7 +144,7 @@ class Team:
             entry = self._resolved_entry()
             if to is not None and to != entry:
                 raise AskError(f"only the entry may be asked, not {to}")
-            await self._ensure_started(budget)
+            await self._ensure_started()
             owner = self._owner
             mesh = self._mesh
             if owner is None or mesh is None:
@@ -157,10 +163,19 @@ class Team:
             )
             if isinstance(opened, Refused):
                 raise AskError(str(opened.code))
-            return await self._await_host(opened)
+            self._host_task = opened.task_id
+            try:
+                reply = await self._await_host(opened)
+            except AskError:
+                if opened.task_id in self._failures or opened.task_id in self._causes:
+                    await self._idle.wait()
+                raise
+            await self._idle.wait()
+            return reply
         finally:
-            self._asking = False
             self._reply = None
+            self._host_task = None
+            self._asking = False
 
     async def close(self) -> None:
         """Stop the local mesh this team started."""
@@ -168,17 +183,18 @@ class Team:
         self._mesh = None
         self._stack = None
         self._owner = None
+        self._asking = False
         if stack is not None:
             await stack.aclose()
 
     async def __aenter__(self) -> Self:
-        await self._ensure_started(None)
+        await self._ensure_started()
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
 
-    async def _ensure_started(self, budget: Budget | None) -> None:
+    async def _ensure_started(self) -> None:
         if self._mesh is not None:
             return
         self._validate()
@@ -186,15 +202,14 @@ class Team:
             executable = ready_server()
         except RuntimeError as error:
             raise AskError(str(error)) from error
-        resolved = budget or Budget()
         stack = AsyncExitStack()
         try:
             mesh = await stack.enter_async_context(
                 open_mesh(
                     ServerConfig(executable=executable),
-                    settings=SidecarSettings(turn_timeout=resolved.timeout),
+                    settings=SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout),
                     default_conversation=presets.request_reply(),
-                    budget=resolved,
+                    budget=Budget(),
                     on_message=self._transcript if self.transcript else None,
                 )
             )
@@ -280,7 +295,7 @@ class Team:
         self._failures[notice.task_id] = (event.name, reason)
         self._failed.set()
         reply = self._reply
-        if reply is not None and not reply.done():
+        if reply is not None and not reply.done() and notice.task_id == self._host_task:
             reply.set_exception(self._task_error(notice.task_id))
 
     def _task_error(self, task_id: UUID) -> AskError:
@@ -290,10 +305,29 @@ class Team:
         name, reason = self._failures[task_id]
         return AskError(f"{name} {NoticeKind.TURN_FAILED} ({reason})")
 
+    def _enter_turn(self) -> None:
+        self._turns += 1
+        self._idle.clear()
+
+    def _leave_turn(self) -> None:
+        self._turns -= 1
+        if self._turns == 0:
+            self._idle.set()
+
     async def _owner_turn(self, text: str) -> None:
-        reply = self._reply
-        if reply is not None and not reply.done():
-            reply.set_result(text)
+        self._enter_turn()
+        try:
+            delivery = current_delivery()
+            reply = self._reply
+            if (
+                delivery is not None
+                and delivery.task_id == self._host_task
+                and reply is not None
+                and not reply.done()
+            ):
+                reply.set_result(text)
+        finally:
+            self._leave_turn()
 
     def _member_turn(
         self, member: Member
@@ -302,6 +336,7 @@ class Team:
             delivery = current_delivery()
             if delivery is None:
                 raise AskError("ask is only valid inside a turn")
+            self._enter_turn()
             try:
                 stashed = await self._run_turn(member, bridge, delivery, text)
                 for pending in stashed:
@@ -310,6 +345,8 @@ class Team:
             except AskError as error:
                 self._causes[delivery.task_id] = error
                 raise
+            finally:
+                self._leave_turn()
 
         return turn
 
@@ -339,34 +376,37 @@ class Team:
         reply = self._reply
         if reply is None or self._mesh is None:
             raise AskError("team is not running")
-        remaining = self._remaining(opened.task_id)
-        failed = asyncio.create_task(self._failed.wait())
-        try:
-            done, pending = await asyncio.wait(
-                {reply, failed},
-                timeout=remaining,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            if reply in done:
+        while True:
+            if reply.done():
                 return reply.result()
             if opened.task_id in self._failures or opened.task_id in self._causes:
                 raise self._task_error(opened.task_id)
+            remaining = self._remaining(opened.task_id)
             if remaining <= 0:
                 raise AskError("expired")
-            raise AskError("timeout waiting for entry")
-        finally:
-            if not failed.done():
-                failed.cancel()
-                await asyncio.gather(failed, return_exceptions=True)
+            self._failed = asyncio.Event()
+            failed = asyncio.create_task(self._failed.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {reply, failed},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                if not failed.done():
+                    failed.cancel()
+                    await asyncio.gather(failed, return_exceptions=True)
+            if not done:
+                raise AskError("timeout waiting for entry")
 
     def _remaining(self, task_id: UUID) -> float:
         mesh = self._mesh
         if mesh is None:
             return 0
-        return mesh._tasks.remaining(task_id)
+        return mesh.remaining(task_id)
 
 
 async def ask(peer: str, text: str) -> str:
@@ -391,31 +431,11 @@ async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
         remaining = state.team._remaining(sent.task_id)
         if remaining <= 0:
             raise AskError("expired")
-        failed = asyncio.create_task(state.team._failed.wait())
-        waiter = asyncio.create_task(state.bridge.wait(remaining))
-        try:
-            done, pending = await asyncio.wait(
-                {failed, waiter},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            if failed in done and (
-                sent.task_id in state.team._failures
-                or sent.task_id in state.team._causes
-            ):
-                raise state.team._task_error(sent.task_id)
-            message = (
-                waiter.result() if waiter.done() and not waiter.cancelled() else None
-            )
-        finally:
-            if not failed.done():
-                failed.cancel()
-            if not waiter.done():
-                waiter.cancel()
+        message = await state.bridge.wait(min(remaining, _WAIT_SLICE))
         if message is None:
-            raise AskError(f"timeout waiting for {peer}")
+            if state.team._remaining(sent.task_id) <= 0:
+                raise AskError(f"timeout waiting for {peer}")
+            continue
         if message.in_reply_to == sent.message_id:
             return message.payload
         state.stashed.append(message)

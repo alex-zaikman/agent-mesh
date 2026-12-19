@@ -176,6 +176,57 @@ class TestTeamAsk:
         finally:
             await team.close()
 
+    async def test_waiting_ask_names_the_agent_and_turn_failed(
+        self, managed_broker: Path
+    ) -> None:
+        team = Team("factory")
+        waiting: list[str] = []
+
+        @team.entry
+        @team.agent("developer")
+        async def lead(task: str) -> str:
+            try:
+                return await ask("developer", task)
+            except AskError as error:
+                waiting.append(str(error))
+                raise
+
+        @team.agent("lead")
+        async def developer(_task: str) -> str:
+            raise RuntimeError("handler bug")
+
+        try:
+            with pytest.raises(AskError):
+                await team.ask("drawer")
+            assert waiting == ["developer turn_failed (RuntimeError)"]
+        finally:
+            await team.close()
+
+    async def test_host_ask_succeeds_after_a_handler_failure(
+        self, managed_broker: Path
+    ) -> None:
+        team = Team("factory")
+        calls = {"n": 0}
+
+        @team.entry
+        @team.agent("developer")
+        async def lead(task: str) -> str:
+            return await ask("developer", task)
+
+        @team.agent("lead")
+        async def developer(task: str) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("handler bug")
+            return task[::-1]
+
+        try:
+            with pytest.raises(AskError, match="turn_failed"):
+                await team.ask("drawer")
+            assert await team.ask("drawer") == "reward"
+        finally:
+            await team.close()
+
     async def test_held_peer_with_open_budget_names_timeout(
         self, managed_broker: Path
     ) -> None:
@@ -197,6 +248,41 @@ class TestTeamAsk:
                 await team.ask("drawer", budget=Budget(timeout=1))
         finally:
             held.release.set()
+            await team.close()
+
+    async def test_short_budget_does_not_cap_a_later_default_ask(
+        self, managed_broker: Path
+    ) -> None:
+        team = Team("echo")
+        first = Hold[str]()
+        second = Hold[str]()
+        calls = {"n": 0}
+
+        @team.agent()
+        async def echo_agent(task: str) -> str:
+            calls["n"] += 1
+            held = first if calls["n"] == 1 else second
+            await held(task)
+            return task
+
+        asking: asyncio.Task[str] | None = None
+        try:
+            with pytest.raises(AskError, match="timeout"):
+                await team.ask("slow", budget=Budget(timeout=1))
+            first.release.set()
+            await first.finished.wait()
+            asking = asyncio.create_task(team.ask("slow"))
+            await second.entered.wait()
+            done, _pending = await asyncio.wait({asking}, timeout=2)
+            assert asking not in done
+            second.release.set()
+            assert await asking == "slow"
+        finally:
+            first.release.set()
+            second.release.set()
+            if asking is not None and not asking.done():
+                asking.cancel()
+                await asyncio.gather(asking, return_exceptions=True)
             await team.close()
 
     @pytest.mark.parametrize(
