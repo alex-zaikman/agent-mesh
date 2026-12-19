@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from uuid import UUID, uuid7
 
 from pydantic import BaseModel
@@ -459,6 +460,8 @@ async def open_mesh(
     budget: Budget | None = None,
     ceiling: Budget = DEFAULT_CEILING,
     on_message: MessageObserver | None = None,
+    clock: Callable[[], float] = time,
+    store: Path | None = None,
 ) -> AsyncGenerator[Mesh]:
     """Run a local mesh. By default workers may clarify and update before a final result.
 
@@ -487,7 +490,8 @@ async def open_mesh(
             provision(config, state, options) as (server, directory, backends),
             monitor(jetstream_metrics and config.jetstream, server.url, directory),
             open_tasks(
-                server.store_dir,
+                server.store_dir if store is None else store,
+                clock=clock,
                 default_conversation=default_conversation,
                 budget=budget,
                 ceiling=ceiling,

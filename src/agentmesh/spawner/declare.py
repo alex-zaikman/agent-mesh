@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import shutil
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import mkdtemp
+from time import time
 from typing import Literal, Self
 from uuid import UUID
 from weakref import WeakSet
@@ -69,12 +73,14 @@ class Team:
         *,
         transcript: bool = False,
         grants: Grants = "connected",
+        clock: Callable[[], float] = time,
     ) -> None:
         if grants not in ("connected", "explicit"):
             raise AskError(f"unknown grants {grants!r}")
         self.name = name
         self.transcript = transcript
         self.grants = grants
+        self._clock = clock
         self._members: dict[str, Member] = {}
         self._declared: list[str] = []
         self._mentioned: set[str] = set()
@@ -91,6 +97,8 @@ class Team:
         self._idle = asyncio.Event()
         self._idle.set()
         self._host_task: UUID | None = None
+        self._store: Path | None = None
+        self._shutdown: asyncio.Task[None] | None = None
         _RUNNING.add(self)
 
     def agent(self, *peers: str) -> Callable[[Handler], Handler]:
@@ -167,7 +175,10 @@ class Team:
             try:
                 reply = await self._await_host(opened)
             except AskError:
-                if opened.task_id in self._failures or opened.task_id in self._causes:
+                leftover = self._turns > 0 and self._remaining(opened.task_id) <= 0
+                if not leftover and (
+                    opened.task_id in self._failures or opened.task_id in self._causes
+                ):
                     await self._idle.wait()
                 raise
             await self._idle.wait()
@@ -177,15 +188,42 @@ class Team:
             self._host_task = None
             self._asking = False
 
+    async def place(self, text: str, *, to: str | None = None) -> None:
+        """Open another task on a running member without waiting for a reply."""
+        await self._ensure_started()
+        owner = self._owner
+        mesh = self._mesh
+        if owner is None or mesh is None:
+            raise AskError("team is not running")
+        target = self._resolved_entry() if to is None else to
+        opened = await mesh.start_task(
+            owner,
+            target,
+            text,
+            conversation=presets.request_reply(),
+            delegates=self._delegates(None),
+        )
+        if isinstance(opened, Refused):
+            raise AskError(str(opened.code))
+
     async def close(self) -> None:
         """Stop the local mesh this team started."""
+        shutdown = self._shutdown
+        self._shutdown = None
+        if shutdown is not None and shutdown is not asyncio.current_task():
+            shutdown.cancel()
+            await asyncio.gather(shutdown, return_exceptions=True)
         stack = self._stack
+        store = self._store
         self._mesh = None
         self._stack = None
         self._owner = None
+        self._store = None
         self._asking = False
         if stack is not None:
             await stack.aclose()
+        if store is not None:
+            shutil.rmtree(store, ignore_errors=True)
 
     async def __aenter__(self) -> Self:
         await self._ensure_started()
@@ -202,6 +240,7 @@ class Team:
             executable = ready_server()
         except RuntimeError as error:
             raise AskError(str(error)) from error
+        store = Path(mkdtemp(prefix="team-"))
         stack = AsyncExitStack()
         try:
             mesh = await stack.enter_async_context(
@@ -211,6 +250,8 @@ class Team:
                     default_conversation=presets.request_reply(),
                     budget=Budget(),
                     on_message=self._transcript if self.transcript else None,
+                    clock=self._clock,
+                    store=store,
                 )
             )
             entry = self._resolved_entry()
@@ -230,10 +271,21 @@ class Team:
                 )
         except BaseException:
             await stack.aclose()
+            shutil.rmtree(store, ignore_errors=True)
             raise
         self._stack = stack
         self._mesh = mesh
         self._owner = owner
+        self._store = store
+        self._shutdown = asyncio.create_task(self._close_on_loop_shutdown())
+        atexit.unregister(_close_running)
+        atexit.register(_close_running)
+
+    async def _close_on_loop_shutdown(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await self.close()
 
     def _validate(self) -> None:
         if not self._members:
@@ -383,24 +435,20 @@ class Team:
                 raise self._task_error(opened.task_id)
             remaining = self._remaining(opened.task_id)
             if remaining <= 0:
-                raise AskError("expired")
+                raise AskError("timeout waiting for entry")
+            timeout = min(remaining, _WAIT_SLICE)
             self._failed = asyncio.Event()
             failed = asyncio.create_task(self._failed.wait())
             try:
-                done, pending = await asyncio.wait(
+                await asyncio.wait(
                     {reply, failed},
-                    timeout=remaining,
+                    timeout=timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
             finally:
                 if not failed.done():
                     failed.cancel()
                     await asyncio.gather(failed, return_exceptions=True)
-            if not done:
-                raise AskError("timeout waiting for entry")
 
     def _remaining(self, task_id: UUID) -> float:
         mesh = self._mesh
@@ -430,11 +478,9 @@ async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
             raise state.team._task_error(sent.task_id)
         remaining = state.team._remaining(sent.task_id)
         if remaining <= 0:
-            raise AskError("expired")
+            raise AskError(f"timeout waiting for {peer}")
         message = await state.bridge.wait(min(remaining, _WAIT_SLICE))
         if message is None:
-            if state.team._remaining(sent.task_id) <= 0:
-                raise AskError(f"timeout waiting for {peer}")
             continue
         if message.in_reply_to == sent.message_id:
             return message.payload

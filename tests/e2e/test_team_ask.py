@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 from pathlib import Path
+from time import time
 
 import pytest
 
 from agentmesh import AskError, Team, ask
 from agentmesh.contract.conversation import Budget
 from agentmesh.spawner import presets
+from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
 
 
@@ -230,7 +235,8 @@ class TestTeamAsk:
     async def test_held_peer_with_open_budget_names_timeout(
         self, managed_broker: Path
     ) -> None:
-        team = Team("factory")
+        clock = EpochClock(time())
+        team = Team("factory", clock=clock)
         held = Hold[str]()
 
         @team.entry
@@ -243,17 +249,24 @@ class TestTeamAsk:
             await held(task)
             return task[::-1]
 
+        asking = asyncio.create_task(team.ask("drawer", budget=Budget(timeout=1)))
         try:
+            await held.entered.wait()
+            clock.advance(1)
             with pytest.raises(AskError, match="timeout"):
-                await team.ask("drawer", budget=Budget(timeout=1))
+                await asking
         finally:
             held.release.set()
+            if not asking.done():
+                asking.cancel()
+                await asyncio.gather(asking, return_exceptions=True)
             await team.close()
 
     async def test_short_budget_does_not_cap_a_later_default_ask(
         self, managed_broker: Path
     ) -> None:
-        team = Team("echo")
+        clock = EpochClock(time())
+        team = Team("echo", clock=clock)
         first = Hold[str]()
         second = Hold[str]()
         calls = {"n": 0}
@@ -265,21 +278,31 @@ class TestTeamAsk:
             await held(task)
             return task
 
+        first_asking: asyncio.Task[str] | None = None
         asking: asyncio.Task[str] | None = None
         try:
+            first_asking = asyncio.create_task(
+                team.ask("slow", budget=Budget(timeout=1))
+            )
+            await first.entered.wait()
+            clock.advance(1)
             with pytest.raises(AskError, match="timeout"):
-                await team.ask("slow", budget=Budget(timeout=1))
+                await first_asking
             first.release.set()
             await first.finished.wait()
             asking = asyncio.create_task(team.ask("slow"))
             await second.entered.wait()
-            done, _pending = await asyncio.wait({asking}, timeout=2)
+            clock.advance(2)
+            done, _pending = await asyncio.wait({asking}, timeout=0)
             assert asking not in done
             second.release.set()
             assert await asking == "slow"
         finally:
             first.release.set()
             second.release.set()
+            if first_asking is not None and not first_asking.done():
+                first_asking.cancel()
+                await asyncio.gather(first_asking, return_exceptions=True)
             if asking is not None and not asking.done():
                 asking.cancel()
                 await asyncio.gather(asking, return_exceptions=True)
@@ -290,7 +313,6 @@ class TestTeamAsk:
         [
             (Budget(turns=1), "turns"),
             (Budget(hops=1), "hops"),
-            (Budget(timeout=0.001), "expired"),
         ],
     )
     async def test_exhausted_budget_names_the_code(
@@ -300,6 +322,26 @@ class TestTeamAsk:
         try:
             with pytest.raises(AskError, match=code):
                 await team.ask("reverse a string", budget=budget)
+        finally:
+            await team.close()
+
+    async def test_expired_budget_names_expired(self, managed_broker: Path) -> None:
+        clock = EpochClock(time())
+        team = Team("factory", clock=clock)
+
+        @team.entry
+        @team.agent("developer")
+        async def lead(task: str) -> str:
+            clock.advance(1)
+            return await ask("developer", task)
+
+        @team.agent("lead")
+        async def developer(task: str) -> str:
+            return task[::-1]
+
+        try:
+            with pytest.raises(AskError, match="expired"):
+                await team.ask("drawer", budget=Budget(timeout=1))
         finally:
             await team.close()
 
@@ -330,15 +372,7 @@ class TestTeamAsk:
         asking = asyncio.create_task(team.ask("drawer"))
         try:
             await entered.wait()
-            mesh = team._mesh
-            owner = team._owner
-            assert mesh is not None and owner is not None
-            await mesh.start_task(
-                owner,
-                "lead",
-                "later",
-                conversation=presets.request_reply(),
-            )
+            await team.place("later")
             held.release.set()
             await asking
             await later_handled.wait()
@@ -435,17 +469,58 @@ class TestTeamAsk:
             await team.close()
 
     async def test_none_sends_no_reply(self, managed_broker: Path) -> None:
-        team = Team("echo")
+        clock = EpochClock(time())
+        team = Team("echo", clock=clock)
+        entered = asyncio.Event()
 
         @team.agent()
         async def silent(_task: str) -> None:
-            return None
+            entered.set()
 
+        asking = asyncio.create_task(team.ask("hello", budget=Budget(timeout=1)))
         try:
+            await entered.wait()
+            clock.advance(1)
             with pytest.raises(AskError, match="timeout"):
-                await team.ask("hello", budget=Budget(timeout=1))
+                await asking
         finally:
+            if not asking.done():
+                asking.cancel()
+                await asyncio.gather(asking, return_exceptions=True)
             await team.close()
+
+    async def test_process_exit_closes_a_running_team(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        script = tmp_path / "exit_team.py"
+        script.write_text(
+            """\
+import asyncio
+from agentmesh import Team
+
+team = Team("echo")
+
+@team.agent()
+async def echo(task: str) -> str:
+    return task
+
+async def main() -> None:
+    print(await team.ask("hello"))
+
+asyncio.run(main())
+"""
+        )
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, str(script)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        assert result.returncode == 0
+        assert result.stdout == "hello\n"
+        assert result.stderr == ""
 
     async def test_non_string_return_names_the_type(self, managed_broker: Path) -> None:
         team = Team("echo")
