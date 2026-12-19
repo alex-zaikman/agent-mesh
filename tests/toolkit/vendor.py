@@ -170,9 +170,6 @@ async def main() -> None:
         if os.environ.get(PLAY_ENV) == DEV_TEAM:
             receipt = await dev_team(call, delivery, current, parent)
         elif role.startswith("ask:"):
-            seen = Path("wakes")
-            previous = seen.read_text() if seen.exists() else ""
-            seen.write_text(previous + wake["payload"] + "\n")
             peer = role.removeprefix("ask:")
             asked = await client.call_tool(
                 "ask", {"peer": peer, "payload": wake["payload"], **parent}
