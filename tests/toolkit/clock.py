@@ -1,4 +1,4 @@
-"""A controlled wall clock for testing task deadlines."""
+"""Controlled clocks for testing task and asyncio deadlines."""
 
 from __future__ import annotations
 
@@ -17,6 +17,20 @@ class Clock:
 
     def __call__(self, timezone: tzinfo) -> datetime:
         return self.now.astimezone(timezone)
+
+
+@dataclass
+class EpochClock:
+    """Supply epoch seconds for a task deadline the test advances."""
+
+    now: float
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        """Move the task clock forward without waiting."""
+        self.now += seconds
 
 
 @contextmanager

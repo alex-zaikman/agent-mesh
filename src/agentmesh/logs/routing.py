@@ -2,10 +2,9 @@
 
 import logging
 
-import agentmesh
 from agentmesh.logs.events import MeshLogs
 
-_MESH = logging.getLogger(agentmesh.__name__)
+_MESH = logging.getLogger(__name__.partition(".")[0])
 _EXPORT = f"{_MESH.name}.otlp"
 
 

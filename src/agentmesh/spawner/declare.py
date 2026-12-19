@@ -1,0 +1,505 @@
+"""Declare a local in-process team and ask a peer for a reply."""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import shutil
+from collections.abc import Callable, Coroutine, Mapping
+from contextlib import AsyncExitStack
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import mkdtemp
+from time import time
+from typing import Literal, Self
+from uuid import UUID
+from weakref import WeakSet
+
+from agentmesh.bridge.client import BridgeClient
+from agentmesh.broker.installer import ready_server
+from agentmesh.broker.server import ServerConfig
+from agentmesh.contract import presets
+from agentmesh.contract.conversation import DEFAULT_CEILING, Budget, Conversation, Kind
+from agentmesh.contract.errors import ContractError
+from agentmesh.contract.protocol import Received, Refused, SendReceipt
+from agentmesh.contract.spawn import SpawnContract
+from agentmesh.contract.subjects import name_token
+from agentmesh.contract.trace import DeliveryContext, MessageRef
+from agentmesh.logs.context import current_delivery, message_context
+from agentmesh.runtimes.handler import require_async_handler
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.sidecar.notices import NoticeKind
+from agentmesh.spawner.agent import Agent, AgentNotice
+from agentmesh.spawner.local import on_text
+from agentmesh.spawner.manager import OWNER
+from agentmesh.spawner.mesh import Mesh, open_mesh
+
+type Grants = Literal["connected", "explicit"]
+type Handler = Callable[[str], Coroutine[object, object, str | None]]
+type Parent = DeliveryContext | Received | MessageRef
+
+_CURRENT: ContextVar[Turn | None] = ContextVar("team_turn", default=None)
+_RUNNING: WeakSet[Team] = WeakSet()
+# Wait slices let a peer failure surface without cancelling an in-flight wait.
+_WAIT_SLICE = 0.05
+
+
+class AskError(Exception):
+    """A team ask failed and named its cause."""
+
+
+@dataclass
+class Member:
+    name: str
+    handler: Handler
+    peers: set[str] = field(default_factory=set)
+
+
+@dataclass
+class Turn:
+    team: Team
+    bridge: BridgeClient
+    delivery: Parent
+    stashed: list[Received]
+
+
+class Team:
+    """A local declaration of agents, peers, and one entry."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        transcript: bool = False,
+        grants: Grants = "connected",
+        clock: Callable[[], float] = time,
+    ) -> None:
+        if grants not in ("connected", "explicit"):
+            raise AskError(f"unknown grants {grants!r}")
+        self.name = name
+        self.transcript = transcript
+        self.grants = grants
+        self._clock = clock
+        self._members: dict[str, Member] = {}
+        self._declared: list[str] = []
+        self._mentioned: set[str] = set()
+        self._entry: str | None = None
+        self._mesh: Mesh | None = None
+        self._stack: AsyncExitStack | None = None
+        self._owner: Agent | None = None
+        self._asking = False
+        self._reply: asyncio.Future[str] | None = None
+        self._failures: dict[UUID, tuple[str, str]] = {}
+        self._causes: dict[UUID, AskError] = {}
+        self._failed = asyncio.Event()
+        self._turns = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._host_task: UUID | None = None
+        self._store: Path | None = None
+        self._shutdown: asyncio.Task[None] | None = None
+        _RUNNING.add(self)
+
+    def agent(self, *peers: str) -> Callable[[Handler], Handler]:
+        """Register the decorated function and undirected edges to `peers`."""
+
+        def register(handler: Handler) -> Handler:
+            self.add(handler.__name__, handler, *peers)
+            return handler
+
+        return register
+
+    def entry(self, marked: Handler | str) -> Handler | str:
+        """Mark the only agent a host ask may reach."""
+        self._entry = marked if isinstance(marked, str) else marked.__name__
+        return marked
+
+    def add(self, name: str, handler: Handler, *peers: str) -> None:
+        """Register `handler` as `name` without a decorator."""
+        require_async_handler(handler)
+        self._declared.append(name)
+        self._mentioned.update(peers)
+        if name not in self._members:
+            self._members[name] = Member(name, handler, set(peers))
+        else:
+            self._members[name].peers.update(peers)
+
+    def connect(self, *names: str) -> None:
+        """Wire undirected edges among already registered agents."""
+        if len(names) < 2:
+            raise AskError("connect needs at least two agents")
+        self._mentioned.update(names)
+        for left in names:
+            member = self._members.get(left)
+            if member is None:
+                continue
+            member.peers.update(name for name in names if name != left)
+
+    async def ask(
+        self,
+        text: str,
+        *,
+        to: str | None = None,
+        delegates: Mapping[str, Conversation] | None = None,
+        budget: Budget | None = None,
+    ) -> str:
+        """Send `text` to the entry and return the reply."""
+        if self._asking:
+            raise AskError("an ask is already running")
+        self._asking = True
+        try:
+            entry = self._resolved_entry()
+            if to is not None and to != entry:
+                raise AskError(f"only the entry may be asked, not {to}")
+            await self._ensure_started()
+            owner = self._owner
+            mesh = self._mesh
+            if owner is None or mesh is None:
+                raise AskError("team is not running")
+            self._reply = asyncio.get_running_loop().create_future()
+            self._failed = asyncio.Event()
+            self._failures.clear()
+            self._causes.clear()
+            opened = await mesh.start_task(
+                owner,
+                entry,
+                text,
+                conversation=presets.request_reply(),
+                budget=budget,
+                delegates=self._delegates(delegates),
+            )
+            if isinstance(opened, Refused):
+                raise AskError(str(opened.code))
+            self._host_task = opened.task_id
+            try:
+                reply = await self._await_host(opened)
+            except AskError:
+                leftover = self._turns > 0 and self._remaining(opened.task_id) <= 0
+                if not leftover and (
+                    opened.task_id in self._failures or opened.task_id in self._causes
+                ):
+                    await self._idle.wait()
+                raise
+            await self._idle.wait()
+            return reply
+        finally:
+            self._reply = None
+            self._host_task = None
+            self._asking = False
+
+    async def place(self, text: str, *, to: str | None = None) -> None:
+        """Open another task on a running member without waiting for a reply."""
+        await self._ensure_started()
+        owner = self._owner
+        mesh = self._mesh
+        if owner is None or mesh is None:
+            raise AskError("team is not running")
+        target = self._resolved_entry() if to is None else to
+        opened = await mesh.start_task(
+            owner,
+            target,
+            text,
+            conversation=presets.request_reply(),
+            delegates=self._delegates(None),
+        )
+        if isinstance(opened, Refused):
+            raise AskError(str(opened.code))
+
+    async def close(self) -> None:
+        """Stop the local mesh this team started."""
+        shutdown = self._shutdown
+        self._shutdown = None
+        if shutdown is not None and shutdown is not asyncio.current_task():
+            shutdown.cancel()
+            await asyncio.gather(shutdown, return_exceptions=True)
+        stack = self._stack
+        store = self._store
+        self._mesh = None
+        self._stack = None
+        self._owner = None
+        self._store = None
+        self._asking = False
+        if stack is not None:
+            await stack.aclose()
+        if store is not None:
+            shutil.rmtree(store, ignore_errors=True)
+
+    async def __aenter__(self) -> Self:
+        await self._ensure_started()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def _ensure_started(self) -> None:
+        if self._mesh is not None:
+            return
+        self._validate()
+        try:
+            executable = ready_server()
+        except RuntimeError as error:
+            raise AskError(str(error)) from error
+        store = Path(mkdtemp(prefix="team-"))
+        stack = AsyncExitStack()
+        try:
+            mesh = await stack.enter_async_context(
+                open_mesh(
+                    ServerConfig(executable=executable),
+                    settings=SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout),
+                    default_conversation=presets.request_reply(),
+                    budget=Budget(),
+                    on_message=self._transcript if self.transcript else None,
+                    clock=self._clock,
+                    store=store,
+                )
+            )
+            entry = self._resolved_entry()
+            owner = await mesh.spawn(
+                SpawnContract(OWNER, [entry]),
+                on_text(self._owner_turn),
+                on_notice=self._notice,
+            )
+            for member in self._members.values():
+                peers = set(member.peers)
+                if member.name == entry:
+                    peers.add(OWNER)
+                await mesh.spawn(
+                    SpawnContract(member.name, sorted(peers)),
+                    on_text(self._member_turn(member)),
+                    on_notice=self._notice,
+                )
+        except BaseException:
+            await stack.aclose()
+            shutil.rmtree(store, ignore_errors=True)
+            raise
+        self._stack = stack
+        self._mesh = mesh
+        self._owner = owner
+        self._store = store
+        self._shutdown = asyncio.create_task(self._close_on_loop_shutdown())
+        atexit.unregister(_close_running)
+        atexit.register(_close_running)
+
+    async def _close_on_loop_shutdown(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await self.close()
+
+    def _validate(self) -> None:
+        if not self._members:
+            raise AskError("team has no agents")
+        seen: set[str] = set()
+        for name in self._declared:
+            self._require_name(name)
+            if name == OWNER:
+                raise AskError(f"reserved name {OWNER}")
+            if name in seen:
+                raise AskError(f"duplicate agent name {name}")
+            seen.add(name)
+        unknown = (self._mentioned | self._peer_names()) - self._members.keys()
+        if unknown:
+            raise AskError(f"unknown peer {min(unknown)}")
+        if self._entry is not None and self._entry not in self._members:
+            raise AskError(f"unknown entry {self._entry}")
+        self._resolved_entry()
+
+    def _peer_names(self) -> set[str]:
+        names: set[str] = set()
+        for member in self._members.values():
+            names.update(member.peers)
+        return names
+
+    def _require_name(self, name: str) -> None:
+        try:
+            name_token(name)
+        except ContractError as error:
+            raise AskError(str(error)) from error
+
+    def _resolved_entry(self) -> str:
+        if self._entry is not None:
+            return self._entry
+        if len(self._members) == 1:
+            return next(iter(self._members))
+        raise AskError("missing entry")
+
+    def _delegates(
+        self, explicit: Mapping[str, Conversation] | None
+    ) -> Mapping[str, Conversation] | None:
+        if self.grants == "explicit":
+            return explicit
+        granted = {
+            member.name: presets.request_reply()
+            for member in self._members.values()
+            if member.peers
+        }
+        return granted or None
+
+    def _transcript(self, recipient: str, message: Received) -> None:
+        print(f"{message.sender} → {recipient} {message.kind} {message.payload}")
+
+    def _notice(self, event: AgentNotice) -> None:
+        notice = event.notice
+        if notice.kind != NoticeKind.TURN_FAILED or notice.task_id is None:
+            return
+        reason = notice.reason or str(notice.kind)
+        self._failures[notice.task_id] = (event.name, reason)
+        self._failed.set()
+        reply = self._reply
+        if reply is not None and not reply.done() and notice.task_id == self._host_task:
+            reply.set_exception(self._task_error(notice.task_id))
+
+    def _task_error(self, task_id: UUID) -> AskError:
+        cause = self._causes.get(task_id)
+        if cause is not None:
+            return cause
+        name, reason = self._failures[task_id]
+        return AskError(f"{name} {NoticeKind.TURN_FAILED} ({reason})")
+
+    def _enter_turn(self) -> None:
+        self._turns += 1
+        self._idle.clear()
+
+    def _leave_turn(self) -> None:
+        self._turns -= 1
+        if self._turns == 0:
+            self._idle.set()
+
+    async def _owner_turn(self, text: str) -> None:
+        self._enter_turn()
+        try:
+            delivery = current_delivery()
+            reply = self._reply
+            if (
+                delivery is not None
+                and delivery.task_id == self._host_task
+                and reply is not None
+                and not reply.done()
+            ):
+                reply.set_result(text)
+        finally:
+            self._leave_turn()
+
+    def _member_turn(
+        self, member: Member
+    ) -> Callable[[str, BridgeClient], Coroutine[object, object, None]]:
+        async def turn(text: str, bridge: BridgeClient) -> None:
+            delivery = current_delivery()
+            if delivery is None:
+                raise AskError("ask is only valid inside a turn")
+            self._enter_turn()
+            try:
+                stashed = await self._run_turn(member, bridge, delivery, text)
+                for pending in stashed:
+                    with message_context(pending):
+                        await self._run_turn(member, bridge, pending, pending.payload)
+            except AskError as error:
+                self._causes[delivery.task_id] = error
+                raise
+            finally:
+                self._leave_turn()
+
+        return turn
+
+    async def _run_turn(
+        self,
+        member: Member,
+        bridge: BridgeClient,
+        delivery: Parent,
+        text: str,
+    ) -> list[Received]:
+        state = Turn(self, bridge, delivery, [])
+        token = _CURRENT.set(state)
+        try:
+            result = await member.handler(text)
+            if result is None:
+                return list(state.stashed)
+            if not isinstance(result, str):
+                raise AskError(f"handler returned {type(result).__name__}")
+            sent = await bridge.reply(Kind.RESULT, result, parent=delivery)
+            if isinstance(sent, Refused):
+                raise AskError(str(sent.code))
+            return list(state.stashed)
+        finally:
+            _CURRENT.reset(token)
+
+    async def _await_host(self, opened: SendReceipt) -> str:
+        reply = self._reply
+        if reply is None or self._mesh is None:
+            raise AskError("team is not running")
+        while True:
+            if reply.done():
+                return reply.result()
+            if opened.task_id in self._failures or opened.task_id in self._causes:
+                raise self._task_error(opened.task_id)
+            remaining = self._remaining(opened.task_id)
+            if remaining <= 0:
+                raise AskError("timeout waiting for entry")
+            timeout = min(remaining, _WAIT_SLICE)
+            self._failed = asyncio.Event()
+            failed = asyncio.create_task(self._failed.wait())
+            try:
+                await asyncio.wait(
+                    {reply, failed},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not failed.done():
+                    failed.cancel()
+                    await asyncio.gather(failed, return_exceptions=True)
+
+    def _remaining(self, task_id: UUID) -> float:
+        mesh = self._mesh
+        if mesh is None:
+            return 0
+        return mesh.remaining(task_id)
+
+
+async def ask(peer: str, text: str) -> str:
+    """Ask `peer` from the current turn and return the reply text."""
+    state = _CURRENT.get()
+    delivery = current_delivery()
+    if state is None or delivery is None:
+        raise AskError("ask is only valid inside a turn")
+    remaining = state.team._remaining(delivery.task_id)
+    if remaining <= 0:
+        raise AskError("expired")
+    sent = await state.bridge.delegate(peer, text)
+    if isinstance(sent, Refused):
+        raise AskError(str(sent.code))
+    return await _await_peer(state, sent, peer)
+
+
+async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
+    while True:
+        if sent.task_id in state.team._failures or sent.task_id in state.team._causes:
+            raise state.team._task_error(sent.task_id)
+        remaining = state.team._remaining(sent.task_id)
+        if remaining <= 0:
+            raise AskError(f"timeout waiting for {peer}")
+        message = await state.bridge.wait(min(remaining, _WAIT_SLICE))
+        if message is None:
+            continue
+        if message.in_reply_to == sent.message_id:
+            return message.payload
+        state.stashed.append(message)
+
+
+def _close_running() -> None:
+    running = [team for team in list(_RUNNING) if team._mesh is not None]
+    if not running:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_close_all(running))
+
+
+async def _close_all(teams: list[Team]) -> None:
+    for team in teams:
+        await team.close()
+
+
+atexit.register(_close_running)
