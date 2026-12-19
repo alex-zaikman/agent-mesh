@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sysconfig
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -283,6 +284,8 @@ def install_skills(
     _replace_skills(primary, skills)
     for directory in extras:
         _replace_skills(directory, ())
+    if isinstance(provider, ClaudeCode):
+        _isolate_claude_project(workspace)
 
 
 def _discovery(
@@ -317,6 +320,36 @@ def _replace_skills(destination: Path, skills: Sequence[Path]) -> None:
     destination.mkdir(mode=0o700, parents=True)
     for skill in skills:
         shutil.copytree(skill, destination / skill.name)
+
+
+def _isolate_claude_project(workspace: Path) -> None:
+    git = shutil.which("git")
+    if git is None:
+        raise FileNotFoundError("git is not on PATH")
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    workspace = workspace.resolve()
+    toplevel = subprocess.run(
+        [git, "rev-parse", "--show-toplevel"],
+        cwd=workspace,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if (
+        toplevel.returncode == 0
+        and Path(toplevel.stdout.strip()).resolve() == workspace
+    ):
+        return
+    subprocess.run(
+        [git, "init"],
+        cwd=workspace,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
 
 
 def local_builder(spec: HarnessSpec) -> LocalFactory:

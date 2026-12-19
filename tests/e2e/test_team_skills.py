@@ -58,6 +58,12 @@ def installed_skill(harness: str, home: Path) -> Path:
             raise AssertionError(harness)
 
 
+def git_env() -> dict[str, str]:
+    return {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+
+
 def leftover_skills(harness: str, home: Path) -> tuple[Path, ...]:
     primary = installed_skill(harness, home).with_name(LEFTOVER)
     match harness:
@@ -168,6 +174,37 @@ class TestTeamSkills:
         remaining = [path for path in planted if path.exists()]
         assert remaining == []
 
+    async def test_claude_start_keeps_ancestor_skills_outside_the_workspace(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scripted_cli(tmp_path, monkeypatch, ClaudeCode.command)
+        skill = write_skill(tmp_path)
+        home = tmp_path / "factory"
+        ancestor = home / ".claude" / "skills" / LEFTOVER
+        ancestor.mkdir(parents=True)
+        (ancestor / SKILL_FILE).write_text(LEFTOVER)
+        team = Team("echo", home=home)
+        team.add("echo", declared("claude", skill))
+        try:
+            assert await team.ask("hello") == "hello"
+        finally:
+            await team.close()
+        workspace = member_work(home)
+        toplevel = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=workspace,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env(),
+        )
+        assert ancestor.exists()
+        assert Path(toplevel.stdout.strip()).resolve() == workspace.resolve()
+
     async def test_missing_skill_path_fails_start_and_names_the_path(
         self, tmp_path: Path
     ) -> None:
@@ -204,18 +241,13 @@ class TestTeamSkills:
     ) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("GIT_")
-        }
         await asyncio.to_thread(
             subprocess.run,
             ["git", "init"],
             cwd=repo,
             check=True,
             capture_output=True,
-            env=env,
+            env=git_env(),
         )
         assert (repo / ".git").exists()
         home = repo / "factory"
