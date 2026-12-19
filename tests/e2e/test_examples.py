@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agentmesh.runtimes.harness.cursor import Cursor
 from tests.paths import REPO_ROOT
 from tests.toolkit.examples import example_command, run_example, run_example_result
 from tests.toolkit.harnesses import Harnesses
@@ -153,3 +154,42 @@ class TestExamples:
         assert result.stderr == ""
         assert "Team add" in readme
         assert TEAM_ASK_REPLY in readme
+
+    @pytest.mark.parametrize(
+        ("example", "title"),
+        [
+            ("team_harness/main.py", "Team harness"),
+            ("team_mixed/main.py", "Team mixed"),
+        ],
+    )
+    def test_harness_team_example_prints_the_reviewed_reply(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        example: str,
+        title: str,
+    ) -> None:
+        clients = Harnesses(tmp_path)
+        result = run_example_result(
+            example,
+            env={
+                "PATH": clients.path_with(
+                    **{
+                        "codex": clients.binary,
+                        "claude": clients.binary,
+                        Cursor.command: clients.binary,
+                    }
+                ),
+                "CODEX_API_KEY": "scripted",
+                "ANTHROPIC_API_KEY": "scripted",
+                "CURSOR_API_KEY": "scripted",
+            },
+        )
+        readme = (
+            REPO_ROOT / "examples" / example.replace("main.py", "README.md")
+        ).read_text()
+        assert TEAM_ASK_REPLY in result.stdout
+        assert result.stderr == ""
+        assert title in readme
+        assert TEAM_ASK_REPLY in readme
+        assert "peers=" in readme
