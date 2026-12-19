@@ -310,6 +310,7 @@ def _discovery(
             home / ".claude" / "skills",
             home / ".codex" / "skills",
             home / ".grok" / "skills",
+            home / ".cursor" / "skills-cursor",
         )
     raise ValueError(f"harness {type(provider).__name__} has no skill discovery paths")
 

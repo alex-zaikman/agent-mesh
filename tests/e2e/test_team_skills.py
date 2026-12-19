@@ -76,6 +76,7 @@ def leftover_skills(harness: str, home: Path) -> tuple[Path, ...]:
                 member_work(home) / ".agents" / "skills" / LEFTOVER,
                 member_work(home) / ".grok" / "skills" / LEFTOVER,
                 member_home(home) / ".grok" / "skills" / LEFTOVER,
+                member_home(home) / ".cursor" / "skills-cursor" / LEFTOVER,
             )
         case _:
             raise AssertionError(harness)
