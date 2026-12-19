@@ -11,18 +11,16 @@ import pytest
 from opentelemetry.trace import StatusCode
 
 from agentmesh.contract.conversation import Kind
-from agentmesh.contract.protocol import Reason, Received, Sent
+from agentmesh.contract.protocol import Reason, Sent
 from agentmesh.sidecar.management import Authority
 from agentmesh.sidecar.tasks import open_tasks
-from agentmesh.telemetry import context as ot
 from agentmesh.telemetry import names
 from tests.toolkit.clock import LoopClock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
+    admit_traced_opening,
     assert_refused,
-    incoming,
-    opening,
     reply,
     reserve,
 )
@@ -36,11 +34,7 @@ pytest_plugins = ["tests.toolkit.telemetry"]
 
 async def test_refusal_logs_the_receipt_trace(recording: Capture) -> None:
     async with open_tasks() as owner:
-        with ot.trace_scope():
-            task = opening()
-            item = incoming(await reserve(owner, task))
-        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
-        assert isinstance(parent, Received)
+        _, task, parent = await admit_traced_opening(owner)
         result = await owner.reserve(reply(parent, Kind.ACCEPT), WORKER, lambda: True)
         assert isinstance(result, Sent)
         receipt = result.receipt
@@ -57,11 +51,7 @@ async def test_expiry_during_save_records_one_failed_send(
 ) -> None:
     clock = LoopClock(lambda: 1.0)
     async with open_tasks(tmp_path, clock=clock) as owner:
-        with ot.trace_scope():
-            task = opening()
-            item = incoming(await reserve(owner, task))
-        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
-        assert isinstance(parent, Received)
+        _, task, parent = await admit_traced_opening(owner)
         request = reply(parent, Kind.RESULT)
         result = await reserve_during_commit(
             owner, request, partial(clock.advance, task.budget.timeout)
@@ -82,11 +72,7 @@ async def test_lost_authority_during_save_detaches_refusal(
     recording: Capture, tmp_path: Path
 ) -> None:
     async with open_tasks(tmp_path) as owner:
-        with ot.trace_scope() as identity:
-            task = opening()
-            item = incoming(await reserve(owner, task))
-        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
-        assert isinstance(parent, Received)
+        identity, _, parent = await admit_traced_opening(owner)
         connected = asyncio.Event()
         connected.set()
         owner.authorities[WORKER.name] = Authority(
