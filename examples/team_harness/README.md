@@ -8,6 +8,6 @@ A three-agent team of Claude, Codex, and Cursor. Lead asks developer, then revie
     export CURSOR_API_KEY=...
     python examples/team_harness/main.py
 
-Run that command from the repository root so `.agents/skills/echo-skill` resolves. Talk topology is named `peers=`.
+Run that command from the repository root so `examples/team_harness/echo-skill` resolves. Talk topology is named `peers=`.
 
 Expect `ok: gnirts a esrever`.

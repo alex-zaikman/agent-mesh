@@ -9,7 +9,6 @@ from agentmesh import Team, ask, codex, cursor
 
 provider_env = {
     "CODEX_API_KEY": os.environ["CODEX_API_KEY"],
-    "ANTHROPIC_API_KEY": os.environ["ANTHROPIC_API_KEY"],
     "CURSOR_API_KEY": os.environ["CURSOR_API_KEY"],
 }
 

@@ -18,7 +18,7 @@ async def main() -> None:
     team = Team("factory", transcript=True, env=provider_env)
     team.add(
         "lead",
-        claude(prompt="You lead.", skills=[".agents/skills/echo-skill"]),
+        claude(prompt="You lead.", skills=["examples/team_harness/echo-skill"]),
         peers=["developer", "reviewer"],
     )
     team.add(
