@@ -17,6 +17,7 @@ from agentmesh.spawner.declare import SKILL_FILE, HarnessMember
 from tests.toolkit.harnesses import Harnesses
 
 SKILL_NAME = "echo-skill"
+OTHER_SKILL = "plan-skill"
 LEFTOVER = "leftover-skill"
 HELPERS = {"codex": codex, "claude": claude, "cursor": cursor}
 
@@ -57,16 +58,22 @@ def installed_skill(harness: str, home: Path) -> Path:
             raise AssertionError(harness)
 
 
-def leftover_skill(harness: str, home: Path) -> Path:
+def leftover_skills(harness: str, home: Path) -> tuple[Path, ...]:
+    primary = installed_skill(harness, home).with_name(LEFTOVER)
     match harness:
         case "codex":
-            return member_work(home) / ".codex" / "skills" / LEFTOVER
+            extras = (member_work(home) / ".codex" / "skills" / LEFTOVER,)
         case "claude":
-            return member_work(home) / ".claude" / "skills" / LEFTOVER
+            extras = (member_work(home) / ".claude" / "skills" / LEFTOVER,)
         case "cursor":
-            return member_work(home) / ".agents" / "skills" / LEFTOVER
+            extras = (
+                member_work(home) / ".agents" / "skills" / LEFTOVER,
+                member_work(home) / ".grok" / "skills" / LEFTOVER,
+                member_home(home) / ".grok" / "skills" / LEFTOVER,
+            )
         case _:
             raise AssertionError(harness)
+    return (primary, *extras)
 
 
 class TestTeamSkills:
@@ -107,6 +114,36 @@ class TestTeamSkills:
             ("cursor", Cursor.command),
         ],
     )
+    async def test_listed_skill_paths_are_all_copied(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        harness: str,
+        command: str,
+    ) -> None:
+        scripted_cli(tmp_path, monkeypatch, command)
+        first = write_skill(tmp_path / "one")
+        second = write_skill(tmp_path / "two", OTHER_SKILL)
+        home = tmp_path / "factory"
+        team = Team("echo", home=home)
+        team.add("echo", HELPERS[harness]("echo", skills=[first, second]))
+        try:
+            assert await team.ask("hello") == "hello"
+        finally:
+            await team.close()
+        destination = installed_skill(harness, home).parent
+        assert (destination / SKILL_NAME / SKILL_FILE).read_text() == SKILL_NAME
+        assert (destination / OTHER_SKILL / SKILL_FILE).read_text() == OTHER_SKILL
+
+    @pytest.mark.parametrize(
+        ("harness", "command"),
+        [
+            ("codex", Codex.command),
+            ("claude", ClaudeCode.command),
+            ("cursor", Cursor.command),
+        ],
+    )
     async def test_reused_home_drops_a_leftover_discovery_skill(
         self,
         managed_broker: Path,
@@ -118,16 +155,18 @@ class TestTeamSkills:
         scripted_cli(tmp_path, monkeypatch, command)
         skill = write_skill(tmp_path)
         home = tmp_path / "factory"
-        planted = leftover_skill(harness, home)
-        planted.mkdir(parents=True)
-        (planted / SKILL_FILE).write_text(LEFTOVER)
+        planted = leftover_skills(harness, home)
+        for path in planted:
+            path.mkdir(parents=True)
+            (path / SKILL_FILE).write_text(LEFTOVER)
         team = Team("echo", home=home)
         team.add("echo", declared(harness, skill))
         try:
             assert await team.ask("hello") == "hello"
         finally:
             await team.close()
-        assert not planted.exists()
+        remaining = [path for path in planted if path.exists()]
+        assert remaining == []
 
     async def test_missing_skill_path_fails_start_and_names_the_path(
         self, tmp_path: Path

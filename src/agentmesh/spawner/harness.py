@@ -301,10 +301,12 @@ def _discovery(
             workspace / ".agents" / "skills",
             workspace / ".claude" / "skills",
             workspace / ".codex" / "skills",
+            workspace / ".grok" / "skills",
             home / ".cursor" / "skills",
             home / ".agents" / "skills",
             home / ".claude" / "skills",
             home / ".codex" / "skills",
+            home / ".grok" / "skills",
         )
     raise ValueError(f"harness {type(provider).__name__} has no skill discovery paths")
 
