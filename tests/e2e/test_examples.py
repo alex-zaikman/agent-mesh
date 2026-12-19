@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from tests.toolkit.examples import run_example
+from tests.paths import REPO_ROOT
+from tests.toolkit.examples import example_command, run_example, run_example_result
 from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.servers import pinned
 from tests.toolkit.vendor import (
     DEV_TEAM,
     FIRST_PATCH,
@@ -17,6 +20,9 @@ from tests.toolkit.vendor import (
     REVISED_PATCH,
     SHIPPED,
 )
+
+TEAM_ASK_REPLY = "ok: gnirts a esrever"
+TEAM_ECHO_REPLY = "hello"
 
 
 class TestExamples:
@@ -104,3 +110,46 @@ class TestExamples:
                 "Check that the CLI can reach its provider with --pass-env.\n"
             ),
         )
+
+    def test_directory_example_runs_without_a_broker_argument(self) -> None:
+        assert example_command("team_ask/main.py") == [
+            sys.executable,
+            str(REPO_ROOT / "examples/team_ask/main.py"),
+        ]
+
+    def test_script_example_receives_the_pinned_broker_argument(self) -> None:
+        assert example_command("request_reply.py", "--message", "hello mesh") == [
+            sys.executable,
+            str(REPO_ROOT / "examples/request_reply.py"),
+            str(pinned().executable),
+            "--message",
+            "hello mesh",
+        ]
+
+    def test_team_ask_example_prints_the_reviewed_reply(
+        self, managed_broker: Path
+    ) -> None:
+        result = run_example_result("team_ask/main.py")
+        readme = (REPO_ROOT / "examples/team_ask/README.md").read_text()
+        assert TEAM_ASK_REPLY in result.stdout
+        assert result.stderr == ""
+        assert "Team ask" in readme
+        assert TEAM_ASK_REPLY in readme
+
+    def test_team_echo_example_prints_hello(self, managed_broker: Path) -> None:
+        result = run_example_result("team_echo/main.py")
+        readme = (REPO_ROOT / "examples/team_echo/README.md").read_text()
+        assert result.stdout == f"{TEAM_ECHO_REPLY}\n"
+        assert result.stderr == ""
+        assert "Team echo" in readme
+        assert TEAM_ECHO_REPLY in readme
+
+    def test_team_add_example_prints_the_reviewed_reply(
+        self, managed_broker: Path
+    ) -> None:
+        result = run_example_result("team_add/main.py")
+        readme = (REPO_ROOT / "examples/team_add/README.md").read_text()
+        assert TEAM_ASK_REPLY in result.stdout
+        assert result.stderr == ""
+        assert "Team add" in readme
+        assert TEAM_ASK_REPLY in readme
