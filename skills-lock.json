@@ -21,6 +21,22 @@
       "source": "alex-zaikman/skills",
       "sourceType": "github"
     },
+    "knowledge-publish": {
+      "commit": "1378d0fb5cf4e36e5e79bd0bfc730a283c959c59",
+      "computedHash": "1b3930e2095ed05abc44e084025e2fce80348d3740eb429e0b75594912cdef51",
+      "ref": "v0.3.2",
+      "skillPath": "skills/knowledge-publish/SKILL.md",
+      "source": "alex-zaikman/agent-knowledge-base",
+      "sourceType": "github"
+    },
+    "knowledge-search": {
+      "commit": "1378d0fb5cf4e36e5e79bd0bfc730a283c959c59",
+      "computedHash": "abf0cb61e711e0c847310f12348585d2f51b56cfaf17eb04ad15c72da57a0263",
+      "ref": "v0.3.2",
+      "skillPath": "skills/knowledge-search/SKILL.md",
+      "source": "alex-zaikman/agent-knowledge-base",
+      "sourceType": "github"
+    },
     "plan-issue": {
       "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
       "computedHash": "646436506912e98e2e0b6ab5a72bf9b99dc4a199ae29bf90831ddc3e4c8f25ce",
