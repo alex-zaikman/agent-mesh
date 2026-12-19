@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
 
+from tests.paths import REPO_ROOT
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
+
+_DIRECTORY_MAIN = "main.py"
 
 
 def run_example(
@@ -17,9 +19,13 @@ def run_example(
     env: dict[str, str] | None = None,
     timeout: float = HUNG_TEST_GUARD,
 ) -> str:
-    script = Path(__file__).parents[2] / "examples" / filename
+    script = REPO_ROOT / "examples" / filename
+    command = [sys.executable, str(script)]
+    if script.name != _DIRECTORY_MAIN:
+        command.append(str(pinned().executable))
+    command.extend(arguments)
     result = subprocess.run(
-        [sys.executable, str(script), str(pinned().executable), *arguments],
+        command,
         capture_output=True,
         text=True,
         check=True,
