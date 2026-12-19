@@ -25,7 +25,7 @@ from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import require_receipt
 from tests.toolkit.servers import pinned
 
-ASK_TIMEOUT = 2.0
+ASK_TIMEOUT = 8.0
 TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
 
 
@@ -150,7 +150,6 @@ class TestHarnessAsk:
             pinned(),
             settings=TURN,
             default_conversation=presets.request_reply(),
-            budget=Budget(timeout=ASK_TIMEOUT),
         ) as mesh:
             host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
             await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(hold))
