@@ -76,6 +76,7 @@ patterns consistent with that.
 ## Skills
 
 Shared skills from [alex-zaikman/skills](https://github.com/alex-zaikman/skills)
+and [alex-zaikman/agent-knowledge-base](https://github.com/alex-zaikman/agent-knowledge-base)
 are installed in `.agents/skills/` (Codex) and linked from `.claude/skills/`
 (Claude Code), pinned in `skills-lock.json`. Before starting work, identify,
 read, and apply the skills relevant to the task, and reassess when the work
@@ -87,6 +88,8 @@ moves from investigation to implementation, testing, or review. Read a
 | [code-conventions](.agents/skills/code-conventions/SKILL.md) | writing, editing, or reviewing source code |
 | [test-conventions](.agents/skills/test-conventions/SKILL.md) | writing, extending, or reviewing tests, or assessing coverage |
 | [plan-issue](.agents/skills/plan-issue/SKILL.md) | turning an issue or described task into an implementation plan |
+| [knowledge-search](.agents/skills/knowledge-search/SKILL.md) | looking up an approved plan or decision, or checking that a change fits the agreed design |
+| [knowledge-publish](.agents/skills/knowledge-publish/SKILL.md) | publishing a plan or decision the developer has approved as final |
 | [pr-review](.agents/skills/pr-review/SKILL.md) | reviewing a pull request: required before merge (see [Git Workflow](#git-workflow)), otherwise only when explicitly asked |
 | [address-review](.agents/skills/address-review/SKILL.md) | handling review feedback or pasted findings |
 | [code-cleanup](.agents/skills/code-cleanup/SKILL.md) | a cleanup or simplify pass without behavior change; `pr-review --fix` runs it before merge |
