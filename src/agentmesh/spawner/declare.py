@@ -9,6 +9,7 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from os import PathLike
 from pathlib import Path
 from tempfile import mkdtemp
 from time import time
@@ -41,6 +42,8 @@ type Grants = Literal["connected", "explicit"]
 type Handler = Callable[[str], Coroutine[object, object, str | None]]
 type Parent = DeliveryContext | Received | MessageRef
 type HarnessName = Literal["codex", "claude", "cursor"]
+type SkillPath = str | PathLike[str]
+SKILL_FILE = "SKILL.md"
 
 PROVIDER_KEYS = (
     "CODEX_API_KEY",
@@ -69,6 +72,7 @@ class HarnessMember:
     harness: HarnessName
     prompt: str
     env: Mapping[str, str] | None = None
+    skills: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -329,6 +333,7 @@ class Team:
                         role=_role(member),
                         env=_provider_env(self._env, member.spec.env),
                         trust_workspace=member.spec.harness == "cursor",
+                        skills=member.spec.skills,
                     )
                 except FileNotFoundError as error:
                     raise AskError(str(error)) from error
@@ -374,6 +379,11 @@ class Team:
             raise AskError(f"unknown peer {min(unknown)}")
         if self._entry is not None and self._entry not in self._members:
             raise AskError(f"unknown entry {self._entry}")
+        if self._home is not None:
+            _require_outside_git(self._home)
+        for member in self._members.values():
+            if member.spec is not None:
+                _require_skills(member.spec.skills)
         self._resolved_entry()
 
     def _peer_names(self) -> set[str]:
@@ -561,19 +571,34 @@ async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
         state.stashed.append(message)
 
 
-def codex(prompt: str, *, env: Mapping[str, str] | None = None) -> HarnessMember:
+def codex(
+    prompt: str,
+    *,
+    skills: SkillPath | Sequence[SkillPath] = (),
+    env: Mapping[str, str] | None = None,
+) -> HarnessMember:
     """Declare a Codex team member."""
-    return HarnessMember("codex", prompt, env)
+    return HarnessMember("codex", prompt, env, _skill_paths(skills))
 
 
-def claude(prompt: str, *, env: Mapping[str, str] | None = None) -> HarnessMember:
+def claude(
+    prompt: str,
+    *,
+    skills: SkillPath | Sequence[SkillPath] = (),
+    env: Mapping[str, str] | None = None,
+) -> HarnessMember:
     """Declare a Claude team member."""
-    return HarnessMember("claude", prompt, env)
+    return HarnessMember("claude", prompt, env, _skill_paths(skills))
 
 
-def cursor(prompt: str, *, env: Mapping[str, str] | None = None) -> HarnessMember:
+def cursor(
+    prompt: str,
+    *,
+    skills: SkillPath | Sequence[SkillPath] = (),
+    env: Mapping[str, str] | None = None,
+) -> HarnessMember:
     """Declare a Cursor team member."""
-    return HarnessMember("cursor", prompt, env)
+    return HarnessMember("cursor", prompt, env, _skill_paths(skills))
 
 
 def _peer_names(peers: Sequence[str]) -> tuple[str, ...]:
@@ -591,6 +616,35 @@ def _provider_env(
             if key in source:
                 merged[key] = source[key]
     return merged
+
+
+def _skill_paths(skills: SkillPath | Sequence[SkillPath]) -> tuple[Path, ...]:
+    items: Sequence[SkillPath]
+    if isinstance(skills, (str, PathLike)):
+        items = (skills,)
+    else:
+        items = skills
+    return tuple(Path(item).expanduser().resolve() for item in items)
+
+
+def _require_skills(skills: Sequence[Path]) -> None:
+    named: dict[str, Path] = {}
+    for path in skills:
+        if not path.is_dir():
+            raise AskError(f"skill path {path} is missing")
+        if not (path / SKILL_FILE).is_file():
+            raise AskError(f"skill path {path} is missing {SKILL_FILE}")
+        previous = named.get(path.name)
+        if previous is not None:
+            raise AskError(f"duplicate skill name {path.name}: {previous} and {path}")
+        named[path.name] = path
+
+
+def _require_outside_git(home: Path) -> None:
+    current = home.resolve()
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists():
+            raise AskError(f"home {current} is inside a git work tree")
 
 
 def _role(member: Member) -> str:

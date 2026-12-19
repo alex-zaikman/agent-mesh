@@ -31,6 +31,7 @@ class Launch:
     tools: tuple[str, ...]
     trust_workspace: bool = False
     agent_telemetry_endpoint: str | None = None
+    skills: bool = False
 
     def mcp_config(self) -> str:
         return json.dumps(

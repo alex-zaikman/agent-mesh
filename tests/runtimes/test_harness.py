@@ -145,6 +145,28 @@ async def test_cursor_workspace_trust(tmp_path: Path, trusted: bool) -> None:
     assert not policy.exists()
 
 
+@pytest.mark.parametrize(("skills", "tools"), [(False, ""), (True, "Skill")])
+async def test_claude_tools_follow_declared_skills(
+    tmp_path: Path, skills: bool, tools: str
+) -> None:
+    launch = Launch(
+        "worker",
+        "role",
+        tmp_path,
+        tmp_path,
+        tmp_path,
+        {},
+        ("shim",),
+        ("send_message",),
+        skills=skills,
+    )
+    async with ClaudeCode().bind(launch) as command:
+        args = command.arguments(None)
+        assert args[args.index("--tools") + 1] == tools
+        assert "Bash" not in args
+        assert "Edit" not in args
+
+
 @pytest.mark.parametrize(
     ("provider", "output"),
     [
