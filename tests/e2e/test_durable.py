@@ -17,7 +17,7 @@ from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
 from agentmesh.bus.errors import Rejected
 from agentmesh.contract.errors import ContractError
-from agentmesh.contract.protocol import FailureCode
+from agentmesh.contract.protocol import WAIT_REPLY_REQUIRES_LIVE, FailureCode
 from agentmesh.logs.context import bind_trace, current_delivery, current_trace_id
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import (
@@ -305,6 +305,32 @@ class TestDurable:
                 with pytest.raises(RemoteFailure) as error:
                     await bridge.wait(60)
                 assert error.value.code == FailureCode.INVALID_REQUEST
+            async with worker.start(path) as runtime:
+                yield runtime
+
+        contract = SpawnContract("worker", durable=True, can_talk_to=("worker",))
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(pinned(jetstream=True)) as mesh,
+        ):
+            handle = await mesh.spawn(contract, start)
+            await mesh.start_task(
+                handle, "worker", '"ready"', conversation=presets.notification()
+            )
+            assert await worker.next() == "ready"
+
+    async def test_durable_agent_cannot_wait_reply(self) -> None:
+        worker = Participant()
+
+        @asynccontextmanager
+        async def start(path: Path) -> AsyncIterator[StartedRuntime]:
+            async with connect(path) as bridge:
+                with pytest.raises(RemoteFailure) as error:
+                    await bridge.wait_reply(1, uuid7())
+                assert (error.value.code, error.value.detail) == (
+                    FailureCode.INVALID_REQUEST,
+                    WAIT_REPLY_REQUIRES_LIVE,
+                )
             async with worker.start(path) as runtime:
                 yield runtime
 

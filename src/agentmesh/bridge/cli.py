@@ -10,8 +10,10 @@ from pathlib import Path
 from pydantic import TypeAdapter, ValidationError
 
 from agentmesh.contract.approval import APPROVAL_OPTION
+from agentmesh.contract.conversation import Budget
 from agentmesh.contract.storage import STATE_OPTION, Name, Op
 from agentmesh.contract.team import (
+    ASK_TIMEOUT_OPTION,
     MANAGE_OPTION,
     SOCKET_OPTION,
     VIEW_OPTION,
@@ -35,6 +37,7 @@ def main() -> None:
     parser.add_argument(
         STATE_OPTION, type=TypeAdapter(dict[Op, list[Name]]).validate_json
     )
+    parser.add_argument(ASK_TIMEOUT_OPTION, type=float, default=Budget().timeout)
     args = parser.parse_args()
 
     try:
@@ -59,5 +62,6 @@ def main() -> None:
                 frozenset(args.manage),
                 args.approvals,
                 args.state,
+                args.ask_timeout,
             )
         )

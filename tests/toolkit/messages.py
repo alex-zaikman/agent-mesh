@@ -22,6 +22,7 @@ from agentmesh.contract.protocol import (
     SendReceipt,
     Sent,
     Wait,
+    WaitReply,
 )
 from agentmesh.contract.subjects import agent_subject
 from agentmesh.contract.trace import MessageRef
@@ -122,6 +123,11 @@ def a_send(*, parent: Received | None = None, **fields: Any) -> Send:
 def a_wait(**fields: Any) -> Wait:
     """Return a valid wait request with a finite timeout."""
     return Wait(**{"id": 1, "timeout": 30, **fields})
+
+
+def a_wait_reply(**fields: Any) -> WaitReply:
+    """Return a valid matching wait request."""
+    return WaitReply(**{"id": 1, "timeout": 30, "in_reply_to": KNOWN_ID, **fields})
 
 
 def a_sent(

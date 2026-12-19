@@ -43,6 +43,7 @@ from agentmesh.contract.protocol import (
     SendReceipt,
     Sent,
     Wait,
+    WaitReply,
     decode_response,
     encode_frame,
 )
@@ -236,6 +237,24 @@ class BridgeClient:
         finally:
             self._waiting = False
 
+    async def wait_reply(self, timeout: float, in_reply_to: UUID) -> Received | None:
+        """Receive the reply to `in_reply_to`, waiting up to `timeout` seconds."""
+        self._require_open()
+        if self._waiting:
+            raise WaitPending(
+                "Finish or cancel the existing wait before starting another."
+            )
+        request = WaitReply(
+            id=self._allocate_id(),
+            timeout=timeout,
+            in_reply_to=in_reply_to,
+        )
+        self._waiting = True
+        try:
+            return (await self._exchange(request, Delivery)).message
+        finally:
+            self._waiting = False
+
     @asynccontextmanager
     async def receive(
         self, timeout: float | None = None
@@ -278,7 +297,7 @@ class BridgeClient:
             reply_type,
             asyncio.get_running_loop().create_future(),
             delivery_trace(parent),
-            request.operation_id if not isinstance(request, Wait) else None,
+            None if isinstance(request, Wait | WaitReply) else request.operation_id,
         )
         reply = await self._round_trip(request, frame, pending)
         return pending.resolve(reply)

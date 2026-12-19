@@ -28,6 +28,7 @@ from tests.toolkit.messages import (
     a_send,
     a_sent,
     a_wait,
+    a_wait_reply,
     an_envelope,
 )
 
@@ -80,6 +81,7 @@ class TestWireSchema:
             ),
             pytest.param(encode_frame(a_wait(timeout=30.0)), REQUEST, id="wait"),
             pytest.param(encode_frame(a_wait()), REQUEST, id="wait-no-limit"),
+            pytest.param(encode_frame(a_wait_reply()), REQUEST, id="wait-reply"),
             pytest.param(encode_frame(a_sent()), RESPONSE, id="sent"),
             pytest.param(encode_frame(a_delivery()), RESPONSE, id="delivery"),
             pytest.param(
@@ -102,6 +104,7 @@ class TestWireSchema:
             *missing_each_field(an_envelope(), ENVELOPE),
             *missing_each_field(a_send(), REQUEST),
             *missing_each_field(a_wait(), REQUEST),
+            *missing_each_field(a_wait_reply(), REQUEST),
             *missing_each_field(a_sent(), RESPONSE),
             *missing_each_field(a_delivery(), RESPONSE),
             *missing_each_field(a_failure(), RESPONSE),

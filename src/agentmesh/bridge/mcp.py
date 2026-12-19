@@ -40,6 +40,7 @@ from agentmesh.bridge.errors import BridgeError, RemoteFailure, SendUnconfirmed
 from agentmesh.bridge.stdio import mcp_input, mcp_output
 from agentmesh.bridge.storage import StateClient, StateError
 from agentmesh.contract.approval import APPROVAL_TOOL, Consent, Proposal
+from agentmesh.contract.conversation import Budget
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.files import ARGUMENTS as STATE_ARGUMENTS
 from agentmesh.contract.files import Put, Result
@@ -57,6 +58,7 @@ from agentmesh.contract.protocol import (
 from agentmesh.contract.storage import Op, Status
 from agentmesh.contract.team import (
     ARGUMENTS,
+    ASK_TOOL,
     DESTINATIONS,
     PARTICIPANTS,
     SEND_TOOL,
@@ -121,6 +123,23 @@ class WaitResult(BaseModel):
     message: Received | None
 
 
+class AskArguments(ToolArguments):
+    """Ask a peer and wait for the matching reply in this turn."""
+
+    peer: str = Field(description="The teammate to ask.")
+    payload: str = Field(description="The message as text.")
+    in_reply_to: UUID = Field(strict=False, description="The received message ID.")
+    conversation_id: UUID = Field(
+        strict=False, description="The received conversation ID."
+    )
+
+
+class AskResult(BaseModel):
+    """Return the matching peer reply."""
+
+    payload: str
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Pair the advertised schema with its validated implementation."""
@@ -183,9 +202,11 @@ class Shim:
         actions: frozenset[Action] = frozenset(),
         approvals: bool = False,
         state: dict[Op, list[str]] | None = None,
+        ask_timeout: float = Budget().timeout,
     ) -> None:
         self._path = path
         self._settings = settings
+        self._ask_timeout = ask_timeout
         self._lifecycle = asyncio.Lock()
         self._client: BridgeClient | None = None
         self._budget = AsyncLimiter(CALLS_PER_SECOND, 1)
@@ -216,12 +237,16 @@ class Shim:
                 WaitResult,
                 self._wait,
             ),
+            _define(
+                ASK_TOOL,
+                "Ask a peer and wait for the matching reply in this turn.",
+                AskArguments,
+                AskResult,
+                self._ask,
+            ),
         )
-        return {
-            d.schema.name: d
-            for d in definitions
-            if not wake_only or d.schema.name != WAIT_TOOL
-        }
+        hidden = {WAIT_TOOL} if wake_only else {ASK_TOOL}
+        return {d.schema.name: d for d in definitions if d.schema.name not in hidden}
 
     def _add_team_tools(self) -> None:
         self._tools[PARTICIPANTS] = _define(
@@ -352,6 +377,31 @@ class Shim:
         client = await self._connection()
         return WaitResult(message=await client.wait(arguments.timeout))
 
+    async def _ask(self, arguments: AskArguments) -> AskResult:
+        client = await self._connection()
+        parent = MessageRef(
+            message_id=arguments.in_reply_to, conversation_id=arguments.conversation_id
+        )
+        try:
+            sent = await client.delegate(
+                arguments.peer, arguments.payload, parent=parent
+            )
+        except BridgeError as error:
+            raise BridgeError("turn_failed") from error
+        if isinstance(sent, Refused):
+            raise BridgeError(str(sent.code))
+        try:
+            while True:
+                message = await client.wait_reply(self._ask_timeout, sent.message_id)
+                if message is None:
+                    raise BridgeError("timeout")
+                if message.in_reply_to == sent.message_id:
+                    return AskResult(payload=message.payload)
+        except BridgeError as error:
+            if str(error) == "timeout":
+                raise
+            raise BridgeError("turn_failed") from error
+
     async def list_tools(
         self,
         _context: ServerRequestContext[None],
@@ -416,7 +466,7 @@ async def call_tool(
     parent = current_delivery()
     # Never mix caller-supplied IDs with the active delivery.
     if (
-        name == SEND_TOOL
+        name in {SEND_TOOL, ASK_TOOL}
         and parent is not None
         and arguments
         and not {"conversation_id", "in_reply_to"}.intersection(arguments)
@@ -518,9 +568,10 @@ async def serve(
     actions: frozenset[Action] = frozenset(),
     approvals: bool = False,
     state: dict[Op, list[str]] | None = None,
+    ask_timeout: float = Budget().timeout,
 ) -> None:
     """Serve stdio until the harness closes its input."""
-    shim = Shim(path, settings, view, wake_only, actions, approvals, state)
+    shim = Shim(path, settings, view, wake_only, actions, approvals, state, ask_timeout)
     server = Server(
         "agent-mesh", on_list_tools=shim.list_tools, on_call_tool=shim.call_tool
     )

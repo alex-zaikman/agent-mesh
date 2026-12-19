@@ -84,6 +84,7 @@ class Mesh:
         )
         self._settings = settings
         self._tasks = tasks
+        self._ask_timeout = tasks.budget.timeout
         self._durables = (
             Durables(self._directory, server.url, settings)
             if server.store_dir is not None
@@ -190,7 +191,15 @@ class Mesh:
         path = self._view_path() if view else None
         if view:
             view.validate_for(contract)
-        spec = prepare(contract, harness, config, options, path, on_turn)
+        spec = prepare(
+            contract,
+            harness,
+            config,
+            options,
+            path,
+            on_turn,
+            ask_timeout=self._ask_timeout,
+        )
         factory = self._builder(spec)
         if view and path:
             atomic_write(path, view.model_dump_json())

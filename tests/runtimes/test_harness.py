@@ -140,7 +140,8 @@ async def test_cursor_workspace_trust(tmp_path: Path, trusted: bool) -> None:
             args = command.arguments(session)
             assert args[args.index("--workspace") + 1] == str(workspace.resolve())
             assert ("--trust" in args) is trusted
-            assert not {"--force", "-f", "--yolo", "--approve-mcps"}.intersection(args)
+            assert "--approve-mcps" in args
+            assert not {"--force", "-f", "--yolo"}.intersection(args)
     assert not policy.exists()
 
 

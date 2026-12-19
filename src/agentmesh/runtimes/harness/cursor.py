@@ -35,7 +35,14 @@ class Cursor(Harness):
         # MCP enable uses the physical cwd as the workspace identity.
         workspace = launch.workspace.resolve(strict=True)
         (workspace / _DIRECTORY).mkdir(mode=0o700, exist_ok=True)
-        args = ["-p", "--output-format", "json", "--workspace", str(workspace)]
+        args = [
+            "-p",
+            "--output-format",
+            "json",
+            "--workspace",
+            str(workspace),
+            "--approve-mcps",
+        ]
         if launch.trust_workspace is True:
             args.append("--trust")
         if self.model:

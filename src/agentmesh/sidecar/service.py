@@ -288,6 +288,7 @@ class Lifetime:
             )
             self._link = link
             link.dedicated = self._dedicated
+            link.turn_timeout = settings.turn_timeout
             subscriptions = [
                 await bus.subscribe(sub.subject, queue=sub.queue_group)
                 for sub in contract.subscriptions
