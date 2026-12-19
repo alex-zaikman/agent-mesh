@@ -1,0 +1,235 @@
+"""A wake-only harness asks a peer and waits for the matching reply."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+
+from agentmesh.bridge.client import BridgeClient
+from agentmesh.contract.conversation import DEFAULT_CEILING, Budget
+from agentmesh.contract.protocol import Received
+from agentmesh.settings.sidecar import SidecarSettings
+from agentmesh.spawner import (
+    AgentNotice,
+    HarnessConfig,
+    Kind,
+    NoticeKind,
+    SpawnContract,
+    on_text,
+    open_mesh,
+    presets,
+)
+from tests.toolkit.handlers import Hold
+from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.meshes import require_receipt
+from tests.toolkit.servers import pinned
+
+ASK_TIMEOUT = 2.0
+TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
+
+
+def _lead(tmp_path: Path) -> HarnessConfig:
+    return replace(Harnesses(tmp_path).config("lead"), role="ask:developer")
+
+
+class TestHarnessAsk:
+    async def test_scripted_harness_ask_returns_the_matching_reply(
+        self, tmp_path: Path
+    ) -> None:
+        replies: asyncio.Queue[str] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            await replies.put(text)
+
+        async def developer(text: str, bridge: BridgeClient) -> None:
+            await bridge.reply(Kind.RESULT, text[::-1])
+
+        async with open_mesh(
+            pinned(),
+            settings=TURN,
+            default_conversation=presets.request_reply(),
+        ) as mesh:
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(developer))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner", "developer"]),
+                harness="codex",
+                config=config,
+            )
+            require_receipt(
+                await mesh.start_task(
+                    host,
+                    "lead",
+                    "abc",
+                    conversation=presets.request_reply(),
+                    delegates={"lead": presets.request_reply()},
+                )
+            )
+            async with asyncio.timeout(20):
+                assert await replies.get() == "cba"
+
+    async def test_unconnected_ask_names_permission(self, tmp_path: Path) -> None:
+        notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            raise AssertionError(text)
+
+        async def developer(text: str, bridge: BridgeClient) -> None:
+            await bridge.reply(Kind.RESULT, text)
+
+        async with open_mesh(
+            pinned(),
+            settings=TURN,
+            default_conversation=presets.request_reply(),
+        ) as mesh:
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(developer))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner"]),
+                harness="codex",
+                config=config,
+                on_notice=notices.put_nowait,
+            )
+            await mesh.start_task(
+                host,
+                "lead",
+                "abc",
+                conversation=presets.request_reply(),
+                delegates={"lead": presets.request_reply()},
+            )
+            async with asyncio.timeout(20):
+                notice = (await notices.get()).notice
+            assert notice.kind == NoticeKind.TURN_FAILED
+            assert "permission" in (config.workspace / "ask-error").read_text()
+
+    async def test_ask_without_a_grant_names_grant(self, tmp_path: Path) -> None:
+        notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            raise AssertionError(text)
+
+        async def developer(text: str, bridge: BridgeClient) -> None:
+            await bridge.reply(Kind.RESULT, text)
+
+        async with open_mesh(
+            pinned(),
+            settings=TURN,
+            default_conversation=presets.request_reply(),
+        ) as mesh:
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(developer))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner", "developer"]),
+                harness="codex",
+                config=config,
+                on_notice=notices.put_nowait,
+            )
+            await mesh.start_task(
+                host, "lead", "abc", conversation=presets.request_reply()
+            )
+            async with asyncio.timeout(20):
+                notice = (await notices.get()).notice
+            assert notice.kind == NoticeKind.TURN_FAILED
+            assert "grant" in (config.workspace / "ask-error").read_text()
+
+    async def test_silent_peer_ask_times_out_within_the_remaining_budget(
+        self, tmp_path: Path
+    ) -> None:
+        hold = Hold[str]()
+        notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            raise AssertionError(text)
+
+        async with open_mesh(
+            pinned(),
+            settings=TURN,
+            default_conversation=presets.request_reply(),
+            budget=Budget(timeout=ASK_TIMEOUT),
+        ) as mesh:
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(hold))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner", "developer"]),
+                harness="codex",
+                config=config,
+                on_notice=notices.put_nowait,
+            )
+            await mesh.start_task(
+                host,
+                "lead",
+                "abc",
+                conversation=presets.request_reply(),
+                delegates={"lead": presets.request_reply()},
+                budget=Budget(timeout=ASK_TIMEOUT),
+            )
+            try:
+                async with asyncio.timeout(20):
+                    await hold.entered.wait()
+                    notice = (await notices.get()).notice
+                assert notice.kind == NoticeKind.TURN_FAILED
+                assert "timeout" in (config.workspace / "ask-error").read_text()
+            finally:
+                hold.release.set()
+
+    async def test_unmatched_inbox_message_wakes_the_harness_after_the_ask(
+        self, tmp_path: Path
+    ) -> None:
+        hold = Hold[str]()
+        replies: asyncio.Queue[str] = asyncio.Queue()
+        claimed: asyncio.Queue[str] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            await replies.put(text)
+
+        async def developer(text: str, bridge: BridgeClient) -> None:
+            await hold(text)
+            await bridge.reply(Kind.RESULT, text[::-1])
+
+        def observe(recipient: str, message: Received) -> None:
+            if recipient == "lead":
+                claimed.put_nowait(message.payload)
+
+        async with open_mesh(
+            pinned(),
+            settings=TURN,
+            default_conversation=presets.request_reply(),
+            on_message=observe,
+        ) as mesh:
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            other = await mesh.spawn(SpawnContract("other", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(developer))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner", "developer", "other"]),
+                harness="codex",
+                config=config,
+            )
+            await mesh.start_task(
+                host,
+                "lead",
+                "abc",
+                conversation=presets.request_reply(),
+                delegates={"lead": presets.request_reply()},
+            )
+            async with asyncio.timeout(20):
+                await hold.entered.wait()
+            await mesh.start_task(
+                other, "lead", "aside", conversation=presets.notification()
+            )
+            hold.release.set()
+            seen: list[str] = []
+            async with asyncio.timeout(20):
+                assert await replies.get() == "cba"
+                payload = await claimed.get()
+                seen.append(payload)
+                while payload != "aside":
+                    payload = await claimed.get()
+                    seen.append(payload)
+            assert seen[0] == "abc"
+            assert seen[-1] == "aside"

@@ -21,6 +21,7 @@ from agentmesh.contract.wire import DeliveryAttempt, WireModel
 
 SEND_TOOL = "send_message"
 WAIT_TOOL = "wait_for_message"
+ASK_TOOL = "ask"
 PARTICIPANTS = "list_participants"
 DESTINATIONS = "list_destinations"
 MANAGEMENT_TIMEOUT = 75
@@ -28,6 +29,7 @@ SOCKET_OPTION = "--socket"
 VIEW_OPTION = "--team-view"
 WAKE_OPTION = "--wake-only"
 MANAGE_OPTION = "--manage"
+ASK_TIMEOUT_OPTION = "--ask-timeout"
 
 type AssignedRole = Annotated[str, Field(min_length=1, max_length=8192)]
 type Label = Annotated[str, Field(min_length=1, max_length=256)]

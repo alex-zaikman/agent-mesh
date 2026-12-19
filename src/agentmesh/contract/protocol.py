@@ -60,6 +60,7 @@ class FailureCode(StrEnum):
 
 
 WAIT_REQUIRES_IDLE = "Durable waits require an idle agent. Finish this turn and handle the reply in a later turn."
+WAIT_REPLY_REQUIRES_LIVE = "wait_reply requires a non-durable agent."
 STORAGE_REFUSED = (
     "Storage refused the send. Core subscribers may already have received it."
 )
@@ -92,6 +93,15 @@ class Wait(WireModel):
     type: Literal["wait"] = "wait"
     id: Count
     timeout: WaitTimeout
+
+
+class WaitReply(WireModel):
+    """Ask the sidecar for the reply whose `in_reply_to` matches, up to `timeout`."""
+
+    type: Literal["wait_reply"] = "wait_reply"
+    id: Count
+    timeout: WaitTimeout
+    in_reply_to: UUID
 
 
 class Reason(StrEnum):
@@ -236,7 +246,7 @@ class Managed(WireModel):
 
 
 type Request = Annotated[
-    Send | Wait | Manage | Ask | StateRequest, Field(discriminator="type")
+    Send | Wait | WaitReply | Manage | Ask | StateRequest, Field(discriminator="type")
 ]
 type Response = Annotated[
     StateReply

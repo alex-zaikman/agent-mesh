@@ -16,10 +16,13 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from agentmesh.contract.approval import APPROVAL_OPTION, APPROVAL_TOOL
+from agentmesh.contract.conversation import Budget
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.storage import STATE_OPTION, Op
 from agentmesh.contract.storage import tools as state_tools
 from agentmesh.contract.team import (
+    ASK_TIMEOUT_OPTION,
+    ASK_TOOL,
     DESTINATIONS,
     MANAGE_OPTION,
     PARTICIPANTS,
@@ -65,6 +68,7 @@ class HarnessSpec:
     approvals: bool = False
     gate: Gate | None = None
     report: Report | None = None
+    ask_timeout: float = Budget().timeout
 
 
 type RuntimeBuilder = Callable[[HarnessSpec], RuntimeFactory]
@@ -123,6 +127,8 @@ def prepare(
     actions: frozenset[Action] = frozenset(),
     authority: str = "",
     fresh: bool = False,
+    *,
+    ask_timeout: float = Budget().timeout,
 ) -> HarnessSpec:
     if isinstance(harness, str):
         provider = load_harness(harness).model_validate(dict(options or {}))
@@ -143,6 +149,7 @@ def prepare(
         on_turn,
         authority,
         fresh,
+        ask_timeout=ask_timeout,
     )
 
 
@@ -228,8 +235,15 @@ def _launch(
     catalog: dict[Op, list[str]],
 ) -> Launch:
     config = spec.config
-    shim = [str(config.shim), SOCKET_OPTION, str(socket), WAKE_OPTION]
-    tools = [SEND_TOOL]
+    shim = [
+        str(config.shim),
+        SOCKET_OPTION,
+        str(socket),
+        WAKE_OPTION,
+        ASK_TIMEOUT_OPTION,
+        str(spec.ask_timeout),
+    ]
+    tools = [SEND_TOOL, ASK_TOOL]
     if catalog:
         tools.extend(catalog)
         shim.extend((STATE_OPTION, json.dumps(catalog)))

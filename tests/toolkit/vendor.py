@@ -136,8 +136,9 @@ async def main() -> None:
 
         tools = [tool.name for tool in (await client.list_tools()).tools]
         assert "wait_for_message" not in tools
+        assert "ask" in tools
         if role in ("approved", "unapproved"):
-            expected = {"list_participants", "list_destinations", "send_message"}
+            expected = {"list_participants", "list_destinations", "send_message", "ask"}
             if role == "approved":
                 expected.add("request_approval")
             assert set(tools) == expected
@@ -146,19 +147,21 @@ async def main() -> None:
                 "list_participants",
                 "list_destinations",
                 "send_message",
+                "ask",
                 "spawn_agent",
                 "list_agents",
                 "replace_agent",
                 "stop_agent",
             }
         if role == "storage":
-            assert set(tools) == {"send_message", "kv_put"}
+            assert set(tools) == {"send_message", "ask", "kv_put"}
             await call("kv_put", bucket="data", key="job", data="b2s=")
         if role == "checker":
             assert set(tools) == {
                 "list_participants",
                 "list_destinations",
                 "send_message",
+                "ask",
             }
             wake["payload"] = json.dumps("checked " + json.loads(wake["payload"]))
         if "list_participants" in tools:
@@ -166,6 +169,25 @@ async def main() -> None:
             await call("list_destinations")
         if os.environ.get(PLAY_ENV) == DEV_TEAM:
             receipt = await dev_team(call, delivery, current, parent)
+        elif role.startswith("ask:"):
+            seen = Path("wakes")
+            previous = seen.read_text() if seen.exists() else ""
+            seen.write_text(previous + wake["payload"] + "\n")
+            peer = role.removeprefix("ask:")
+            asked = await client.call_tool(
+                "ask", {"peer": peer, "payload": wake["payload"], **parent}
+            )
+            if asked.is_error:
+                detail = asked.content[0].text if asked.content else "ask failed"
+                Path("ask-error").write_text(detail)
+                raise RuntimeError(detail)
+            assert asked.structured_content is not None
+            receipt = await call(
+                "send_message",
+                **parent,
+                action="result",
+                payload=asked.structured_content["payload"],
+            )
         elif role in ("worker", "owner"):
             match delivery["kind"]:
                 case "request":

@@ -13,6 +13,7 @@ from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.files import Result, StateReply, StateRequest
 from agentmesh.contract.protocol import (
     FRAME_END,
+    WAIT_REPLY_REQUIRES_LIVE,
     WAIT_REQUIRES_IDLE,
     Ask,
     Decided,
@@ -27,6 +28,7 @@ from agentmesh.contract.protocol import (
     Sent,
     StorageRefused,
     Wait,
+    WaitReply,
     decode_request,
     encode_frame,
 )
@@ -147,9 +149,13 @@ class Session:
                 self._start_approval(request, group)
             case Wait():
                 self._register_wait(request)
+            case WaitReply():
+                self._register_wait_reply(request)
 
     def _matches_delivery(self, request: Request) -> bool:
         parent = self._opening_wake
+        if isinstance(request, WaitReply):
+            return parent is not None
         return (
             isinstance(request, Send)
             and parent is not None
@@ -205,6 +211,24 @@ class Session:
             return
         self._wait = PendingWait(
             request, self._wait_changed, empty=self._link.inbox is None
+        )
+        self._wait_changed()
+
+    def _register_wait_reply(self, request: WaitReply) -> None:
+        if self._link.durable:
+            self._reject_request(request, WAIT_REPLY_REQUIRES_LIVE)
+            return
+        if self._wait is not None:
+            self._reject_request(request, "a wait is already pending")
+            return
+        timeout = self._link.clamped_wait(request.timeout)
+        pending = WaitReply(
+            id=request.id, timeout=timeout, in_reply_to=request.in_reply_to
+        )
+        self._wait = PendingWait(
+            pending,
+            self._wait_changed,
+            empty=self._link.matching(request.in_reply_to) is None,
         )
         self._wait_changed()
 
@@ -328,14 +352,24 @@ class Session:
         pending = self._wait
         if pending is None:
             return False
-        if not self._link.wait_allowed:
+        request = pending.request
+        matching = isinstance(request, WaitReply)
+        if matching and self._link.durable:
             self._clear_wait()
-            self._reject_request(pending.request, WAIT_REQUIRES_IDLE)
+            self._reject_request(request, WAIT_REPLY_REQUIRES_LIVE)
+            return False
+        if not matching and not self._link.wait_allowed:
+            self._clear_wait()
+            self._reject_request(request, WAIT_REQUIRES_IDLE)
             return False
         message = None
-        item = self._link.inbox
+        item = (
+            self._link.matching(request.in_reply_to)
+            if isinstance(request, WaitReply)
+            else self._link.inbox
+        )
         if self._eligible() and item is not None:
-            message = await self._link.claim(self._eligible, wake=False)
+            message = await self._link.claim(self._eligible, wake=False, item=item)
             if message is None:
                 return False
             scope.begin(item)
@@ -398,7 +432,7 @@ class PendingWait:
     """Own one wait's deadline and decide when a delivery is ready."""
 
     def __init__(
-        self, request: Wait, changed: Callable[[], None], *, empty: bool
+        self, request: Wait | WaitReply, changed: Callable[[], None], *, empty: bool
     ) -> None:
         self.request = request
         self._empty_poll = request.timeout == 0 and empty

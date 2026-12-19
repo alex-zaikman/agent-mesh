@@ -32,6 +32,7 @@ from agentmesh.contract.protocol import (
     Sent,
     StorageRefused,
     Wait,
+    WaitReply,
 )
 from agentmesh.contract.storage import STATE_TIMEOUT
 from agentmesh.contract.team import MANAGEMENT_TIMEOUT
@@ -113,7 +114,7 @@ class PendingRequest[T: Reply]:
 
 def reply_delay(request: Request) -> float:
     match request:
-        case Wait():
+        case Wait() | WaitReply():
             return request.timeout
         case StateRequest():
             return STATE_TIMEOUT

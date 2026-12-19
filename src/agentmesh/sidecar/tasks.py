@@ -145,6 +145,11 @@ class Tasks:
         self._lock = asyncio.Lock()
         self._next_expiry = float("inf")
 
+    @property
+    def budget(self) -> Budget:
+        """Return the mesh budget new tasks inherit."""
+        return self._budget
+
     async def seal(self, key: UUID) -> None:
         """Keep the task closed even when its final write must be retried."""
         async with self._lock:

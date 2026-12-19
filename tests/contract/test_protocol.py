@@ -34,13 +34,14 @@ from tests.toolkit.messages import (
     a_send,
     a_sent,
     a_wait,
+    a_wait_reply,
     padded,
     received,
     sized,
     wire_line,
 )
 
-REQUESTS = [a_send(), a_wait()]
+REQUESTS = [a_send(), a_wait(), a_wait_reply()]
 RESPONSES = [a_sent(), a_delivery(), a_failure()]
 
 INVALID_REQUEST_VALUES = [
@@ -87,6 +88,12 @@ class TestWireProtocol:
                 a_wait(id=2, timeout=30.0),
                 b'{"type":"wait","id":2,"timeout":30.0}\n',
                 id="wait",
+            ),
+            pytest.param(
+                a_wait_reply(id=3, timeout=30.0),
+                b'{"type":"wait_reply","id":3,"timeout":30.0,'
+                b'"in_reply_to":"01a258c6-89b3-7527-854f-558b3f537cf6"}\n',
+                id="wait-reply",
             ),
             pytest.param(
                 a_delivery(

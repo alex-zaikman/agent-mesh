@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum, auto
+from uuid import UUID
 
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.bus.client import Connection, Message, Subscription
@@ -98,6 +99,7 @@ class AgentLink:
         self._listeners: dict[asyncio.Event, Callable[[], bool]] = {}
         self._tasks = tasks
         self._claiming = False
+        self.turn_timeout: float | None = None
 
     @contextmanager
     def listen(
@@ -133,6 +135,28 @@ class AgentLink:
         return not self._contract.durable or (
             self._can_dispatch() and not self.turn_active
         )
+
+    def matching(self, in_reply_to: UUID) -> Incoming | None:
+        """Return the queued delivery that replies to `in_reply_to`."""
+        if self._claiming or not self._can_dispatch():
+            return None
+        for item in self._inbox:
+            if item.envelope.in_reply_to == in_reply_to:
+                return item
+        return None
+
+    def clamped_wait(self, timeout: float) -> float:
+        """Bound a wait by remaining task budget and the harness turn timeout."""
+        limits = [timeout]
+        if self.wake is not None:
+            limits.append(self._tasks.remaining(self.wake.task_id))
+        if self.authority is not None and self.authority.deadline is not None:
+            limits.append(
+                max(0.0, self.authority.deadline - asyncio.get_running_loop().time())
+            )
+        elif self.turn_timeout is not None and self.turn_active:
+            limits.append(self.turn_timeout)
+        return max(0.0, min(limits))
 
     @contextmanager
     def track(self, message: Incoming) -> Generator[asyncio.Future[Settlement]]:
@@ -202,8 +226,7 @@ class AgentLink:
         self._inbox.append(envelope)
         if len(self._inbox) == self._capacity:
             self._room.clear()
-        if len(self._inbox) == 1:
-            self.notify()
+        self.notify()
         return True
 
     async def claim(
@@ -212,8 +235,11 @@ class AgentLink:
         *,
         wake: bool,
         handoff: Handoff | None = None,
+        item: Incoming | None = None,
     ) -> Received | None:
-        result = await self._claim(eligible, wake=wake, prepare=False, handoff=handoff)
+        result = await self._claim(
+            eligible, wake=wake, prepare=False, handoff=handoff, item=item
+        )
         return result if isinstance(result, Received) else None
 
     async def prepare(self) -> Preparation | None:
@@ -221,9 +247,14 @@ class AgentLink:
         return result if isinstance(result, Preparation) else None
 
     def withdraw(self, item: Incoming) -> None:
-        if self._inbox and self._inbox[0] is item:
-            self._inbox.popleft()
-            self._room.set()
+        for index, queued in enumerate(self._inbox):
+            if queued is item:
+                del self._inbox[index]
+                self._room.set()
+                return
+
+    def _holds(self, item: Incoming) -> bool:
+        return any(queued is item for queued in self._inbox)
 
     async def _claim(
         self,
@@ -232,19 +263,15 @@ class AgentLink:
         wake: bool,
         prepare: bool,
         handoff: Handoff | None = None,
+        item: Incoming | None = None,
     ) -> Received | Preparation | None:
-        item = self.inbox
-        if item is None:
+        item = self.inbox if item is None else item
+        if item is None or not self._holds(item):
             return None
         self._claiming = True
 
         def available() -> bool:
-            return bool(
-                self._inbox
-                and self._inbox[0] is item
-                and self._can_dispatch()
-                and eligible()
-            )
+            return self._holds(item) and self._can_dispatch() and eligible()
 
         try:
             decision = await self._tasks.admit(
@@ -256,7 +283,7 @@ class AgentLink:
                 handoff=handoff,
                 report=self._report,
             )
-            if not self._inbox or self._inbox[0] is not item:
+            if not self._holds(item):
                 return None
             if isinstance(decision, Preparation):
                 return decision
@@ -274,9 +301,8 @@ class AgentLink:
                     "envelope_id": str(item.envelope.id),
                 },
             )
-            if self._inbox and self._inbox[0] is item:
-                self._inbox.popleft()
-                self._room.set()
+            if self._holds(item):
+                self.withdraw(item)
                 self.settle(Settlement.LEAVE_PENDING)
             return None
         except InterruptedError:

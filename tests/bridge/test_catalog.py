@@ -21,6 +21,7 @@ async def test_catalog(tmp_path: Path, actions: frozenset[Action]) -> None:
     catalog = await shim.list_tools(None, None)
     assert {s.name for s in catalog.tools} == {
         "send_message",
+        "ask",
         "list_participants",
         "list_destinations",
         *actions,
