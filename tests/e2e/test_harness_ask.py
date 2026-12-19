@@ -21,7 +21,7 @@ from agentmesh.spawner import (
     open_mesh,
     presets,
 )
-from tests.toolkit.clock import EpochClock
+from tests.toolkit.clock import EpochClock, loop_clock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import require_receipt
@@ -162,18 +162,20 @@ class TestHarnessAsk:
                 config=config,
                 on_notice=notices.put_nowait,
             )
-            await mesh.start_task(
-                host,
-                "lead",
-                "abc",
-                conversation=presets.request_reply(),
-                delegates={"lead": presets.request_reply()},
-                budget=Budget(timeout=1),
-            )
             try:
-                async with asyncio.timeout(20):
-                    await hold.entered.wait()
-                    notice = (await notices.get()).notice
+                with loop_clock() as loop:
+                    await mesh.start_task(
+                        host,
+                        "lead",
+                        "abc",
+                        conversation=presets.request_reply(),
+                        delegates={"lead": presets.request_reply()},
+                        budget=Budget(timeout=1),
+                    )
+                    async with asyncio.timeout(20):
+                        await hold.entered.wait()
+                        loop.advance(1)
+                        notice = (await notices.get()).notice
                 assert notice.kind == NoticeKind.TURN_FAILED
                 assert "timeout" in (config.workspace / "ask-error").read_text()
             finally:
