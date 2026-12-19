@@ -27,7 +27,10 @@ async def reviewer(task: str) -> str:
 
 
 async def main() -> None:
-    print(await team.ask("reverse a string"))
+    try:
+        print(await team.ask("reverse a string"))
+    finally:
+        await team.close()
 
 
 asyncio.run(main())

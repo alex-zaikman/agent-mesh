@@ -15,7 +15,10 @@ async def echo(task: str) -> str:
 
 
 async def main() -> None:
-    print(await team.ask("hello"))
+    try:
+        print(await team.ask("hello"))
+    finally:
+        await team.close()
 
 
 asyncio.run(main())
