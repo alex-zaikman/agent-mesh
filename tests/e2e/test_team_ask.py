@@ -22,16 +22,16 @@ def team_ask_graph(*, transcript: bool = False) -> Team:
     team = Team("factory", transcript=transcript)
 
     @team.entry
-    @team.agent("developer", "reviewer")
+    @team.agent(peers=["developer", "reviewer"])
     async def lead(task: str) -> str:
         written = await ask("developer", task)
         return await ask("reviewer", written)
 
-    @team.agent("lead", "reviewer")
+    @team.agent(peers=["lead", "reviewer"])
     async def developer(task: str) -> str:
         return task[::-1]
 
-    @team.agent("lead", "developer")
+    @team.agent(peers=["lead", "developer"])
     async def reviewer(task: str) -> str:
         return f"ok: {task}"
 
@@ -59,13 +59,13 @@ class TestTeamAsk:
         seen: list[str] = []
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             written = await ask("developer", task)
             seen.append(written)
             return written
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             return task[::-1]
 
@@ -99,11 +99,11 @@ class TestTeamAsk:
         team = Team("factory")
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return await ask("reviewer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             return task
 
@@ -123,11 +123,11 @@ class TestTeamAsk:
         team = Team("factory", grants="explicit")
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return await ask("developer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             return task[::-1]
 
@@ -143,11 +143,11 @@ class TestTeamAsk:
         team = Team("factory", grants="explicit")
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return await ask("developer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             return task[::-1]
 
@@ -166,11 +166,11 @@ class TestTeamAsk:
         team = Team("factory")
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return await ask("developer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(_task: str) -> str:
             raise RuntimeError("handler bug")
 
@@ -188,7 +188,7 @@ class TestTeamAsk:
         waiting: list[str] = []
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             try:
                 return await ask("developer", task)
@@ -196,7 +196,7 @@ class TestTeamAsk:
                 waiting.append(str(error))
                 raise
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(_task: str) -> str:
             raise RuntimeError("handler bug")
 
@@ -214,11 +214,11 @@ class TestTeamAsk:
         calls = {"n": 0}
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return await ask("developer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             calls["n"] += 1
             if calls["n"] == 1:
@@ -240,11 +240,11 @@ class TestTeamAsk:
         held = Hold[str]()
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return await ask("developer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             await held(task)
             return task[::-1]
@@ -330,12 +330,12 @@ class TestTeamAsk:
         team = Team("factory", clock=clock)
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             clock.advance(1)
             return await ask("developer", task)
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             return task[::-1]
 
@@ -355,7 +355,7 @@ class TestTeamAsk:
         later_handled = asyncio.Event()
 
         @team.entry
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             handled.append(task)
             if task == "drawer":
@@ -364,7 +364,7 @@ class TestTeamAsk:
             later_handled.set()
             return task
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             await held(task)
             return task[::-1]
@@ -401,11 +401,11 @@ class TestTeamAsk:
     async def test_several_agents_without_an_entry_fail_at_start(self) -> None:
         team = Team("factory")
 
-        @team.agent("developer")
+        @team.agent(peers=["developer"])
         async def lead(task: str) -> str:
             return task
 
-        @team.agent("lead")
+        @team.agent(peers=["lead"])
         async def developer(task: str) -> str:
             return task
 
@@ -418,16 +418,16 @@ class TestTeamAsk:
 
     async def test_duplicate_agent_name_fails_at_start(self) -> None:
         team = Team("factory")
-        team.add("lead", echo, "developer")
-        team.add("lead", echo, "developer")
-        team.add("developer", echo, "lead")
+        team.add("lead", echo, peers=["developer"])
+        team.add("lead", echo, peers=["developer"])
+        team.add("developer", echo, peers=["lead"])
         team.entry("lead")
         with pytest.raises(AskError, match="duplicate"):
             await team.ask("drawer")
 
     async def test_unknown_peer_fails_at_start(self) -> None:
         team = Team("factory")
-        team.add("lead", echo, "missing")
+        team.add("lead", echo, peers=["missing"])
         team.entry("lead")
         with pytest.raises(AskError, match="unknown"):
             await team.ask("drawer")
@@ -534,3 +534,23 @@ asyncio.run(main())
                 await team.ask("hello")
         finally:
             await team.close()
+
+    def test_positional_peers_on_add_fail(self) -> None:
+        team = Team("factory")
+        with pytest.raises(TypeError):
+            team.add("lead", echo, "developer")  # type: ignore[misc]
+
+    def test_positional_peers_on_agent_fail(self) -> None:
+        team = Team("factory")
+        with pytest.raises(TypeError):
+            team.agent("developer")  # type: ignore[misc]
+
+    def test_positional_peers_on_connect_fail(self) -> None:
+        team = Team("factory")
+        with pytest.raises(TypeError):
+            team.connect("lead", "developer")  # type: ignore[misc]
+
+    def test_bare_string_peers_fail(self) -> None:
+        team = Team("factory")
+        with pytest.raises(AskError, match="peers"):
+            team.add("lead", echo, peers="developer")  # type: ignore[arg-type]

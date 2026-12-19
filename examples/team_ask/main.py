@@ -10,18 +10,18 @@ team = Team("factory", transcript=True)
 
 
 @team.entry
-@team.agent("developer", "reviewer")
+@team.agent(peers=["developer", "reviewer"])
 async def lead(task: str) -> str:
     written = await ask("developer", task)
     return await ask("reviewer", written)
 
 
-@team.agent("lead", "reviewer")
+@team.agent(peers=["lead", "reviewer"])
 async def developer(task: str) -> str:
     return task[::-1]
 
 
-@team.agent("lead", "developer")
+@team.agent(peers=["lead", "developer"])
 async def reviewer(task: str) -> str:
     return f"ok: {task}"
 

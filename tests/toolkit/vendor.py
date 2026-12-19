@@ -17,6 +17,8 @@ from uuid import uuid4
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
+from agentmesh.spawner.declare import RESULT_APPENDIX
+
 # A launcher forwards this variable to select a script instead of a role.
 PLAY_ENV = "AGENTMESH_VENDOR_PLAY"
 DEV_TEAM = "dev_team"
@@ -98,8 +100,10 @@ async def main() -> None:
                 | {"arguments": sys.argv[1:]}
             )
         )
-    role, server = configuration()
-    role = role.splitlines()[-1]
+    full_role, server = configuration()
+    lines = full_role.splitlines()
+    team = bool(lines) and lines[-1] == RESULT_APPENDIX
+    role = lines[0] if team else lines[-1]
     wake = json.load(sys.stdin)
     if "--mesh" in sys.argv:
         wake = {"delivery": wake["context"], "payload": wake["text"]}
@@ -169,6 +173,20 @@ async def main() -> None:
             await call("list_destinations")
         if os.environ.get(PLAY_ENV) == DEV_TEAM:
             receipt = await dev_team(call, delivery, current, parent)
+        elif team and role == "reverse":
+            receipt = await call(
+                "send_message",
+                **parent,
+                action="result",
+                payload=wake["payload"][::-1],
+            )
+        elif team and role == "review":
+            receipt = await call(
+                "send_message",
+                **parent,
+                action="result",
+                payload=f"ok: {wake['payload']}",
+            )
         elif role.startswith("ask:"):
             peer = role.removeprefix("ask:")
             asked = await client.call_tool(

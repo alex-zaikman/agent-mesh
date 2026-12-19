@@ -22,9 +22,9 @@ async def reviewer(task: str) -> str:
 
 async def main() -> None:
     team = Team("factory")
-    team.add("lead", lead, "developer", "reviewer")
-    team.add("developer", developer, "lead", "reviewer")
-    team.add("reviewer", reviewer, "lead", "developer")
+    team.add("lead", lead, peers=["developer", "reviewer"])
+    team.add("developer", developer, peers=["lead", "reviewer"])
+    team.add("reviewer", reviewer, peers=["lead", "developer"])
     team.entry("lead")
     try:
         print(await team.ask("reverse a string"))
