@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+from time import time
 
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.contract.conversation import DEFAULT_CEILING, Budget
@@ -20,12 +21,12 @@ from agentmesh.spawner import (
     open_mesh,
     presets,
 )
+from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import require_receipt
 from tests.toolkit.servers import pinned
 
-ASK_TIMEOUT = 8.0
 TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
 
 
@@ -141,6 +142,7 @@ class TestHarnessAsk:
     ) -> None:
         hold = Hold[str]()
         notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        clock = EpochClock(time())
         config = _lead(tmp_path)
 
         async def owner(text: str) -> None:
@@ -150,6 +152,7 @@ class TestHarnessAsk:
             pinned(),
             settings=TURN,
             default_conversation=presets.request_reply(),
+            clock=clock,
         ) as mesh:
             host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
             await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(hold))
@@ -165,7 +168,7 @@ class TestHarnessAsk:
                 "abc",
                 conversation=presets.request_reply(),
                 delegates={"lead": presets.request_reply()},
-                budget=Budget(timeout=ASK_TIMEOUT),
+                budget=Budget(timeout=1),
             )
             try:
                 async with asyncio.timeout(20):
