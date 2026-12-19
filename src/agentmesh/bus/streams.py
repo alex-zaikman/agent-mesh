@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -124,12 +124,32 @@ async def add_stream(
     await _call(_jetstream(connection, timeout).add_stream(config))
 
 
+def publication_headers(
+    message_id: str | None, in_reply_to: str | None
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if message_id:
+        headers[Header.MSG_ID.value] = message_id
+    if in_reply_to:
+        headers[REPLY_HEADER] = in_reply_to
+    return headers
+
+
+def header_size(headers: Mapping[str, str]) -> int:
+    if not headers:
+        return 0
+    return len(b"NATS/1.0\r\n\r\n") + sum(
+        len(f"{key}: {value}\r\n".encode()) for key, value in headers.items()
+    )
+
+
 async def publish(
     connection: Connection,
     subject: str,
     payload: bytes = b"",
     *,
     timeout: float,
+    headers: Mapping[str, str] | None = None,
     message_id: str | None = None,
     in_reply_to: str | None = None,
 ) -> Stored:
@@ -141,14 +161,10 @@ async def publish(
     # leaves that reply for the life of the connection.
     if len(payload) > connection.max_payload:
         raise PayloadTooLarge
-    headers: dict[str, str] = {}
-    if message_id:
-        headers[Header.MSG_ID.value] = message_id
-    if in_reply_to:
-        headers[REPLY_HEADER] = in_reply_to
+    combined = {**(headers or {}), **publication_headers(message_id, in_reply_to)}
     stored = await _call(
         _jetstream(connection, timeout).publish(
-            subject, payload, timeout=timeout, headers=headers or None
+            subject, payload, timeout=timeout, headers=combined or None
         )
     )
     return Stored(stream=stored.stream, sequence=stored.seq)

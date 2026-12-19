@@ -18,6 +18,7 @@ from agentmesh.contract.spawn import SpawnContract
 from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
 from agentmesh.sidecar.tasks import Tasks, open_tasks
 from agentmesh.spawner import presets
+from agentmesh.telemetry import context as ot
 
 SOURCE = SpawnContract("source", can_talk_to=["worker"])
 WORKER = SpawnContract("worker", can_talk_to=["source"])
@@ -102,7 +103,6 @@ def opening(budget: Budget | None = None) -> Opening:
         budget=budget or Budget(),
         delegates={},
         operation_id=uuid7(),
-        correlation_id=uuid7(),
     )
 
 
@@ -123,10 +123,19 @@ async def reserve(owner: Tasks, request: Opening | Send) -> Envelope:
     return result.envelope
 
 
+async def admit_traced_opening(owner: Tasks) -> tuple[UUID, Opening, Received]:
+    """Admit after the sender's trace scope has ended."""
+    with ot.trace_scope() as identity:
+        task = opening()
+        item = incoming(await reserve(owner, task))
+    parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+    assert isinstance(parent, Received)
+    return identity, task, parent
+
+
 def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
     return Send(
         id=1,
-        correlation_id=uuid7(),
         payload="reply",
         operation_id=operation or uuid7(),
         conversation_id=parent.conversation_id,

@@ -48,7 +48,7 @@ def an_envelope(**fields: Any) -> Envelope:
     """Return a valid envelope from `SENDER` to `RECEIVER`."""
     return Envelope(
         **{
-            "correlation_id": KNOWN_ID,
+            "trace_id": KNOWN_ID,
             "sender": SENDER,
             "operation_id": KNOWN_ID,
             "task_id": KNOWN_ID,
@@ -114,7 +114,6 @@ def a_send(*, parent: Received | None = None, **fields: Any) -> Send:
             "id": 1,
             **REPLY,
             "payload": PAYLOAD,
-            "correlation_id": KNOWN_ID,
             **fields,
         }
     )
@@ -128,7 +127,7 @@ def a_wait(**fields: Any) -> Wait:
 def a_sent(
     *,
     message_id: UUID | None = None,
-    correlation_id: UUID = KNOWN_ID,
+    trace_id: UUID = KNOWN_ID,
     operation_id: UUID = KNOWN_ID,
     **fields: Any,
 ) -> Sent:
@@ -138,7 +137,7 @@ def a_sent(
             "id": 1,
             "receipt": SendReceipt(
                 message_id=message_id or uuid7(),
-                correlation_id=correlation_id,
+                trace_id=trace_id,
                 **{**RECEIPT, "operation_id": operation_id},
             ),
             **fields,

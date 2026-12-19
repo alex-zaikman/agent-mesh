@@ -147,14 +147,14 @@ class TestSupervisedDispatch:
                     question.target,
                     question.payload,
                     question.hops,
-                    question.correlation_id,
+                    question.trace_id,
                     question.in_reply_to,
                 ) == (
                     AGENT.name,
                     TEAMMATE.subject,
                     "first",
                     1,
-                    first.correlation_id,
+                    first.trace_id,
                     first.message_id,
                 )
                 reply_id = await teammate.reply(Kind.ANSWER, "reply", parent=question)
@@ -166,7 +166,7 @@ class TestSupervisedDispatch:
                     reply.payload,
                     reply.hops,
                     reply.in_reply_to,
-                    reply.correlation_id,
+                    reply.trace_id,
                 ) == (
                     reply_id.message_id,
                     TEAMMATE.name,
@@ -174,7 +174,7 @@ class TestSupervisedDispatch:
                     "reply",
                     2,
                     question.id,
-                    reply_id.correlation_id,
+                    reply_id.trace_id,
                 )
                 second = await sidecars.tasks.start_task(
                     TEAMMATE.name,
@@ -189,8 +189,8 @@ class TestSupervisedDispatch:
                     followup.payload,
                     followup.hops,
                     followup.in_reply_to,
-                    followup.correlation_id,
-                ) == ("second", 1, second.message_id, second.correlation_id)
+                    followup.trace_id,
+                ) == ("second", 1, second.message_id, second.trace_id)
 
     @pytest.mark.parametrize(
         ("error", "reason"),

@@ -158,7 +158,7 @@ class TestLifecycle:
             link = await peer.connection()
             sent = peer.task(bridge.reply(Kind.RESULT, "draft", **REPLY_OPTIONS))
             request = await link.request()
-            receipt = a_sent(id=request.id, correlation_id=request.correlation_id)
+            receipt = a_sent(id=request.id)
             await link.reply(receipt)
             assert await sent == receipt.receipt
             await link.reply(receipt)
@@ -222,7 +222,7 @@ async def _exercise(
     elif action is Action.SEND:
         sent = peer.task(bridge.reply(Kind.RESULT, "draft", **REPLY_OPTIONS))
         request = await link.request()
-        reply = a_sent(id=request.id, correlation_id=request.correlation_id)
+        reply = a_sent(id=request.id)
         await link.reply(reply)
         assert await sent == reply.receipt
     else:

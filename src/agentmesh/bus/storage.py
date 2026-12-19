@@ -157,7 +157,8 @@ class Storage:
                 uid = uuid4()
                 rev = await kv.create(args.key, owner.bytes + uid.bytes)
                 return Result(acquisition=uid, revision=str(rev))
-            assert isinstance(args, Lease)
+            if not isinstance(args, Lease):
+                raise Refusal(Status.INVALID)
             return await _update_lease(kv, op, args, owner)
         except APIError as exc:
             # A failed create can race expiry during nats-py's tombstone lookup.

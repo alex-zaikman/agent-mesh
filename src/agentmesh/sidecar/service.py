@@ -19,8 +19,10 @@ from agentmesh.bus.errors import ConnectionClosed
 from agentmesh.contract.errors import ContractError
 from agentmesh.contract.protocol import MAX_FRAME_BYTES
 from agentmesh.contract.spawn import SpawnContract
-from agentmesh.logs.context import correlation, without_request_context
+from agentmesh.contract.trace import new_trace_id
+from agentmesh.logs.context import bind_trace, without_request_context
 from agentmesh.proc.tasks import retrieve_failure
+from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.lifecycle import join_shutdown
 from agentmesh.runtimes.sandbox import SandboxFactory
 from agentmesh.settings.sidecar import SidecarSettings
@@ -99,8 +101,7 @@ async def serve_supervised(
         token=token,
         inbox_prefix=inbox_prefix,
     ):
-        assert lifetime.supervisor is not None
-        yield lifetime.supervisor
+        yield lifetime.require_supervisor()
 
 
 class ServiceShutdownTimeout(TimeoutError):
@@ -185,13 +186,22 @@ class Lifetime:
             else:
                 await join_shutdown(owner)
 
+    def require_supervisor(self) -> Supervisor:
+        if self.supervisor is None:
+            raise LifecycleError("sidecar requires a supervised runtime")
+        return self.supervisor
+
+    def _active_link(self) -> AgentLink:
+        if self._link is None:
+            raise LifecycleError("sidecar link is not active")
+        return self._link
+
     def _stop(self) -> None:
         if self._stopped.is_set():
             return
         self._stopped.set()
         if self.supervisor is not None and self._runtime_owner is not None:
-            assert self._link is not None
-            self.supervisor.stop(self._runtime_owner, self._link)
+            self.supervisor.stop(self._runtime_owner, self._active_link())
 
     async def disconnected(self, state: ConnectionState) -> None:
         """Stop on the first broker-loss notice."""
@@ -209,12 +219,13 @@ class Lifetime:
     def _receive_ordered(self, message: Message) -> None:
         if self._stopped.is_set():
             return
-        assert self._link is not None and self.supervisor is not None
-        item = self._link.decode(message)
-        if item is not None and not self._link.offer(item):
+        link = self._active_link()
+        supervisor = self.require_supervisor()
+        item = link.decode(message)
+        if item is not None and not link.offer(item):
             envelope = item.envelope
-            with correlation(envelope.correlation_id, message_id=envelope.id):
-                self.supervisor.report(
+            with bind_trace(new_trace_id(), message_id=envelope.id):
+                supervisor.report(
                     Notice(NoticeKind.OVERFLOW, envelope.id, task_id=envelope.task_id)
                 )
 
@@ -341,11 +352,14 @@ class Lifetime:
                 group.create_task(self._receive(sub, link)) for sub in subscriptions
             ]
             if self._consumers:
-                assert self.supervisor
                 readers.append(
                     group.create_task(
                         receive(
-                            bus, self._consumers, link, settings, self.supervisor.report
+                            bus,
+                            self._consumers,
+                            link,
+                            settings,
+                            self.require_supervisor().report,
                         )
                     )
                 )

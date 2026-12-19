@@ -88,7 +88,7 @@ import asyncio,os,subprocess,sys
 from pathlib import Path
 from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
-from agentmesh.logs.context import child_correlation
+from agentmesh.logs.context import child_trace
 from agentmesh.contract.relay import SOCKET_ENV
 async def main():
     approved=bool(os.getenv(sys.argv[3]))
@@ -96,7 +96,7 @@ async def main():
     while not Path('/tmp/approved' if approved else '/tmp/denied').exists():
         assert child.poll() is None
         await asyncio.sleep(.05)
-    with child_correlation(os.environ):
+    with child_trace(os.environ):
         async with connect(os.environ[SOCKET_ENV]) as client:
             await client.reply(Kind.RESULT,'"approved"' if approved else '"denied"')
 asyncio.run(main())

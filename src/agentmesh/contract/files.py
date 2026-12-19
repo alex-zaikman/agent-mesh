@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import AfterValidator, Field, model_validator
 
 from agentmesh.contract.storage import BLOCK_BYTES, Name, Op, Status
+from agentmesh.contract.trace import TraceId
 from agentmesh.contract.wire import Count, WireModel
 
 
@@ -106,7 +107,6 @@ ARGUMENTS: dict[Op, type[Arguments]] = {
 class StateRequest(WireModel):
     type: Literal["state"] = "state"
     id: Count
-    correlation_id: UUID
     operation_id: UUID
     op: Op
     arguments: Arguments
@@ -131,7 +131,7 @@ class Result(WireModel):
 class StateReply(WireModel):
     type: Literal["state_result"] = "state_result"
     id: Count
-    correlation_id: UUID
+    trace_id: TraceId
     operation_id: UUID
     op: Op
     result: Result

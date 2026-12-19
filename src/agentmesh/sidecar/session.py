@@ -32,9 +32,11 @@ from agentmesh.contract.protocol import (
 )
 from agentmesh.contract.storage import Status
 from agentmesh.contract.team import MANAGEMENT_TIMEOUT
-from agentmesh.logs.context import correlation
+from agentmesh.contract.trace import new_trace_id
+from agentmesh.logs.context import bind_trace
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.management import ask, manage
+from agentmesh.sidecar.processing import DeliveryScope
 from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.storage import StateSession, reply
 
@@ -172,16 +174,15 @@ class Session:
             return
         if self._idle:
             self._idle.cancel()
-        self._state_work = group.create_task(self._operate(request))
+        self._state_work = group.create_task(self._operate(request, self._state))
 
-    async def _operate(self, request: StateRequest) -> None:
-        assert self._state
+    async def _operate(self, request: StateRequest, state: StateSession) -> None:
         try:
-            with correlation(request.correlation_id):
-                result = await self._state.execute(request)
-            self._reply(reply(request, result))
-            if self._state.active:
-                timeout = self._state.auth.settings.state_idle_timeout
+            with bind_trace(new_trace_id()):
+                result = await state.execute(request)
+                self._reply(reply(request, result))
+            if state.active:
+                timeout = state.auth.settings.state_idle_timeout
                 self._idle = asyncio.get_running_loop().call_later(timeout, self.close)
         except OSError, BusError, ProtocolError, asyncio.QueueFull:
             self.close()
@@ -228,21 +229,20 @@ class Session:
                 request = await self._send_queue.take()
                 if not self._connected():
                     return
-                with correlation(request.correlation_id):
-                    if isinstance(request, Manage):
-                        async with asyncio.timeout(MANAGEMENT_TIMEOUT):
-                            response = await manage(
-                                request,
-                                self._link.authority,
-                                self._opening_wake,
-                                lambda: (
-                                    self._link.wake is self._opening_wake
-                                    and self._connected()
-                                ),
-                            )
-                    else:
-                        async with asyncio.timeout(self._link.io_timeout):
-                            response = await self._link.send(request, self._turn_live)
+                if isinstance(request, Manage):
+                    async with asyncio.timeout(MANAGEMENT_TIMEOUT):
+                        response = await manage(
+                            request,
+                            self._link.authority,
+                            self._opening_wake,
+                            lambda: (
+                                self._link.wake is self._opening_wake
+                                and self._connected()
+                            ),
+                        )
+                else:
+                    async with asyncio.timeout(self._link.io_timeout):
+                        response = await self._link.send(request, self._turn_live)
                 self._reply(response)
         except BridgeError, BusError, OSError, asyncio.QueueFull:
             if self._turn_live is not None:
@@ -255,20 +255,20 @@ class Session:
             return self._link.wake is self._opening_wake and self._connected()
 
         try:
-            with correlation(request.correlation_id):
-                async with asyncio.timeout(APPROVAL_TIMEOUT + self._link.io_timeout):
-                    self._reply(
-                        await ask(
-                            request, self._link.authority, self._opening_wake, current
-                        )
+            async with asyncio.timeout(APPROVAL_TIMEOUT + self._link.io_timeout):
+                self._reply(
+                    await ask(
+                        request, self._link.authority, self._opening_wake, current
                     )
+                )
         except TimeoutError, asyncio.QueueFull:
             self.close()
 
     def _reply(
         self, response: StateReply | Decided | Managed | Sent | Failure | StorageRefused
     ) -> None:
-        assert response.id is not None
+        if response.id is None:
+            raise ProtocolError("missing reply ID")
         frame = encode_frame(response)
         self._replies.put((response.id, frame), len(frame))
         self._wake.set()
@@ -289,35 +289,42 @@ class Session:
             while True:
                 await self._wake.wait()
                 self._wake.clear()
-                while self._connected() and await self._submit_next_reply():
-                    self._draining = True
-                    self._link.changed.set()
-                    try:
-                        async with asyncio.timeout(self._link.io_timeout):
-                            await self._writer.drain()
-                        if self._handoff and self._connected():
-                            self._link.settle(Settlement.ACK)
-                    finally:
-                        if self._handoff:
-                            self._link.settle(Settlement.LEAVE_PENDING)
-                            self._handoff = False
-                        self._draining = False
-                        self._link.changed.set()
+                while self._connected():
+                    with DeliveryScope(self._link.generation) as delivery:
+                        if not await self._submit_next_reply(delivery):
+                            break
+                        await self._drain(delivery)
         except OSError:
             if self._turn_live is not None:
                 raise
             self.close()
 
-    async def _submit_next_reply(self) -> bool:
+    async def _drain(self, scope: DeliveryScope) -> None:
+        self._draining = True
+        self._link.changed.set()
+        try:
+            async with asyncio.timeout(self._link.io_timeout):
+                await self._writer.drain()
+            scope.success = self._connected()
+            if self._handoff and scope.success:
+                self._link.settle(Settlement.ACK)
+        finally:
+            if self._handoff:
+                self._link.settle(Settlement.LEAVE_PENDING)
+                self._handoff = False
+            self._draining = False
+            self._link.changed.set()
+
+    async def _submit_next_reply(self, scope: DeliveryScope) -> bool:
         reply = self._replies.take_nowait()
         if reply is not None:
             request_id, frame = reply
             self._writer.write(frame)
             self._active.remove(request_id)
             return True
-        return await self._submit_delivery()
+        return await self._submit_delivery(scope)
 
-    async def _submit_delivery(self) -> bool:
+    async def _submit_delivery(self, scope: DeliveryScope) -> bool:
         pending = self._wait
         if pending is None:
             return False
@@ -326,10 +333,12 @@ class Session:
             self._reject_request(pending.request, WAIT_REQUIRES_IDLE)
             return False
         message = None
-        if self._eligible() and self._link.inbox is not None:
+        item = self._link.inbox
+        if self._eligible() and item is not None:
             message = await self._link.claim(self._eligible, wake=False)
             if message is None:
                 return False
+            scope.begin(item)
         if (
             message is None
             and pending.accepts_message()
@@ -348,6 +357,8 @@ class Session:
         finally:
             if self._handoff and self._writer.is_closing():
                 self._link.settle(Settlement.LEAVE_PENDING)
+        if message is not None:
+            scope.attach()
         self._active.remove(delivery.id)
         self._clear_wait()
         return True

@@ -22,6 +22,13 @@ def receive(method: str) -> None:
 
 def main() -> None:
     Path("filepeer.pid").write_text(str(os.getpid()))
+    if os.environ.get("CAPTURE_TELEMETRY"):
+        telemetry = {
+            key: value
+            for key, value in os.environ.items()
+            if key.startswith(("TRACE", "AGENTMESH_TRACE", "OTEL_"))
+        }
+        Path("telemetry.json").write_text(json.dumps(telemetry))
     receive("initialize")
     send(id=1, result={})
     receive("initialized")

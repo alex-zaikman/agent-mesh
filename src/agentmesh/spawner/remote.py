@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 from agentmesh.bridge.client import connect
+from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.protocol import Received, Send, SendReceipt, Sent
 from agentmesh.contract.remote import (
     Assignment,
@@ -24,7 +25,7 @@ from agentmesh.contract.remote import (
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import name_token
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import bind_trace
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import StartedRuntime
 from agentmesh.sidecar.management import Authority
@@ -50,12 +51,14 @@ def binding(owner: str, contract: SpawnContract) -> Binding:
     return Binding(owner=owner, name=contract.name, requester=requester)
 
 
-def matches(send: Send, wake: Received) -> bool:
-    return (
+def reply_action(send: Send, wake: Received) -> MessageKind | None:
+    if (
         isinstance(send.action, str)
         and send.conversation_id == wake.conversation_id
         and send.in_reply_to == wake.id
-    )
+    ):
+        return send.action
+    return None
 
 
 class Proxy:
@@ -113,57 +116,67 @@ class Proxy:
             or not (remaining := self.remaining(wake))
         ):
             return Result(ok=False)
-        if isinstance(request, Grant) and not self.granted:
-            self.granted = True
-            if self.grant_timer:
-                self.grant_timer.cancel()
-            return Result(
-                ok=True, seconds=remaining, retention=self.tasks.remaining(wake.task_id)
-            )
-        if isinstance(request, ReplyReceipt):
-            if request.operation in self.admitted:
-                confirmation = self.replies[request.operation]
-                if not confirmation.done():
-                    confirmation.set_result(True)
-                return Result(ok=True)
+        match request:
+            case Grant() if not self.granted:
+                return self._grant(wake, remaining)
+            case ReplyReceipt(operation=operation):
+                return self._confirm(operation)
+            case ConsentRequest() if self.granted and self.consent:
+                return await self.consent.decide(
+                    request, wake, lambda: self._can_consent(wake)
+                )
+            case Reply(send=send) if self.granted:
+                return await self._reply(send, wake)
+            case _:
+                return Result(ok=False)
+
+    def _grant(self, wake: Received, remaining: float) -> Result:
+        self.granted = True
+        if self.grant_timer:
+            self.grant_timer.cancel()
+        return Result(
+            ok=True, seconds=remaining, retention=self.tasks.remaining(wake.task_id)
+        )
+
+    def _confirm(self, operation: UUID) -> Result:
+        if operation not in self.admitted:
             return Result(ok=False)
-        if isinstance(request, ConsentRequest) and self.granted and self.consent:
-            return await self.consent.decide(
-                request,
-                wake,
-                lambda: bool(
-                    self.turn
-                    and not self.turn.done()
-                    and not self.turn.cancelling()
-                    and self.remaining(wake, consent=True)
-                ),
-            )
-        if isinstance(request, Reply) and self.granted and matches(request.send, wake):
-            send = request.send
-            assert isinstance(send.action, str)
-            with correlation(send.correlation_id, message_id=wake.id):
-                async with connect(self.path) as client:
-                    if self.remaining(wake):
-                        operation = send.operation_id
-                        if operation in self.replies and operation not in self.admitted:
-                            return Result(ok=False)
-                        self.replies.setdefault(
-                            operation, asyncio.get_running_loop().create_future()
-                        )
-                        receipt = await client.reply(
-                            send.action,
-                            send.payload,
-                            parent=wake,
-                            operation_id=send.operation_id,
-                        )
-                        if isinstance(receipt, SendReceipt):
-                            self.admitted.add(operation)
-                        elif operation not in self.admitted:
-                            self.replies.pop(operation).set_result(True)
-                        if self.approvals:
-                            self.approvals.expire_invalid()
-                        return Result(ok=True, sent=Sent(id=send.id, receipt=receipt))
-        return Result(ok=False)
+        confirmation = self.replies[operation]
+        if not confirmation.done():
+            confirmation.set_result(True)
+        return Result(ok=True)
+
+    def _can_consent(self, wake: Received) -> bool:
+        return bool(
+            self.turn
+            and not self.turn.done()
+            and not self.turn.cancelling()
+            and self.remaining(wake, consent=True)
+        )
+
+    async def _reply(self, send: Send, wake: Received) -> Result:
+        action = reply_action(send, wake)
+        if action is None:
+            return Result(ok=False)
+        operation = send.operation_id
+        with bind_trace(wake.trace_id, message_id=wake.id):
+            async with connect(self.path) as client:
+                if not self.remaining(wake):
+                    return Result(ok=False)
+                if operation not in self.replies:
+                    self.replies[operation] = asyncio.get_running_loop().create_future()
+                elif operation not in self.admitted:
+                    return Result(ok=False)
+                receipt = await client.reply(
+                    action, send.payload, parent=wake, operation_id=operation
+                )
+                if isinstance(receipt, SendReceipt):
+                    self.admitted.add(operation)
+                elif operation not in self.admitted:
+                    self.replies.pop(operation).set_result(True)
+                if self.approvals:
+                    self.approvals.expire_invalid()
+                return Result(ok=True, sent=Sent(id=send.id, receipt=receipt))
 
     def cancel(self, key: UUID) -> None:
         if self.auth.wake and self.auth.wake.task_id == key and self.turn:

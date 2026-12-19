@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from uuid import UUID
 
 from agentmesh.broker.directory import Credential, Directory
@@ -21,11 +22,12 @@ from agentmesh.broker.server import RunningServer
 from agentmesh.bus.errors import ConnectionFailed
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.logs.context import (
-    correlation,
-    current_correlation_id,
+    bind_trace,
+    current_trace_id,
     log_identity,
     without_request_context,
 )
+from agentmesh.logs.events import ExportEvent, ExportField
 from agentmesh.proc.tasks import retrieve_failure
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.sandbox import UnresolvedAllocation
@@ -49,6 +51,7 @@ from agentmesh.spawner.errors import (
 from agentmesh.spawner.operations import Operation, agent_owned
 from agentmesh.spawner.paths import socket_path
 from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
+from agentmesh.telemetry import instruments, names
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +69,7 @@ class AgentNotice:
     launch_id: UUID
     notice: Notice
     operation_id: UUID
-    correlation_id: UUID
+    trace_id: UUID
 
 
 class Agent:
@@ -214,14 +217,16 @@ class Launch:
             self._service.cancel()
 
     async def _run(self) -> None:
-        self._log("launch started", self.operation)
-        failure = await self._serve()
+        self._log(ExportEvent.LAUNCH_STARTED.value, self.operation)
+        self._started = perf_counter()
+        instruments.active(names.LAUNCHES).add(1)
+        try:
+            failure = await self._serve()
+        finally:
+            instruments.active(names.LAUNCHES).add(-1)
         operation = self._stop_operation or self.operation
         cleanup: CleanupUnconfirmed | None = None
-        with (
-            correlation(operation.correlation_id),
-            log_identity(**self._identity(operation)),
-        ):
+        with self._launch_context(operation):
             try:
                 if self._retirement is None:
                     await self._retire()
@@ -252,12 +257,12 @@ class Launch:
         if cleanup is not None or (
             failure is not None and not isinstance(failure, MeshClosed)
         ):
-            self._log("launch failed", operation, level=logging.WARNING)
+            self._log(ExportEvent.LAUNCH_FAILED.value, operation, level=logging.WARNING)
         else:
-            self._log("launch ended", operation)
+            self._log(ExportEvent.LAUNCH_ENDED.value, operation)
         if failure is not None:
             failure.add_note(
-                f"launch_id={self.operation.id} correlation_id={self.operation.correlation_id}"
+                f"launch_id={self.operation.id} trace_id={self.operation.trace_id.hex}"
             )
         if cleanup is not None and failure is not None:
             raise ExceptionGroup("launch and cleanup failed", [failure, cleanup])
@@ -282,11 +287,12 @@ class Launch:
             async with asyncio.timeout_at(startup_deadline):
                 try:
                     with (
-                        correlation(self.operation.correlation_id),
-                        log_identity(**self._identity(self.operation)),
+                        self._launch_context(self.operation),
+                        self.operation.span(names.LAUNCH) as span,
                     ):
+                        span.set_attribute(names.LAUNCH_ID, str(self.operation.id))
                         self._issue = asyncio.create_task(self._provision())
-                    await self._issue
+                        await self._issue
                 except Unconfirmed as error:
                     self._credential = error.credential
                     raise
@@ -310,9 +316,9 @@ class Launch:
                 )
                 if not wait[0]:
                     self.request_stop(self.operation)
-                    await self._join_service()
+                    await self._join_service(self._service)
                     return TimeoutError("agent startup timed out")
-                await self._join_service()
+                await self._join_service(self._service)
                 if self._disconnect_observed() or not self.stopped.is_set():
                     # Socket EOF can precede the broker's process exit notification.
                     # Let retirement establish broker health before reporting a sidecar loss.
@@ -357,12 +363,13 @@ class Launch:
         return failure
 
     async def _serve_socket(self, path: Path) -> None:
-        assert self._credential is not None
+        if self._credential is None:
+            raise LifecycleError("cannot serve an agent before credential issuance")
         credential = self._credential
         token = agent_owned.set(True)
         try:
             with (
-                correlation(None),
+                bind_trace(None),
                 log_identity(
                     mesh_id=str(self.mesh_id),
                     launch_id=str(self.operation.id),
@@ -385,14 +392,20 @@ class Launch:
                     password=credential.password,
                     inbox_prefix=credential.inbox_prefix,
                 ) as supervisor:
+                    instruments.duration(names.STARTUP).record(
+                        perf_counter() - self._started
+                    )
                     self.ready.set_result(supervisor)
                     await supervisor.wait_stopping()
         finally:
             agent_owned.reset(token)
 
-    async def _join_service(self) -> None:
-        service = self._service
-        assert service is not None
+    def _shutdown_deadline(self) -> float:
+        if self.deadline is None:
+            raise LifecycleError("agent shutdown has not started")
+        return self.deadline
+
+    async def _join_service(self, service: asyncio.Task[None]) -> None:
         stopping = asyncio.create_task(self.stopped.wait())
         try:
             await asyncio.wait((service, stopping), return_when=asyncio.FIRST_COMPLETED)
@@ -401,8 +414,7 @@ class Launch:
             with suppress(asyncio.CancelledError):
                 await stopping
         if not service.done():
-            assert self.deadline is not None
-            remaining = self.deadline - asyncio.get_running_loop().time()
+            remaining = self._shutdown_deadline() - asyncio.get_running_loop().time()
             await asyncio.wait((service,), timeout=max(0, remaining))
         if not service.done():
             service.add_done_callback(retrieve_failure)
@@ -416,21 +428,23 @@ class Launch:
         try:
             await asyncio.wait((stopping, closed), return_when=asyncio.FIRST_COMPLETED)
             if not self._transport_closed.is_set():
-                assert self.deadline is not None
-                async with asyncio.timeout_at(self.deadline):
+                async with asyncio.timeout_at(self._shutdown_deadline()):
                     await closed
         finally:
             stopping.cancel()
             closed.cancel()
             await asyncio.gather(stopping, closed, return_exceptions=True)
         operation = self._stop_operation or self.operation
-        with (
-            correlation(operation.correlation_id),
-            log_identity(**self._identity(operation)),
-        ):
+        with self._launch_context(operation):
             await self._retire()
 
     async def _retire(self) -> None:
+        operation = self._stop_operation or self.operation
+        with operation.span(names.RETIRE) as span:
+            span.set_attribute(names.LAUNCH_ID, str(self.operation.id))
+            await self._cleanup()
+
+    async def _cleanup(self) -> None:
         credential = self._credential
         if credential is None or self._server.returncode is not None:
             return
@@ -497,19 +511,25 @@ class Launch:
                 self.operation.id,
                 notice,
                 operation.id,
-                current_correlation_id() or operation.correlation_id,
+                current_trace_id() or operation.trace_id,
             )
         )
+
+    @contextmanager
+    def _launch_context(self, operation: Operation) -> Generator[None]:
+        with bind_trace(operation.trace_id), log_identity(**self._identity(operation)):
+            yield
 
     def _identity(self, operation: Operation) -> dict[str, str]:
         return {
             "mesh_id": str(self.mesh_id),
             "agent_name": self.contract.name,
-            "launch_id": str(self.operation.id),
+            ExportField.LAUNCH_ID.value: str(self.operation.id),
             **operation.fields(),
         }
 
     def _log(
         self, event: str, operation: Operation, *, level: int = logging.INFO
     ) -> None:
-        logger.log(level, "%s", event, extra=self._identity(operation))
+        with operation.resume():
+            logger.log(level, "%s", event, extra=self._identity(operation))

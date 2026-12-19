@@ -44,11 +44,28 @@ class Entry:
     revision: int
 
 
+def _required[T](value: T | None, field: str) -> T:
+    if value is None:
+        raise BridgeProtocolError(f"missing {field}")
+    return value
+
+
+def _revision(result: Result) -> str:
+    return _required(result.revision, "revision")
+
+
+def _acquisition(result: Result) -> UUID:
+    return _required(result.acquisition, "acquisition")
+
+
+def _value(result: Result) -> str:
+    return _required(result.data, "state value")
+
+
 def _entry(result: Result) -> Entry | None:
     if result.status == Status.MISSING:
         return None
-    assert result.data is not None and result.revision
-    return Entry(unpack(result.data), int(result.revision))
+    return Entry(unpack(_value(result)), int(_revision(result)))
 
 
 def _measure(source: BinaryIO) -> tuple[int, str]:
@@ -115,20 +132,18 @@ class _Session:
 
 
 def _check_key(op: Op, args: Arguments, result: Result) -> None:
-    if op in (Op.GET, Op.OPEN, Op.NEXT) and (
-        result.data is None or not result.revision
-    ):
-        raise BridgeProtocolError("missing state value")
-    if op in (Op.PUT, Op.ACQUIRE, Op.RENEW) and not result.revision:
-        raise BridgeProtocolError("missing revision")
-    if op == Op.ACQUIRE and not result.acquisition:
-        raise BridgeProtocolError("missing acquisition")
+    if op in (Op.GET, Op.OPEN, Op.NEXT):
+        _value(result)
+    if op in (Op.GET, Op.OPEN, Op.NEXT, Op.PUT, Op.ACQUIRE, Op.RENEW):
+        _revision(result)
+    if op == Op.ACQUIRE:
+        _acquisition(result)
     if (
         op == Op.RENEW
         and isinstance(args, Lease)
         and (
             result.acquisition != args.acquisition
-            or int(result.revision or 0) <= int(args.revision)
+            or int(_revision(result)) <= int(args.revision)
         )
     ):
         raise BridgeProtocolError("invalid renewal")
@@ -191,8 +206,8 @@ class StateClient:
     def _retain(self, session: _Session, op: Op, result: Result) -> bool:
         if op not in (Op.OPEN, Op.DOWNLOAD, Op.UPLOAD):
             return op in (Op.NEXT, Op.WRITE, Op.READ)
-        handle = result.handle
-        if self._closed or handle is None or handle in self.sessions:
+        handle = _required(result.handle, "state handle")
+        if self._closed or handle in self.sessions:
             raise BridgeProtocolError("invalid state handle")
         self.sessions[handle] = session
         return True
@@ -212,22 +227,20 @@ class StateClient:
                 expected=None if expected is None else str(expected),
             ),
         )
-        assert result.revision
-        return int(result.revision)
+        return int(_revision(result))
 
     async def acquire(self, bucket: str, key: str) -> Lease:
         result = await self.invoke(Op.ACQUIRE, Key(bucket=bucket, key=key))
-        assert result.acquisition and result.revision
         return Lease(
             bucket=bucket,
             key=key,
-            acquisition=result.acquisition,
-            revision=result.revision,
+            acquisition=_acquisition(result),
+            revision=_revision(result),
         )
 
     async def renew(self, lease: Lease) -> Lease:
         result = await self.invoke(Op.RENEW, lease)
-        return lease.model_copy(update={"revision": result.revision})
+        return lease.model_copy(update={"revision": _revision(result)})
 
     async def release(self, lease: Lease) -> None:
         await self.invoke(Op.RELEASE, lease)
@@ -237,13 +250,13 @@ class StateClient:
         self, op: Op, args: Arguments
     ) -> AsyncGenerator[tuple[UUID, Result]]:
         result = await self.invoke(op, args)
-        assert result.handle
+        handle = _required(result.handle, "state handle")
         try:
-            yield result.handle, result
+            yield handle, result
         finally:
             # Idle expiry or disconnect may have already released the handle.
             with suppress(BridgeError):
-                await self._discard(op, result.handle)
+                await self._discard(op, handle)
 
     async def _discard(self, op: Op, handle: UUID) -> None:
         if handle in self.sessions:
@@ -271,8 +284,7 @@ class StateClient:
                 )
                 offset += len(data)
             result = await self.invoke(Op.COMMIT, Offset(handle=handle, offset=offset))
-            assert result.reference
-            return result.reference
+            return _required(result.reference, "upload receipt")
 
     async def download(self, ref: Reference, target: BinaryIO) -> None:
         """Write a verified stream. Discard partial output if the call fails."""

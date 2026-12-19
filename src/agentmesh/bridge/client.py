@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid7
@@ -16,11 +17,10 @@ from agentmesh.bridge.errors import (
     BridgeClosed,
     BridgeError,
     BridgeProtocolError,
-    RemoteFailure,
-    SendUnconfirmed,
     WaitPending,
 )
-from agentmesh.contract.approval import APPROVAL_TIMEOUT, Consent, Proposal
+from agentmesh.bridge.replies import PendingRequest, Reply, reply_delay
+from agentmesh.contract.approval import Consent, Proposal
 from agentmesh.contract.conversation import MessageKind
 from agentmesh.contract.envelope import Envelope, payload_text
 from agentmesh.contract.errors import ProtocolError
@@ -28,14 +28,10 @@ from agentmesh.contract.files import Arguments, Handle, Result, StateReply, Stat
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
-    STORAGE_REFUSED,
     Ask,
     Decided,
     Delegation,
     Delivery,
-    DurableDelivery,
-    Failure,
-    FailureCode,
     Manage,
     Managed,
     Received,
@@ -46,14 +42,12 @@ from agentmesh.contract.protocol import (
     SendAction,
     SendReceipt,
     Sent,
-    StorageRefused,
     Wait,
     decode_response,
     encode_frame,
 )
-from agentmesh.contract.storage import STATE_TIMEOUT, Op, Status
+from agentmesh.contract.storage import Op, Status
 from agentmesh.contract.team import (
-    MANAGEMENT_TIMEOUT,
     Action,
     ListAgents,
     ManagementResult,
@@ -62,9 +56,8 @@ from agentmesh.contract.team import (
 from agentmesh.contract.trace import MessageRef
 from agentmesh.contract.wire import MAX_COUNT
 from agentmesh.logs.context import (
-    correlation,
-    current_correlation_id,
     current_delivery,
+    delivery_trace,
     message_context,
     without_request_context,
 )
@@ -73,72 +66,21 @@ from agentmesh.settings.wire import WireSettings
 logger = logging.getLogger(__name__)
 
 
-type ReplyType = type[Sent | Delivery | Managed | Decided | StateReply]
-
-
 @dataclass
-class PendingRequest:
-    """A dispatched request awaiting a matching reply."""
+class ResponseTrace:
+    """Carry a checked receipt through a single tool invocation."""
 
-    reply_type: ReplyType
-    outcome: asyncio.Future[Response | BridgeError]
-    correlation_id: UUID | None
-    operation_id: UUID | None
-
-    def validate_reply(self, reply: Response) -> None:
-        """Reject a frame that belongs to a different operation or conversation."""
-        if isinstance(reply, Failure):
-            return
-        if isinstance(reply, DurableDelivery) and self.reply_type is Delivery:
-            return
-        refused_send = isinstance(reply, StorageRefused) and self.reply_type is Sent
-        if not refused_send and not isinstance(reply, self.reply_type):
-            raise BridgeProtocolError("sidecar replied with the wrong frame type")
-        if isinstance(reply, (StateReply, Decided, Managed)):
-            self._validate_receipt(reply)
-        if isinstance(reply, (Sent, StorageRefused)):
-            self._validate_send(reply)
-
-    def _validate_receipt(self, reply: StateReply | Decided | Managed) -> None:
-        if isinstance(reply, StateReply):
-            operation_id = reply.operation_id
-            kind = "state"
-        else:
-            operation_id = reply.receipt.operation_id
-            kind = "approval" if isinstance(reply, Decided) else "management"
-        if (
-            reply.correlation_id != self.correlation_id
-            or operation_id != self.operation_id
-        ):
-            raise BridgeProtocolError(f"wrong {kind} receipt")
-
-    def _validate_send(self, reply: Sent | StorageRefused) -> None:
-        if (
-            isinstance(reply, Sent)
-            and reply.receipt.correlation_id != self.correlation_id
-        ):
-            raise BridgeProtocolError("sidecar returned a different correlation ID")
-        if (
-            isinstance(reply, Sent) and reply.receipt.operation_id != self.operation_id
-        ) or (
-            isinstance(reply, StorageRefused)
-            and reply.operation_id != self.operation_id
-        ):
-            raise BridgeProtocolError("sidecar returned a different operation ID")
+    trace_id: UUID | None = None
 
 
-def _reply_delay(request: Request) -> float:
-    match request:
-        case Wait():
-            return request.timeout
-        case StateRequest():
-            return STATE_TIMEOUT
-        case Manage():
-            return MANAGEMENT_TIMEOUT
-        case Ask():
-            return APPROVAL_TIMEOUT
-        case Send():
-            return 0
+response_trace: ContextVar[ResponseTrace | None] = ContextVar(
+    "response_trace", default=None
+)
+
+
+def _record_receipt(reply: StateReply | Decided | Managed) -> None:
+    if capture := response_trace.get():
+        capture.trace_id = reply.trace_id
 
 
 class BridgeClient:
@@ -154,7 +96,7 @@ class BridgeClient:
         self._writer = writer
         self._settings = settings
         self._writes = asyncio.Lock()
-        self._pending: dict[int, PendingRequest] = {}
+        self._pending: dict[int, PendingRequest[Reply]] = {}
         self._next_id = 0
         self._waiting = False
         self._terminal: BridgeError | None = None
@@ -225,18 +167,15 @@ class BridgeClient:
             id=self._allocate_id(),
             action=action,
             payload=payload_text(payload),
-            correlation_id=current_correlation_id() or uuid7(),
             operation_id=operation_id or uuid7(),
             conversation_id=parent.conversation_id,
             in_reply_to=parent.message_id,
         )
-        with correlation(request.correlation_id):
-            return (await self._exchange(request, Sent)).receipt
+        return (await self._exchange(request, Sent, parent=parent)).receipt
 
     async def state_request(self, op: Op, args: Arguments) -> Result:
         request = StateRequest(
             id=self._allocate_id(),
-            correlation_id=current_correlation_id() or uuid7(),
             operation_id=uuid7(),
             op=op,
             arguments=args,
@@ -248,25 +187,28 @@ class BridgeClient:
             and reply.result.handle != args.handle
         ):
             raise BridgeProtocolError("wrong state operation")
+        _record_receipt(reply)
         return reply.result
 
     async def request_approval(self, arguments: Proposal) -> Consent:
         request = Ask(
             id=self._allocate_id(),
-            correlation_id=current_correlation_id() or uuid7(),
             arguments=arguments,
         )
-        return (await self._exchange(request, Decided)).receipt
+        reply = await self._exchange(request, Decided)
+        _record_receipt(reply)
+        return reply.receipt
 
     async def manage(self, action: Action, arguments: ListAgents) -> ManagementResult:
         request = Manage(
             id=self._allocate_id(),
-            correlation_id=current_correlation_id() or uuid7(),
             action=action,
             arguments=arguments,
         )
         try:
-            return (await self._exchange(request, Managed)).receipt
+            reply = await self._exchange(request, Managed)
+            _record_receipt(reply)
+            return reply.receipt
         except BridgeError:
             if request.operation_id is None:
                 raise
@@ -324,57 +266,38 @@ class BridgeClient:
         self._next_id += 1
         return request_id
 
-    async def _exchange[Result: (Sent, Delivery, Managed, Decided, StateReply)](
+    async def _exchange[T: Reply](
         self,
         request: Request,
-        reply_type: type[Result],
-    ) -> Result:
+        reply_type: type[T],
+        *,
+        parent: Received | MessageRef | None = None,
+    ) -> T:
         frame = encode_frame(request)
-        correlation_id = None if isinstance(request, Wait) else request.correlation_id
-        reply = await self._round_trip(request, frame, reply_type, correlation_id)
-        if isinstance(reply, BridgeError) and isinstance(request, Send):
-            raise SendUnconfirmed(
-                type(reply)(str(reply)), correlation_id, request.operation_id
-            )
-        if isinstance(reply, BridgeError):
-            raise type(reply)(str(reply))
-        if isinstance(reply, Failure):
-            raise RemoteFailure(reply.code, reply.detail, correlation_id)
-        if isinstance(reply, StorageRefused):
-            raise RemoteFailure(
-                FailureCode.STORAGE_REFUSED,
-                STORAGE_REFUSED,
-                correlation_id,
-                message_id=reply.message_id,
-                operation_id=reply.operation_id,
-            )
-        if isinstance(reply, DurableDelivery):
-            assert reply_type is Delivery
-            reply = Delivery(id=reply.id, message=reply.message)
-        assert isinstance(reply, reply_type)
-        return reply
+        pending = PendingRequest(
+            reply_type,
+            asyncio.get_running_loop().create_future(),
+            delivery_trace(parent),
+            request.operation_id if not isinstance(request, Wait) else None,
+        )
+        reply = await self._round_trip(request, frame, pending)
+        return pending.resolve(reply)
 
     async def _round_trip(
         self,
         request: Request,
         frame: bytes,
-        reply_type: ReplyType,
-        correlation_id: UUID | None,
+        pending: PendingRequest[Reply],
     ) -> Response | BridgeError:
         outcome: asyncio.Future[Response | BridgeError] | None = None
         try:
             deadline = asyncio.get_running_loop().time() + self._settings.io_timeout
             async with asyncio.timeout_at(deadline), self._writes:
                 self._require_open()
-                outcome = asyncio.get_running_loop().create_future()
-                self._pending[request.id] = PendingRequest(
-                    reply_type,
-                    outcome,
-                    correlation_id,
-                    request.operation_id if not isinstance(request, Wait) else None,
-                )
+                outcome = pending.outcome
+                self._pending[request.id] = pending
                 await self._write_frame(frame)
-            async with asyncio.timeout_at(deadline + _reply_delay(request)):
+            async with asyncio.timeout_at(deadline + reply_delay(request)):
                 return await asyncio.shield(outcome)
         except TimeoutError:
             if outcome is None:

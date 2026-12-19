@@ -314,7 +314,6 @@ class Compute(OpenShellPeer):
             frame = encode_frame(
                 Send(
                     id=1,
-                    correlation_id=start.correlation_id,
                     operation_id=uuid4(),
                     conversation_id=delivery.conversation_id,
                     in_reply_to=delivery.message_id,
@@ -350,13 +349,11 @@ def forbidden(start: Start) -> tuple[Wait, Manage, Send, Send]:
         Wait(id=2, timeout=0.0),
         Manage(
             id=3,
-            correlation_id=start.correlation_id,
             action=Action.LIST,
             arguments=reference,
         ),
         Send(
             id=4,
-            correlation_id=start.correlation_id,
             operation_id=uuid4(),
             conversation_id=delivery.conversation_id,
             in_reply_to=uuid4(),
@@ -365,7 +362,6 @@ def forbidden(start: Start) -> tuple[Wait, Manage, Send, Send]:
         ),
         Send(
             id=5,
-            correlation_id=start.correlation_id,
             operation_id=uuid4(),
             conversation_id=delivery.conversation_id,
             in_reply_to=delivery.message_id,

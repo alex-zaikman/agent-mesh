@@ -64,6 +64,7 @@ class TestRemoteSlack:
                         thread, "Denial recorded. Awaiting the caller's outcome."
                     )
                     assert (await logs).structured_content == {
+                        "trace_id": worker.trace_id.hex,
                         "operation_id": second["operation_id"],
                         "result": Verdict.DENIED,
                     }
@@ -77,6 +78,7 @@ class TestRemoteSlack:
                         thread, "Approval recorded. Awaiting the caller's outcome."
                     )
                     assert (await build).structured_content == {
+                        "trace_id": worker.trace_id.hex,
                         "operation_id": first["operation_id"],
                         "result": Verdict.APPROVED,
                     }

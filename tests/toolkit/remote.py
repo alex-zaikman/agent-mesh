@@ -12,7 +12,8 @@ from importlib.metadata import version
 from pathlib import Path
 
 from agentmesh.bridge.client import connect
-from agentmesh.logs.context import current_delivery
+from agentmesh.contract.protocol import SendReceipt
+from agentmesh.logs.context import current_delivery, current_trace_id
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.spawner import (
     Kind,
@@ -36,12 +37,17 @@ logger = logging.getLogger(__name__)
 async def respond(path: Path) -> AsyncGenerator[StartedRuntime]:
     async def turn(payload: str) -> None:
         wake = current_delivery()
-        assert wake and wake.sender == "manager" and payload == "check"
+        if not wake or wake.sender != "manager" or payload != "check":
+            raise ValueError("unexpected remote turn")
         async with connect(path) as client:
             receipt = await client.reply(Kind.RESULT, "verified")
-            assert receipt.task_id == wake.task_id and hasattr(receipt, "message_id")
+            if not isinstance(receipt, SendReceipt) or receipt.task_id != wake.task_id:
+                raise RuntimeError("remote reply was not accepted for this task")
+            if receipt.trace_id != current_trace_id():
+                raise ValueError("reply lost the active trace")
             logger.info(
-                "replied task=%s branch=%s parent=%s operation=%s",
+                "replied trace=%s task=%s branch=%s parent=%s operation=%s",
+                receipt.trace_id.hex,
                 wake.task_id,
                 wake.conversation_id,
                 wake.message_id,
@@ -61,15 +67,21 @@ async def owner(link: RemoteLink) -> None:
         opening = await mesh.start_task(
             requester, "peer", "check", conversation=presets.request_reply()
         )
+        if not isinstance(opening, SendReceipt):
+            raise TypeError("remote task refused")
         result = await manager.messages.get()
-        assert (
+        if not (
             result.task_id == opening.task_id
             and result.in_reply_to == opening.message_id
-        )
-        assert result.kind == Kind.RESULT and await manager.turns.get() == "verified"
+            and manager.trace_id == opening.trace_id
+        ):
+            raise ValueError("remote result does not match the opening")
+        if result.kind != Kind.RESULT or await manager.turns.get() != "verified":
+            raise ValueError("unexpected remote result")
         await team.wait_remote(proxy, opening.message_id)
         logger.info(
-            "verified launch=%s task=%s branch=%s parent=%s hops=%s",
+            "verified trace=%s launch=%s task=%s branch=%s parent=%s hops=%s",
+            opening.trace_id.hex,
             proxy.launch_id,
             result.task_id,
             result.conversation_id,

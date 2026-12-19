@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 
-from agentmesh.bridge import Kind
+from agentmesh.bridge import Kind, SendReceipt
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.broker.server import ServerConfig
 from agentmesh.contract import presets
@@ -15,7 +16,12 @@ from agentmesh.spawner.local import on_text
 from agentmesh.spawner.mesh import open_mesh
 
 
-async def exchange(executable: Path, text: str) -> str:
+async def exchange(
+    executable: Path,
+    text: str,
+    *,
+    on_receipt: Callable[[SendReceipt], None] | None = None,
+) -> str:
     """Start two agents and return the worker's reply."""
     answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     requester = SpawnContract("requester", can_talk_to=("worker",))
@@ -36,6 +42,8 @@ async def exchange(executable: Path, text: str) -> str:
             )
             if isinstance(sent, Refused):
                 raise RuntimeError(f"Task refused ({sent.code})")  # noqa: TRY004 - domain refusal
+            if on_receipt:
+                on_receipt(sent)
             result = await answer
         await agent.stop()
         return result

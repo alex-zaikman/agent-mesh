@@ -57,7 +57,9 @@ async def _deliver(
     settings: SidecarSettings,
     report: Callable[[Notice], None],
 ) -> None:
-    item = link.decode(Message(delivery.subject, delivery.payload, None))
+    item = link.decode(
+        Message(delivery.subject, delivery.payload, None, headers=delivery.headers)
+    )
     try:
         reference = (
             UUID(delivery.in_reply_to) if delivery.in_reply_to is not None else None

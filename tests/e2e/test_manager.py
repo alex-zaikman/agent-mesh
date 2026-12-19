@@ -195,14 +195,20 @@ class TestManager:
                 stale = await client.call_tool(
                     APPROVAL_TOOL, {**first, "delivery_attempt": 2}
                 )
+                stale_trace = stale.structured_content["trace_id"]
+                assert stale_trace != team.manager.trace_id.hex
                 assert stale.structured_content == {
+                    "trace_id": stale_trace,
                     "operation_id": first["operation_id"],
                     "result": "unavailable",
                 }
                 changed = await client.call_tool(
                     APPROVAL_TOOL, {**first, "target": "other"}
                 )
-                assert changed.structured_content == stale.structured_content
+                assert changed.structured_content == {
+                    **stale.structured_content,
+                    "trace_id": team.manager.trace_id.hex,
+                }
                 receipt = await client.call_tool(
                     SEND_TOOL,
                     {
@@ -230,6 +236,7 @@ class TestManager:
                     Update("Approval recorded. Awaiting the caller's outcome."),
                 )
                 assert (await other).structured_content == {
+                    "trace_id": team.manager.trace_id.hex,
                     "operation_id": second["operation_id"],
                     "result": "approved",
                 }
@@ -238,6 +245,7 @@ class TestManager:
                     thread, Update("Denial recorded. Awaiting the caller's outcome.")
                 )
                 assert (await pending).structured_content == {
+                    "trace_id": team.manager.trace_id.hex,
                     "operation_id": first["operation_id"],
                     "result": "denied",
                 }

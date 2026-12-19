@@ -27,6 +27,7 @@ from agentmesh.contract.team import (
     SpawnAgent,
     StopAgent,
 )
+from agentmesh.contract.trace import TraceId
 from agentmesh.contract.wire import (
     WIRE_CONFIG,
     Count,
@@ -78,7 +79,6 @@ class Send(WireModel):
 
     type: Literal["send"] = "send"
     id: Count
-    correlation_id: UUID
     operation_id: UUID
     conversation_id: UUID
     in_reply_to: UUID
@@ -114,7 +114,7 @@ class Refused(WireModel):
     used: float | None = None
     limit: float | None = None
     operation_id: UUID
-    correlation_id: UUID
+    trace_id: TraceId
     conversation_id: UUID | None
     task_id: UUID | None
     actions: Actions = ()
@@ -124,7 +124,7 @@ class SendReceipt(WireModel):
     """Identify an accepted message and any immediate next actions."""
 
     message_id: UUID
-    correlation_id: UUID
+    trace_id: TraceId
     operation_id: UUID
     task_id: UUID
     conversation_id: UUID | None
@@ -168,6 +168,7 @@ class DurableDelivery(WireModel):
 
 
 class StorageRefused(WireModel):
+    trace_id: TraceId
     type: Literal["storage_refused"] = "storage_refused"
     operation_id: UUID
     id: Count
@@ -176,6 +177,8 @@ class StorageRefused(WireModel):
 
 class Failure(WireModel):
     """The sidecar could not complete a request."""
+
+    trace_id: TraceId | None = None
 
     type: Literal["failure"] = "failure"
     # `None` when the request could not be read.
@@ -187,7 +190,6 @@ class Failure(WireModel):
 class Ask(WireModel):
     type: Literal["ask"] = "ask"
     id: Count
-    correlation_id: UUID
     arguments: Proposal
 
     @property
@@ -198,14 +200,13 @@ class Ask(WireModel):
 class Decided(WireModel):
     type: Literal["decided"] = "decided"
     id: Count
-    correlation_id: UUID
+    trace_id: TraceId
     receipt: Consent
 
 
 class Manage(WireModel):
     type: Literal["manage"] = "manage"
     id: Count
-    correlation_id: UUID
     action: Action
     arguments: SpawnAgent | StopAgent | ReplaceAgent | ListAgents
 
@@ -230,7 +231,7 @@ class Manage(WireModel):
 class Managed(WireModel):
     type: Literal["managed"] = "managed"
     id: Count
-    correlation_id: UUID
+    trace_id: TraceId
     receipt: ManagementResult
 
 

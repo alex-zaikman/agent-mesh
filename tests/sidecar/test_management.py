@@ -57,7 +57,7 @@ async def test_raw_action_policy(actions: frozenset[Action]) -> None:
     authority = Authority(actions, handle, ready=True)
     results = {}
     for action, args in requests.items():
-        request = Manage(id=1, correlation_id=uuid4(), action=action, arguments=args)
+        request = Manage(id=1, action=action, arguments=args)
         decoded = decode_request(encode_frame(request))
         assert decoded == request
         results[action] = (

@@ -20,7 +20,7 @@ tasks = Table(
     "tasks",
     metadata,
     Column("id", Text, primary_key=True),
-    Column("correlation_id", Uuid, nullable=False, index=True),
+    Column("trace_id", Uuid, nullable=False, index=True),
     Column("snapshot", Text),
     Column("created", Float),
     Column("timeout", Float),
@@ -38,6 +38,7 @@ class Journal:
     def read(self) -> list[str]:
         metadata.create_all(self._engine)
         with self._engine.connect() as connection:
+            connection.execute(select(tasks).limit(0))
             active = select(tasks.c.snapshot).where(tasks.c.snapshot.is_not(None))
             return list(connection.scalars(active))
 
@@ -57,10 +58,8 @@ class Journal:
             row = connection.execute(query).one_or_none()
             return (row.created, row.timeout) if row else None
 
-    def write(self, key: UUID, correlation_id: UUID, snapshot: str) -> None:
-        query = insert(tasks).values(
-            id=str(key), correlation_id=correlation_id, snapshot=snapshot
-        )
+    def write(self, key: UUID, trace_id: UUID, snapshot: str) -> None:
+        query = insert(tasks).values(id=str(key), trace_id=trace_id, snapshot=snapshot)
         with self._engine.begin() as connection:
             connection.execute(
                 query.on_conflict_do_update(

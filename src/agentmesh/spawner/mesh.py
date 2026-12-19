@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid7
@@ -25,6 +25,7 @@ from agentmesh.contract.storage import RIGHTS, Bucket, tools
 from agentmesh.contract.subjects import covered, matches
 from agentmesh.contract.team import TeamView
 from agentmesh.logs.context import without_request_context
+from agentmesh.logs.events import ExportEvent
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.harness.api import Harness
 from agentmesh.runtimes.harness.runner import Observer, atomic_write
@@ -35,6 +36,7 @@ from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.storage import Authority as StateAuthority
 from agentmesh.sidecar.storage import Budget as StateBudget
 from agentmesh.sidecar.tasks import MessageObserver, Tasks, open_tasks
+from agentmesh.spawner.advisories import monitor
 from agentmesh.spawner.agent import Agent, AgentNotice, Launch
 from agentmesh.spawner.durables import Durables
 from agentmesh.spawner.errors import (
@@ -52,6 +54,7 @@ from agentmesh.spawner.harness import (
 )
 from agentmesh.spawner.operations import Operation, agent_owned
 from agentmesh.spawner.storage import provision
+from agentmesh.telemetry import names
 
 
 class Mesh:
@@ -434,9 +437,17 @@ class Mesh:
 
 
 @asynccontextmanager
+async def _startup(operation: Operation) -> AsyncGenerator[ExitStack]:
+    with ExitStack() as stack:
+        stack.enter_context(operation.span(names.START))
+        yield stack
+
+
+@asynccontextmanager
 async def open_mesh(
     config: ServerConfig,
     *,
+    jetstream_metrics: bool = False,
     settings: SidecarSettings | None = None,
     state: tuple[Bucket, ...] = (),
     runtime_builder: RuntimeBuilder = local_builder,
@@ -451,17 +462,16 @@ async def open_mesh(
     recipient's name. It runs on the trusted side and cannot change delivery.
     """
     operation = Operation.start()
-    operation.log("mesh opening", mesh_id=str(operation.id))
+    operation.log(ExportEvent.MESH_OPENING.value, mesh_id=str(operation.id))
     closing_server = False
     status: int | None = None
     failure: BaseException | None = None
 
-    async def watch(server: RunningServer) -> None:
+    async def watch(server: RunningServer, mesh: Mesh) -> None:
         nonlocal status
         code = await server.wait_exited()
         if not closing_server:
             status = code
-            assert mesh is not None
             mesh._interrupt_owner()
 
     watcher: asyncio.Task[None] | None = None
@@ -469,7 +479,9 @@ async def open_mesh(
     options = settings or SidecarSettings()
     try:
         async with (
+            _startup(operation) as startup,
             provision(config, state, options) as (server, directory, backends),
+            monitor(jetstream_metrics and config.jetstream, server.url, directory),
             open_tasks(
                 server.store_dir,
                 default_conversation=default_conversation,
@@ -478,7 +490,8 @@ async def open_mesh(
                 on_message=on_message,
             ) as tasks,
         ):
-            operation.log("mesh opened", mesh_id=str(operation.id))
+            startup.close()
+            operation.log(ExportEvent.MESH_OPENED.value, mesh_id=str(operation.id))
             mesh = Mesh(
                 server,
                 operation,
@@ -489,7 +502,7 @@ async def open_mesh(
                 runtime_builder,
             )
             watcher = asyncio.create_task(
-                watch(server), context=without_request_context()
+                watch(server, mesh), context=without_request_context()
             )
             try:
                 yield mesh
@@ -519,7 +532,7 @@ async def open_mesh(
         if mesh is not None:
             mesh._views.cleanup()
             await mesh._collect_reload()
-        operation.log("mesh ended", mesh_id=str(operation.id))
+        operation.log(ExportEvent.MESH_ENDED.value, mesh_id=str(operation.id))
     if mesh is not None:
         failure = mesh._external_failures(failure)
     if status is not None:

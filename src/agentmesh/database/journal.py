@@ -26,7 +26,7 @@ from agentmesh.database.connection import (
     open_engine,
     require_persistent,
 )
-from agentmesh.logs.context import current_correlation_id
+from agentmesh.logs.context import current_trace_id
 
 
 class JournalTable(DeclarativeBase):
@@ -41,7 +41,7 @@ class GrantRecord(JournalTable):
     sandbox_id: Mapped[str] = mapped_column(primary_key=True)
     workspace: Mapped[str] = mapped_column(primary_key=True)
     grant_id: Mapped[UUID] = mapped_column(unique=True)
-    correlation_id: Mapped[UUID | None] = mapped_column(index=True)
+    trace_id: Mapped[UUID | None] = mapped_column(index=True)
     sandbox_name: Mapped[str]
     task_id: Mapped[str]
     agent_id: Mapped[str]
@@ -96,7 +96,7 @@ class GrantRecord(JournalTable):
                 db.add(
                     cls(
                         **cls.fields(grant),
-                        correlation_id=current_correlation_id(),
+                        trace_id=current_trace_id(),
                         revoking=False,
                     )
                 )
@@ -154,6 +154,8 @@ class MutationJournal:
     def __init__(self, engine: Engine) -> None:
         require_persistent(engine.url)
         JournalTable.metadata.create_all(engine)
+        with engine.connect() as connection:
+            connection.execute(select(GrantRecord).limit(0))
         self._session_factory: sessionmaker[Session] | None = sessionmaker(engine)
 
     def close(self) -> None:

@@ -71,7 +71,8 @@ async def collaborate(executable: Path) -> None:
             @in_process(Message)
             async def handle(message: Message) -> None:
                 delivery = current_delivery()
-                assert delivery is not None
+                if delivery is None:
+                    raise RuntimeError("handler requires an active delivery")
                 replies = ", ".join(action.kind for action in delivery.actions)
                 print(
                     f"{delivery.sender} [{delivery.kind}] {message.text}  |  replies = {replies or 'none'}"

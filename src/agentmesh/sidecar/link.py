@@ -33,16 +33,20 @@ from agentmesh.contract.subjects import MESH_STREAM, covered
 from agentmesh.contract.wire import UnknownFields
 from agentmesh.credentials.grants import GrantDenied
 from agentmesh.database.tasks import JournalUnavailable
+from agentmesh.logs.events import ExportField
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.publication import PublicationScope, sent
 from agentmesh.sidecar.state import (
     Duplicate,
     Incoming,
+    LinkGeneration,
     Opening,
     Reserved,
     envelope_digest,
 )
 from agentmesh.sidecar.tasks import Handoff, Outcome, Preparation, Tasks, request_id
+from agentmesh.telemetry import context as ot
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +74,7 @@ class AgentLink:
         stream: SidecarSettings | None = None,
         report: Callable[[Notice], None] | None = None,
     ) -> None:
+        self.generation = LinkGeneration()
         self._contract = contract
         self.group = contract.queue_group
         self.io_timeout = io_timeout
@@ -146,6 +151,7 @@ class AgentLink:
             self._outcome.set_result(decision)
 
     def retire(self) -> None:
+        self.generation = LinkGeneration()
         self.ready.clear()
         if self._contract.durable:
             self.discard()
@@ -177,6 +183,7 @@ class AgentLink:
         return Incoming(
             envelope=envelope,
             group=message.group,
+            headers=dict(message.headers),
             digest=envelope_digest(message.payload),
         )
 
@@ -256,28 +263,14 @@ class AgentLink:
             self.withdraw(item)
             if isinstance(decision, Received):
                 return decision
-            if handoff and handoff.grant and isinstance(decision, Reason):
-                # The dedicated owner settles only once revocation has finished.
-                raise GrantDenied("profiled delivery refused")
-            if decision == Reason.PERMISSION:
-                self._notice(NoticeKind.TURN_FAILED, item.envelope, decision)
-            if decision == Duplicate.COPY:
-                self.settle(Settlement.ACK)
-            elif decision == Duplicate.STALE:
-                # A late ACK would settle the newer worker's attempt too.
-                self.settle(Settlement.LEAVE_PENDING)
-            elif decision == Reason.SELF and item.group:
-                # A different member of the shared consumer may accept this job.
-                self.settle(Settlement.RETRY)
-            else:
-                self.settle(Settlement.TERM)
+            self._settle_rejection(item, decision, handoff)
             return None
         except JournalUnavailable:
             logger.warning(
                 "Delivery %s while task store unavailable",
                 "deferred" if item.consumer else "dropped",
                 extra={
-                    "task_id": str(item.envelope.task_id),
+                    ExportField.TASK_ID.value: str(item.envelope.task_id),
                     "envelope_id": str(item.envelope.id),
                 },
             )
@@ -292,10 +285,30 @@ class AgentLink:
             self._claiming = False
             self.notify()
 
+    def _settle_rejection(
+        self, item: Incoming, decision: Reason | Duplicate, handoff: Handoff | None
+    ) -> None:
+        if handoff and handoff.grant and isinstance(decision, Reason):
+            # The dedicated owner settles only once revocation has finished.
+            raise GrantDenied("profiled delivery refused")
+        if decision == Reason.PERMISSION:
+            self._notice(NoticeKind.TURN_FAILED, item.envelope, decision)
+        match decision:
+            case Duplicate.COPY:
+                self.settle(Settlement.ACK)
+            case Duplicate.STALE:
+                # A late ACK would settle the newer worker's attempt too.
+                self.settle(Settlement.LEAVE_PENDING)
+            case Reason.SELF if item.group:
+                self.settle(Settlement.RETRY)
+            case _:
+                self.settle(Settlement.TERM)
+
     def observe_wake(self, message: Received) -> None:
         self._tasks.observe_wake(self._contract.name, message)
 
     def discard(self) -> None:
+        self.generation = LinkGeneration()
         if self._inbox:
             self.settle(Settlement.LEAVE_PENDING)
         self._inbox.clear()
@@ -321,6 +334,18 @@ class AgentLink:
         self, request: Send | Opening, active: Callable[[], bool] | None = None
     ) -> Outcome:
         """Reserve a step before publication. Never repeat an uncertain publish."""
+        roots = self._stream.durable_roots if self._stream else ()
+        with PublicationScope(
+            self.generation, roots, self._bus.max_payload
+        ) as publication:
+            return await self._send(request, active, publication)
+
+    async def _send(
+        self,
+        request: Send | Opening,
+        active: Callable[[], bool] | None,
+        publication: PublicationScope,
+    ) -> Outcome:
         index = request_id(request)
         try:
             result = await self._tasks.reserve(
@@ -328,6 +353,7 @@ class AgentLink:
                 self._contract,
                 active or self._can_dispatch,
                 self._bus.max_payload,
+                publication,
             )
         except JournalUnavailable:
             return Failure(
@@ -340,29 +366,42 @@ class AgentLink:
                 detail="invalid target or payload",
             )
         if not isinstance(result, Reserved):
-            if (
-                isinstance(result, Sent)
-                and isinstance(result.receipt, Refused)
-                and self._report
-                and not (self.authority and self.authority.after_wake)
-                and result.receipt.code
-                in (Reason.TURNS, Reason.HOPS, Reason.EXPIRED, Reason.EXHAUSTED)
-            ):
-                self._report(
-                    Notice(
-                        NoticeKind.BUDGET_EXHAUSTED,
-                        reason=result.receipt.code,
-                        used=result.receipt.used,
-                        limit=result.receipt.limit,
-                        task_id=result.receipt.task_id,
-                        conversation_id=result.receipt.conversation_id,
-                        operation_id=request.operation_id,
-                    )
-                )
+            if isinstance(result, Sent) and isinstance(result.receipt, Refused):
+                self._report_budget(result.receipt)
             return result
+        return await self._publish_reserved(request, result, publication.headers)
+
+    def _report_budget(self, receipt: Refused) -> None:
+        if not self._report or (self.authority and self.authority.after_wake):
+            return
+        if receipt.code in (
+            Reason.TURNS,
+            Reason.HOPS,
+            Reason.EXPIRED,
+            Reason.EXHAUSTED,
+        ):
+            self._report(
+                Notice(
+                    NoticeKind.BUDGET_EXHAUSTED,
+                    reason=receipt.code,
+                    used=receipt.used,
+                    limit=receipt.limit,
+                    task_id=receipt.task_id,
+                    conversation_id=receipt.conversation_id,
+                    operation_id=receipt.operation_id,
+                )
+            )
+
+    async def _publish_reserved(
+        self, request: Send | Opening, result: Reserved, headers: dict[str, str]
+    ) -> Outcome:
         try:
             async with asyncio.timeout(self.io_timeout):
-                refused = await self._publish(result.envelope, result.payload)
+                refused = await self._publish(result.envelope, result.payload, headers)
+            if not refused:
+                sent(result.envelope)
+            else:
+                ot.error("storage_refused")
             return await self._tasks.confirm(
                 result.envelope, request, self._contract, refused
             )
@@ -373,14 +412,16 @@ class AgentLink:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, type(error).__name__)
             raise SendUnconfirmed(
                 BridgeClosed("broker confirmation lost"),
-                request.correlation_id,
+                result.envelope.trace_id,
                 request.operation_id,
             ) from error
 
-    async def _publish(self, envelope: Envelope, payload: bytes) -> bool:
+    async def _publish(
+        self, envelope: Envelope, payload: bytes, headers: dict[str, str]
+    ) -> bool:
         stream = self._stream
         if not stream or not covered(envelope.target, stream.durable_roots):
-            await self._bus.publish(envelope.target, payload)
+            await self._bus.publish(envelope.target, payload, headers=headers)
             await self._bus.flush()
             return False
         reply_to = str(envelope.in_reply_to) if envelope.in_reply_to else None
@@ -392,6 +433,7 @@ class AgentLink:
                 timeout=self.io_timeout,
                 message_id=str(envelope.id),
                 in_reply_to=reply_to,
+                headers=headers,
             )
         except Rejected as error:
             logger.warning(

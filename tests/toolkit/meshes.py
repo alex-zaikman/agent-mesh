@@ -3,21 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 from pydantic import RootModel
-from sqlalchemy import event
 
 from agentmesh.bridge import MessageKind
 from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.contract.protocol import Refused, SendReceipt
-from agentmesh.contract.trace import DeliveryContext
+from agentmesh.contract.trace import DeliveryContext, MessageRef
 from agentmesh.logs.context import current_delivery
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
@@ -33,6 +32,7 @@ from agentmesh.spawner import (
 from agentmesh.spawner import storage as storage_module
 from agentmesh.spawner.revocation import confirm_revoked
 from tests.toolkit.broker_relay import BrokerRelay
+from tests.toolkit.journal import hold_commit
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 
@@ -42,7 +42,7 @@ def assert_delivery_notice(
 ) -> None:
     notice = event.notice
     assert notice.kind == kind
-    assert event.correlation_id == receipt.correlation_id
+    assert event.trace_id == receipt.trace_id
     assert notice.envelope_id == receipt.message_id
     assert notice.task_id == receipt.task_id
     assert notice.operation_id == receipt.operation_id
@@ -51,24 +51,8 @@ def assert_delivery_notice(
 @asynccontextmanager
 async def hold_task_commit(mesh: Mesh) -> AsyncGenerator[asyncio.Event]:
     """Hold the task journal's transaction while compute remains available."""
-    tasks = mesh._tasks
-    engine = tasks._journal._engine
-    loop = asyncio.get_running_loop()
-    entered = asyncio.Event()
-    release = threading.Event()
-
-    @event.listens_for(engine, "commit")
-    def pause(_connection: object) -> None:
-        loop.call_soon_threadsafe(entered.set)
-        assert release.wait(HUNG_TEST_GUARD)
-
-    try:
-        yield entered
-    finally:
-        release.set()
-        # Remove only after the writer has returned from the listener.
-        async with tasks._lock:
-            event.remove(engine, "commit", pause)
+    async with hold_commit(mesh._tasks) as writing:
+        yield writing
 
 
 @pytest.fixture
@@ -97,6 +81,12 @@ def retirement_probe(mesh: Mesh, name: str) -> Callable[[], Awaitable[None]]:
     )
 
 
+def require_receipt(result: SendReceipt | Refused) -> SendReceipt:
+    if isinstance(result, Refused):
+        raise TypeError(f"send refused: {result.code}")
+    return result
+
+
 class Participant:
     """Expose the agent-side bridge and record turns on a real mesh."""
 
@@ -123,7 +113,10 @@ class Participant:
         self.path = path
 
         async def invoke(message: RootModel[str]) -> None:
-            self.messages.put_nowait(current_delivery())
+            delivery = current_delivery()
+            if delivery is None:
+                raise RuntimeError("participant received a turn without a delivery")
+            self.messages.put_nowait(delivery)
             self.turns.put_nowait(message.root)
             if self.handle is not None:
                 await self.handle(message.root)
@@ -144,15 +137,27 @@ class Participant:
         )
 
     async def reply(
-        self, parent: DeliveryContext, kind: MessageKind, text: str, **options: Any
+        self,
+        parent: MessageRef,
+        kind: MessageKind,
+        text: str,
+        *,
+        operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
-        return await self.client.reply(kind, RootModel(text), parent=parent, **options)
+        return await self.client.reply(
+            kind, RootModel(text), parent=parent, operation_id=operation_id
+        )
 
     async def delegate(
-        self, parent: DeliveryContext, target: str, text: str, **options: Any
+        self,
+        parent: MessageRef,
+        target: str,
+        text: str,
+        *,
+        operation_id: UUID | None = None,
     ) -> SendReceipt | Refused:
         return await self.client.delegate(
-            target, RootModel(text), parent=parent, **options
+            target, RootModel(text), parent=parent, operation_id=operation_id
         )
 
     async def next(self) -> str:

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 from agentmesh.contract.trace import DeliveryContext
+from agentmesh.runtimes.harness.api import TurnResult
 from agentmesh.spawner import Command, Harness, Launch
 
 
@@ -17,11 +18,11 @@ def _input(delivery: DeliveryContext, payload: str) -> bytes:
     ).encode()
 
 
-def _session(output: bytes) -> str:
+def _session(output: bytes) -> TurnResult:
     result = json.loads(output)
     if result["ok"] is not True:
         raise ValueError("Acme turn failed")
-    return result["session"]
+    return TurnResult(result["session"], {})
 
 
 class Acme(Harness):

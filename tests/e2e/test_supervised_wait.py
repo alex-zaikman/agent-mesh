@@ -79,6 +79,7 @@ class TestSupervisedWait:
                     sent = decode_envelope((await marker.next(None)).payload)
                     assert sent == an_envelope(
                         id=sent.id,
+                        trace_id=parent.trace_id,
                         sender=AGENT.name,
                         target=MARKER,
                         hops=1,
@@ -132,6 +133,7 @@ class TestSupervisedWait:
                     sent = decode_envelope((await marker.next(None)).payload)
                     assert sent == an_envelope(
                         id=sent.id,
+                        trace_id=parent.trace_id,
                         sender=AGENT.name,
                         target=MARKER,
                         hops=1,

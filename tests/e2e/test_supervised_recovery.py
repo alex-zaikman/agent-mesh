@@ -76,7 +76,7 @@ class TestSupervisedRecovery:
                         "count": 1,
                         "pid": started["pid"],
                         "payload": queued.payload,
-                        "correlation_id": str(queued.correlation_id),
+                        "trace_id": queued.trace_id.hex,
                         "delivery": queued.context(),
                     }
             assert not path.exists()
@@ -173,7 +173,7 @@ class TestSupervisedRecovery:
                             "count": 1,
                             "pid": restarted["pid"],
                             "payload": message.payload,
-                            "correlation_id": str(message.correlation_id),
+                            "trace_id": message.trace_id.hex,
                             "delivery": message.context(),
                         }
                         await replacement.command("accepted")
@@ -221,7 +221,7 @@ class TestSupervisedRecovery:
                     "count": 1,
                     "pid": started["pid"],
                     "payload": first.payload,
-                    "correlation_id": str(first.correlation_id),
+                    "trace_id": first.trace_id.hex,
                     "delivery": first.context(),
                 }
                 if accepted:
@@ -361,7 +361,7 @@ class TestSupervisedRecovery:
                         "count": 1,
                         "pid": started["pid"],
                         "payload": message.payload,
-                        "correlation_id": str(message.correlation_id),
+                        "trace_id": message.trace_id.hex,
                         "delivery": message.context(),
                     }
                     await daemon.command("accepted")
@@ -454,7 +454,7 @@ class TestSupervisedRecovery:
                     "count": 1,
                     "pid": started["pid"],
                     "payload": first.payload,
-                    "correlation_id": str(first.correlation_id),
+                    "trace_id": first.trace_id.hex,
                     "delivery": first.context(),
                 }
                 try:
@@ -475,7 +475,7 @@ class TestSupervisedRecovery:
                         "count": 2,
                         "pid": started["pid"],
                         "payload": second.payload,
-                        "correlation_id": str(second.correlation_id),
+                        "trace_id": second.trace_id.hex,
                         "delivery": second.context(),
                     }
                     await daemon.command("accepted")

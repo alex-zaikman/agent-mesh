@@ -16,11 +16,11 @@ from agentmesh.bridge import (
     Reason,
     SendReceipt,
     Status,
-    correlation,
     current_delivery,
 )
 from agentmesh.bridge.client import connect
 from agentmesh.contract.conversation import Action
+from agentmesh.logs.context import bind_trace
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import (
     Budget,
@@ -110,11 +110,11 @@ class TestConversations:
                 parent, Kind.UPDATE, "checking", operation_id=operation
             )
             trace = uuid7()
-            with correlation(trace):
+            with bind_trace(trace):
                 replay = await b.reply(
                     parent, Kind.UPDATE, "checking", operation_id=operation
                 )
-            assert replay == first.model_copy(update={"correlation_id": trace})
+            assert replay == first
             assert (
                 await b.reply(parent, Kind.UPDATE, "other", operation_id=operation)
             ).code == Reason.CONFLICT
@@ -187,7 +187,7 @@ class TestConversations:
         ).code == Reason.SELF
         await a.send("owner", "reminder", conversation=presets.notification())
         assert (await a.messages.get()).status == Status.CLOSED
-        with correlation(trace):
+        with bind_trace(trace):
             await a.send("worker", "changes", conversation=approval)
             parent = await b.messages.get()
             attempt = await c.reply(parent, approve, "forged")
@@ -231,8 +231,9 @@ class TestConversations:
             "queue_group": "pool",
         }
         first = await b.spawn(mesh, "one", **options)
-        await a.send(route, "draft", conversation=presets.review())
-        await b.reply(await b.messages.get(), Kind.RESULT, "initial")
+        opened = await a.send(route, "draft", conversation=presets.review())
+        original = await b.messages.get()
+        await b.reply(original, Kind.RESULT, "initial")
         draft = await a.messages.get()
         await first.stop()
         await c.spawn(mesh, "two", **options)
@@ -250,6 +251,11 @@ class TestConversations:
         assert (await a.reply(draft, Kind.REVISION, "again")).code == Reason.KIND
         await a.reply(draft, Kind.ACCEPT, "done")
         assert (await c.messages.get()).status == Status.CLOSED
+
+        await b.spawn(mesh, "one", **options)
+        refused = await b.reply(original, Kind.RESULT, "late")
+        assert refused.code == Reason.UNKNOWN
+        assert refused.trace_id != opened.trace_id
 
     async def test_invalid_delegate_is_rejected_before_opening_work(
         self, mesh: Mesh

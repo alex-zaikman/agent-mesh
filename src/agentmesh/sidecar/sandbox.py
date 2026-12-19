@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
 from agentmesh.credentials.grants import Grant, GrantDenied
-from agentmesh.logs.context import correlation, current_delivery, message_context
+from agentmesh.logs.context import message_context
 from agentmesh.runtimes.lifecycle import join_operation
 from agentmesh.runtimes.sandbox import (
     AllocationMode,
@@ -24,9 +24,10 @@ from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.grants import Grants
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice, NoticeKind
+from agentmesh.sidecar.processing import DeliveryScope
 from agentmesh.sidecar.session import Session
 from agentmesh.sidecar.state import Incoming
-from agentmesh.sidecar.tasks import Handoff
+from agentmesh.sidecar.tasks import Handoff, Preparation
 
 
 @asynccontextmanager
@@ -138,13 +139,16 @@ class DedicatedTurns:
         item = self.link.inbox
         if item is None:
             return
-        with correlation(item.envelope.correlation_id, message_id=item.envelope.id):
-            await self._run_attempt(item)
+        with DeliveryScope(self.link.generation) as delivery:
+            window = await self.link.prepare()
+            if not window or not self.dispatching():
+                return
+            delivery.begin(item)
+            await self._run_attempt(item, window, delivery)
 
-    async def _run_attempt(self, item: Incoming) -> None:
-        window = await self.link.prepare()
-        if not window or not self.dispatching():
-            return
+    async def _run_attempt(
+        self, item: Incoming, window: Preparation, delivery: DeliveryScope
+    ) -> None:
         loop = asyncio.get_running_loop()
         self.deadline = min(
             loop.time() + min(window.remaining, self.settings.turn_timeout),
@@ -160,7 +164,7 @@ class DedicatedTurns:
         )
         self.active = sandbox
         self.work = asyncio.create_task(
-            self._execute(sandbox, item.envelope.task_id, window.profile)
+            self._execute(sandbox, item.envelope.task_id, window.profile, delivery)
         )
         outcome = Settlement.RETRY
         try:
@@ -202,11 +206,14 @@ class DedicatedTurns:
                     await join_operation(self.draining)
                     self.draining = None
                 self.active = None
+            delivery.success = outcome == Settlement.ACK
             self.link.settle(outcome)
             self.link.turn_active = False
             self.link.notify()
 
-    async def _execute(self, sandbox: Sandbox, task: UUID, profile: str | None) -> None:
+    async def _execute(
+        self, sandbox: Sandbox, task: UUID, profile: str | None, delivery: DeliveryScope
+    ) -> None:
         async with asyncio.timeout_at(self.deadline):
             if not self.live():
                 raise TimeoutError
@@ -231,7 +238,7 @@ class DedicatedTurns:
             if self.grant and self.grants:
                 await self.grants.ready(sandbox, self.grant, expected)
             # A cancelled session can still be draining a task journal write.
-            session = asyncio.create_task(self._handoff(sandbox))
+            session = asyncio.create_task(self._handoff(sandbox, delivery))
             try:
                 await asyncio.shield(session)
             except asyncio.CancelledError:
@@ -242,13 +249,11 @@ class DedicatedTurns:
                 raise TimeoutError
 
     def _start(self, sandbox: Sandbox, wake: Received) -> bool:
-        with message_context(wake):
-            delivery = current_delivery()
-            assert delivery is not None
+        with message_context(wake) as delivery:
             start = Start(
                 challenge=uuid4(),
                 delivery=delivery,
-                correlation_id=wake.correlation_id,
+                trace_id=wake.trace_id,
                 payload=wake.payload,
             )
         if not self.live() or not sandbox.can_start():
@@ -256,7 +261,7 @@ class DedicatedTurns:
         sandbox.start(start)
         return True
 
-    async def _handoff(self, sandbox: Sandbox) -> None:
+    async def _handoff(self, sandbox: Sandbox, delivery: DeliveryScope) -> None:
         left, right = socket.socketpair()
         with left, right:
             async with endpoint(left) as local, endpoint(right) as remote:
@@ -270,6 +275,7 @@ class DedicatedTurns:
                 )
                 if wake is None:
                     raise InterruptedError("handoff refused")
+                delivery.attach()
                 with message_context(wake):
                     await self._run_session(sandbox, wake, *local, *remote)
 

@@ -7,10 +7,16 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from agentmesh.runtimes.harness.api import Command, Harness, Launch, ModelName
+from agentmesh.runtimes.harness.api import (
+    Command,
+    Harness,
+    Launch,
+    ModelName,
+    TurnResult,
+)
 
 
-def _session(output: bytes) -> str:
+def _session(output: bytes) -> TurnResult:
     events = [json.loads(line) for line in output.splitlines() if line.strip()]
     threads = [
         event["thread_id"] for event in events if event["type"] == "thread.started"
@@ -21,7 +27,7 @@ def _session(output: bytes) -> str:
         or any(e["type"] == "turn.failed" for e in events)
     ):
         raise ValueError("incomplete codex turn")
-    return threads[0]
+    return TurnResult(threads[0], events[-1].get("usage") or {})
 
 
 class Codex(Harness):
@@ -57,9 +63,19 @@ class Codex(Harness):
             args.extend(option)
             server.extend(option)
 
+        if endpoint := launch.agent_telemetry_endpoint:
+            for key, signal in (("exporter", "logs"), ("trace_exporter", "traces")):
+                url = json.dumps(f"{endpoint.rstrip('/')}/v1/{signal}")
+                args.extend(
+                    (
+                        "-c",
+                        f'otel.{key}={{otlp-http={{endpoint={url},protocol="binary"}}}}',
+                    )
+                )
+
         def arguments(previous: str | None) -> tuple[str, ...]:
             if previous:
                 return ("exec", "resume", *args, previous, "-")
             return ("exec", *args, "-")
 
-        yield Command(arguments, _session, server_args=tuple(server))
+        yield Command(arguments, _session, server_args=tuple(server), propagate=True)

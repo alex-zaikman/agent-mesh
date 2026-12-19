@@ -7,8 +7,12 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from agentmesh.spawner import HarnessConfig
+from agentmesh.spawner import HarnessConfig, Launch
 from tests.toolkit.mcpprocess import shim_parameters
+
+
+def cli_launch(root: Path) -> Launch:
+    return Launch("worker", "role", root, root, root, {}, ("shim",), ("send_message",))
 
 
 class Harnesses:

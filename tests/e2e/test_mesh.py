@@ -104,7 +104,7 @@ async def test_turn_deadline_interrupts_even_when_runtime_handles_cancellation(
             interrupted = await notices.get()
             assert interrupted.notice.kind is NoticeKind.TURN_INTERRUPTED
             assert interrupted.notice.envelope_id == receipt.message_id
-            assert interrupted.correlation_id == receipt.correlation_id
+            assert interrupted.trace_id == receipt.trace_id
             assert not delivered.is_set()
             await mesh.start_task(
                 source,

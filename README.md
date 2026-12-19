@@ -53,6 +53,28 @@ runs this pattern with three Python functions, and the
 [dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
 with a Codex developer and a Claude Code reviewer.
 
+## Observe your agents
+
+The mesh propagates `trace_id` automatically. Search local logs by that ID
+even with export off. In a trace viewer, follow a draft from writer to
+reviewer and inspect retries and refusals. Use `task_id` to separate tasks
+that share a trace. Metrics show active tasks, delivery latency and reported
+token usage. Pass `jetstream_metrics=True` to `open_mesh` for backlog and
+delivery advisories.
+
+Install `agent-mesh-kit[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
+OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
+before opening the mesh.
+
+Follow the **[telemetry integration guide](https://github.com/alex-zaikman/agent-mesh/blob/0c8d24e8adda9c678c8dc4ca0e34d4fe4df0218a/TELEMETRY.md)**
+to run the [example](https://github.com/alex-zaikman/agent-mesh/blob/c1543ffc56373870373d09d8587c26109ce37791/examples/telemetry.py)
+with Grafana and Prometheus, connect Grafana Cloud or self-hosted SigNoz,
+or route data through an OpenTelemetry Collector.
+
+Your backend controls retention, queries and dashboards. Mesh telemetry
+excludes prompts, message bodies and credentials. Keep exporter secrets
+on the host. Agent-authored telemetry requires separate opt-in.
+
 ## Explore the examples
 
 The base install runs Python agents. Install `agent-mesh-kit[mcp]` for

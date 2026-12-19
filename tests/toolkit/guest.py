@@ -46,8 +46,10 @@ async def guest(*argv: str) -> AsyncGenerator[asyncio.subprocess.Process]:
     try:
         async with asyncio.timeout(HUNG_TEST_GUARD):
             setup = Setup(challenge=uuid4(), argv=argv)
-            process.stdin.write(record(setup))
-            assert await process.stdout.readline() == setup.probe
+            reader, writer = pipes(process)
+            writer.write(record(setup))
+            if await reader.readline() != setup.probe:
+                raise ValueError("relay probe mismatch")
             yield process
     finally:
         if process.returncode is None:
@@ -62,14 +64,24 @@ async def admitted_work(payload: str) -> Start:
         return Start(
             challenge=uuid4(),
             delivery=DeliveryContext.model_validate(received, from_attributes=True),
-            correlation_id=message.correlation_id,
+            trace_id=message.trace_id,
             payload=payload,
         )
 
 
+def pipes(
+    process: asyncio.subprocess.Process,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    if process.stdin is None or process.stdout is None:
+        raise RuntimeError("relay requires both pipes")
+    return process.stdout, process.stdin
+
+
 async def start(process: asyncio.subprocess.Process, payload: str) -> Start:
     work = await admitted_work(payload)
-    process.stdin.write(record(work))
-    await process.stdin.drain()
-    assert await process.stdout.readexactly(len(work.admitted)) == work.admitted
+    reader, writer = pipes(process)
+    writer.write(record(work))
+    await writer.drain()
+    if await reader.readexactly(len(work.admitted)) != work.admitted:
+        raise ValueError("relay admission mismatch")
     return work

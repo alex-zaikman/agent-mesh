@@ -36,7 +36,7 @@ def launch(runtime: Runtime, *, context_lost: bool = False) -> RuntimeFactory:
 class Work:
     target: str
     payload: str
-    correlation_id: UUID = field(default_factory=uuid7)
+    trace_id: UUID = field(default_factory=uuid7)
     receipt: SendReceipt = field(init=False)
 
     @property
@@ -49,7 +49,7 @@ class Work:
             sender="observer",
             target=self.target,
             payload=self.payload,
-            correlation_id=self.correlation_id,
+            trace_id=self.trace_id,
             task_id=self.receipt.task_id,
             operation_id=self.receipt.operation_id,
             kind="notice",

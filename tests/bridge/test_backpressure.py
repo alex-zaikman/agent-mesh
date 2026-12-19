@@ -13,15 +13,17 @@ from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.bridge.client import logger as bridge_log
 from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Wait, encode_frame
-from agentmesh.logs.context import ContextFilter, correlation, log_identity
+from agentmesh.logs.context import ContextFilter, bind_trace, log_identity
 from agentmesh.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import (
+    KNOWN_ID,
     REPLY_OPTIONS,
     a_delivery,
     a_send,
     a_sent,
+    received,
     sized,
 )
 from tests.toolkit.processes import guard_process_test
@@ -46,7 +48,7 @@ class TestBackpressure:
                     await second
 
             sent = await link.request()
-            receipt = a_sent(id=sent.id, correlation_id=sent.correlation_id)
+            receipt = a_sent(id=sent.id)
             await link.reply(receipt)
             assert await first == receipt.receipt
             poll = peer.task(bridge.wait(0))
@@ -77,7 +79,7 @@ class TestBackpressure:
         request = a_send()
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            with loop_clock() as clock, correlation(request.correlation_id):
+            with loop_clock() as clock, bind_trace(uuid7()):
                 sending = peer.task(
                     bridge.reply(Kind.RESULT, request.payload, **REPLY_OPTIONS)
                 )
@@ -88,7 +90,7 @@ class TestBackpressure:
                 with pytest.raises(SendUnconfirmed) as error:
                     await sending
 
-            assert error.value.correlation_id == request.correlation_id
+            assert error.value.trace_id is None
             assert isinstance(error.value.reason, BridgeClosed)
             assert await link.reader.read() == b""
 
@@ -99,7 +101,7 @@ async def _begin_wait(bridge: BridgeClient, entered: asyncio.Event) -> None:
 
 
 @guard_process_test
-async def test_wrong_correlation_releases_all_dispatched_requests(
+async def test_wrong_trace_releases_all_dispatched_requests(
     peer: SidecarPeer, caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest
 ) -> None:
     context_filter = ContextFilter()
@@ -107,34 +109,35 @@ async def test_wrong_correlation_releases_all_dispatched_requests(
     request.addfinalizer(lambda: caplog.handler.removeFilter(context_filter))
     async with AsyncExitStack() as stack:
         with (
-            correlation(uuid7(), message_id=uuid7()),
+            bind_trace(uuid7(), message_id=uuid7()),
             log_identity(
                 agent_name="requester",
-                correlation_id=str(uuid7()),
+                trace_id=str(uuid7()),
                 message_id=str(uuid7()),
             ),
         ):
             bridge = await stack.enter_async_context(connect(peer.path))
         link = await peer.connection()
-        first = peer.task(bridge.reply(Kind.RESULT, "first", **REPLY_OPTIONS))
+        parent = received(trace_id=uuid7())
+        first = peer.task(
+            bridge.reply(Kind.RESULT, "first", parent=parent, operation_id=KNOWN_ID)
+        )
         first_request = await link.request()
         second = peer.task(bridge.reply(Kind.RESULT, "second", **REPLY_OPTIONS))
-        second_request = await link.request()
+        await link.request()
         waiting = peer.task(bridge.wait())
         await link.request()
 
-        await link.reply(
-            a_sent(id=first_request.id, correlation_id=second_request.correlation_id)
-        )
+        await link.reply(a_sent(id=first_request.id))
         with pytest.raises(SendUnconfirmed) as first_failure:
             await first
         with pytest.raises(SendUnconfirmed) as second_failure:
             await second
         with pytest.raises(BridgeProtocolError):
             await waiting
-        assert first_failure.value.correlation_id == first_request.correlation_id
-        assert second_failure.value.correlation_id == second_request.correlation_id
+        assert first_failure.value.trace_id == parent.trace_id
+        assert second_failure.value.trace_id is None
         (record,) = [entry for entry in caplog.records if entry.name == bridge_log.name]
         assert record.agent_name == "requester"
-        assert "correlation_id" not in vars(record)
+        assert "trace_id" not in vars(record)
         assert "message_id" not in vars(record)

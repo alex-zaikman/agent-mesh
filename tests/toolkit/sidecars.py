@@ -12,6 +12,7 @@ from contextlib import (
 )
 from pathlib import Path
 from socket import MSG_PEEK
+from typing import Never
 from uuid import uuid7
 
 import pytest
@@ -19,31 +20,34 @@ import pytest
 from agentmesh.broker.directory import Credential, Directory
 from agentmesh.broker.server import RunningServer
 from agentmesh.bus.client import Connection, connect
-from agentmesh.bus.consumers import Delivery
+from agentmesh.bus.consumers import Delivery as BrokerDelivery
 from agentmesh.contract import presets
 from agentmesh.contract.conversation import Budget
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
+    Delivery,
+    DurableDelivery,
     Failure,
     FailureCode,
     Received,
     Request,
     Response,
+    SendReceipt,
     decode_response,
     encode_frame,
 )
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.wire import UnknownFields
-from agentmesh.logs.context import correlation
+from agentmesh.logs.context import bind_trace
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.durable import _deliver
 from agentmesh.sidecar.generation import RuntimeFactory
 from agentmesh.sidecar.link import AgentLink, Settlement
 from agentmesh.sidecar.notices import Notice
 from agentmesh.sidecar.service import serve, serve_supervised
-from agentmesh.sidecar.state import Incoming, Opening, envelope_digest
+from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
 from agentmesh.sidecar.supervisor import Supervisor
 from agentmesh.sidecar.tasks import Tasks
 from agentmesh.spawner.paths import socket_path
@@ -57,11 +61,12 @@ async def pooled_attempt(
     bus: Connection,
     tasks: Tasks,
     worker: SpawnContract,
-    delivery: Delivery,
+    delivery: BrokerDelivery,
     settings: SidecarSettings,
 ) -> AsyncGenerator[Received | None]:
     """Hold an admitted worker until failure while other pulls reach the pool."""
-    assert worker.queue_group
+    if not worker.queue_group:
+        raise ValueError("pooled delivery requires a queue group")
     link = AgentLink(
         worker,
         bus,
@@ -187,13 +192,16 @@ class Sidecars:
 
     async def publish(self, *messages: Work) -> None:
         for item in messages:
-            with correlation(item.correlation_id):
-                item.receipt = await self.tasks.start_task(
+            with bind_trace(item.trace_id):
+                receipt = await self.tasks.start_task(
                     "observer",
                     item.target,
                     item.payload,
                     conversation=presets.notification(),
                 )
+                if not isinstance(receipt, SendReceipt):
+                    raise TypeError(f"observer publication refused: {receipt.code}")
+                item.receipt = receipt
 
 
 class WirePeer:
@@ -214,7 +222,8 @@ class WirePeer:
         await self.send(
             (a_wait() if timeout is None else a_wait(timeout=timeout)), a_wait(id=2)
         )
-        assert await self.reply() == pending_failure(2)
+        if await self.reply() != pending_failure(2):
+            raise RuntimeError("sidecar did not reject the concurrent wait")
 
     async def raw(self, data: bytes) -> None:
         """Submit bytes without validation."""
@@ -224,6 +233,14 @@ class WirePeer:
     async def reply(self) -> Response:
         """Read and validate one complete response."""
         return decode_response(await self.reader.readuntil(FRAME_END))
+
+    async def delivery(self) -> Received:
+        response = await self.reply()
+        if not isinstance(response, (Delivery, DurableDelivery)):
+            raise TypeError(f"expected delivery, got {response.type}")
+        if response.message is None:
+            raise ValueError("empty delivery")
+        return response.message
 
     def has_eof(self) -> bool:
         """Observe closure without waiting for the asyncio reader callback."""
@@ -238,7 +255,10 @@ class WirePeer:
     def pause_reads(self) -> AbstractContextManager[asyncio.Event]:
         """Pause incoming reads and observe the first unread bytes."""
         socket = self.writer.get_extra_info("socket")
-        return pause_stream_reads(self.writer.transport, socket.fileno())
+        transport = self.writer.transport
+        if not isinstance(transport, asyncio.ReadTransport):
+            raise TypeError("peer requires a readable transport")
+        return pause_stream_reads(transport, socket.fileno())
 
 
 @asynccontextmanager
@@ -253,8 +273,8 @@ async def wire_peer(path: Path) -> AsyncGenerator[WirePeer]:
             await writer.wait_closed()
 
 
-async def unused_publisher(request: Opening) -> None:
-    raise AssertionError("no outbound publication expected")
+async def unused_publisher(request: Opening) -> Never:
+    pytest.fail("no outbound publication expected")
 
 
 async def opening_delivery(
@@ -267,13 +287,15 @@ async def opening_delivery(
         requester=sender.name,
         target=worker.name,
         payload="input",
-        correlation_id=uuid7(),
         operation_id=uuid7(),
         budget=Budget(),
         conversation=presets.request_reply(),
         delegates={},
     )
-    message = (await owner.reserve(request, sender, lambda: True)).envelope
+    reserved = await owner.reserve(request, sender, lambda: True)
+    if not isinstance(reserved, Reserved):
+        raise TypeError("opening reservation failed")
+    message = reserved.envelope
     return Incoming(envelope=message, digest=envelope_digest(encode_envelope(message)))
 
 
@@ -281,5 +303,6 @@ async def admitted_request(owner: Tasks, worker: SpawnContract) -> Received:
     """Admit a request before exercising the single-connection broker peer."""
     item = await opening_delivery(owner, worker)
     parent = await owner.admit(item, worker, lambda: True, wake=False)
-    assert isinstance(parent, Received)
+    if not isinstance(parent, Received):
+        raise TypeError("opening admission failed")
     return parent

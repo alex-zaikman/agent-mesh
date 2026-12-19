@@ -27,7 +27,7 @@ from agentmesh.broker.errors import (
 from agentmesh.broker.server import RunningServer, quoted, write_config
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.storage import Bucket
-from agentmesh.contract.subjects import MESH_STREAM
+from agentmesh.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM
 from agentmesh.proc.tasks import retrieve_failure
 
 logger = logging.getLogger(__name__)
@@ -102,6 +102,10 @@ class Directory:
         self._known = self._intended
         self._flight: _Flight | None = None
         self._generation = 0
+
+    def consumer_pairs(self) -> frozenset[tuple[str, str]]:
+        """Project confirmed pull grants without exposing user credentials."""
+        return frozenset(pair for user in self._known.users for pair in user.pulls)
 
     def operator_credential(self) -> Credential:
         """Return the provisioning user, once a reload has confirmed one."""
@@ -491,7 +495,7 @@ def _operator(password: str, adapters: tuple[Adapter, ...]) -> Iterator[str]:
             *(f"$JS.API.STREAM.INFO.{a.bucket.stream}" for a in adapters),
         ),
         (),
-        (f"{_inbox(_OPERATOR)}.>",),
+        (f"{_inbox(_OPERATOR)}.>", *CONSUMER_ADVISORIES),
         (),
     )
 

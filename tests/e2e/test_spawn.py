@@ -10,9 +10,9 @@ from uuid import UUID, uuid7
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge import Kind, Refused, SendReceipt, correlation
+from agentmesh.bridge import Kind, Refused, SendReceipt
 from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.logs.context import ContextFilter, current_correlation_id
+from agentmesh.logs.context import ContextFilter, bind_trace, current_trace_id
 from agentmesh.runtimes.handler import InProcessRuntime
 from agentmesh.spawner import (
     Agent,
@@ -40,7 +40,7 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
 
     async def accept(answer: RootModel[str]) -> None:
         log.info("Accepted answer")
-        results.put_nowait((answer.root, current_correlation_id()))
+        results.put_nowait((answer.root, current_trace_id()))
 
     @asynccontextmanager
     async def requester(path: Path) -> AsyncGenerator[StartedRuntime]:
@@ -57,7 +57,7 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
 
             async def handle(job: RootModel[str]) -> None:
                 log.info("Handling job")
-                request_scope.put_nowait(current_correlation_id())
+                request_scope.put_nowait(current_trace_id())
                 replies.put_nowait(
                     await bridge.reply(Kind.RESULT, RootModel(job.root.upper()))
                 )
@@ -82,21 +82,21 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
     )
 
     supplied = uuid7()
-    with correlation(supplied):
+    with bind_trace(supplied):
         receipt = await mesh.start_task(source, "work.jobs", RootModel("hello"))
-    assert receipt.correlation_id == supplied
+    assert receipt.trace_id == supplied
     assert await request_scope.get() == supplied
     assert await results.get() == ("HELLO", supplied)
     reply = await replies.get()
-    assert reply.correlation_id == receipt.correlation_id
+    assert reply.trace_id == receipt.trace_id
     assert reply.message_id != receipt.message_id
     assert [
-        (entry.msg, entry.message_id, entry.correlation_id)
+        (entry.msg, entry.message_id, entry.trace_id)
         for entry in caplog.records
         if entry.name == log.name
     ] == [
-        ("Handling job", str(receipt.message_id), str(supplied)),
-        ("Accepted answer", str(reply.message_id), str(supplied)),
+        ("Handling job", str(receipt.message_id), supplied.hex),
+        ("Accepted answer", str(reply.message_id), supplied.hex),
     ]
 
     await previous.stop()
@@ -104,9 +104,9 @@ async def test_reply_inherits_request_scope_and_peers_survive_stop(
     await previous.stop()
     assert current.launch_id != previous.launch_id
     receipt = await mesh.start_task(source, "work.jobs", RootModel("again"))
-    assert receipt.correlation_id != supplied
-    assert await request_scope.get() == receipt.correlation_id
-    assert await results.get() == ("AGAIN", receipt.correlation_id)
+    assert receipt.trace_id != supplied
+    assert await request_scope.get() == receipt.trace_id
+    assert await results.get() == ("AGAIN", receipt.trace_id)
 
 
 async def test_cancelled_spawn_releases_private_path_and_name(mesh: Mesh) -> None:

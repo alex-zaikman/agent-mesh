@@ -33,6 +33,7 @@ from agentmesh.credentials.journal import (
 )
 from agentmesh.proc.tasks import run_blocking
 from agentmesh.settings.credentials import OpenShellSettings
+from agentmesh.telemetry.context import grpc_metadata
 
 if TYPE_CHECKING:
     from openshell._proto.openshell_pb2_grpc import OpenShellAsyncStub
@@ -81,7 +82,9 @@ class OpenShellCredentials:
             workspace_scope=dm.WorkspaceSelector(workspace=workspace), name=provider
         )
         try:
-            result = await self._stub.GetProvider(request, timeout=self._timeout)
+            result = await self._stub.GetProvider(
+                request, metadata=grpc_metadata(), timeout=self._timeout
+            )
         except AioRpcError as error:
             match error.code():
                 case StatusCode.NOT_FOUND:
@@ -196,11 +199,15 @@ class OpenShellCredentials:
             match mutation.action:
                 case Action.ATTACH:
                     response = await self._stub.AttachSandboxProvider(
-                        pb.AttachSandboxProviderRequest(**fields), timeout=self._timeout
+                        pb.AttachSandboxProviderRequest(**fields),
+                        metadata=grpc_metadata(),
+                        timeout=self._timeout,
                     )
                 case Action.DETACH:
                     response = await self._stub.DetachSandboxProvider(
-                        pb.DetachSandboxProviderRequest(**fields), timeout=self._timeout
+                        pb.DetachSandboxProviderRequest(**fields),
+                        metadata=grpc_metadata(),
+                        timeout=self._timeout,
                     )
         except AioRpcError as error:
             if mapped := _mutation_error(error):
@@ -230,6 +237,7 @@ class OpenShellCredentials:
                 provider=grant.provider,
                 receipt_id=receipt_id,
             ),
+            metadata=grpc_metadata(),
             timeout=self._timeout,
         )
         status = response.status
@@ -270,6 +278,7 @@ class OpenShellCredentials:
                 workspace_scope=dm.WorkspaceSelector(workspace=sandbox.workspace),
                 name=sandbox.name,
             ),
+            metadata=grpc_metadata(),
             timeout=self._timeout,
         )
         remote = response.sandbox

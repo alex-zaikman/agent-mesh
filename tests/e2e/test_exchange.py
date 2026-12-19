@@ -7,7 +7,7 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import CustomKind, Kind, correlation
+from agentmesh.bridge import CustomKind, Kind
 from agentmesh.bridge.client import connect
 from agentmesh.bridge.errors import RemoteFailure
 from agentmesh.bus.errors import Timeout
@@ -20,6 +20,7 @@ from agentmesh.contract.envelope import (
 from agentmesh.contract.protocol import Delivery, FailureCode, Reason, SendReceipt
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.contract.subjects import agent_subject
+from agentmesh.logs.context import bind_trace
 from agentmesh.spawner import presets
 from tests.toolkit.grants import PROFILE
 from tests.toolkit.messages import a_send, an_envelope
@@ -73,10 +74,10 @@ class TestExchange:
             )
             one, two = await bob.wait(), await bob.wait()
             assert [
-                (m.id, m.correlation_id, m.sender, m.target, m.payload, m.hops)
+                (m.id, m.trace_id, m.sender, m.target, m.payload, m.hops)
                 for m in (one, two)
             ] == [
-                (r.message_id, r.correlation_id, "alice", BOB.subject, text, 0)
+                (r.message_id, r.trace_id, "alice", BOB.subject, text, 0)
                 for r, text in ((first, "first"), (second, "second"))
             ]
             assert one.conversation_id != two.conversation_id
@@ -239,16 +240,16 @@ class TestExchange:
                 (await subscription.next(HUNG_TEST_GUARD)).payload
             )
             trace = uuid7()
-            with correlation(trace):
+            with bind_trace(trace):
                 replay = await bob.reply(
                     Kind.RESULT,
                     request.payload,
                     operation_id=request.operation_id,
                     parent=message,
                 )
-            assert (replay.message_id, replay.correlation_id, replay.status) == (
+            assert (replay.message_id, replay.trace_id, replay.status) == (
                 original.id,
-                trace,
+                original.trace_id,
                 Status.CLOSED,
             )
             assert (

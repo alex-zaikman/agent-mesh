@@ -42,10 +42,10 @@ import asyncio, os
 from agentmesh.bridge import Kind
 from agentmesh.bridge.client import connect
 from agentmesh.contract.relay import SOCKET_ENV
-from agentmesh.logs.context import child_correlation, current_delivery
+from agentmesh.logs.context import child_trace, current_delivery
 
 async def run():
-    with child_correlation(os.environ):
+    with child_trace(os.environ):
         async with connect(os.environ[SOCKET_ENV]) as bridge:
             attempt = current_delivery().delivery_attempt
             if attempt == 1:
@@ -63,7 +63,8 @@ async def run(server: Path, factory: OpenShell) -> None:
 
     async def receive(message: RootModel[int]) -> None:
         delivery = current_delivery()
-        assert delivery is not None
+        if delivery is None:
+            raise RuntimeError("handler requires an active delivery")
         events.put_nowait((message.root, delivery.message_id))
 
     @asynccontextmanager

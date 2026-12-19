@@ -35,7 +35,6 @@ def test_duplicate_grants_rejected() -> None:
 def test_revision_preserves_unsigned_stream_precision() -> None:
     frame = StateRequest(
         id=1,
-        correlation_id=uuid4(),
         operation_id=uuid4(),
         op=Op.PUT,
         arguments=Put(bucket="data", key="k", expected=str(2**63 + 1), data=""),

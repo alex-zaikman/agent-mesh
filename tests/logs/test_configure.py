@@ -15,11 +15,11 @@ from uuid import UUID
 import pytest
 
 from agentmesh.logs.configure import TIME_FORMAT, configure
-from agentmesh.logs.context import ContextFilter, correlation, log_identity
+from agentmesh.logs.context import ContextFilter, bind_trace, log_identity
 from agentmesh.settings.logs import LogFormat, LogSettings
 
 PROBE = "agentmesh.logs.probe"
-CORRELATION_ID = UUID(int=1)
+TRACE_ID = UUID(int=1)
 MESSAGE_ID = UUID(int=2)
 MESH_ID = UUID(int=3)
 LAUNCH_ID = UUID(int=4)
@@ -40,7 +40,7 @@ def _emit_scoped_and_unscoped_logs(log_format: LogFormat) -> None:
     configure(LogSettings(level=logging.INFO, format=log_format))
     log = logging.getLogger(PROBE)
     with (
-        correlation(CORRELATION_ID, message_id=MESSAGE_ID),
+        bind_trace(TRACE_ID, message_id=MESSAGE_ID),
         log_identity(
             mesh_id=str(MESH_ID), launch_id=str(LAUNCH_ID), agent_name=AGENT_NAME
         ),
@@ -90,7 +90,7 @@ class TestConfigure:
         _emit_scoped_and_unscoped_logs(LogFormat.TEXT)
 
         scoped = (
-            f"INFO {PROBE}: scoped correlation_id={CORRELATION_ID} "
+            f"INFO {PROBE}: scoped trace_id={TRACE_ID.hex} "
             f"message_id={MESSAGE_ID} operation_id={OPERATION_ID} mesh_id={MESH_ID} "
             f"launch_id={LAUNCH_ID} agent_name={AGENT_NAME}"
         )
@@ -112,7 +112,7 @@ class TestConfigure:
                 "level": "INFO",
                 "logger": PROBE,
                 "message": "scoped",
-                "correlation_id": str(CORRELATION_ID),
+                "trace_id": TRACE_ID.hex,
                 "message_id": str(MESSAGE_ID),
                 "operation_id": str(OPERATION_ID),
                 "mesh_id": str(MESH_ID),
@@ -164,7 +164,7 @@ class TestConfigure:
         custom_output = StringIO()
         sibling_output = StringIO()
         format_ = logging.Formatter(
-            "%(correlation_id)s %(message)s", defaults={"correlation_id": "-"}
+            "%(trace_id)s %(message)s", defaults={"trace_id": "-"}
         )
         with (
             closing(QueueHandler(records)) as producer,
@@ -178,10 +178,10 @@ class TestConfigure:
             log.addHandler(producer)
             log.addHandler(sibling)
             try:
-                with correlation(CORRELATION_ID):
+                with bind_trace(TRACE_ID):
                     log.warning("scoped")
-                    log.warning("explicit", extra={"correlation_id": "caller-value"})
-                log.warning("lifecycle", extra={"correlation_id": "operation-value"})
+                    log.warning("explicit", extra={"trace_id": "caller-value"})
+                log.warning("lifecycle", extra={"trace_id": "operation-value"})
                 log.warning("unscoped")
                 # Format on the listener thread after the producer's scope has exited.
                 with QueueListener(records, consumer):
@@ -191,8 +191,8 @@ class TestConfigure:
                 log.removeHandler(sibling)
 
         assert custom_output.getvalue().splitlines() == [
-            f"{CORRELATION_ID} scoped",
-            f"{CORRELATION_ID} explicit",
+            f"{TRACE_ID.hex} scoped",
+            f"{TRACE_ID.hex} explicit",
             "operation-value lifecycle",
             "- unscoped",
         ]

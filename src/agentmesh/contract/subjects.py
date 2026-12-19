@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from enum import StrEnum
 from typing import Annotated
 
 from pydantic import AfterValidator, StrictStr
@@ -70,6 +71,13 @@ def relay_subject(source: str, destination: str) -> str:
 def agent_subject(name: str) -> str:
     """Return the subject an agent named `name` receives on."""
     return _in_agent_space(name_token(name))
+
+
+def agent_recipient(subject: str) -> str | None:
+    prefix, _, name = subject.partition(SEPARATOR)
+    if prefix == AGENT_PREFIX and name and SEPARATOR not in name:
+        return name
+    return None
 
 
 def subject_pattern(entry: str) -> str:
@@ -136,3 +144,14 @@ def _text(value: object) -> str:
     if not isinstance(value, str):
         raise ContractError(f"{value!r} is not a string")
     return value
+
+
+class ConsumerEvent(StrEnum):
+    MAX_DELIVERIES = "MAX_DELIVERIES"
+    NAKED = "MSG_NAKED"
+    TERMINATED = "MSG_TERMINATED"
+
+
+CONSUMER_ADVISORIES = tuple(
+    f"$JS.EVENT.ADVISORY.CONSUMER.{event}.*.*" for event in ConsumerEvent
+)

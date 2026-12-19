@@ -36,6 +36,8 @@ from agentmesh.runtimes.sandbox import (
     SandboxRuntime,
     UnresolvedAllocation,
 )
+from agentmesh.telemetry import context as ot
+from agentmesh.telemetry import names
 
 if TYPE_CHECKING:
     from agentmesh.credentials.openshell import OpenShellCredentials
@@ -74,6 +76,7 @@ class Grants:
         binding, current = await self.resolve(workspace, profile)
         return self.enrollment.require(binding), current
 
+    @ot.instrument(names.ATTACH)
     async def attach(
         self,
         sandbox: Sandbox,
@@ -112,7 +115,8 @@ class Grants:
         self, sandbox: Sandbox, grant: Grant, expected: ProviderVersion | None = None
     ) -> None:
         request = sandbox.allocation.attach_request
-        assert request is not None
+        if request is None:
+            raise GrantDenied("missing attachment request")
         if sandbox.allocation.volume and expected is None:
             raise GrantDenied("missing provider identity")
         await self._wait(sandbox, request, grant.provider, expected)
@@ -184,6 +188,7 @@ class Grants:
             raise UnresolvedAllocation(row.name)
         return grant, detach
 
+    @ot.instrument(names.DETACH)
     async def revoke(self, sandbox: Sandbox, grant: Grant | None = None) -> None:
         row = sandbox.allocation
         detach = None

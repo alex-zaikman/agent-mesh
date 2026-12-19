@@ -43,4 +43,5 @@ class LogSettings(EnvSettings):
     model_config = SettingsConfigDict(env_prefix="agentmesh_log_")
 
     level: _Level = logging.WARNING
+    otlp_level: _Level = logging.INFO
     format: LogFormat = LogFormat.JSON

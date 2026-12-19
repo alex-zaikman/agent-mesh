@@ -85,6 +85,19 @@ async def main() -> None:
     if sys.argv[1:] == ["mcp", "enable", "mesh"]:
         assert "mesh" in json.loads(Path(".cursor/mcp.json").read_text())["mcpServers"]
         return
+    if os.environ.get("CAPTURE_TELEMETRY"):
+        Path("telemetry.json").write_text(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key.startswith(
+                        ("TRACE", "AGENTMESH_TRACE", "OTEL_", "CLAUDE_CODE_")
+                    )
+                }
+                | {"arguments": sys.argv[1:]}
+            )
+        )
     role, server = configuration()
     role = role.splitlines()[-1]
     wake = json.load(sys.stdin)
@@ -237,11 +250,19 @@ async def main() -> None:
     elif sys.argv[1] == "exec":
         sys.stdout.write(
             json.dumps({"type": "thread.started", "thread_id": session})
-            + '\n{"type":"turn.completed"}\n'
+            + '\n{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":6}}\n'
         )
     else:
         sys.stdout.write(
-            json.dumps({"type": "result", "is_error": False, "session_id": session})
+            json.dumps(
+                {
+                    "type": "result",
+                    "is_error": False,
+                    "session_id": session,
+                    "usage": {"input_tokens": 17, "output_tokens": 6},
+                    "total_cost_usd": 0.01,
+                }
+            )
         )
 
 
