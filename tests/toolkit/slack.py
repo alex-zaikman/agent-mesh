@@ -95,11 +95,11 @@ class SlackPeer:
         )
         assert await self.acks.get() == {"envelope_id": "env"}
 
-    async def message(self, **fields: Any) -> None:
+    async def message(self, *, event_id: str = "id", **fields: Any) -> None:
         await self.emit(
             "events_api",
             team_id="T",
-            event_id="id",
+            event_id=event_id,
             event={
                 "channel": "D1",
                 "channel_type": "im",

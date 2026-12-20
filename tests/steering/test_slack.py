@@ -8,6 +8,7 @@ import pytest
 from slack_sdk.errors import SlackApiError
 
 from agentmesh.steering.chat import Approval, Decision, Reply, Request, Update
+from agentmesh.steering.slack import Slack
 from tests.toolkit.slack import SlackPeer
 
 
@@ -79,6 +80,26 @@ class TestSlack:
             await peer.click(card.id, "opaque")
             assert await anext(peer.inputs) == Decision(
                 "U", root.thread, card.id, "opaque", True
+            )
+
+    async def test_missing_settings_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="missing Slack installation settings"):
+            Slack(
+                app="",
+                workspace="T",
+                owner="U",
+                app_token="app",
+                bot_token="bot",
+            )
+
+    async def test_empty_text_is_dropped(self) -> None:
+        peer = SlackPeer()
+        async with peer.connect():
+            await peer.message(text="   ")
+            await peer.message()
+            thread = "10.000001"
+            assert await anext(peer.inputs) == Request(
+                "U", "T/id", thread, "work", Decimal(thread)
             )
 
     async def test_long_result_uses_multiple_plain_sections(self) -> None:

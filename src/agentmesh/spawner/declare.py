@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import logging
 import shutil
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from decimal import Decimal
 from os import PathLike
 from pathlib import Path
 from tempfile import mkdtemp
@@ -37,6 +39,7 @@ from agentmesh.spawner.harness import installed_config
 from agentmesh.spawner.local import on_text
 from agentmesh.spawner.manager import OWNER
 from agentmesh.spawner.mesh import Mesh, open_mesh
+from agentmesh.steering.chat import Chat, Decision, Reply, Request, Update, now
 
 type Grants = Literal["connected", "explicit"]
 type Handler = Callable[[str], Coroutine[object, object, str | None]]
@@ -44,6 +47,14 @@ type Parent = DeliveryContext | Received | MessageRef
 type HarnessName = Literal["codex", "claude", "cursor"]
 type SkillPath = str | PathLike[str]
 SKILL_FILE = "SKILL.md"
+FRESHNESS = 300
+FUTURE_SKEW = 5
+MAX_EVENTS = 4096
+ALREADY_WORKING = "Already working."
+REPLY_NOT_APPLIED = "Thread replies are not applied. Send a new DM."
+INTAKE_FULL = "Intake full. Please try later."
+
+logger = logging.getLogger(__name__)
 
 PROVIDER_KEYS = (
     "CODEX_API_KEY",
@@ -120,6 +131,13 @@ class Team:
         self._stack: AsyncExitStack | None = None
         self._owner: Agent | None = None
         self._asking = False
+        self._start_lock = asyncio.Lock()
+        self._steering = False
+        self._posting = False
+        self._steer_pending = False
+        self._steer_ask: asyncio.Task[None] | None = None
+        self._steer_runner: asyncio.Task[None] | None = None
+        self._seen: dict[str, Decimal] = {}
         self._reply: asyncio.Future[str] | None = None
         self._failures: dict[UUID, tuple[str, str]] = {}
         self._causes: dict[UUID, AskError] = {}
@@ -192,7 +210,9 @@ class Team:
         budget: Budget | None = None,
     ) -> str:
         """Send `text` to the entry and return the reply."""
-        if self._asking:
+        if self._asking or (
+            self._steer_pending and asyncio.current_task() is not self._steer_ask
+        ):
             raise AskError("an ask is already running")
         self._asking = True
         try:
@@ -253,8 +273,39 @@ class Team:
         if isinstance(opened, Refused):
             raise AskError(str(opened.code))
 
+    async def steer(self, chat: Chat, *, owner: str) -> None:
+        """Ask the entry for each owner request and post the reply."""
+        if not owner.strip():
+            raise AskError("missing owner")
+        chat_owner = getattr(chat, "owner", None)
+        if isinstance(chat_owner, str) and chat_owner != owner:
+            raise AskError(f"chat owner {chat_owner!r} does not match {owner!r}")
+        if self._steering:
+            raise AskError("steer is already running")
+        self._steering = True
+        self._posting = True
+        self._steer_runner = asyncio.current_task()
+        intake: asyncio.Task[None] | None = None
+        try:
+            await self._ensure_started()
+            intake = asyncio.create_task(self._steer_intake(chat, owner))
+            await intake
+        except asyncio.CancelledError:
+            if intake is not None:
+                intake.cancel()
+                await asyncio.gather(intake, return_exceptions=True)
+            raise
+        finally:
+            self._posting = False
+            self._steering = False
+            self._steer_runner = None
+
     async def close(self) -> None:
         """Stop the local mesh this team started."""
+        runner = self._steer_runner
+        if runner is not None and runner is not asyncio.current_task():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
         shutdown = self._shutdown
         self._shutdown = None
         if shutdown is not None and shutdown is not asyncio.current_task():
@@ -269,6 +320,12 @@ class Team:
         self._asking = False
         if stack is not None:
             await stack.aclose()
+        ask = self._steer_ask
+        if ask is not None:
+            ask.cancel()
+            await asyncio.gather(ask, return_exceptions=True)
+            self._steer_ask = None
+            self._steer_pending = False
         if store is not None and self._owned_store:
             shutil.rmtree(store, ignore_errors=True)
         self._owned_store = True
@@ -281,6 +338,10 @@ class Team:
         await self.close()
 
     async def _ensure_started(self) -> None:
+        async with self._start_lock:
+            await self._start_mesh()
+
+    async def _start_mesh(self) -> None:
         if self._mesh is not None:
             return
         self._validate()
@@ -539,6 +600,67 @@ class Team:
         if mesh is None:
             return 0
         return mesh.remaining(task_id)
+
+    async def _steer_intake(self, chat: Chat, owner: str) -> None:
+        started = chat.started_at
+        async for event in chat.inputs():
+            await self._steer_event(chat, owner, started, event)
+
+    async def _steer_event(
+        self,
+        chat: Chat,
+        owner: str,
+        started: Decimal,
+        event: Request | Reply | Decision,
+    ) -> None:
+        if isinstance(event, Decision):
+            return
+        if event.actor != owner:
+            return
+        stamp = now()
+        self._seen = {
+            key: seen for key, seen in self._seen.items() if seen >= stamp - FRESHNESS
+        }
+        if (
+            not event.text.strip()
+            or event.event in self._seen
+            or event.order < max(started, stamp - FRESHNESS)
+            or event.order > stamp + FUTURE_SKEW
+        ):
+            return
+        if len(self._seen) >= MAX_EVENTS:
+            await self._steer_post(chat, event.thread, INTAKE_FULL)
+            return
+        self._seen[event.event] = event.order
+        if isinstance(event, Reply):
+            await self._steer_post(chat, event.thread, REPLY_NOT_APPLIED)
+            return
+        if self._asking or self._steer_pending:
+            await self._steer_post(chat, event.thread, ALREADY_WORKING)
+            return
+        self._steer_pending = True
+        self._steer_ask = asyncio.create_task(self._steer_answer(chat, event))
+
+    async def _steer_answer(self, chat: Chat, event: Request) -> None:
+        try:
+            try:
+                text = await self.ask(event.text)
+            except AskError as error:
+                text = str(error)
+            if self._posting:
+                await self._steer_post(chat, event.thread, text)
+        finally:
+            self._steer_pending = False
+            if self._steer_ask is asyncio.current_task():
+                self._steer_ask = None
+
+    async def _steer_post(self, chat: Chat, thread: str, text: str) -> None:
+        if not self._posting:
+            return
+        try:
+            await chat.post(thread, Update(text))
+        except Exception:
+            logger.exception("failed to post steer reply")
 
 
 async def ask(peer: str, text: str) -> str:
