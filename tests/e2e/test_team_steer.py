@@ -12,7 +12,14 @@ import pytest
 from agentmesh import AskError, Team, ask, codex
 from agentmesh.contract.conversation import Budget
 from agentmesh.runtimes.harness.codex import Codex
-from agentmesh.spawner.declare import FRESHNESS, FUTURE_SKEW, MAX_EVENTS
+from agentmesh.spawner.declare import (
+    ALREADY_WORKING,
+    FRESHNESS,
+    FUTURE_SKEW,
+    INTAKE_FULL,
+    MAX_EVENTS,
+    REPLY_NOT_APPLIED,
+)
 from agentmesh.steering.chat import Request, Update, now
 from agentmesh.steering.slack import MAX_TEXT, OVERSIZE
 from tests.toolkit.chat import LocalChat
@@ -20,10 +27,6 @@ from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.slack import SlackPeer
-
-ALREADY_WORKING = "Already working."
-REPLY_NOT_APPLIED = "Thread replies are not applied. Send a new DM."
-INTAKE_FULL = "Intake full. Please try later."
 
 
 def team_ask_graph() -> Team:
