@@ -36,6 +36,9 @@ CAPACITY = 128
 MAX_CARDS = 512
 SECTION_SIZE = 3000
 MAX_TEXT = 39000
+OVERSIZE = (
+    "Manager output exceeds Slack limits. Ask for a shorter response in a new DM."
+)
 
 
 class Button(StrEnum):
@@ -232,9 +235,7 @@ class Slack:
         if not isinstance(message, Approval) and len(message.text) > MAX_TEXT:
             await self.post(
                 thread,
-                Update(
-                    "Manager output exceeds Slack limits. Ask for a shorter response in a new DM."
-                ),
+                Update(OVERSIZE),
             )
             raise ValueError("oversize Slack message")
         content = blocks(message)

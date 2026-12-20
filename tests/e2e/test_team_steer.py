@@ -14,16 +14,13 @@ from agentmesh.contract.conversation import Budget
 from agentmesh.runtimes.harness.codex import Codex
 from agentmesh.spawner.declare import FRESHNESS, FUTURE_SKEW, MAX_EVENTS
 from agentmesh.steering.chat import Request, Update, now
-from agentmesh.steering.slack import MAX_TEXT
+from agentmesh.steering.slack import MAX_TEXT, OVERSIZE
 from tests.toolkit.chat import LocalChat
 from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.slack import SlackPeer
 
-OVERSIZE = (
-    "Manager output exceeds Slack limits. Ask for a shorter response in a new DM."
-)
 ALREADY_WORKING = "Already working."
 REPLY_NOT_APPLIED = "Thread replies are not applied. Send a new DM."
 INTAKE_FULL = "Intake full. Please try later."
@@ -566,9 +563,11 @@ class TestTeamSteer:
             try:
                 thread = await live_dm(peer, "hello", "long")
                 await peer.expect(thread, OVERSIZE)
+                assert calls["n"] == 1
                 later = f"{now():.9f}"
                 await peer.message(event_id="short", ts=later, text="ok")
                 await peer.expect(later, "ok")
+                assert calls["n"] == 2
             finally:
                 steering.cancel()
                 await asyncio.gather(steering, return_exceptions=True)

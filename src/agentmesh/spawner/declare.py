@@ -647,6 +647,9 @@ class Team:
                 text = await self.ask(event.text)
             except AskError as error:
                 text = str(error)
+            # The mesh ask is finished; a later DM that already sees the reply
+            # must be able to start the next ask while this post is in flight.
+            self._steer_pending = False
             if self._posting:
                 await self._steer_post(chat, event.thread, text)
         finally:
