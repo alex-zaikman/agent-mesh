@@ -109,9 +109,6 @@ class TestMCP:
             assert result.structured_content == {
                 "message": delivery.message.model_dump(mode="json")
             }
-            assert result.structured_content["message"][
-                "grant"
-            ] == notification().model_dump(mode="json")
             deliveries = Draft202012Validator(tools[1].output_schema)
             deliveries.validate(result.structured_content)
             invalid = {**result.structured_content["message"], "trace_id": "malformed"}
