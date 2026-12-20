@@ -9,12 +9,14 @@ from uuid import uuid7
 import pytest
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.contract.presets import collaboration
 from agentmesh.logs.context import bind_trace, current_delivery, message_context
+from agentmesh.runtimes.channel import encode_wake
 from agentmesh.runtimes.daemon import DaemonRuntime
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
 from tests.toolkit.daemons import DaemonProgram
-from tests.toolkit.messages import redelivery
+from tests.toolkit.messages import received, redelivery
 from tests.toolkit.processes import guard_process_test
 
 
@@ -137,6 +139,39 @@ class TestDaemon:
         await daemon.command("accepted")
         await daemon.command("done")
         await second
+
+    def test_wake_with_a_grant_accepts_a_payload_that_fills_the_byte_limit(
+        self,
+    ) -> None:
+        with message_context(received(grant=collaboration())):
+            empty = encode_wake(1, "")
+            fitted = encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - len(empty)))
+
+        assert len(fitted) == MAX_ENVELOPE_BYTES
+
+    def test_wake_with_a_grant_rejects_a_payload_one_byte_over_the_limit(
+        self,
+    ) -> None:
+        with message_context(received(grant=collaboration())):
+            empty = encode_wake(1, "")
+            with pytest.raises(ValueError, match="byte limit"):
+                encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - len(empty) + 1))
+
+    def test_wake_without_a_grant_accepts_a_payload_that_fills_the_byte_limit(
+        self,
+    ) -> None:
+        empty = encode_wake(1, "")
+        bare = encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - len(empty)))
+
+        assert len(bare) == MAX_ENVELOPE_BYTES
+
+    def test_wake_with_a_grant_rejects_a_payload_that_fits_without_one(self) -> None:
+        payload = "x" * (MAX_ENVELOPE_BYTES - len(encode_wake(1, "")))
+        with (
+            message_context(received(grant=collaboration())),
+            pytest.raises(ValueError, match="byte limit"),
+        ):
+            encode_wake(1, payload)
 
     @guard_process_test
     async def test_request_budget_counts_utf8_bytes_and_newline(

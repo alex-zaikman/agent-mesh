@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from pathlib import Path
 from time import time
@@ -10,6 +11,7 @@ from time import time
 from agentmesh.bridge.client import BridgeClient
 from agentmesh.contract.conversation import DEFAULT_CEILING, Budget
 from agentmesh.contract.protocol import Received
+from agentmesh.contract.trace import DeliveryContext
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.spawner import (
     AgentNotice,
@@ -24,7 +26,7 @@ from agentmesh.spawner import (
 from tests.toolkit.clock import EpochClock, loop_clock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
-from tests.toolkit.meshes import require_receipt
+from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.servers import pinned
 
 TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
@@ -237,3 +239,29 @@ class TestHarnessAsk:
                     seen.append(payload)
             assert seen[0] == "abc"
             assert seen[-1] == "aside"
+
+    async def test_wake_delivery_includes_the_holder_grant(
+        self, tmp_path: Path
+    ) -> None:
+        finished = asyncio.Event()
+        grant = presets.notification()
+        config = Harnesses(tmp_path).config("lead")
+        owner = Participant()
+
+        def observe(delivery: DeliveryContext, payload: str) -> None:
+            finished.set()
+
+        async with open_mesh(pinned(), settings=TURN) as mesh:
+            await owner.spawn(mesh, "owner", durable=False, can_talk_to=["lead"])
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner"]),
+                harness="codex",
+                config=config,
+                on_turn=observe,
+            )
+            await owner.send("lead", "work", delegates={"lead": grant})
+            async with asyncio.timeout(20):
+                await finished.wait()
+
+        wake = json.loads((config.workspace / "wake.json").read_text())
+        assert wake["delivery"]["grant"] == grant.model_dump(mode="json")

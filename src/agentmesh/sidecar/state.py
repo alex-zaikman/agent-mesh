@@ -449,4 +449,5 @@ class Task(BaseModel):
             delivery_attempt=item.attempt,
             actions=actions,
             status=status,
+            grant=self.delegates.get(worker),
         )

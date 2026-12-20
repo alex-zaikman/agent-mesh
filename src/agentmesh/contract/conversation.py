@@ -6,14 +6,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, NewType, Self
+from typing import Annotated, Any, NewType, Self
 
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ValidateAs,
+    WithJsonSchema,
     WrapSerializer,
     model_validator,
 )
@@ -182,6 +184,57 @@ class Conversation(BaseModel):
         if choices := available.get(role):
             return Decision(Status.READY, choices)
         return Decision(Status.WAITING if any(available.values()) else Status.EXHAUSTED)
+
+
+def _closed_grant(value: object) -> object:
+    """Require every conversation field when a nested grant arrives as JSON."""
+    if isinstance(value, dict):
+        missing = [name for name in Conversation.model_fields if name not in value]
+        if missing:
+            raise ValueError(f"missing fields: {', '.join(missing)}")
+    return value
+
+
+def _inline_schema(node: object, defs: Mapping[str, Any]) -> object:
+    """Replace local `$ref` values so nested maps stay on the grant record."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            resolved = _inline_schema(defs[ref.removeprefix("#/$defs/")], defs)
+            extra = {
+                key: _inline_schema(value, defs)
+                for key, value in node.items()
+                if key != "$ref"
+            }
+            if isinstance(resolved, dict):
+                return {**resolved, **extra}
+            return resolved
+        return {key: _inline_schema(value, defs) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_inline_schema(item, defs) for item in node]
+    return node
+
+
+def _grant_record_schema() -> dict[str, Any]:
+    """Describe a nested grant as a closed conversation record, including limits."""
+    generated = Conversation.model_json_schema(mode="serialization")
+    defs = generated.pop("$defs")
+    record = _inline_schema(generated, defs)
+    if not isinstance(record, dict):
+        raise TypeError("conversation schema must be an object")
+    record["required"] = list(Conversation.model_fields)
+    record["additionalProperties"] = False
+    return record
+
+
+HeldGrant = Annotated[
+    Conversation | None,
+    BeforeValidator(_closed_grant),
+    WithJsonSchema(
+        {"anyOf": [_grant_record_schema(), {"type": "null"}]},
+        mode="serialization",
+    ),
+]
 
 
 def _reachable(

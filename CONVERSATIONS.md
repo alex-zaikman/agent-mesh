@@ -146,10 +146,14 @@ opened = await mesh.start_task(
 )
 ```
 
-The writer can now call `await bridge.delegate(reviewer.name, draft)`. The
-grant does not widen `can_talk_to`: the writer still needs permission to
-reach the reviewer. A delegation without a grant is refused with the code
-`grant`; one to an agent outside `can_talk_to` is refused with `permission`.
+The writer can now call `await bridge.delegate(reviewer.name, draft)`. Each
+delivery shows this recipient’s grant on the task as `grant`: the
+conversation its delegated work follows, or `null` when this agent holds
+none. `actions` still lists only reply kinds and targets. The grant does
+not name a peer and does not widen `can_talk_to`: the writer still needs
+permission to reach the reviewer. A delegation without a grant is refused
+with the code `grant`; one to an agent outside `can_talk_to` is refused
+with `permission`.
 
 A receipt confirms that the sidecar accepted and published the message. It
 does not confirm that the recipient is running.

@@ -70,6 +70,7 @@ class Work:
             "actions": [],
             "delivery_attempt": 1,
             "in_reply_to": None,
+            "grant": None,
         }
 
 

@@ -97,6 +97,7 @@ def received(**fields: Any) -> Received:
             "delivery_attempt": 1,
             "status": Status.WAITING,
             "actions": (),
+            "grant": None,
             **fields,
         }
     )
