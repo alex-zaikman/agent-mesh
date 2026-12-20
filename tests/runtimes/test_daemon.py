@@ -160,14 +160,13 @@ class TestDaemon:
     def test_wake_without_a_grant_accepts_a_payload_that_fills_the_byte_limit(
         self,
     ) -> None:
-        overhead = len(b'{"type":"wake","id":1,"payload":"","trace_id":null}\n')
-        bare = encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - overhead))
+        empty = encode_wake(1, "")
+        bare = encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - len(empty)))
 
         assert len(bare) == MAX_ENVELOPE_BYTES
 
     def test_wake_with_a_grant_rejects_a_payload_that_fits_without_one(self) -> None:
-        overhead = len(b'{"type":"wake","id":1,"payload":"","trace_id":null}\n')
-        payload = "x" * (MAX_ENVELOPE_BYTES - overhead)
+        payload = "x" * (MAX_ENVELOPE_BYTES - len(encode_wake(1, "")))
         with (
             message_context(received(grant=collaboration())),
             pytest.raises(ValueError, match="byte limit"),
