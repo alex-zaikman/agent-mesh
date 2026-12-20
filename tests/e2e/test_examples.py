@@ -193,3 +193,51 @@ class TestExamples:
         assert title in readme
         assert TEAM_ASK_REPLY in readme
         assert "peers=" in readme
+        assert "OPENAI_API_KEY" in readme
+
+    @pytest.mark.parametrize(
+        "example",
+        ["team_harness/main.py", "team_mixed/main.py"],
+    )
+    def test_harness_team_example_accepts_openai_key_when_codex_key_is_absent(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        example: str,
+    ) -> None:
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        clients = Harnesses(tmp_path)
+        result = run_example_result(
+            example,
+            env={
+                "PATH": clients.path_with(
+                    **{
+                        "codex": clients.binary,
+                        "claude": clients.binary,
+                        Cursor.command: clients.binary,
+                    }
+                ),
+                "OPENAI_API_KEY": "scripted",
+                "ANTHROPIC_API_KEY": "scripted",
+                "CURSOR_API_KEY": "scripted",
+            },
+        )
+        assert TEAM_ASK_REPLY in result.stdout
+        assert result.stderr == ""
+
+    @pytest.mark.parametrize(
+        "example",
+        ["team_harness/main.py", "team_mixed/main.py"],
+    )
+    def test_harness_example_prompts_state_the_reverse_and_review_contract(
+        self, example: str
+    ) -> None:
+        source = (REPO_ROOT / "examples" / example).read_text()
+        assert "Reverse the characters of the received task text" in source
+        assert "Reply with only ok: and a space, then the received text." in source
+
+    def test_harness_lead_prompt_asks_developer_then_reviewer(self) -> None:
+        source = (REPO_ROOT / "examples/team_harness/main.py").read_text()
+        assert "Ask developer to reverse the characters of the task text" in source
+        assert "then ask reviewer to review that reversed text" in source
