@@ -137,6 +137,21 @@ class TestExamples:
         assert "Team ask" in readme
         assert TEAM_ASK_REPLY in readme
 
+    def test_team_slack_readme_names_the_dm_that_yields_the_reviewed_reply(
+        self,
+    ) -> None:
+        readme = (REPO_ROOT / "examples/team_slack/README.md").read_text()
+        assert "DM `reverse a string`" in readme
+        assert f"Expect `{TEAM_ASK_REPLY}`" in readme
+
+    def test_team_slack_readme_exports_the_slack_settings(self) -> None:
+        readme = (REPO_ROOT / "examples/team_slack/README.md").read_text()
+        assert "export SLACK_APP_ID=" in readme
+        assert "export SLACK_WORKSPACE_ID=" in readme
+        assert "export SLACK_OWNER_ID=" in readme
+        assert "export SLACK_APP_TOKEN=" in readme
+        assert "export SLACK_BOT_TOKEN=" in readme
+
     def test_team_echo_example_prints_hello(self, managed_broker: Path) -> None:
         result = run_example_result("team_echo/main.py")
         readme = (REPO_ROOT / "examples/team_echo/README.md").read_text()
