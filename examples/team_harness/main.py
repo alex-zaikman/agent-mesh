@@ -7,8 +7,11 @@ import os
 
 from agentmesh import Team, claude, codex, cursor
 
+codex_api_key = os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY")
+if not codex_api_key:
+    raise KeyError("CODEX_API_KEY")
 provider_env = {
-    "CODEX_API_KEY": os.environ.get("CODEX_API_KEY") or os.environ["OPENAI_API_KEY"],
+    "CODEX_API_KEY": codex_api_key,
     "ANTHROPIC_API_KEY": os.environ["ANTHROPIC_API_KEY"],
     "CURSOR_API_KEY": os.environ["CURSOR_API_KEY"],
 }

@@ -230,14 +230,40 @@ class TestExamples:
         "example",
         ["team_harness/main.py", "team_mixed/main.py"],
     )
-    def test_harness_example_prompts_state_the_reverse_and_review_contract(
-        self, example: str
+    def test_harness_team_example_names_codex_key_when_no_provider_key_is_set(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        example: str,
     ) -> None:
-        source = (REPO_ROOT / "examples" / example).read_text()
-        assert "Reverse the characters of the received task text" in source
-        assert "Reply with only ok: and a space, then the received text." in source
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        clients = Harnesses(tmp_path)
+        with pytest.raises(subprocess.CalledProcessError) as stopped:
+            run_example_result(
+                example,
+                env={
+                    "PATH": clients.path_with(
+                        **{
+                            "codex": clients.binary,
+                            "claude": clients.binary,
+                            Cursor.command: clients.binary,
+                        }
+                    ),
+                    "ANTHROPIC_API_KEY": "scripted",
+                    "CURSOR_API_KEY": "scripted",
+                },
+            )
+        assert "KeyError: 'CODEX_API_KEY'" in stopped.value.stderr
 
-    def test_harness_lead_prompt_asks_developer_then_reviewer(self) -> None:
-        source = (REPO_ROOT / "examples/team_harness/main.py").read_text()
-        assert "Ask developer to reverse the characters of the task text" in source
-        assert "then ask reviewer to review that reversed text" in source
+    def test_harness_lead_skill_follows_the_team_prompt(self) -> None:
+        skill = (REPO_ROOT / "examples/team_harness/echo-skill/SKILL.md").read_text()
+        assert skill == (
+            "---\n"
+            "name: echo-skill\n"
+            "description: Sample skill copied into the lead home.\n"
+            "---\n"
+            "\n"
+            "This skill is installed for the lead. Follow the team prompt.\n"
+        )
