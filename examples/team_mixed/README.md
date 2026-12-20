@@ -7,6 +7,6 @@ A Python lead with Codex and Cursor peers. Same edges as team_ask. Lead asks dev
     export CURSOR_API_KEY=...
     python examples/team_mixed/main.py
 
-Talk topology is named `peers=`.
+`OPENAI_API_KEY` may stand in when `CODEX_API_KEY` is unset. Talk topology is named `peers=`.
 
 Expect `ok: gnirts a esrever`.

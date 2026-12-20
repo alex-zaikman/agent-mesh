@@ -7,8 +7,11 @@ import os
 
 from agentmesh import Team, ask, codex, cursor
 
+codex_api_key = os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY")
+if not codex_api_key:
+    raise KeyError("CODEX_API_KEY")
 provider_env = {
-    "CODEX_API_KEY": os.environ["CODEX_API_KEY"],
+    "CODEX_API_KEY": codex_api_key,
     "CURSOR_API_KEY": os.environ["CURSOR_API_KEY"],
 }
 
@@ -23,12 +26,23 @@ async def main() -> None:
     team.add("lead", lead, peers=["developer", "reviewer"])
     team.add(
         "developer",
-        codex(prompt="You reverse the task."),
+        codex(
+            prompt=(
+                "You reverse the task.\n"
+                "Reverse the characters of the received task text and reply "
+                "with only that reversed text."
+            )
+        ),
         peers=["lead", "reviewer"],
     )
     team.add(
         "reviewer",
-        cursor(prompt="You review the result."),
+        cursor(
+            prompt=(
+                "You review the result.\n"
+                "Reply with only ok: and a space, then the received text."
+            )
+        ),
         peers=["lead", "developer"],
     )
     team.entry("lead")

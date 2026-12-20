@@ -193,3 +193,77 @@ class TestExamples:
         assert title in readme
         assert TEAM_ASK_REPLY in readme
         assert "peers=" in readme
+        assert "OPENAI_API_KEY" in readme
+
+    @pytest.mark.parametrize(
+        "example",
+        ["team_harness/main.py", "team_mixed/main.py"],
+    )
+    def test_harness_team_example_accepts_openai_key_when_codex_key_is_absent(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        example: str,
+    ) -> None:
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        clients = Harnesses(tmp_path)
+        result = run_example_result(
+            example,
+            env={
+                "PATH": clients.path_with(
+                    **{
+                        "codex": clients.binary,
+                        "claude": clients.binary,
+                        Cursor.command: clients.binary,
+                    }
+                ),
+                "OPENAI_API_KEY": "scripted",
+                "ANTHROPIC_API_KEY": "scripted",
+                "CURSOR_API_KEY": "scripted",
+            },
+        )
+        assert TEAM_ASK_REPLY in result.stdout
+        assert result.stderr == ""
+
+    @pytest.mark.parametrize(
+        "example",
+        ["team_harness/main.py", "team_mixed/main.py"],
+    )
+    def test_harness_team_example_names_codex_key_when_no_provider_key_is_set(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        example: str,
+    ) -> None:
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        clients = Harnesses(tmp_path)
+        with pytest.raises(subprocess.CalledProcessError) as stopped:
+            run_example_result(
+                example,
+                env={
+                    "PATH": clients.path_with(
+                        **{
+                            "codex": clients.binary,
+                            "claude": clients.binary,
+                            Cursor.command: clients.binary,
+                        }
+                    ),
+                    "ANTHROPIC_API_KEY": "scripted",
+                    "CURSOR_API_KEY": "scripted",
+                },
+            )
+        assert "KeyError: 'CODEX_API_KEY'" in stopped.value.stderr
+
+    def test_harness_lead_skill_follows_the_team_prompt(self) -> None:
+        skill = (REPO_ROOT / "examples/team_harness/echo-skill/SKILL.md").read_text()
+        assert skill == (
+            "---\n"
+            "name: echo-skill\n"
+            "description: Sample skill copied into the lead home.\n"
+            "---\n"
+            "\n"
+            "This skill is installed for the lead. Follow the team prompt.\n"
+        )

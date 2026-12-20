@@ -186,6 +186,8 @@ async def main() -> None:
         if os.environ.get(PLAY_ENV) == DEV_TEAM:
             receipt = await dev_team(call, delivery, current, parent)
         elif team and role in ("reverse", "You reverse the task."):
+            if role == "You reverse the task.":
+                assert "Reverse the characters of the received task text" in full_role
             receipt = await call(
                 "send_message",
                 **parent,
@@ -193,6 +195,11 @@ async def main() -> None:
                 payload=wake["payload"][::-1],
             )
         elif team and role in ("review", "You review the result."):
+            if role == "You review the result.":
+                assert (
+                    "Reply with only ok: and a space, then the received text."
+                    in full_role
+                )
             receipt = await call(
                 "send_message",
                 **parent,
@@ -200,6 +207,10 @@ async def main() -> None:
                 payload=f"ok: {wake['payload']}",
             )
         elif team and role == "You lead.":
+            assert (
+                "Ask developer to reverse the characters of the task text" in full_role
+            )
+            assert "then ask reviewer to review that reversed text" in full_role
             written = await ask_peer(client, "developer", wake["payload"], parent)
             reviewed = await ask_peer(client, "reviewer", written, parent)
             receipt = await call(
