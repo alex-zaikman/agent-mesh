@@ -129,8 +129,20 @@ def _route(
             return Reason.KIND
 
 
+def _grant_overhead(task: Task) -> int:
+    """Reserve the largest grant a recipient of this task may be shown."""
+    return max(
+        (len(grant.model_dump_json().encode()) for grant in task.delegates.values()),
+        default=0,
+    )
+
+
 def _encode(
-    message: Envelope, route: Route, sender_subject: str, max_payload: int
+    message: Envelope,
+    route: Route,
+    sender_subject: str,
+    max_payload: int,
+    task: Task,
 ) -> bytes:
     encoded = encode_envelope(message)
     if (
@@ -140,7 +152,7 @@ def _encode(
     ):
         raise ProtocolError("message exceeds route limits")
     # Progress can unlock a larger action list on redelivery.
-    overhead = WAKE_CONTEXT_ALLOWANCE
+    overhead = WAKE_CONTEXT_ALLOWANCE + _grant_overhead(task)
     if not message.done:
         choices = max(
             len(options)
@@ -184,7 +196,7 @@ def reserve_publication(
         hops=route.hops,
         in_reply_to=request.in_reply_to if isinstance(request, Send) else None,
     )
-    encoded = _encode(message, route, contract.subject, max_payload)
+    encoded = _encode(message, route, contract.subject, max_payload, task)
     task.sends[operation_key(contract.name, request.operation_id)] = Publication(
         credential_profile=request.credential_profile
         if isinstance(request, Opening)

@@ -43,6 +43,23 @@ class TestWireSchema:
 
         assert {ENVELOPE, REQUEST, RESPONSE, *frames} <= wire_schema()["$defs"].keys()
 
+    def test_received_grant_requires_a_closed_conversation_including_limits(
+        self,
+    ) -> None:
+        received = wire_schema()["$defs"]["Received"]
+        grant = received["properties"]["grant"]["anyOf"][0]
+
+        assert "grant" in received["required"]
+        assert (sorted(grant["required"]), grant["additionalProperties"]) == (
+            sorted(grant["properties"]),
+            False,
+        )
+        assert "limits" in grant["required"]
+        assert grant["properties"]["rules"]["type"] == "object"
+        assert grant["properties"]["limits"]["type"] == "object"
+        assert "$ref" not in grant["properties"]["rules"]
+        assert "$ref" not in grant["properties"]["limits"]
+
     def test_every_object_requires_all_its_fields_and_allows_no_other(self) -> None:
         objects = {
             name: definition

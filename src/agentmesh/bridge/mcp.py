@@ -225,7 +225,7 @@ class Shim:
         definitions = (
             _define(
                 SEND_TOOL,
-                "Choose a kind from the delivery actions. Closed conversations allow no replies. Delegate only with a grant.",
+                "Choose a kind from the delivery actions. Closed conversations allow no replies. Read grant on the delivery; delegate only when it is present.",
                 SendArguments,
                 SendResult,
                 self._send,

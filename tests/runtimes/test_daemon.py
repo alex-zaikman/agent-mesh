@@ -9,12 +9,14 @@ from uuid import uuid7
 import pytest
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.contract.presets import collaboration
 from agentmesh.logs.context import bind_trace, current_delivery, message_context
+from agentmesh.runtimes.channel import encode_wake
 from agentmesh.runtimes.daemon import DaemonRuntime
 from agentmesh.runtimes.errors import LifecycleError
 from agentmesh.runtimes.runtime import Runtime
 from tests.toolkit.daemons import DaemonProgram
-from tests.toolkit.messages import redelivery
+from tests.toolkit.messages import received, redelivery
 from tests.toolkit.processes import guard_process_test
 
 
@@ -137,6 +139,26 @@ class TestDaemon:
         await daemon.command("accepted")
         await daemon.command("done")
         await second
+
+    def test_wake_counts_the_grant_and_repeated_payload_against_the_byte_limit(
+        self,
+    ) -> None:
+        grant = collaboration()
+        with message_context(received(grant=grant)):
+            empty = encode_wake(1, "")
+            room = MAX_ENVELOPE_BYTES - len(empty)
+            fitted = encode_wake(1, "x" * room)
+            assert len(fitted) == MAX_ENVELOPE_BYTES
+            with pytest.raises(ValueError, match="byte limit"):
+                encode_wake(1, "x" * (room + 1))
+        overhead = len(b'{"type":"wake","id":1,"payload":"","trace_id":null}\n')
+        bare = "x" * (MAX_ENVELOPE_BYTES - overhead)
+        assert len(encode_wake(1, bare)) == MAX_ENVELOPE_BYTES
+        with (
+            message_context(received(grant=grant)),
+            pytest.raises(ValueError, match="byte limit"),
+        ):
+            encode_wake(1, bare)
 
     @guard_process_test
     async def test_request_budget_counts_utf8_bytes_and_newline(

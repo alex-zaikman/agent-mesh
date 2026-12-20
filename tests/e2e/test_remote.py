@@ -124,12 +124,18 @@ async def test_named_remote_reply(tmp_path: Path, modes: tuple[bool, bool]) -> N
         team = Team(mesh)
         group.create_task(serve_worker(b, "owner", ROUTE, worker.start))
         proxy = await team.attach_remote(a, "owner", PEER, ROUTE)
+        grant = presets.notification()
         opening = await mesh.start_task(
-            owner, "peer", "question", conversation=presets.request_reply()
+            owner,
+            "peer",
+            "question",
+            conversation=presets.request_reply(),
+            delegates={"peer": grant},
         )
         parent = await worker.messages.get()
-        assert (parent.message_id, await worker.turns.get()) == (
+        assert (parent.message_id, parent.grant, await worker.turns.get()) == (
             opening.message_id,
+            grant,
             "question",
         )
         await worker.reply(parent, Kind.RESULT, "reply")

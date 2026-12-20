@@ -37,6 +37,23 @@ WORKER = SpawnContract("worker", can_talk_to=("source",))
 
 
 class TestDedicatedTurns:
+    async def test_relay_start_carries_the_admitted_grant(
+        self, mesh: Mesh, tmp_path: Path
+    ) -> None:
+        grant = presets.notification()
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path) as (peer, factory),
+        ):
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory)
+            await source.send("worker", "work", delegates={"worker": grant})
+            start = await peer.started.get()
+
+            assert start.delivery.grant == grant
+            await worker.stop()
+
     async def test_profile_only_on_approved_opening(
         self, mesh: Mesh, tmp_path: Path
     ) -> None:

@@ -58,12 +58,9 @@ CODE_REVIEW = Conversation(
     limits={CHANGES: 1},
 )
 
-# A delivery lists reply kinds only, so each role announces its delegation grant.
-GRANTED = "This task grants that delegation even though the delivery's actions omit it."
-
 DEVELOPER_ROLE = f"""You are the developer on a small team. Work only through the mesh tool.
 A request from {LEAD} describes a change. Write it as a unified diff and
-submit it with the action {{"delegate_to": "{REVIEWER}"}}. {GRANTED}
+submit it with the action {{"delegate_to": "{REVIEWER}"}}.
 On {CHANGES}, reply to that message with {Kind.REVISION} and the full revised diff.
 On {APPROVE} or {REJECT}, reply to the original request from {LEAD}, using its
 message ID and conversation ID, with {Kind.RESULT} and a one-line outcome.
@@ -73,7 +70,7 @@ REVIEWER_ROLE = f"""You are the code reviewer on a small team. Work only through
 Each message from {DEVELOPER} is a diff. Choose one reply from the delivery's actions.
 If it needs work and {CHANGES} is available, reply {CHANGES} with specific feedback.
 If it is acceptable, first send the diff unchanged with the action
-{{"delegate_to": "{RELEASE}"}}, then reply {APPROVE}. {GRANTED}
+{{"delegate_to": "{RELEASE}"}}, then reply {APPROVE}.
 Otherwise reply {REJECT} with the reason."""
 
 

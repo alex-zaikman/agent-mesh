@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Callable
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.errors import ProtocolError
+from agentmesh.contract.presets import notification
 from agentmesh.contract.protocol import (
     MAX_DETAIL_CHARS,
     MAX_FRAME_BYTES,
@@ -21,6 +24,7 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
+from agentmesh.contract.remote import Assignment, Binding, Packet, Wake, packet
 from agentmesh.contract.wire import MAX_COUNT, UnknownFields
 from tests.contract.cases import MALFORMED_BYTES, missing_each_field
 from tests.toolkit.checks import failed_fields
@@ -43,6 +47,11 @@ from tests.toolkit.messages import (
 
 REQUESTS = [a_send(), a_wait(), a_wait_reply()]
 RESPONSES = [a_sent(), a_delivery(), a_failure()]
+HELD_GRANT = notification().model_dump(mode="json")
+GRANT_WITHOUT_LIMITS = {
+    key: value for key, value in HELD_GRANT.items() if key != "limits"
+}
+GRANT_WITH_UNKNOWN = {**HELD_GRANT, "extra": 1}
 
 INVALID_REQUEST_VALUES = [
     pytest.param(a_send, "id", -1, id="id-negative"),
@@ -109,7 +118,7 @@ class TestWireProtocol:
                 b'{"type":"delivery","id":2,"message":{'
                 b'"id":"01a258c6-89b3-7527-854f-558b3f537cf6",'
                 b'"trace_id":"01a258c689b37527854f558b3f537cf6","sender":"worker-1",'
-                b'"target":"agent.coordinator","payload":"hi","hops":1,"task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":null,"kind":"request","done":false,"delivery_attempt":1,"actions":[],"status":"waiting"}}\n',
+                b'"target":"agent.coordinator","payload":"hi","hops":1,"task_id":"01a258c6-89b3-7527-854f-558b3f537cf6","operation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","conversation_id":"01a258c6-89b3-7527-854f-558b3f537cf6","in_reply_to":null,"kind":"request","done":false,"delivery_attempt":1,"actions":[],"status":"waiting","grant":null}}\n',
                 id="delivery",
             ),
             pytest.param(
@@ -149,6 +158,10 @@ class TestWireProtocol:
         [
             pytest.param(a_sent(), id="sent"),
             pytest.param(a_delivery(), id="delivery"),
+            pytest.param(
+                a_delivery(message=received(grant=notification())),
+                id="delivery-grant",
+            ),
             pytest.param(a_delivery(message=None), id="delivery-no-message"),
             pytest.param(a_failure(code=FailureCode.SEND_REFUSED), id="send-refused"),
             pytest.param(
@@ -397,6 +410,51 @@ class TestWireProtocol:
     def test_delivery_of_a_broken_envelope_is_rejected(self, message: bytes) -> None:
         with pytest.raises(ProtocolError):
             decode_response(wire_line(a_delivery(), message=Raw(message)))
+
+    @pytest.mark.parametrize(
+        "grant",
+        [
+            pytest.param(GRANT_WITHOUT_LIMITS, id="missing-limits"),
+            pytest.param(GRANT_WITH_UNKNOWN, id="unknown-field"),
+        ],
+    )
+    def test_bridge_rejects_an_incomplete_nested_grant(
+        self, grant: dict[str, object]
+    ) -> None:
+        message = received(grant=notification())
+
+        with pytest.raises(ProtocolError):
+            decode_response(
+                wire_line(a_delivery(), message=Raw(wire_line(message, grant=grant)))
+            )
+
+    @pytest.mark.parametrize(
+        "grant",
+        [
+            pytest.param(GRANT_WITHOUT_LIMITS, id="missing-limits"),
+            pytest.param(GRANT_WITH_UNKNOWN, id="unknown-field"),
+        ],
+    )
+    def test_remote_worker_rejects_an_incomplete_nested_grant(
+        self, grant: dict[str, object]
+    ) -> None:
+        wake = received(grant=notification())
+        frame = Packet(
+            lease=1,
+            worker=True,
+            source="owner",
+            destination="peer",
+            binding=Binding(owner="owner", name="peer", requester="manager"),
+            generation=KNOWN_ID,
+            peer=KNOWN_ID,
+            index=0,
+            body=Wake(assignment=Assignment.for_wake(uuid4(), wake), wake=wake),
+        )
+        broken = frame.model_dump(mode="json")
+        broken["body"]["wake"]["grant"] = grant
+
+        with pytest.raises(ProtocolError):
+            packet(json.dumps(broken).encode())
 
     @pytest.mark.parametrize(
         ("frame", "decode"),

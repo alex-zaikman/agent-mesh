@@ -14,7 +14,7 @@ from uuid import UUID
 from pydantic import Field, TypeAdapter, model_validator
 
 from agentmesh.contract.approval import Consent, Proposal
-from agentmesh.contract.conversation import Actions, MessageKind, Status
+from agentmesh.contract.conversation import Actions, HeldGrant, MessageKind, Status
 from agentmesh.contract.envelope import Envelope, Message
 from agentmesh.contract.files import StateReply, StateRequest
 from agentmesh.contract.team import (
@@ -156,6 +156,7 @@ class Received(Message[UUID]):
     delivery_attempt: DeliveryAttempt
     actions: Actions
     status: Status
+    grant: HeldGrant
 
     @property
     def message_id(self) -> UUID:

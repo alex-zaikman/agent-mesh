@@ -29,6 +29,7 @@ from agentmesh.spawner import (
     Mesh,
     MeshClosed,
     NoticeKind,
+    Received,
     Role,
     open_mesh,
     presets,
@@ -151,6 +152,85 @@ class TestConversations:
             ).code is Reason.CLOSED
             await a.send("worker", "marker")
             assert [await b.next() for _ in range(3)] == ["work", "second", "marker"]
+
+    async def test_holder_reads_the_stored_grant_on_the_opener(
+        self, mesh: Mesh
+    ) -> None:
+        author, worker = Participant(), Participant()
+        grant = presets.notification()
+        await author.spawn(mesh, "author", durable=False, can_talk_to=["worker"])
+        await worker.spawn(mesh, "worker", durable=False, can_talk_to=["author"])
+        await author.send("worker", "work", delegates={"worker": grant})
+        parent = await worker.messages.get()
+
+        assert parent.grant == grant
+        assert parent.actions == tuple(
+            Action(kind=k, target="agent.author")
+            for k in ("question", "update", "result")
+        )
+
+    async def test_requester_reads_no_grant_unless_the_task_granted_them(
+        self, mesh: Mesh
+    ) -> None:
+        author, worker = Participant(), Participant()
+        await author.spawn(mesh, "author", durable=False, can_talk_to=["worker"])
+        await worker.spawn(mesh, "worker", durable=False, can_talk_to=["author"])
+        await author.send(
+            "worker", "work", delegates={"worker": presets.notification()}
+        )
+        await worker.reply(await worker.messages.get(), Kind.RESULT, "done")
+
+        assert (await author.messages.get()).grant is None
+
+    async def test_requester_reads_their_own_grant_on_the_reply(
+        self, mesh: Mesh
+    ) -> None:
+        author, worker = Participant(), Participant()
+        grant = presets.notification()
+        await author.spawn(mesh, "author", durable=False, can_talk_to=["worker"])
+        await worker.spawn(mesh, "worker", durable=False, can_talk_to=["author"])
+        await author.send(
+            "worker",
+            "work",
+            delegates={"worker": grant, "author": grant},
+        )
+        await worker.reply(await worker.messages.get(), Kind.RESULT, "done")
+
+        assert (await author.messages.get()).grant == grant
+
+    async def test_handler_reads_the_same_grant_as_the_admitted_delivery(
+        self,
+    ) -> None:
+        observed: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+        grant = presets.notification()
+
+        def observe(recipient: str, message: Received) -> None:
+            observed.put_nowait((recipient, message.grant))
+
+        author, worker = Participant(), Participant()
+        async with open_mesh(pinned(), on_message=observe) as mesh:
+            await author.spawn(mesh, "author", durable=False, can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", durable=False, can_talk_to=["author"])
+            await author.send("worker", "work", delegates={"worker": grant})
+            delivery = await worker.messages.get()
+            recipient, admitted = await observed.get()
+
+        assert (recipient, admitted, delivery.grant) == ("worker", grant, grant)
+
+    async def test_fanout_listeners_each_read_their_own_grant(self, mesh: Mesh) -> None:
+        sender = Participant()
+        left, right = Participant(), Participant()
+        held = {
+            "one": presets.notification(),
+            "two": presets.request_reply(),
+        }
+        await sender.spawn(mesh, "owner", durable=False, can_talk_to=["news.*"])
+        await left.spawn(mesh, "one", durable=False, listen_to=["news.*"])
+        await right.spawn(mesh, "two", durable=False, listen_to=["news.*"])
+        await sender.send("news.all", "hello", delegates=held)
+
+        assert (await left.messages.get()).grant == held["one"]
+        assert (await right.messages.get()).grant == held["two"]
 
     async def test_a_grant_does_not_widen_who_the_holder_may_talk_to(
         self, mesh: Mesh
@@ -291,10 +371,11 @@ class TestConversations:
         parent = await b.messages.get()
         await b.delegate(parent, "worker", "later")
         child = await b.messages.get()
-        assert (child.hops, child.task_id, child.in_reply_to) == (
+        assert (child.hops, child.task_id, child.in_reply_to, child.grant) == (
             1,
             root.task_id,
             parent.message_id,
+            presets.notification(),
         )
         assert child.conversation_id != parent.conversation_id
         assert (

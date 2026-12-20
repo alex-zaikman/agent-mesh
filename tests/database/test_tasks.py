@@ -16,11 +16,12 @@ from hypothesis import strategies as st
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.contract import presets
 from agentmesh.contract.conversation import Budget, Conversation, Kind, Role, Status
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from agentmesh.contract.errors import ProtocolError
 from agentmesh.contract.protocol import Reason, Received, SendReceipt, Sent
 from agentmesh.contract.spawn import SpawnContract
 from agentmesh.database.tasks import JournalUnavailable
+from agentmesh.sidecar.reservation import WAKE_CONTEXT_ALLOWANCE
 from agentmesh.sidecar.tasks import Preparation, open_tasks
 from tests.toolkit.clock import Clock
 from tests.toolkit.conversations import (
@@ -293,6 +294,42 @@ class TestTasks:
             retry.consumer = retry.group = worker.queue_group
             received = await owner.admit(retry, worker, lambda: True, wake=True)
             assert {action.target for action in received.actions} == {source.subject}
+
+    async def test_reserve_counts_the_largest_grant_against_delivery_limits(
+        self,
+    ) -> None:
+        grant = presets.collaboration()
+        grant_bytes = len(grant.model_dump_json().encode())
+        assert grant_bytes > WAKE_CONTEXT_ALLOWANCE
+        held = opening().model_copy(
+            update={
+                "conversation": presets.notification(),
+                "payload": "",
+                "delegates": {WORKER.name: grant},
+            }
+        )
+        async with open_tasks() as owner:
+            encoded = encode_envelope(await reserve(owner, held))
+            room = (
+                MAX_ENVELOPE_BYTES - len(encoded) - WAKE_CONTEXT_ALLOWANCE - grant_bytes
+            )
+            accepted = held.model_copy(
+                update={"payload": "x" * room, "operation_id": uuid7()}
+            )
+            refused = held.model_copy(
+                update={"payload": "x" * (room + 1), "operation_id": uuid7()}
+            )
+            without_grant = held.model_copy(
+                update={
+                    "payload": "x" * (room + grant_bytes),
+                    "delegates": {},
+                    "operation_id": uuid7(),
+                }
+            )
+            await reserve(owner, accepted)
+            with pytest.raises(ProtocolError, match="delivery limits"):
+                await reserve(owner, refused)
+            await reserve(owner, without_grant)
 
     async def test_reserve_bounds_refreshed_actions_on_redelivery(self) -> None:
         endings = tuple(f"finish{i:02d}" + "x" * 56 for i in range(32))

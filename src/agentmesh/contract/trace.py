@@ -14,7 +14,7 @@ from pydantic import (
     WithJsonSchema,
 )
 
-from agentmesh.contract.conversation import Actions, MessageKind, Status
+from agentmesh.contract.conversation import Actions, HeldGrant, MessageKind, Status
 from agentmesh.contract.subjects import AgentName
 from agentmesh.contract.wire import Count, DeliveryAttempt
 
@@ -77,6 +77,7 @@ class DeliveryContext(MessageRef):
     sender: AgentName
     delivery_attempt: DeliveryAttempt
     in_reply_to: UUID | None
+    grant: HeldGrant
 
 
 TRACE_ID_FIELD = "trace_id"

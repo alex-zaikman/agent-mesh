@@ -344,3 +344,30 @@ class TestDurable:
                 handle, "worker", '"ready"', conversation=presets.notification()
             )
             assert await worker.next() == "ready"
+
+    async def test_durable_retry_keeps_the_holder_grant(self, tmp_path: Path) -> None:
+        grant = presets.notification()
+        config = pinned(jetstream=True, store_dir=tmp_path)
+        settings = SidecarSettings(ack_wait=0.5, retry_delays=(0.01,))
+
+        async def hold(_: str) -> None:
+            await asyncio.Event().wait()
+
+        owner, worker = Participant(), Participant(hold)
+        async with open_mesh(config, settings=settings) as mesh:
+            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
+            await owner.send("worker", "work", delegates={"worker": grant})
+            first = await worker.messages.get()
+            assert first.grant == grant
+
+        worker = Participant()
+        async with open_mesh(config, settings=settings) as mesh:
+            await owner.spawn(mesh, "owner", can_talk_to=["worker"])
+            await worker.spawn(mesh, "worker", can_talk_to=["owner"])
+            retry = await worker.messages.get()
+            assert (retry.message_id, retry.delivery_attempt, retry.grant) == (
+                first.message_id,
+                2,
+                grant,
+            )

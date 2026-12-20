@@ -12,6 +12,7 @@ from mcp.types import INVALID_PARAMS
 
 from agentmesh.contract.conversation import Action, Kind
 from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
+from agentmesh.contract.presets import notification
 from agentmesh.contract.protocol import (
     STORAGE_REFUSED,
     FailureCode,
@@ -102,12 +103,15 @@ class TestMCP:
             wait = peer.task(client.call_tool(WAIT, {"timeout": 0}))
             request = await link.request()
             assert request == Wait(id=request.id, timeout=0)
-            delivery = a_delivery(id=request.id)
+            delivery = a_delivery(id=request.id, message=received(grant=notification()))
             await link.reply(delivery)
             result = await wait
             assert result.structured_content == {
                 "message": delivery.message.model_dump(mode="json")
             }
+            assert result.structured_content["message"][
+                "grant"
+            ] == notification().model_dump(mode="json")
             deliveries = Draft202012Validator(tools[1].output_schema)
             deliveries.validate(result.structured_content)
             invalid = {**result.structured_content["message"], "trace_id": "malformed"}
