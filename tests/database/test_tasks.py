@@ -366,6 +366,57 @@ class TestTasks:
             )
             await reserve(owner, without_grant)
 
+    async def test_reserve_accepts_a_payload_that_fits_with_the_largest_of_two_grants(
+        self,
+    ) -> None:
+        small = presets.notification()
+        large = presets.collaboration()
+        grant_bytes = len(large.model_dump_json().encode())
+        held = opening().model_copy(
+            update={
+                "conversation": presets.notification(),
+                "payload": "",
+                "delegates": {WORKER.name: large, SOURCE.name: small},
+            }
+        )
+        async with open_tasks() as owner:
+            encoded = encode_envelope(await reserve(owner, held))
+            room = (
+                MAX_ENVELOPE_BYTES - len(encoded) - WAKE_CONTEXT_ALLOWANCE - grant_bytes
+            )
+            accepted = held.model_copy(
+                update={"payload": "x" * room, "operation_id": uuid7()}
+            )
+            await reserve(owner, accepted)
+
+    async def test_reserve_refuses_a_payload_that_fits_only_the_smaller_grant(
+        self,
+    ) -> None:
+        small = presets.notification()
+        large = presets.collaboration()
+        small_bytes = len(small.model_dump_json().encode())
+        large_bytes = len(large.model_dump_json().encode())
+        held = opening().model_copy(
+            update={
+                "conversation": presets.notification(),
+                "payload": "",
+                "delegates": {WORKER.name: large, SOURCE.name: small},
+            }
+        )
+        async with open_tasks() as owner:
+            encoded = encode_envelope(await reserve(owner, held))
+            room = (
+                MAX_ENVELOPE_BYTES - len(encoded) - WAKE_CONTEXT_ALLOWANCE - large_bytes
+            )
+            refused = held.model_copy(
+                update={
+                    "payload": "x" * (room + (large_bytes - small_bytes)),
+                    "operation_id": uuid7(),
+                }
+            )
+            with pytest.raises(ProtocolError, match="delivery limits"):
+                await reserve(owner, refused)
+
     async def test_reserve_bounds_refreshed_actions_on_redelivery(self) -> None:
         endings = tuple(f"finish{i:02d}" + "x" * 56 for i in range(32))
         rules = Conversation(
