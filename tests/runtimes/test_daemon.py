@@ -140,25 +140,39 @@ class TestDaemon:
         await daemon.command("done")
         await second
 
-    def test_wake_counts_the_grant_and_repeated_payload_against_the_byte_limit(
+    def test_wake_with_a_grant_accepts_a_payload_that_fills_the_byte_limit(
         self,
     ) -> None:
-        grant = collaboration()
-        with message_context(received(grant=grant)):
+        with message_context(received(grant=collaboration())):
             empty = encode_wake(1, "")
-            room = MAX_ENVELOPE_BYTES - len(empty)
-            fitted = encode_wake(1, "x" * room)
-            assert len(fitted) == MAX_ENVELOPE_BYTES
+            fitted = encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - len(empty)))
+
+        assert len(fitted) == MAX_ENVELOPE_BYTES
+
+    def test_wake_with_a_grant_rejects_a_payload_one_byte_over_the_limit(
+        self,
+    ) -> None:
+        with message_context(received(grant=collaboration())):
+            empty = encode_wake(1, "")
             with pytest.raises(ValueError, match="byte limit"):
-                encode_wake(1, "x" * (room + 1))
+                encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - len(empty) + 1))
+
+    def test_wake_without_a_grant_accepts_a_payload_that_fills_the_byte_limit(
+        self,
+    ) -> None:
         overhead = len(b'{"type":"wake","id":1,"payload":"","trace_id":null}\n')
-        bare = "x" * (MAX_ENVELOPE_BYTES - overhead)
-        assert len(encode_wake(1, bare)) == MAX_ENVELOPE_BYTES
+        bare = encode_wake(1, "x" * (MAX_ENVELOPE_BYTES - overhead))
+
+        assert len(bare) == MAX_ENVELOPE_BYTES
+
+    def test_wake_with_a_grant_rejects_a_payload_that_fits_without_one(self) -> None:
+        overhead = len(b'{"type":"wake","id":1,"payload":"","trace_id":null}\n')
+        payload = "x" * (MAX_ENVELOPE_BYTES - overhead)
         with (
-            message_context(received(grant=grant)),
+            message_context(received(grant=collaboration())),
             pytest.raises(ValueError, match="byte limit"),
         ):
-            encode_wake(1, bare)
+            encode_wake(1, payload)
 
     @guard_process_test
     async def test_request_budget_counts_utf8_bytes_and_newline(

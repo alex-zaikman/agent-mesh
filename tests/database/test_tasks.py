@@ -295,12 +295,11 @@ class TestTasks:
             received = await owner.admit(retry, worker, lambda: True, wake=True)
             assert {action.target for action in received.actions} == {source.subject}
 
-    async def test_reserve_counts_the_largest_grant_against_delivery_limits(
+    async def test_reserve_accepts_a_payload_that_fits_with_the_largest_grant(
         self,
     ) -> None:
         grant = presets.collaboration()
         grant_bytes = len(grant.model_dump_json().encode())
-        assert grant_bytes > WAKE_CONTEXT_ALLOWANCE
         held = opening().model_copy(
             update={
                 "conversation": presets.notification(),
@@ -316,8 +315,47 @@ class TestTasks:
             accepted = held.model_copy(
                 update={"payload": "x" * room, "operation_id": uuid7()}
             )
+            await reserve(owner, accepted)
+
+    async def test_reserve_refuses_a_payload_one_byte_over_the_grant_limit(
+        self,
+    ) -> None:
+        grant = presets.collaboration()
+        grant_bytes = len(grant.model_dump_json().encode())
+        held = opening().model_copy(
+            update={
+                "conversation": presets.notification(),
+                "payload": "",
+                "delegates": {WORKER.name: grant},
+            }
+        )
+        async with open_tasks() as owner:
+            encoded = encode_envelope(await reserve(owner, held))
+            room = (
+                MAX_ENVELOPE_BYTES - len(encoded) - WAKE_CONTEXT_ALLOWANCE - grant_bytes
+            )
             refused = held.model_copy(
                 update={"payload": "x" * (room + 1), "operation_id": uuid7()}
+            )
+            with pytest.raises(ProtocolError, match="delivery limits"):
+                await reserve(owner, refused)
+
+    async def test_reserve_accepts_the_grant_bytes_when_the_task_holds_no_grant(
+        self,
+    ) -> None:
+        grant = presets.collaboration()
+        grant_bytes = len(grant.model_dump_json().encode())
+        held = opening().model_copy(
+            update={
+                "conversation": presets.notification(),
+                "payload": "",
+                "delegates": {WORKER.name: grant},
+            }
+        )
+        async with open_tasks() as owner:
+            encoded = encode_envelope(await reserve(owner, held))
+            room = (
+                MAX_ENVELOPE_BYTES - len(encoded) - WAKE_CONTEXT_ALLOWANCE - grant_bytes
             )
             without_grant = held.model_copy(
                 update={
@@ -326,9 +364,6 @@ class TestTasks:
                     "operation_id": uuid7(),
                 }
             )
-            await reserve(owner, accepted)
-            with pytest.raises(ProtocolError, match="delivery limits"):
-                await reserve(owner, refused)
             await reserve(owner, without_grant)
 
     async def test_reserve_bounds_refreshed_actions_on_redelivery(self) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from pathlib import Path
 from time import time
@@ -242,13 +243,13 @@ class TestHarnessAsk:
     async def test_wake_delivery_includes_the_holder_grant(
         self, tmp_path: Path
     ) -> None:
-        turns: asyncio.Queue[DeliveryContext] = asyncio.Queue()
+        finished = asyncio.Event()
         grant = presets.notification()
         config = Harnesses(tmp_path).config("lead")
         owner = Participant()
 
         def observe(delivery: DeliveryContext, payload: str) -> None:
-            turns.put_nowait(delivery)
+            finished.set()
 
         async with open_mesh(pinned(), settings=TURN) as mesh:
             await owner.spawn(mesh, "owner", durable=False, can_talk_to=["lead"])
@@ -260,6 +261,7 @@ class TestHarnessAsk:
             )
             await owner.send("lead", "work", delegates={"lead": grant})
             async with asyncio.timeout(20):
-                delivery = await turns.get()
+                await finished.wait()
 
-        assert delivery.grant == grant
+        wake = json.loads((config.workspace / "wake.json").read_text())
+        assert wake["delivery"]["grant"] == grant.model_dump(mode="json")

@@ -119,6 +119,7 @@ async def main() -> None:
     wake = json.load(sys.stdin)
     if "--mesh" in sys.argv:
         wake = {"delivery": wake["context"], "payload": wake["text"]}
+    Path("wake.json").write_text(json.dumps(wake))
     delivery = wake["delivery"]
     parent = {
         "conversation_id": delivery["conversation_id"],
