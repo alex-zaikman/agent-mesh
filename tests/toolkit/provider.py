@@ -1,0 +1,67 @@
+"""Local provider peer that records injected credentials."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ProviderPeer:
+    host: str
+    port: int
+    requests: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+
+@asynccontextmanager
+async def provider_peer() -> AsyncIterator[ProviderPeer]:
+    peer = ProviderPeer("127.0.0.1", 0)
+
+    async def accept(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        header = await reader.readuntil(b"\r\n\r\n")
+        lines = header.decode("iso-8859-1").split("\r\n")
+        headers = {}
+        for line in lines[1:]:
+            if not line:
+                continue
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        length = int(headers.get("content-length", "0") or 0)
+        if length:
+            await reader.readexactly(length)
+        peer.requests.append(
+            {
+                "request": lines[0],
+                "authorization": headers.get("authorization", ""),
+                "x_api_key": headers.get("x-api-key", ""),
+                "host": headers.get("host", ""),
+            }
+        )
+        body = b'{"ok":true}'
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(accept, host=peer.host, port=0)
+    sockets = server.sockets
+    if not sockets:
+        raise RuntimeError("provider peer did not bind")
+    peer.port = int(sockets[0].getsockname()[1])
+    try:
+        yield peer
+    finally:
+        server.close()
+        await server.wait_closed()

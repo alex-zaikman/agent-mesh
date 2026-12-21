@@ -74,6 +74,7 @@ class Start(WireModel):
     delivery: DeliveryContext
     trace_id: TraceId
     payload: str
+    placeholder: str
 
     @property
     def admitted(self) -> bytes:
@@ -85,6 +86,12 @@ def record(value: Setup | Start) -> bytes:
 
 
 VSOCK_PORT = 5000
+PROVIDER_VSOCK_PORT = 5001
+OPENAI_LOOPBACK_PORT = 8080
+ANTHROPIC_LOOPBACK_PORT = 8081
+PLACEHOLDER_ENV = "AGENTMESH_PLACEHOLDER"
+OPENAI_HOST = "api.openai.com"
+ANTHROPIC_HOST = "api.anthropic.com"
 VM_HEADER = Struct("!BBI")
 VM_VERSION = 1
 

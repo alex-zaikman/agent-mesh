@@ -1,1 +1,1 @@
-"""Authorize supervised task grants and manage scoped provider attachments."""
+"""Authorize supervised task grants, scoped provider attachments, and key injection."""

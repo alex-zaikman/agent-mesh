@@ -255,6 +255,7 @@ class DedicatedTurns:
                 delivery=delivery,
                 trace_id=wake.trace_id,
                 payload=wake.payload,
+                placeholder="",
             )
         if not self.live() or not sandbox.can_start():
             return False

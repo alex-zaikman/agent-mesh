@@ -66,6 +66,7 @@ async def admitted_work(payload: str) -> Start:
             delivery=DeliveryContext.model_validate(received, from_attributes=True),
             trace_id=message.trace_id,
             payload=payload,
+            placeholder="",
         )
 
 

@@ -17,6 +17,7 @@ from agentmesh.contract.relay import (
     CHUNK_SIZE,
     GUEST_PYTHON,
     IDLE_ARGUMENT,
+    PLACEHOLDER_ENV,
     SOCKET_ENV,
     Exchanges,
     RelayExit,
@@ -108,6 +109,7 @@ async def command(
         SOCKET_ENV: path,
         DELIVERY_ENV: work.delivery.model_dump_json(),
         TRACE_ENV: work.trace_id.hex,
+        PLACEHOLDER_ENV: work.placeholder,
     }
     try:
         process = await asyncio.create_subprocess_exec(
