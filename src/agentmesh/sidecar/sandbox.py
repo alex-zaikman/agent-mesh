@@ -7,19 +7,23 @@ import socket
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 from agentmesh.contract.protocol import MAX_FRAME_BYTES, Received
 from agentmesh.contract.relay import Start
 from agentmesh.credentials.grants import Grant, GrantDenied
+from agentmesh.credentials.proxy import ProviderProxy
 from agentmesh.logs.context import message_context
 from agentmesh.runtimes.lifecycle import join_operation
+from agentmesh.runtimes.microvm import MicroVMRuntime
 from agentmesh.runtimes.sandbox import (
     AllocationMode,
     Sandbox,
     SandboxRuntime,
     UnresolvedAllocation,
 )
+from agentmesh.runtimes.vfkit import Job
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.grants import Grants
 from agentmesh.sidecar.link import AgentLink, Settlement
@@ -99,6 +103,8 @@ class DedicatedTurns:
     ) -> None:
         self.grants = grants
         self.grant: Grant | None = None
+        self.placeholder = ""
+        self.proxy: ProviderProxy | None = None
         self.runtime = runtime
         self.link = link
         self.settings = settings
@@ -195,6 +201,9 @@ class DedicatedTurns:
             self.link.withdraw(item)
             self.link.wake = None
             try:
+                if self.proxy is not None:
+                    await self.proxy.close()
+                    self.proxy = None
                 await cleanup(
                     sandbox, self.settings.shutdown_timeout, self.grants, self.grant
                 )
@@ -227,6 +236,7 @@ class DedicatedTurns:
                 volume, expected = await self.grants.check_provider(sandbox, profile)
                 if not self.live():
                     raise TimeoutError
+            await self._listen_provider(sandbox)
             await sandbox.allocate(volume)
             if profile and self.grants:
                 self.grant = await self.grants.attach(
@@ -235,6 +245,9 @@ class DedicatedTurns:
                 if not self.live():
                     raise TimeoutError
             await sandbox.prepare_bridge(self.deadline)
+            if self.proxy is not None:
+                self.placeholder = token_urlsafe(32)
+                self.proxy.bind(self.placeholder)
             if self.grant and self.grants:
                 await self.grants.ready(sandbox, self.grant, expected)
             # A cancelled session can still be draining a task journal write.
@@ -248,6 +261,14 @@ class DedicatedTurns:
             if not self.live():
                 raise TimeoutError
 
+    async def _listen_provider(self, sandbox: Sandbox) -> None:
+        if not isinstance(self.runtime, MicroVMRuntime) or self.runtime.keys is None:
+            return
+        job = Job(self.runtime.state, sandbox.allocation.attempt.hex)
+        job.sockets.mkdir(mode=0o700, exist_ok=True)
+        self.proxy = ProviderProxy(self.runtime.keys)
+        await self.proxy.listen_unix(job.provider)
+
     def _start(self, sandbox: Sandbox, wake: Received) -> bool:
         with message_context(wake) as delivery:
             start = Start(
@@ -255,7 +276,7 @@ class DedicatedTurns:
                 delivery=delivery,
                 trace_id=wake.trace_id,
                 payload=wake.payload,
-                placeholder="",
+                placeholder=self.placeholder,
             )
         if not self.live() or not sandbox.can_start():
             return False

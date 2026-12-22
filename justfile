@@ -82,6 +82,40 @@ microvm-image app="":
         {{vm_builder}}
     mv "$stage/out/"{kernel,initrd} {{vm_assets}}/
 
+# Build the harness guest image without replacing the sample initrd.
+microvm-harness-image:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+
+    uv run --locked python -m tests.toolkit.vm.assets
+    docker build --platform linux/arm64 --tag {{vm_builder}} \
+        --build-context assets={{vm_assets}}/context docker/microvm
+
+    mkdir -p "$stage/bundle/harness" "$stage/out" "$stage/download"
+    curl -fsSL -o "$stage/download/codex.tgz" \
+        "https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-aarch64-unknown-linux-musl.tar.gz"
+    echo "822d7addc8c196cb61a6e34a6f5f95bbd8a60932c348784e70d6535582097a04  $stage/download/codex.tgz" |
+        shasum -a 256 -c
+    tar -xzf "$stage/download/codex.tgz" -C "$stage/download"
+    mv "$stage/download/codex-aarch64-unknown-linux-musl" "$stage/bundle/harness/codex"
+    curl -fsSL -o "$stage/download/claude.tgz" \
+        "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.349.tgz"
+    echo "2f98a5b8b8d6177d382594b7bf56992ab2c6bd5f6635708b5570ae21a84973881916308f27cdd8116fc30d30f8c702bad689b592556e867afb892af284aaad67  $stage/download/claude.tgz" |
+        shasum -a 512 -c
+    tar -xzf "$stage/download/claude.tgz" -C "$stage/download"
+    mv "$stage/download/package/claude" "$stage/bundle/harness/claude"
+    chmod 755 "$stage/bundle/harness/codex" "$stage/bundle/harness/claude"
+
+    bash docker/bundle "$stage/bundle" aarch64 microvm ""
+    docker run --rm --network none \
+        --volume "$stage/bundle:/bundle:ro" \
+        --volume "$stage/out:/out" \
+        {{vm_builder}}
+    mv "$stage/out/kernel" {{vm_assets}}/kernel
+    mv "$stage/out/initrd" {{vm_assets}}/harness-initrd
+
 # Snapshot a curated non-secret tree into a read-only guest input disk.
 [positional-arguments]
 microvm-workspace source output:

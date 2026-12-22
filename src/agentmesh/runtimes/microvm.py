@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -38,6 +38,7 @@ class MicroVMRuntime:
     state: Path
     assets: Assets
     argv: tuple[str, ...]
+    keys: Mapping[str, str] | None = None
 
     def new(
         self, attempt: UUID, mode: AllocationMode = AllocationMode.PROVIDER_FREE
@@ -78,7 +79,7 @@ class VM(StoredSandbox):
             raise SandboxError("allocation unavailable")
         await self._reserve()
         await run_blocking(self.runtime.assets.stage, self.job.disk)
-        self.job.sockets.mkdir(mode=0o700)
+        self.job.sockets.mkdir(mode=0o700, exist_ok=True)
         self.listener = listen(self.job.guest)
         with listen(self.job.control) as control:
             await run_blocking(self.job.bootstrap, self.runtime.assets)

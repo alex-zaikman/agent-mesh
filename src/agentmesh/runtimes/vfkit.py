@@ -13,13 +13,15 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentmesh.contract.relay import VSOCK_PORT
+from agentmesh.contract.relay import PROVIDER_VSOCK_PORT, VSOCK_PORT
 from agentmesh.runtimes.sandbox import SandboxError, UnresolvedAllocation
 from agentmesh.runtimes.vm_owner import Outcome
 
 SERVICE_NOT_FOUND = 113
 VERSION = "0.6.4"
 DIGEST = "0ed83fc8ca7aa708598835480dba1362406aa7cd1dab3b27464eb76327d9652d"
+MEMORY = 1536
+HARNESS_MEMORY = 3072
 
 
 def digest(path: Path) -> str:
@@ -65,12 +67,14 @@ class Assets:
     kernel: Path
     initrd: Path
     image: Path
+    memory: int = MEMORY
+    provider: bool = False
 
     def stage(self, disk: Path) -> None:
         verify(self.binary)
         for path in (self.kernel, self.initrd, self.image):
             if not path.is_file() or not path.stat().st_size:
-                raise SandboxError("missing VM asset")
+                raise SandboxError(f"missing VM asset {path.name}")
         with self.kernel.open("rb") as kernel:
             kernel.seek(56)
             if kernel.read(4) != b"ARM\x64":
@@ -78,15 +82,18 @@ class Assets:
         disk.parent.mkdir(mode=0o700)
         shutil.copyfile(self.image, disk)
 
-    def command(self, disk: Path, endpoint: Path) -> list[str]:
-        if any(c in str(path) for path in (disk, endpoint) for c in ',="\r\n'):
+    def command(
+        self, disk: Path, endpoint: Path, provider: Path | None = None
+    ) -> list[str]:
+        paths = (disk, endpoint) if provider is None else (disk, endpoint, provider)
+        if any(c in str(path) for path in paths for c in ',="\r\n'):
             raise SandboxError("invalid vfkit device path")
-        return [
+        command = [
             str(self.binary),
             "--cpus",
             "1",
             "--memory",
-            "1536",
+            str(self.memory),
             "--kernel",
             str(self.kernel),
             "--initrd",
@@ -98,6 +105,16 @@ class Assets:
             "--device",
             f"virtio-vsock,port={VSOCK_PORT},socketURL={endpoint}",
         ]
+        if self.provider:
+            if provider is None:
+                raise SandboxError("missing provider socket")
+            command.extend(
+                (
+                    "--device",
+                    f"virtio-vsock,port={PROVIDER_VSOCK_PORT},socketURL={provider}",
+                )
+            )
+        return command
 
 
 def listen(path: Path) -> socket.socket:
@@ -129,6 +146,10 @@ class Job:
     @property
     def guest(self) -> Path:
         return self.sockets / "guest"
+
+    @property
+    def provider(self) -> Path:
+        return self.sockets / "provider"
 
     @property
     def control(self) -> Path:
@@ -174,7 +195,9 @@ class Job:
             str(self.control),
             str(self.receipt),
             self.attempt,
-            *assets.command(self.disk, self.guest),
+            *assets.command(
+                self.disk, self.guest, self.provider if assets.provider else None
+            ),
         ]
         self.plist.write_bytes(
             plistlib.dumps(
@@ -219,6 +242,7 @@ class Job:
                 raise UnresolvedAllocation(self.attempt)
             self.control.unlink(missing_ok=True)
             self.guest.unlink(missing_ok=True)
+            self.provider.unlink(missing_ok=True)
             self.sockets.rmdir()
         if self.directory.exists():
             shutil.rmtree(self.directory)
