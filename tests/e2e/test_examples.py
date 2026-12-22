@@ -272,6 +272,27 @@ class TestExamples:
             )
         assert "KeyError: 'CODEX_API_KEY'" in stopped.value.stderr
 
+    @pytest.mark.parametrize(
+        ("example", "title"),
+        [
+            ("team_microvm/README.md", "Team MicroVM"),
+            ("team_microvm_mixed/README.md", "Team MicroVM mixed"),
+        ],
+    )
+    def test_microvm_team_example_readme_names_the_reviewed_reply(
+        self, example: str, title: str
+    ) -> None:
+        readme = (REPO_ROOT / "examples" / example).read_text()
+        skill = (REPO_ROOT / "examples/team_microvm/echo-skill/SKILL.md").read_text()
+        assert title in readme
+        assert TEAM_ASK_REPLY in readme
+        assert "peers=" in readme
+        assert "OPENAI_API_KEY" in readme
+        assert (
+            skill
+            == (REPO_ROOT / "examples/team_harness/echo-skill/SKILL.md").read_text()
+        )
+
     def test_harness_lead_skill_follows_the_team_prompt(self) -> None:
         skill = (REPO_ROOT / "examples/team_harness/echo-skill/SKILL.md").read_text()
         assert skill == (

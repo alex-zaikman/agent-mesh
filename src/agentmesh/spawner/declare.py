@@ -39,6 +39,13 @@ from agentmesh.spawner.harness import installed_config
 from agentmesh.spawner.local import on_text
 from agentmesh.spawner.manager import OWNER
 from agentmesh.spawner.mesh import Mesh, open_mesh
+from agentmesh.spawner.placement import (
+    Local,
+    MicroVMPlacement,
+    factory,
+    prepare_member,
+    require_microvm_assets,
+)
 from agentmesh.steering.chat import Chat, Decision, Reply, Request, Update, now
 
 type Grants = Literal["connected", "explicit"]
@@ -103,7 +110,7 @@ class Turn:
 
 
 class Team:
-    """A local declaration of agents, peers, and one entry."""
+    """A declaration of agents, peers, and one entry, placed locally or in a MicroVM."""
 
     def __init__(
         self,
@@ -114,6 +121,7 @@ class Team:
         clock: Callable[[], float] = time,
         home: str | Path | None = None,
         env: Mapping[str, str] | None = None,
+        placement: Local | MicroVMPlacement | None = None,
     ) -> None:
         if grants not in ("connected", "explicit"):
             raise AskError(f"unknown grants {grants!r}")
@@ -123,6 +131,7 @@ class Team:
         self._clock = clock
         self._home = None if home is None else Path(home)
         self._env = dict(env or {})
+        self._placement = Local() if placement is None else placement
         self._members: dict[str, Member] = {}
         self._declared: list[str] = []
         self._mentioned: set[str] = set()
@@ -345,6 +354,8 @@ class Team:
         if self._mesh is not None:
             return
         self._validate()
+        if isinstance(self._placement, MicroVMPlacement):
+            self._require_microvm()
         try:
             executable = ready_server()
         except RuntimeError as error:
@@ -384,6 +395,24 @@ class Team:
                     await mesh.spawn(
                         contract,
                         on_text(self._member_turn(member)),
+                        on_notice=self._notice,
+                    )
+                    continue
+                if isinstance(self._placement, MicroVMPlacement):
+                    keys = _provider_env(self._env, member.spec.env)
+                    try:
+                        image = await prepare_member(
+                            member.name,
+                            member.spec.harness,
+                            store,
+                            _role(member),
+                            member.spec.skills,
+                        )
+                    except (RuntimeError, OSError) as error:
+                        raise AskError(str(error)) from error
+                    await mesh.spawn(
+                        contract,
+                        factory(member.name, image, store, keys),
                         on_notice=self._notice,
                     )
                     continue
@@ -446,6 +475,25 @@ class Team:
             if member.spec is not None:
                 _require_skills(member.spec.skills)
         self._resolved_entry()
+
+    def _require_microvm(self) -> None:
+        for member in self._members.values():
+            spec = member.spec
+            if spec is None:
+                continue
+            if spec.harness == "cursor":
+                raise AskError("Cursor members cannot run in a MicroVM")
+            keys = _provider_env(self._env, spec.env)
+            if spec.harness == "codex" and not (
+                keys.get("CODEX_API_KEY") or keys.get("OPENAI_API_KEY")
+            ):
+                raise AskError("CODEX_API_KEY")
+            if spec.harness == "claude" and not keys.get("ANTHROPIC_API_KEY"):
+                raise AskError("ANTHROPIC_API_KEY")
+        try:
+            require_microvm_assets()
+        except Exception as error:
+            raise AskError(str(error)) from error
 
     def _peer_names(self) -> set[str]:
         names: set[str] = set()

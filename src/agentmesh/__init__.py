@@ -6,5 +6,6 @@ from agentmesh.spawner.declare import ask as ask
 from agentmesh.spawner.declare import claude as claude
 from agentmesh.spawner.declare import codex as codex
 from agentmesh.spawner.declare import cursor as cursor
+from agentmesh.spawner.placement import microvm as microvm
 
-__all__ = ["AskError", "Team", "ask", "claude", "codex", "cursor"]
+__all__ = ["AskError", "Team", "ask", "claude", "codex", "cursor", "microvm"]

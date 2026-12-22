@@ -283,6 +283,8 @@ def install_skills(
     primary, extras = _discovery(provider, home, workspace)
     _replace_skills(primary, skills)
     for directory in extras:
+        if directory.resolve() == primary.resolve():
+            continue
         _replace_skills(directory, ())
     if isinstance(provider, ClaudeCode):
         _isolate_claude_project(workspace)
