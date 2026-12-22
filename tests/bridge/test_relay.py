@@ -43,6 +43,20 @@ class TestGuestRelay:
                 log.read_text(),
             ) == (0, b"", b"", '$HOME||quote " Δ|one\ntwo')
 
+    async def test_start_placeholder_is_exported_to_the_child(
+        self, tmp_path: Path
+    ) -> None:
+        log = tmp_path / "placeholder"
+        async with guest(
+            "/bin/sh",
+            "-c",
+            'printf "%s" "$AGENTMESH_PLACEHOLDER" > "$1"',
+            "guest",
+            str(log),
+        ) as relay:
+            await start(relay, "payload", placeholder="turn-token")
+            assert (await relay.wait(), log.read_text()) == (0, "turn-token")
+
     @pytest.mark.parametrize(
         ("code", "outcome"),
         [
