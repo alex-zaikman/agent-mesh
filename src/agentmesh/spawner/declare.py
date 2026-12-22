@@ -110,7 +110,7 @@ class Turn:
 
 
 class Team:
-    """A local declaration of agents, peers, and one entry."""
+    """A declaration of agents, peers, and one entry, placed locally or in a MicroVM."""
 
     def __init__(
         self,
@@ -400,13 +400,16 @@ class Team:
                     continue
                 if isinstance(self._placement, MicroVMPlacement):
                     keys = _provider_env(self._env, member.spec.env)
-                    image = await prepare_member(
-                        member.name,
-                        member.spec.harness,
-                        store,
-                        _role(member),
-                        member.spec.skills,
-                    )
+                    try:
+                        image = await prepare_member(
+                            member.name,
+                            member.spec.harness,
+                            store,
+                            _role(member),
+                            member.spec.skills,
+                        )
+                    except (RuntimeError, OSError) as error:
+                        raise AskError(str(error)) from error
                     await mesh.spawn(
                         contract,
                         factory(member.name, image, store, keys),

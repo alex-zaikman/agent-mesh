@@ -28,7 +28,6 @@ GUEST_CLI = {
 }
 GUEST_SHIM = "/bin/agent-mesh-mcp"
 GUEST_WORK = Path("/work")
-GUEST_LAUNCH = GUEST_WORK / "launch"
 HARNESS_ARGV = (GUEST_PYTHON, "-I", "-m", "agentmesh.bridge.harness")
 DISK = "64M"
 BUILDER = "agentmesh-m19-builder"
@@ -71,7 +70,7 @@ async def prepare_member(
     skills: tuple[Path, ...],
 ) -> Path:
     home = store / member
-    home.mkdir(mode=0o700, parents=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     staging = home / "input"
     if staging.exists():
         shutil.rmtree(staging)
@@ -141,7 +140,7 @@ def _guest_env(harness: str) -> dict[str, str]:
 def _guest_path(staging: Path, argument: str) -> str:
     prefix = str(staging)
     if argument == prefix or argument.startswith(prefix + "/"):
-        return "/work" + argument[len(prefix) :]
+        return str(GUEST_WORK) + argument[len(prefix) :]
     return argument
 
 
@@ -151,26 +150,29 @@ def _image(source: Path, output: Path) -> None:
         shutil.rmtree(stage)
     stage.mkdir()
     shutil.copytree(source, stage / "input")
-    subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--volume",
-            f"{stage}:/stage",
-            "--entrypoint",
-            "mkfs.ext4",
-            BUILDER,
-            "-q",
-            "-d",
-            "/stage/input",
-            "-F",
-            "/stage/input.img",
-            DISK,
-        ],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--volume",
+                f"{stage}:/stage",
+                "--entrypoint",
+                "mkfs.ext4",
+                BUILDER,
+                "-q",
+                "-d",
+                "/stage/input",
+                "-F",
+                "/stage/input.img",
+                DISK,
+            ],
+            check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("docker could not build the member disk") from error
     shutil.move(stage / "input.img", output)
     shutil.rmtree(stage)
