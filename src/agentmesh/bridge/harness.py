@@ -9,13 +9,16 @@ import sys
 from pathlib import Path
 
 from agentmesh.bridge.forward import serve
-from agentmesh.contract.relay import PLACEHOLDER_ENV, SOCKET_ENV
+from agentmesh.contract.relay import (
+    ANTHROPIC_KEYS,
+    OPENAI_KEYS,
+    PLACEHOLDER_ENV,
+    SOCKET_ENV,
+)
 from agentmesh.contract.trace import DELIVERY_ENV, WAKE_DELIVERY_FIELD
 
 WORKSPACE = Path("/work")
 LAUNCH = WORKSPACE / "launch.json"
-CODEX_KEYS = ("CODEX_API_KEY", "OPENAI_API_KEY")
-CLAUDE_KEYS = ("ANTHROPIC_API_KEY",)
 
 
 async def run() -> int:
@@ -60,9 +63,9 @@ async def run() -> int:
 
 def _keys(harness: str) -> tuple[str, ...]:
     if harness == "codex":
-        return CODEX_KEYS
+        return OPENAI_KEYS
     if harness == "claude":
-        return CLAUDE_KEYS
+        return ANTHROPIC_KEYS
     raise ValueError("unsupported guest harness")
 
 

@@ -1,10 +1,12 @@
 """Recovery must never confuse launch intent with proof of exit."""
 
 import asyncio
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from agentmesh.contract.relay import PROVIDER_VSOCK_PORT, VSOCK_PORT
 from agentmesh.database.allocations import open_allocations
 from agentmesh.runtimes.microvm import MicroVMRuntime
 from agentmesh.runtimes.sandbox import (
@@ -17,6 +19,7 @@ from agentmesh.runtimes.sandbox import (
 from agentmesh.runtimes.vfkit import Assets
 from agentmesh.runtimes.vm_owner import Outcome
 from agentmesh.sidecar.sandbox import recover
+from agentmesh.spawner.microvm import MicroVM
 from tests.toolkit.vm.assets import stage
 from tests.toolkit.vm.recovery import interrupted
 
@@ -152,3 +155,48 @@ async def test_recovery_preserves_incompatible_allocation(runtime, incompatible)
     assert await runtime.store.pending() == [row]
     assert vm.job.directory.exists()
     assert vm.job.receipt.read_text() == evidence
+
+
+def test_provider_command_adds_a_second_vsock_and_no_nic(tmp_path: Path) -> None:
+    assets = Assets(
+        tmp_path / "vfkit",
+        tmp_path / "kernel",
+        tmp_path / "initrd",
+        tmp_path / "disk",
+        provider=True,
+    )
+    command = assets.command(
+        tmp_path / "disk", tmp_path / "guest", tmp_path / "provider"
+    )
+    devices = [part for part in command if part.startswith(("usb-", "virtio-"))]
+    assert devices == [
+        f"usb-mass-storage,path={tmp_path / 'disk'},readonly",
+        f"virtio-vsock,port={VSOCK_PORT},socketURL={tmp_path / 'guest'}",
+        f"virtio-vsock,port={PROVIDER_VSOCK_PORT},socketURL={tmp_path / 'provider'}",
+    ]
+
+
+def test_provider_command_requires_the_provider_socket(tmp_path: Path) -> None:
+    assets = Assets(
+        tmp_path / "vfkit",
+        tmp_path / "kernel",
+        tmp_path / "initrd",
+        tmp_path / "disk",
+        provider=True,
+    )
+    with pytest.raises(SandboxError, match="missing provider socket"):
+        assets.command(tmp_path / "disk", tmp_path / "guest")
+
+
+def test_provider_keys_enable_the_provider_socket(tmp_path: Path) -> None:
+    vm = MicroVM(
+        state=tmp_path / "state",
+        workspace=tmp_path / "disk",
+        vfkit=tmp_path / "vfkit",
+        kernel=tmp_path / "kernel",
+        initrd=tmp_path / "initrd",
+        argv=("/bin/app",),
+        keys={"OPENAI_API_KEY": "scripted"},
+    )
+    assert vm.assets.provider is True
+    assert vm.keys == {"OPENAI_API_KEY": "scripted"}

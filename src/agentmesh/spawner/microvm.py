@@ -31,18 +31,18 @@ class MicroVM(SandboxFactory):
         provider: bool = False,
     ) -> None:
         self.state = state.resolve()
+        self.keys = None if keys is None else dict(keys)
         self.assets = Assets(
             vfkit.resolve(),
             kernel.resolve(),
             initrd.resolve(),
             workspace.resolve(),
             memory=MEMORY if memory is None else memory,
-            provider=provider,
+            provider=provider or self.keys is not None,
         )
         if isinstance(argv, str):
             raise TypeError("expected a command vector")
         self.argv = checked_argv(argv)
-        self.keys = None if keys is None else dict(keys)
 
     @asynccontextmanager
     async def open(self, agent: str) -> AsyncGenerator[MicroVMRuntime]:

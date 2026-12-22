@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from collections.abc import Awaitable, Callable
 
 from agentmesh.contract.relay import (
     ANTHROPIC_HOST,
     ANTHROPIC_LOOPBACK_PORT,
+    CHUNK_SIZE,
     OPENAI_HOST,
     OPENAI_LOOPBACK_PORT,
     PROVIDER_VSOCK_PORT,
 )
+
+type Accept = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 
 HOSTS = {
     OPENAI_LOOPBACK_PORT: OPENAI_HOST,
@@ -29,7 +33,7 @@ async def serve() -> None:
             group.create_task(server.serve_forever())
 
 
-def _handler(port: int):
+def _handler(port: int) -> Accept:
     host = HOSTS[port]
 
     async def accept(
@@ -73,7 +77,7 @@ async def _pump(
     right_writer: asyncio.StreamWriter,
 ) -> None:
     async def copy(source: asyncio.StreamReader, dest: asyncio.StreamWriter) -> None:
-        while data := await source.read(65536):
+        while data := await source.read(CHUNK_SIZE):
             dest.write(data)
             await dest.drain()
         dest.close()
