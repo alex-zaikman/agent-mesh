@@ -36,6 +36,13 @@ for extension in (Path(sysconfig.get_path("stdlib")) / "lib-dynload").glob("*.so
     ctypes.CDLL(str(extension))
 PYTHON
     copy_bundle app app
+    if [[ -d /bundle/harness ]]; then
+        mkdir -p usr/local/bin
+        copy_bundle harness/. usr/local/bin
+        "${dracut[@]}" --resolvelazy usr/local/bin/claude
+        usr/local/bin/codex --version
+        usr/local/bin/claude --version
+    fi
 }
 
 install_kernel() {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from agentmesh.proc.tasks import run_blocking
 from agentmesh.runtimes.microvm import MicroVMRuntime
 from agentmesh.runtimes.relay import checked_argv
 from agentmesh.runtimes.sandbox import SandboxFactory, Scope
-from agentmesh.runtimes.vfkit import Assets, host_id
+from agentmesh.runtimes.vfkit import MEMORY, Assets, host_id
 from agentmesh.settings.sidecar import SidecarSettings
 from agentmesh.sidecar.sandbox import recover
 
@@ -26,14 +26,23 @@ class MicroVM(SandboxFactory):
         kernel: Path,
         initrd: Path,
         argv: Sequence[str],
+        keys: Mapping[str, str] | None = None,
+        memory: int | None = None,
+        provider: bool = False,
     ) -> None:
         self.state = state.resolve()
         self.assets = Assets(
-            vfkit.resolve(), kernel.resolve(), initrd.resolve(), workspace.resolve()
+            vfkit.resolve(),
+            kernel.resolve(),
+            initrd.resolve(),
+            workspace.resolve(),
+            memory=MEMORY if memory is None else memory,
+            provider=provider,
         )
         if isinstance(argv, str):
             raise TypeError("expected a command vector")
         self.argv = checked_argv(argv)
+        self.keys = None if keys is None else dict(keys)
 
     @asynccontextmanager
     async def open(self, agent: str) -> AsyncGenerator[MicroVMRuntime]:
@@ -43,7 +52,9 @@ class MicroVM(SandboxFactory):
             agent=agent,
         )
         with open_allocations(self.state, scope) as store:
-            yield MicroVMRuntime(scope, store, self.state, self.assets, self.argv)
+            yield MicroVMRuntime(
+                scope, store, self.state, self.assets, self.argv, self.keys
+            )
 
     async def reconcile(self, agent: str) -> None:
         async with self.open(agent) as runtime:

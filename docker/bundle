@@ -22,7 +22,7 @@ install_bridge() {
     local modules=(__init__ client errors relay)
     local dependencies=(--locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy)
     if [[ $backend == microvm ]]; then
-        modules+=(cli mcp stdio storage vsock)
+        modules+=(cli mcp replies stdio storage vsock forward harness)
         mkdir -p "$site/agentmesh/proc"
         cp "$package/proc/"{__init__,tasks}.py "$site/agentmesh/proc/"
         dependencies+=(--extra mcp)
@@ -32,7 +32,8 @@ install_bridge() {
     install_wheels "$bundle/requirements.txt" "$site"
 
     mkdir -p "$site/agentmesh/bridge"
-    cp -R "$package"/{__init__.py,contract,logs,settings} "$site/agentmesh/"
+    cp -R "$package"/{contract,logs,settings} "$site/agentmesh/"
+    printf '%s\n' '"""Guest bridge package."""' > "$site/agentmesh/__init__.py"
     for module in "${modules[@]}"; do
         cp "$package/bridge/$module.py" "$site/agentmesh/bridge/"
     done
