@@ -57,7 +57,7 @@ async def guest(*argv: str) -> AsyncGenerator[asyncio.subprocess.Process]:
         await process.wait()
 
 
-async def admitted_work(payload: str) -> Start:
+async def admitted_work(payload: str, placeholder: str = "") -> Start:
     async with open_tasks() as tasks:
         message = await reserve(tasks, opening())
         received = await tasks.admit(incoming(message), WORKER, lambda: True, wake=True)
@@ -66,7 +66,7 @@ async def admitted_work(payload: str) -> Start:
             delivery=DeliveryContext.model_validate(received, from_attributes=True),
             trace_id=message.trace_id,
             payload=payload,
-            placeholder="",
+            placeholder=placeholder,
         )
 
 
@@ -78,8 +78,10 @@ def pipes(
     return process.stdout, process.stdin
 
 
-async def start(process: asyncio.subprocess.Process, payload: str) -> Start:
-    work = await admitted_work(payload)
+async def start(
+    process: asyncio.subprocess.Process, payload: str, placeholder: str = ""
+) -> Start:
+    work = await admitted_work(payload, placeholder)
     reader, writer = pipes(process)
     writer.write(record(work))
     await writer.drain()

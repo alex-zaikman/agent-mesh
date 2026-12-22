@@ -7,11 +7,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
+from agentmesh.contract.relay import CHUNK_SIZE
+
 
 @dataclass
 class ProviderPeer:
     host: str
     port: int
+    chunked: bool = False
     requests: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -20,8 +23,8 @@ class ProviderPeer:
 
 
 @asynccontextmanager
-async def provider_peer() -> AsyncIterator[ProviderPeer]:
-    peer = ProviderPeer("127.0.0.1", 0)
+async def provider_peer(*, chunked: bool = False) -> AsyncIterator[ProviderPeer]:
+    peer = ProviderPeer("127.0.0.1", 0, chunked=chunked)
 
     async def accept(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -35,22 +38,47 @@ async def provider_peer() -> AsyncIterator[ProviderPeer]:
             name, _, value = line.partition(":")
             headers[name.strip().lower()] = value.strip()
         length = int(headers.get("content-length", "0") or 0)
-        if length:
-            await reader.readexactly(length)
+        body = await reader.readexactly(length) if length else b""
         peer.requests.append(
             {
                 "request": lines[0],
                 "authorization": headers.get("authorization", ""),
                 "x_api_key": headers.get("x-api-key", ""),
                 "host": headers.get("host", ""),
+                "body": body.decode("iso-8859-1"),
             }
         )
-        body = b'{"ok":true}'
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode()
-            + body
-        )
+        if headers.get("upgrade", "").lower() == "websocket":
+            writer.write(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n\r\n"
+            )
+            await writer.drain()
+            try:
+                while data := await reader.read(CHUNK_SIZE):
+                    writer.write(data)
+                    await writer.drain()
+            except ConnectionError, OSError:
+                pass
+            writer.close()
+            await writer.wait_closed()
+            return
+        payload = b'{"ok":true}'
+        if peer.chunked:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                + f"{len(payload):x}\r\n".encode()
+                + payload
+                + b"\r\n0\r\n\r\n"
+            )
+        else:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                + payload
+            )
         await writer.drain()
         writer.close()
         await writer.wait_closed()

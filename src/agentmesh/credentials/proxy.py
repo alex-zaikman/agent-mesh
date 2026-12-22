@@ -10,12 +10,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from agentmesh.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
+from agentmesh.contract.relay import (
+    ANTHROPIC_HOST,
+    ANTHROPIC_KEYS,
+    CHUNK_SIZE,
+    OPENAI_HOST,
+    OPENAI_KEYS,
+)
 
 logger = logging.getLogger(__name__)
 
-OPENAI_KEYS = ("CODEX_API_KEY", "OPENAI_API_KEY")
-ANTHROPIC_KEYS = ("ANTHROPIC_API_KEY",)
 HEADER_LIMIT = 64 * 1024
 BODY_LIMIT = 16 * 1024 * 1024
 
@@ -55,6 +59,7 @@ class ProviderProxy:
         self._placeholder = ""
         self._server: asyncio.AbstractServer | None = None
         self._unix: asyncio.AbstractServer | None = None
+        self._handlers: set[asyncio.Task[None]] = set()
 
     async def listen_unix(self, path: Path) -> None:
         path.unlink(missing_ok=True)
@@ -79,22 +84,44 @@ class ProviderProxy:
 
     async def close(self) -> None:
         self.unbind()
-        for server in (self._server, self._unix):
-            if server is not None:
-                server.close()
-                await server.wait_closed()
+        servers = [
+            server for server in (self._server, self._unix) if server is not None
+        ]
+        for server in servers:
+            server.close()
+        handlers = list(self._handlers)
+        for handler in handlers:
+            handler.cancel()
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
+        for server in servers:
+            await server.wait_closed()
         self._server = self._unix = None
 
     async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        handler = asyncio.current_task()
+        if handler is not None:
+            self._handlers.add(handler)
         try:
             await self._proxy(reader, writer)
-        except asyncio.IncompleteReadError, ConnectionError, ValueError, OSError:
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+            ConnectionError,
+            ValueError,
+            OSError,
+        ):
             logger.info("provider proxy refused a request")
         finally:
+            if handler is not None:
+                self._handlers.discard(handler)
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionError, OSError:
+                logger.info("provider proxy client closed")
 
     async def _proxy(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -230,7 +257,7 @@ async def _tunnel(
     await left_writer.drain()
 
     async def copy(source: asyncio.StreamReader, dest: asyncio.StreamWriter) -> None:
-        while data := await source.read(65536):
+        while data := await source.read(CHUNK_SIZE):
             dest.write(data)
             await dest.drain()
 
