@@ -22,17 +22,17 @@
       "sourceType": "github"
     },
     "knowledge-publish": {
-      "commit": "1378d0fb5cf4e36e5e79bd0bfc730a283c959c59",
-      "computedHash": "1b3930e2095ed05abc44e084025e2fce80348d3740eb429e0b75594912cdef51",
-      "ref": "v0.3.2",
+      "commit": "b7da171da630e3c696a8b12d3158e61111b467f8",
+      "computedHash": "819a4426e58a60cde9a3c0b3e7036110814074a001c74ec791240eabebfc4086",
+      "ref": "v0.4.0",
       "skillPath": "skills/knowledge-publish/SKILL.md",
       "source": "alex-zaikman/agent-knowledge-base",
       "sourceType": "github"
     },
     "knowledge-search": {
-      "commit": "1378d0fb5cf4e36e5e79bd0bfc730a283c959c59",
-      "computedHash": "abf0cb61e711e0c847310f12348585d2f51b56cfaf17eb04ad15c72da57a0263",
-      "ref": "v0.3.2",
+      "commit": "b7da171da630e3c696a8b12d3158e61111b467f8",
+      "computedHash": "579c7af71867a11eba637d0c50a6a82b6bedfbfd3c6dd2d5a6cabb33e640c3bd",
+      "ref": "v0.4.0",
       "skillPath": "skills/knowledge-search/SKILL.md",
       "source": "alex-zaikman/agent-knowledge-base",
       "sourceType": "github"

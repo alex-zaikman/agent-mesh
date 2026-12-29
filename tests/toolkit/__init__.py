@@ -3,4 +3,26 @@
 Toolkit first: a test holds only its scenario. When it needs plumbing that
 does not exist, add it here, then write the test with it. Search here before
 building anything.
+
+What to start with:
+
+| The test is about | Start with |
+| --- | --- |
+| A pure contract, schema, or settings rule | No broker. `tests.toolkit.messages` and `tests.toolkit.checks` when the wire is involved. |
+| Bus publish, subscribe, or request | `nats_server` and `connections`. |
+| JetStream streams, consumers, or KV | `jetstream_server` and `jetstream`. |
+| Issued NATS permissions | `tests.broker.kit` on a real server. |
+| Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
+| Sidecar Unix protocol with broker grants | e2e `sidecars` and `WirePeer`. |
+| Bridge requests against a sidecar socket | bridge `peer`. |
+| Handshake or read faults a real server will not show | `tests.toolkit.peers`. |
+| Broker start or stop failures | `idle_executable`, `silent_executable`, `stubborn_executable`. |
+| Installing or finding the pinned broker | `managed_broker` in `tests.toolkit.managed`. |
+| Task journal or credentials store | `journal_url`. |
+| Credential grants against OpenShell | credentials `harness`. |
+| Provider keys injected through the trusted proxy | `provider_peer` in `tests.toolkit.provider`. |
+| In-process telemetry | `pytest_plugins = ["tests.toolkit.telemetry"]` and `recording`. |
+| OTLP export from a host process | `tests.toolkit.otlp.receiver` and `host_process`. |
+| Slack steering | `SlackPeer`. |
+| A deadline | `Clock` or `loop_clock()`. |
 """
