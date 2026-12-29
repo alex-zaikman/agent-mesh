@@ -4,7 +4,7 @@ description: Answers what a team decided, what it rejected, and what must stay t
 license: Apache-2.0
 compatibility: Requires the agent-knowledge-base command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) when it is available.
 metadata:
-  version: "0.4.0"
+  version: "0.4.1"
 ---
 
 # Knowledge search
@@ -37,7 +37,7 @@ reads. It never publishes or edits anything.
 - **Never check whether the command is installed.** Run it. Only if the shell
   answers that `agent-knowledge-base` is not found, stop and tell the
   developer to install it with
-  `uv tool install "agent-knowledge-base==0.4.0"`.
+  `uv tool install "agent-knowledge-base==0.4.1"`.
 - **When the command stops**, it exits with an error. Do not answer from
   memory or from the code. Write `Not searched: <the command's reason>`,
   repeat its suggested correction, and end the run.
