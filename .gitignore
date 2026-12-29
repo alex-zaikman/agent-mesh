@@ -1,6 +1,3 @@
-# Local working docs, not shared
-/docs/
-
 # Python bytecode
 __pycache__/
 *.py[cod]
