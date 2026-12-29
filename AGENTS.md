@@ -139,9 +139,9 @@ Tracked Markdown is limited to `README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
 `SECURITY.md`, and skill files. Do not add other tracked `.md` files unless
 the developer asks.
 
-A plan lives in its ticket, and an approved decision in the knowledge
-repository. Save no plan, draft, or design note as a file in this repository,
-tracked or ignored.
+Save no design note or other working document as a file in this repository,
+tracked or ignored. [Knowledge base](#knowledge-base) says where plans and
+decisions go.
 
 ## Commands
 
