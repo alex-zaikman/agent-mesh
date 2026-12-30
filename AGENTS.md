@@ -84,6 +84,9 @@ moves from investigation to implementation, testing, or review. Read a
 |---|---|
 | [code-conventions](.agents/skills/code-conventions/SKILL.md) | writing, editing, or reviewing source code |
 | [test-conventions](.agents/skills/test-conventions/SKILL.md) | writing, extending, or reviewing tests, or assessing coverage |
+| [explain-visually](.agents/skills/explain-visually/SKILL.md) | explaining concepts, code, plans, or failures, or comparing options |
+| [improve-repo-structure](.agents/skills/improve-repo-structure/SKILL.md) | auditing or reorganizing the repository and its guidance |
+| [relational-db-guidelines](.agents/skills/relational-db-guidelines/SKILL.md) | changing database schemas, ORM models, queries, or connection settings |
 | [plan-issue](.agents/skills/plan-issue/SKILL.md) | turning an issue or described task into an implementation plan |
 | [knowledge-search](.agents/skills/knowledge-search/SKILL.md) | looking up an approved decision, or checking that a change fits the agreed design |
 | [knowledge-publish](.agents/skills/knowledge-publish/SKILL.md) | recording the decision of a plan the developer approved as final |
