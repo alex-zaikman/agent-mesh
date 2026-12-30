@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from agentmesh.spawner import HarnessConfig, Launch
+from agentmesh.spawner.declare import RESULT_APPENDIX
 from tests.toolkit.mcpprocess import shim_parameters
 
 
@@ -19,9 +20,11 @@ class Harnesses:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.binary = root / "vendor"
+        # Pass the prompt marker once so each scripted CLI avoids importing agentmesh.
         self.binary.write_text(
             f"#!{sys.executable} -I\n"
             + Path(__file__).with_name("vendor.py").read_text()
+            + f"\nrun({RESULT_APPENDIX!r})\n"
         )
         self.binary.chmod(0o700)
         self.shim = Path(shim_parameters(root).command)

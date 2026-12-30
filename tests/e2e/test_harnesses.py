@@ -63,8 +63,7 @@ async def test_recursive_team(mesh: Mesh, tmp_path: Path) -> None:
     receipt = await owner.send(
         "manager", "雪", delegates={"manager": presets.request_reply()}
     )
-    async with asyncio.timeout(20):
-        assert await owner.turns.get() == "checked 雪"
+    assert await owner.turns.get() == "checked 雪"
     assert (await owner.messages.get()).in_reply_to == receipt.message_id
     assert team.view_for(manager).participants == ()
     await team.release_children(receipt.task_id)

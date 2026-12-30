@@ -17,8 +17,6 @@ from uuid import uuid4
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
-from agentmesh.spawner.declare import RESULT_APPENDIX
-
 # A launcher forwards this variable to select a script instead of a role.
 PLAY_ENV = "AGENTMESH_VENDOR_PLAY"
 DEV_TEAM = "dev_team"
@@ -95,7 +93,7 @@ async def ask_peer(
     return str(asked.structured_content["payload"])
 
 
-async def main() -> None:
+async def main(result_appendix: str) -> None:
     if sys.argv[1:] == ["mcp", "enable", "mesh"]:
         assert "mesh" in json.loads(Path(".cursor/mcp.json").read_text())["mcpServers"]
         return
@@ -114,7 +112,7 @@ async def main() -> None:
         )
     full_role, server = configuration()
     lines = full_role.splitlines()
-    team = bool(lines) and lines[-1] == RESULT_APPENDIX
+    team = bool(lines) and lines[-1] == result_appendix
     role = lines[0] if team else lines[-1]
     wake = json.load(sys.stdin)
     if "--mesh" in sys.argv:
@@ -336,9 +334,9 @@ async def main() -> None:
         )
 
 
-if __name__ == "__main__":
+def run(result_appendix: str) -> None:
     try:
-        asyncio.run(main())
+        asyncio.run(main(result_appendix))
     except BaseException:
         Path("failure").write_text(traceback.format_exc())
         raise
