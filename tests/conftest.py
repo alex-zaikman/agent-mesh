@@ -11,6 +11,7 @@ pytest.register_assert_rewrite("tests.toolkit.telemetry")
 # assertions only if it registers the module before anything imports it.
 pytest_plugins = [
     "tests.toolkit.ports",
+    "pytester",
     "tests.toolkit.environment",
     "tests.toolkit.databases",
     "tests.toolkit.executables",
