@@ -4,7 +4,7 @@ description: Answers what a team decided, what it rejected, and what must stay t
 license: Apache-2.0
 compatibility: Requires the agent-knowledge-base command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) when it is available.
 metadata:
-  version: "0.4.1"
+  version: "0.5.0"
 ---
 
 # Knowledge search
@@ -37,7 +37,7 @@ reads. It never publishes or edits anything.
 - **Never check whether the command is installed.** Run it. Only if the shell
   answers that `agent-knowledge-base` is not found, stop and tell the
   developer to install it with
-  `uv tool install "agent-knowledge-base==0.4.1"`.
+  `uv tool install "agent-knowledge-base==0.5.0"`.
 - **When the command stops**, it exits with an error. Do not answer from
   memory or from the code. Write `Not searched: <the command's reason>`,
   repeat its suggested correction, and end the run.
@@ -86,14 +86,16 @@ Matched: 3 documents, 3 listed
      > Status notifications are best effort. A delivery that fails is logged and
 ```
 
-The `>` line is one line of the section, to help you choose what to read.
-Never answer or cite from it.
+The `>` line is a preview. An exception or limit can appear elsewhere.
 
 ### 2. Read
 
 The output lists each document with its labels, its `Type:`, and a
 `Read it:` command. A title or a matching line is not enough to state what
-was decided: read a document before you rely on it, most relevant first.
+was decided. Read the highest-ranked decision in full, even if its preview
+looks unrelated. Also read each decision about the behavior or component in
+question before ruling it out. Check all sections, including consequences
+and rejected options, before reporting a gap or trying another search.
 
 | `Type:` | How to read it |
 | --- | --- |
@@ -143,6 +145,11 @@ inference. State every gap plainly:
 
 When nothing relevant is recorded, say that. Do not fill the gap from general
 knowledge or from the code.
+
+For each decision you used, include its `source` URL from the document
+header in the answer as `Ticket: <URL>` when present. Never open it.
+Check that the answer includes both the ticket and the pinned evidence.
+The ticket belongs above the closing block.
 
 End every answer with this block, exactly in this form:
 
