@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
+import sys
 from pathlib import Path
 
-from agentmesh.proc.child import spawn, stop
+import pytest
+
+from agentmesh.proc.child import signal_group, spawn, stop
 from tests.toolkit.children import agent_program
 from tests.toolkit.processes import (
     HUNG_TEST_GUARD,
@@ -18,6 +22,28 @@ from tests.toolkit.processes import (
 
 
 class TestStop:
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+    def test_group_leader_exited_before_termination(self, sig: signal.Signals) -> None:
+        with subprocess.Popen(
+            [sys.executable, "-c", "pass"], start_new_session=True
+        ) as child:
+            # Keep the exited leader in its group until after the signal.
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            signal_group(child.pid, sig)
+            assert child.wait() == 0
+
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+    def test_live_group_permission_error_propagates(
+        self, sig: signal.Signals, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Our own children are normally signalable.
+        def denied(pid: int, sig: int) -> None:
+            raise PermissionError
+
+        monkeypatch.setattr(os, "killpg", denied)
+        with pytest.raises(PermissionError):
+            signal_group(os.getpid(), sig)
+
     async def test_stopped_child_is_killed_after_the_deadline(
         self, tmp_path: Path
     ) -> None:
