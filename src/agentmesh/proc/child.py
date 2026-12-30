@@ -76,16 +76,16 @@ async def stop(
     SIGKILL. Reap finishes before cancellation propagates.
     """
     if group:
-        terminate_group(process.pid)
+        signal_group(process.pid, signal.SIGTERM)
         # Descendants can keep stdout open after the leader exits.
         escalation = asyncio.get_running_loop().call_later(
-            grace, _kill_group, process.pid
+            grace, signal_group, process.pid, signal.SIGKILL
         )
         try:
             await process.wait()
         finally:
             escalation.cancel()
-            _kill_group(process.pid)
+            signal_group(process.pid, signal.SIGKILL)
             await _reap(process)
         return
     deadline: asyncio.TimerHandle | None = None
@@ -106,20 +106,15 @@ async def stop(
         await _reap(process)
 
 
-def terminate_group(pid: int) -> None:
-    """Ask the child's process group to stop before reaping the leader."""
+def signal_group(pid: int, sig: signal.Signals) -> None:
+    """Signal the child's process group, tolerating an exit during shutdown."""
     with suppress(ProcessLookupError):
         try:
-            os.killpg(pid, signal.SIGTERM)
+            os.killpg(pid, sig)
         except PermissionError:
             # macOS reports EPERM for a group containing only an unreaped zombie.
             os.getpgid(pid)
             raise
-
-
-def _kill_group(pid: int) -> None:
-    with suppress(ProcessLookupError):
-        os.killpg(pid, signal.SIGKILL)
 
 
 async def _launch(
