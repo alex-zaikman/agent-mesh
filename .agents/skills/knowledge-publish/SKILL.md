@@ -4,19 +4,14 @@ description: Records a decision the developer approved in the team's knowledge r
 license: Apache-2.0
 compatibility: Requires the agent-knowledge-base command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) to open pull requests and to read an issue's text when it is available.
 metadata:
-  version: "0.4.1"
+  version: "0.5.0"
 ---
 
 # Knowledge publish
 
-Record one decision the developer approved in the knowledge repository,
-through the team's review.
-
-The `agent-knowledge-base` command does the publishing: it checks the text
-against its hash, finds an earlier publication of the same text, writes the
-metadata, commits, pushes by the configured strategy, and opens the pull
-request. Your part is what the command cannot do: draft the decision from an
-approved plan, and get the developer's one yes on the exact text.
+Approving a plan as final asks for a **decision**. The plan is source
+material. Only an explicit request to publish the plan in full selects
+`plan`. Never substitute another type for one the developer requested.
 
 Setting up a knowledge repository, or connecting a coding repository to one,
 is the developer's step, not this skill's. When the command stops because
@@ -36,8 +31,7 @@ there is no connection, repeat the `init` command it suggests and stop.
   is a question for the developer. Pass `n/a` only when they say to record
   `n/a`. A statement that the field is missing is not that instruction.
 - **Leave no file in the working repository.** The text reaches the command
-  in a file in the system's temporary directory, and you remove that file
-  however the run ends.
+  through a single-use path reserved by the command after confirmation.
 - **A type that is off stays off.** When the command refuses a type, nothing
   is published, under that type or another.
 - **Only the command writes to the knowledge repository.** Do not run Git or
@@ -53,22 +47,25 @@ there is no connection, repeat the `init` command it suggests and stop.
 - **Never check whether the command is installed.** Run it. Only if the shell
   answers that `agent-knowledge-base` is not found, stop and tell the
   developer to install it with
-  `uv tool install "agent-knowledge-base==0.4.1"`.
+  `uv tool install "agent-knowledge-base==0.5.0"`.
 - **The result block is the command's output**, relayed unchanged. See
   [Result](#result).
 
 ## Steps
 
-### 1. Ask for the type's template
+### 1. Select the type before drafting
+
+For plan approval or a supplied decision, start with:
 
 ```sh
 agent-knowledge-base publish --type decision --guidance
 ```
 
-The type is `decision`. Use another type only when the developer asks for it
-by name: "publish the whole plan" names `plan`, and "publish this as a
-reference document" names `doc`. Nothing else chooses another type, and a
-plan handed over with no such request becomes a decision.
+If the developer explicitly requests a whole document, replace `decision`
+in that command with the requested type before running it. Use `plan`
+for the whole plan, `doc` for a reference document, or the configured
+type they name. Run guidance once. A ticket link, a plan title and an
+approval are never requests to publish the whole plan.
 
 The command prints the type's template and the team's guidance. The guidance
 shapes wording and emphasis only.
@@ -77,6 +74,7 @@ When the command answers that the type is not a configured document type,
 that type is off in this knowledge repository. Read nothing further and
 publish nothing. Give the developer the command's answer with its suggested
 correction, which says who turns a type on and where, and stop.
+A later “yes” cannot enable a refused type or authorize a different one.
 
 ### 2. Get the text
 
@@ -87,31 +85,29 @@ session has for that tracker. For GitHub, run
 the description or a comment. When the ticket cannot be read, ask the
 developer to paste the plan, and publish nothing until they do.
 
-**From an approved plan, draft the decision.** The plan itself is not
-published.
+For any type other than `decision`, skip drafting and go directly to step 3
+with the original text. Do the same for a decision the developer wrote.
 
-- Start with a level-one heading that names what was decided.
-- Write the sections the template names, each under its heading, in the
-  template's order. Add another section only for something a later change
-  must know that fits none of them.
-- Under Decision, say what was chosen in a sentence or two.
-- Under Constraints, carry every constraint: each thing that must stay true
-  while the decision holds, with its numbers, limits, and exceptions as the
-  plan gives them. One sentence a constraint. A feature flag, a
-  configuration key, or a limit that a later change must respect is a
-  constraint.
-- Write each fact once. A fact that is a constraint goes under Constraints
-  and is not repeated under Decision.
-- Name each rejected alternative with the plan's reason for rejecting it.
-- Write nothing the plan does not say. When the plan has nothing for a
-  section, its body is `n/a`. Never fill a section by repeating another.
-- Leave out working detail: rollout steps, schedules, file lists, test
-  plans, commands, and the history of the discussion.
-- Keep it short. A decision is read whole every time it is consulted.
+**Draft only when converting an approved plan into a decision.**
 
-**A decision the developer wrote** is taken as it is.
+Keep the approved `## Constraints` section verbatim. It is the developer's
+input. Never summarize, reformat, reorder or supplement it.
 
-**A text of another type** that step 1 allowed is taken as it is, whole.
+1. If the developer supplied an approved source file, run
+   `agent-knowledge-base approved-text constraints <file>`. For an inline
+   plan or ticket, run `agent-knowledge-base approved-text new`, write only
+   the original `## Constraints` section to that exact path, then run
+   `agent-knowledge-base approved-text constraints <path> --temporary`.
+   Never save the plan.
+2. Under the template's `## Constraints` heading, copy the command output
+   exactly. The command omits the heading. For multiple source
+   sections, ask which is approved. If none exists, propose the constraints
+   in the decision for explicit approval. The reviewer records the approved
+   text separately.
+3. Draft the remaining sections using the template's order and a level-one
+   title. Keep the choice short and give reasons for rejected alternatives.
+   Leave implementation steps, internal names and test mechanics in the
+   ticket. Use `n/a` for an unanswered section.
 
 ### 3. Show the exact text once
 
@@ -121,7 +117,7 @@ ask one question: whether to publish exactly this.
 | The developer's answer | What to do |
 | --- | --- |
 | Yes | That is the approval. Go to step 4 with the text as shown. |
-| A change | Make it, show the whole changed text, and ask again. |
+| A change | For changes to approved constraints, ask for the revised approved source first. Make the change, show the whole changed text, and ask again. |
 | No | Publish nothing, and say so. |
 
 When no answer can be given in this run, end with the text and the question.
@@ -133,17 +129,18 @@ there, and say which section you added.
 
 ### 4. Publish the confirmed text
 
-1. Run `mktemp -d`. It prints a new directory in the system's temporary
-   directory.
-2. Write the confirmed text to `<directory>/text.md`, exactly as shown.
-3. Run `agent-knowledge-base approved-text file <directory>/text.md`. It
-   prints `Approved hash:`, which identifies the text from here on, and a
-   `Publish with:` line.
-4. Run the `Publish with:` command. Keep every value it carries exactly as
-   printed, replace `TYPE` and `URL`, and add only the flags below that
-   apply.
-5. Run `rm -r <directory>`, whatever the command printed. When the run stops
-   after step 1 for any reason, remove the directory before you stop.
+The command checks decisions against a separate reviewer record on the
+knowledge repository's default branch. Run the command directly. Never
+choose the origin, write an approval, or change the source to get past a refusal.
+
+1. Run `agent-knowledge-base approved-text new`. It prints a temporary file path.
+2. Use the host's file writer to write the exact confirmed text there once.
+3. Run `agent-knowledge-base approved-text file <path>`. It prints the hash
+   and a `Publish with:` command.
+4. Run the printed command with `--temporary`, replacing `TYPE` and `URL` and adding
+   only the applicable flags below. The command consumes the temporary input
+   even on refusal. Never use shell redirection or a separate delete command.
+   For a retry, start again at step 1 with the same confirmed text.
 
 | Flag | Value |
 | --- | --- |
@@ -171,6 +168,7 @@ reason, and only in these ways:
 | The source already has published documents of this type | The text amends one of them and the outcome is the same: run again with `--revises <id>`. The outcome changed: run again with `--supersedes <id>`. Decide from what the developer said. When they did not say, or more than one document is listed, ask which is meant. |
 | A required field has no value | Ask the developer for it. If they say to record `n/a`, run again with `n/a`. Never derive one. |
 | The text lacks the template's sections | Go back to step 3: show the text with those sections added, and publish what the developer confirms. |
+| The independent approval is missing or differs | Stop and report the discrepancy. Ask the reviewer to check the trusted record. Never create or change it yourself. |
 | The hash differs from the approved hash | The file is not the confirmed text. Write it again exactly as confirmed, and start step 4 again. |
 | The type is not configured | As in step 1: nothing is published. |
 | Write access, a conflict, a closed pull request, the configuration, or the connection | Report it with the command's suggested correction. Do not retry and do not try another route. |

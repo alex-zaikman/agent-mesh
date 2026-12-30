@@ -125,6 +125,11 @@ npx skills check     # see what changed upstream
 npx skills update    # update, then review and commit the diff
 ```
 
+The knowledge skills use a separately installed CLI. After cloning or
+updating the skills, run the `uv tool install` command in
+[knowledge-publish](.agents/skills/knowledge-publish/SKILL.md) to install
+the matching version. Check it with `agent-knowledge-base --version`.
+
 Do not edit files under `.agents/skills/` here. Propose skill changes in
 the source repository named for that skill in `skills-lock.json`.
 
