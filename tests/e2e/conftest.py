@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator
+from functools import wraps
 
 import pytest
 
@@ -13,11 +15,22 @@ from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.sidecars import Sidecars
 
 
-@pytest.fixture(autouse=True)
-async def guard() -> AsyncIterator[None]:
-    """Fail a hung scenario without using its deadline as evidence."""
-    async with asyncio.timeout(HUNG_TEST_GUARD):
-        yield
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    """Start the timeout in the test task. Async fixtures run in separate tasks."""
+    if not isinstance(item, pytest.Function) or not inspect.iscoroutinefunction(
+        item.obj
+    ):
+        return
+
+    test = item.obj
+
+    @wraps(test)
+    async def guarded(**kwargs: object) -> None:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            await test(**kwargs)
+
+    item.obj = guarded
 
 
 @pytest.fixture
