@@ -21,6 +21,20 @@
       "source": "alex-zaikman/skills",
       "sourceType": "github"
     },
+    "explain-visually": {
+      "commit": "19e2fab27eebd15bbc2f13cda390af724dd2126a",
+      "computedHash": "d85e08ab1b17e100ba417641c8d2dbe921a1872b9a3481916218a67000877b40",
+      "skillPath": "skills/explain-visually/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "improve-repo-structure": {
+      "commit": "19e2fab27eebd15bbc2f13cda390af724dd2126a",
+      "computedHash": "49462f3d9f360e30907c1565e0e7632ab7f696abde7e1396a51c993c84a81711",
+      "skillPath": "skills/improve-repo-structure/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
     "knowledge-publish": {
       "commit": "cc1902a55349ae8b8f8c867932b1740bedd43b7f",
       "computedHash": "edcc0c576d52bcd00218112f472fd105563bf371fef2d4b584ab9754ccdd0d97",
@@ -48,6 +62,13 @@
       "commit": "871d34e1b29f3ce6005c734aee99eeff7112e717",
       "computedHash": "159d296465c23f2ab9a8fba15c0ab5659cd3eee763f647c56293b31c506649aa",
       "skillPath": "skills/pr-review/SKILL.md",
+      "source": "alex-zaikman/skills",
+      "sourceType": "github"
+    },
+    "relational-db-guidelines": {
+      "commit": "19e2fab27eebd15bbc2f13cda390af724dd2126a",
+      "computedHash": "a4a9e63a4ca83d4ec1af3848241c1d63837cb1ed88967a6780dd0daa583a800e",
+      "skillPath": "skills/relational-db-guidelines/SKILL.md",
       "source": "alex-zaikman/skills",
       "sourceType": "github"
     },
