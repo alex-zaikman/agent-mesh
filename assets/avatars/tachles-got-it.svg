@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048" viewBox="0 0 2048 2048">
+<rect x="0" y="0" width="2048" height="2048" rx="0" fill="#000000"/>
+<g transform="translate(179.20000000000005 179.20000000000005) scale(1.3473684210526315) rotate(0)"><path d="M260 287 H450 Q545 287 627 430 L848 816 Q932 974 1000 974 H1063" stroke="#94a3ff" stroke-width="81" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M994 287 H804 Q709 287 627 430 L406 816 Q322 974 254 974 H191" stroke="#e4fc07" stroke-width="81" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M191 816 H1063" stroke="#fff4d9" stroke-width="81" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+
+<ellipse cx="627" cy="424" rx="148" ry="110" fill="#000000"/>
+<ellipse cx="406" cy="816" rx="138" ry="97" fill="#000000"/>
+<ellipse cx="848" cy="816" rx="138" ry="97" fill="#000000"/>
+<g transform="translate(572,428)"><g transform="scale(1 1)"><clipPath id="TL"><ellipse rx="52" ry="63"/></clipPath><ellipse rx="52" ry="63" fill="#fff4d9"/><circle cx="22" cy="32" r="27" fill="black" clip-path="url(#TL)"/></g></g><g transform="translate(682,428)"><g transform="scale(1 1)"><clipPath id="TR"><ellipse rx="52" ry="63"/></clipPath><ellipse rx="52" ry="63" fill="#fff4d9"/><circle cx="22" cy="32" r="27" fill="black" clip-path="url(#TR)"/></g></g>
+<path d="M620 344 Q667 299 713 344" stroke="#fff4d9" stroke-width="18" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(351,816)"><g transform="scale(1 1)"><clipPath id="AL"><ellipse rx="52" ry="63"/></clipPath><ellipse rx="52" ry="63" fill="#fff4d9"/><circle cx="29" cy="0" r="27" fill="black" clip-path="url(#AL)"/></g></g><g transform="translate(461,816)"><g transform="scale(1 1)"><clipPath id="AR"><ellipse rx="52" ry="63"/></clipPath><ellipse rx="52" ry="63" fill="#fff4d9"/><circle cx="29" cy="0" r="27" fill="black" clip-path="url(#AR)"/></g></g>
+<g transform="translate(793,816)"><g transform="scale(1 1)"><clipPath id="BL"><ellipse rx="52" ry="63"/></clipPath><ellipse rx="52" ry="63" fill="#fff4d9"/><circle cx="-29" cy="0" r="27" fill="black" clip-path="url(#BL)"/></g></g><g transform="translate(903 816) scale(1) rotate(0)"><path d="M-42 6 Q0 -64 42 6" stroke="#fff4d9" stroke-width="21" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g></g>
+</svg>

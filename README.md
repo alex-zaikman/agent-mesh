@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/372061a71e5019c18c6ec0d009b10798bd1a9920/assets/chip-middleman.png" width="112" align="right" alt="Chip Middleman, a little computer in a crooked tie">
+![Tachles: three agents follow a message along a direct line, and the receiver winks.](assets/tachles.gif)
 
 # Tachles
 
@@ -88,9 +88,8 @@ the `tachles-mcp` command or `tachles[slack]` for Slack integration.
 - Read the [two-agent exchange](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/src/agentmesh/spawner/demo.py) or
   [send your own message](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/request_reply.py).
 - See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/team.py).
-- Meet [Chip Middleman](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py), the Slack manager
-  pictured above. He brings questions, approvals and results back to
-  the original thread. [Get his avatar](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/assets/chip-middleman.png).
+- Run the [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py). It brings questions, approvals and
+  results back to the original thread. [Get its avatar](assets/avatars/tachles-got-it-512.png).
 - On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#microvm-setup).
 
 [Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/LICENSE)
