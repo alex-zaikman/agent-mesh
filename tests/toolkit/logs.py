@@ -55,3 +55,8 @@ def warnings() -> Iterator[asyncio.Queue[logging.LogRecord]]:
 def summary(record: logging.LogRecord) -> tuple[str, str, bool]:
     """Return the logger, the message, and whether a traceback is attached."""
     return record.name, record.getMessage(), record.exc_info is not None
+
+
+def drain(logged: asyncio.Queue[logging.LogRecord]) -> list[tuple[str, str, bool]]:
+    """Summarize every record queued so far."""
+    return [summary(logged.get_nowait()) for _ in range(logged.qsize())]
