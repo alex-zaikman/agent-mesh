@@ -1,5 +1,7 @@
 # Tachles
 
+![Three agents watch a packet cross the full width of a transit map.](assets/headers/tachles-readme-800x200.png)
+
 A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
 a trusted sidecar per agent. See [README.md](README.md) for a project overview.
