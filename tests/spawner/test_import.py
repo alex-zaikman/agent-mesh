@@ -7,12 +7,12 @@ import sys
 
 
 class TestImport:
-    def test_import_agentmesh_leaves_slack_sdk_unloaded(self) -> None:
+    def test_import_tachles_leaves_slack_sdk_unloaded(self) -> None:
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import agentmesh, sys; assert 'slack_sdk' not in sys.modules",
+                "import tachles, sys; assert 'slack_sdk' not in sys.modules",
             ],
             check=False,
             capture_output=True,

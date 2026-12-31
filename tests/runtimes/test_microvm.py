@@ -6,20 +6,20 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.contract.relay import PROVIDER_VSOCK_PORT, VSOCK_PORT
-from agentmesh.database.allocations import open_allocations
-from agentmesh.runtimes.microvm import MicroVMRuntime
-from agentmesh.runtimes.sandbox import (
+from tachles.contract.relay import PROVIDER_VSOCK_PORT, VSOCK_PORT
+from tachles.database.allocations import open_allocations
+from tachles.runtimes.microvm import MicroVMRuntime
+from tachles.runtimes.sandbox import (
     AllocationMode,
     AllocationResult,
     SandboxError,
     Scope,
     UnresolvedAllocation,
 )
-from agentmesh.runtimes.vfkit import Assets
-from agentmesh.runtimes.vm_owner import Outcome
-from agentmesh.sidecar.sandbox import recover
-from agentmesh.spawner.microvm import MicroVM
+from tachles.runtimes.vfkit import Assets
+from tachles.runtimes.vm_owner import Outcome
+from tachles.sidecar.sandbox import recover
+from tachles.spawner.microvm import MicroVM
 from tests.toolkit.vm.assets import stage
 from tests.toolkit.vm.recovery import interrupted
 

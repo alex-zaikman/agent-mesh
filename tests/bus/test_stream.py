@@ -7,10 +7,10 @@ from typing import cast
 
 import pytest
 
-from agentmesh.bus.consumers import add_consumer
-from agentmesh.bus.errors import NotStored, Rejected, Timeout
-from agentmesh.bus.streams import Discard, Stored, add_stream, ensure_stream, publish
-from agentmesh.contract.subjects import MESH_STREAM, stream_subjects
+from tachles.bus.consumers import add_consumer
+from tachles.bus.errors import NotStored, Rejected, Timeout
+from tachles.bus.streams import Discard, Stored, add_stream, ensure_stream, publish
+from tachles.contract.subjects import MESH_STREAM, stream_subjects
 from tests.toolkit.clients import OpenConnection
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream

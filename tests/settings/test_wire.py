@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.wire import UnknownFields
-from agentmesh.settings.wire import WireSettings
+from tachles.contract.wire import UnknownFields
+from tachles.settings.wire import WireSettings
 from tests.toolkit.checks import failure_types
 
 

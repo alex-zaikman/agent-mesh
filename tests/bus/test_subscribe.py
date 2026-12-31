@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 
-from agentmesh.bus.client import Message
-from agentmesh.bus.errors import Timeout
+from tachles.bus.client import Message
+from tachles.bus.errors import Timeout
 from tests.toolkit.clients import OpenConnection, queued
 from tests.toolkit.processes import HUNG_TEST_GUARD
 

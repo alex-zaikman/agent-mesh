@@ -1,6 +1,6 @@
-# Contributing to agent-mesh
+# Contributing to Tachles
 
-Thank you for your interest in agent-mesh. This guide covers how to propose
+Thank you for your interest in Tachles. This guide covers how to propose
 changes and what a change needs before it lands.
 
 ## Before You Start
@@ -17,12 +17,12 @@ authoritative rule book for human contributors too.
 Use a fresh environment when switching from a development checkout.
 The installer has pinned archives for Linux and macOS on arm64 and x86-64.
 The release matrix covers Linux x86-64 and Apple silicon macOS. Setup
-keeps verified files under `~/.local/share/agent-mesh`. The SDK never
+keeps verified files under `~/.local/share/tachles`. The SDK never
 downloads a broker. Pass an executable path to `ServerConfig(executable=...)`
 or use the demo’s `--nats-server` option for an offline installation.
 
 The base package supports local messaging, teams and JetStream state and
-files. The `mcp` extra provides `agent-mesh-mcp` and scripted harness
+files. The `mcp` extra provides `tachles-mcp` and scripted harness
 integration. Install the [Acme adapter](examples/acme) separately.
 The `otel` extra exports traces, metrics and logs over OTLP/HTTP.
 The `slack` extra supports thread replies and owner decisions. Only
@@ -38,10 +38,10 @@ volume and require fresh approval on every profiled turn. Store only
 non-secret hints there. The supervisor must revoke access before stopping
 the sandbox and quarantine unresolved cleanup.
 
-Generate the schema with `agentmesh.contract.protocol.wire_schema()`.
-`AGENTMESH_WIRE_UNKNOWN_FIELDS` defaults to `reject`. Choose `ignore`
-to tolerate additional fields. `AGENTMESH_WIRE_IO_TIMEOUT` and
-`AGENTMESH_WIRE_WAIT_TIMEOUT` each default to 30 seconds.
+Generate the schema with `tachles.contract.protocol.wire_schema()`.
+`TACHLES_WIRE_UNKNOWN_FIELDS` defaults to `reject`. Choose `ignore`
+to tolerate additional fields. `TACHLES_WIRE_IO_TIMEOUT` and
+`TACHLES_WIRE_WAIT_TIMEOUT` each default to 30 seconds.
 
 ## Development Setup
 
@@ -68,7 +68,7 @@ access once per clone or worktree.
 
 ### MicroVM Setup
 
-The optional [MicroVM runtime](src/agentmesh/spawner/microvm.py) requires an
+The optional [MicroVM runtime](src/tachles/spawner/microvm.py) requires an
 Apple silicon Mac, a logged-in desktop session for launchd, and Docker with
 BuildKit and Linux ARM64 support for image preparation. These requirements apply
 only to the optional VM workflow.
@@ -97,7 +97,7 @@ Only package non-secret inputs. The preparation step rejects links, hidden
 entries and special files, but cannot detect secrets in file contents.
 The guest reads the wake from stdin and runs in `/work`, a disposable copy of
 the read-only `/input` disk. Return results through the wake-only MCP shim
-at `/bin/agent-mesh-mcp`. The VM has no network adapter or credential profiles.
+at `/bin/tachles-mcp`. The VM has no network adapter or credential profiles.
 
 If cleanup is interrupted, reopen the same state or call `reconcile(agent)`.
 Missing proof of shutdown blocks replacement. Preserve the state until a
@@ -105,7 +105,7 @@ trusted operator verifies that the original VM has stopped.
 
 ### Code Layout
 
-The code lives in `src/agentmesh/`, one package per concern. AGENTS.md
+The code lives in `src/tachles/`, one package per concern. AGENTS.md
 describes each package and the dependency rules between them, which
 `just check` enforces.
 
@@ -159,7 +159,7 @@ type(scope): description
 **Types:** `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`,
 `chore`
 
-**Scope:** the name of the package under `src/agentmesh/` that the change
+**Scope:** the name of the package under `src/tachles/` that the change
 concerns.
 
 A git hook checks each commit message.
@@ -185,7 +185,7 @@ Merging needs the code owner's approval.
 ## Issues
 
 Prefix issue titles with the component they concern: the package under
-`src/agentmesh/`, such as `[Sidecar]`, or `[Docs]` or `[CI]`. Each
+`src/tachles/`, such as `[Sidecar]`, or `[Docs]` or `[CI]`. Each
 package's docstring says what it owns.
 
 Check existing issues before opening a new one.

@@ -13,16 +13,16 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
-from agentmesh.contract import presets
-from agentmesh.contract.conversation import Budget, Conversation, Kind, Role, Status
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
-from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.protocol import Reason, Received, SendReceipt, Sent
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.sidecar.reservation import WAKE_CONTEXT_ALLOWANCE
-from agentmesh.sidecar.tasks import Preparation, open_tasks
+from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
+from tachles.contract import presets
+from tachles.contract.conversation import Budget, Conversation, Kind, Role, Status
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
+from tachles.contract.errors import ProtocolError
+from tachles.contract.protocol import Reason, Received, SendReceipt, Sent
+from tachles.contract.spawn import SpawnContract
+from tachles.database.tasks import JournalUnavailable
+from tachles.sidecar.reservation import WAKE_CONTEXT_ALLOWANCE
+from tachles.sidecar.tasks import Preparation, open_tasks
 from tests.toolkit.clock import Clock
 from tests.toolkit.conversations import (
     SOURCE,
@@ -102,7 +102,7 @@ class TestTasks:
     async def test_early_ingress_preserves_the_published_transition(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         async with open_tasks() as owner:
             root = incoming(await reserve(owner, opening()))
             parent = await owner.admit(root, WORKER, lambda: True, wake=True)
@@ -567,7 +567,7 @@ class TestTasks:
     ) -> None:
         async with open_tasks() as owner:
             item = incoming(await reserve(owner, opening()))
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         async with open_tasks() as empty:
             assert (
                 await empty.admit(item, WORKER, lambda: True, wake=True)
@@ -611,7 +611,7 @@ class TestTasks:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         clock = Clock(datetime(2026, 1, 1, tzinfo=UTC))
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         async with open_tasks(clock=lambda: clock.now.timestamp()) as owner:
             request = opening(Budget(timeout=1))
             item = incoming(await reserve(owner, request))

@@ -17,13 +17,13 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
-from agentmesh.contract.relay import GUEST_PYTHON
-from agentmesh.runtimes.openshell import AUTH_TARGET, AuthVolume
-from agentmesh.runtimes.sandbox import AllocationMode
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.sandbox import cleanup
-from agentmesh.spawner import NoticeKind, SpawnContract, open_mesh
-from agentmesh.spawner.openshell import OpenShell
+from tachles.contract.relay import GUEST_PYTHON
+from tachles.runtimes.openshell import AUTH_TARGET, AuthVolume
+from tachles.runtimes.sandbox import AllocationMode
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.sandbox import cleanup
+from tachles.spawner import NoticeKind, SpawnContract, open_mesh
+from tachles.spawner.openshell import OpenShell
 from tests.toolkit.gateway import WORKSPACE, connect, docker, volume, witness
 from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.meshes import Participant
@@ -86,10 +86,10 @@ Path('/tmp/denied').touch()
 AGENT = """
 import asyncio,os,subprocess,sys
 from pathlib import Path
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.logs.context import child_trace
-from agentmesh.contract.relay import SOCKET_ENV
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.logs.context import child_trace
+from tachles.contract.relay import SOCKET_ENV
 async def main():
     approved=bool(os.getenv(sys.argv[3]))
     child=subprocess.Popen([sys.executable,'-I','-c',*sys.argv[1:]],start_new_session=True)

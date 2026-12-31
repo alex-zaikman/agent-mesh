@@ -4,11 +4,11 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import Kind, MessageRef
-from agentmesh.bridge.client import connect
-from agentmesh.bridge.errors import BridgeProtocolError, SendUnconfirmed
-from agentmesh.contract.protocol import Send
-from agentmesh.logs.context import bind_trace, message_context
+from tachles.bridge import Kind, MessageRef
+from tachles.bridge.client import connect
+from tachles.bridge.errors import BridgeProtocolError, SendUnconfirmed
+from tachles.contract.protocol import Send
+from tachles.logs.context import bind_trace, message_context
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.messages import a_sent, received
 from tests.toolkit.processes import guard_process_test

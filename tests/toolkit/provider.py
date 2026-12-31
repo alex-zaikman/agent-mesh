@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from agentmesh.contract.relay import CHUNK_SIZE
+from tachles.contract.relay import CHUNK_SIZE
 
 
 @dataclass

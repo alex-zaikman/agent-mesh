@@ -9,10 +9,10 @@ from uuid import UUID, uuid7
 
 from pydantic import RootModel
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.logs.context import bind_trace, current_trace_id
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.spawner import Mesh, SpawnContract, StartedRuntime
+from tachles.bridge.client import BridgeClient, connect
+from tachles.logs.context import bind_trace, current_trace_id
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.spawner import Mesh, SpawnContract, StartedRuntime
 from tests.toolkit.sidecars import Sidecars, socket_path
 
 host_context: ContextVar[str] = ContextVar("host_context", default="unset")

@@ -18,26 +18,26 @@ install_wheels() {
 }
 
 install_bridge() {
-    local module package=${5:-src/agentmesh}
+    local module package=${5:-src/tachles}
     local modules=(__init__ client errors relay)
     local dependencies=(--locked --no-dev --no-emit-project --prune nats-py --prune sqlalchemy)
     if [[ $backend == microvm ]]; then
         modules+=(cli mcp replies stdio storage vsock forward harness)
-        mkdir -p "$site/agentmesh/proc"
-        cp "$package/proc/"{__init__,tasks}.py "$site/agentmesh/proc/"
+        mkdir -p "$site/tachles/proc"
+        cp "$package/proc/"{__init__,tasks}.py "$site/tachles/proc/"
         dependencies+=(--extra mcp)
     fi
 
     uv export "${dependencies[@]}" -o "$bundle/requirements.txt" >/dev/null
     install_wheels "$bundle/requirements.txt" "$site"
 
-    mkdir -p "$site/agentmesh/bridge"
-    cp -R "$package"/{contract,logs,settings} "$site/agentmesh/"
-    printf '%s\n' '"""Guest bridge package."""' > "$site/agentmesh/__init__.py"
+    mkdir -p "$site/tachles/bridge"
+    cp -R "$package"/{contract,logs,settings} "$site/tachles/"
+    printf '%s\n' '"""Guest bridge package."""' > "$site/tachles/__init__.py"
     for module in "${modules[@]}"; do
-        cp "$package/bridge/$module.py" "$site/agentmesh/bridge/"
+        cp "$package/bridge/$module.py" "$site/tachles/bridge/"
     done
-    find "$site/agentmesh" -name __pycache__ -prune -exec rm -rf {} +
+    find "$site/tachles" -name __pycache__ -prune -exec rm -rf {} +
 }
 
 install_app() {

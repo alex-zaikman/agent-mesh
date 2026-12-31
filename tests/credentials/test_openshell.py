@@ -12,14 +12,14 @@ from grpc.aio import AioRpcError
 from openshell import from_grpc_error
 from openshell._proto import openshell_pb2 as pb
 
-from agentmesh.credentials.grants import (
+from tachles.credentials.grants import (
     CredentialError,
     GrantDenied,
     ProviderVersion,
     TaskBinding,
 )
-from agentmesh.credentials.journal import Action
-from agentmesh.credentials.openshell import (
+from tachles.credentials.journal import Action
+from tachles.credentials.openshell import (
     MINIMUM_REPLAY_WINDOW,
     Readiness,
     ReconciliationRequired,

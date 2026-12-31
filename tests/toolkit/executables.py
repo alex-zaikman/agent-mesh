@@ -21,7 +21,7 @@ from string import Template
 
 import pytest
 
-from agentmesh.broker.server import GREETING_PREFIX, HOST, LISTENING_ON
+from tachles.broker.server import GREETING_PREFIX, HOST, LISTENING_ON
 from tests.toolkit.binary import NATS_SERVER
 from tests.toolkit.ports import ANY_FREE_PORT
 

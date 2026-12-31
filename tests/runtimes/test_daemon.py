@@ -8,13 +8,13 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.presets import collaboration
-from agentmesh.logs.context import bind_trace, current_delivery, message_context
-from agentmesh.runtimes.channel import encode_wake
-from agentmesh.runtimes.daemon import DaemonRuntime
-from agentmesh.runtimes.errors import LifecycleError
-from agentmesh.runtimes.runtime import Runtime
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES
+from tachles.contract.presets import collaboration
+from tachles.logs.context import bind_trace, current_delivery, message_context
+from tachles.runtimes.channel import encode_wake
+from tachles.runtimes.daemon import DaemonRuntime
+from tachles.runtimes.errors import LifecycleError
+from tachles.runtimes.runtime import Runtime
 from tests.toolkit.daemons import DaemonProgram
 from tests.toolkit.messages import received, redelivery
 from tests.toolkit.processes import guard_process_test
@@ -51,12 +51,12 @@ class TestDaemon:
     async def test_two_wakes_complete_on_same_pid_after_separate_receipts(
         self, daemon: DaemonProgram, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("AGENTMESH_DAEMON_HOST_ONLY", "not for the child")
+        monkeypatch.setenv("TACHLES_DAEMON_HOST_ONLY", "not for the child")
         runtime = daemon.runtime()
         start = daemon.task(runtime.start())
         started = await daemon.observe("started")
         assert started["pgid"] == os.getpgrp()
-        assert "AGENTMESH_DAEMON_HOST_ONLY" not in started["env"]
+        assert "TACHLES_DAEMON_HOST_ONLY" not in started["env"]
         assert not start.done()
         await daemon.command("ready")
         await start

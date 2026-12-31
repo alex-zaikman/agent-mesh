@@ -32,7 +32,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: agent-mesh-pypi
+  group: tachles-pypi
   cancel-in-progress: false
 
 env:

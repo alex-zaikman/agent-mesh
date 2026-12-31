@@ -11,11 +11,11 @@ from contextlib import asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
 
-from agentmesh.bridge.client import connect
-from agentmesh.contract.protocol import SendReceipt
-from agentmesh.logs.context import current_delivery, current_trace_id
-from agentmesh.runtimes.lifecycle import Lifecycle
-from agentmesh.spawner import (
+from tachles.bridge.client import connect
+from tachles.contract.protocol import SendReceipt
+from tachles.logs.context import current_delivery, current_trace_id
+from tachles.runtimes.lifecycle import Lifecycle
+from tachles.spawner import (
     Kind,
     RemoteLink,
     SpawnContract,

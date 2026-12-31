@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.bus.errors import Rejected
-from agentmesh.spawner import (
+from tachles.bus.errors import Rejected
+from tachles.spawner import (
     Action,
     AgentNotice,
     HarnessProfile,

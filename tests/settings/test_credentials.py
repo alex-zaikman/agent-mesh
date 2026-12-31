@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.settings.credentials import OpenShellSettings
+from tachles.settings.credentials import OpenShellSettings
 
 
 class TestCredentialSettings:

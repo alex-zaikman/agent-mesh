@@ -10,12 +10,12 @@ import socket
 import sys
 from typing import BinaryIO
 
-from agentmesh.logs.context import (
+from tachles.logs.context import (
     current_delivery,
     current_trace_id,
     wake_trace,
 )
-from agentmesh.runtimes.channel import Record
+from tachles.runtimes.channel import Record
 
 
 class Peer:

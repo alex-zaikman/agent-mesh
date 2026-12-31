@@ -4,10 +4,10 @@ import json
 import logging
 import sys
 
-from agentmesh.logs.configure import configure
-from agentmesh.logs.events import ExportEvent
-from agentmesh.spawner.telemetry import configure_telemetry
-from agentmesh.telemetry import context, names
+from tachles.logs.configure import configure
+from tachles.logs.events import ExportEvent
+from tachles.spawner.telemetry import configure_telemetry
+from tachles.telemetry import context, names
 from tests.toolkit.otlp import Receiver, host_process, receiver
 
 LOCAL_ONLY = "local only"

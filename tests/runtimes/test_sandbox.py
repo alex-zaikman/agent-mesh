@@ -12,9 +12,9 @@ from grpc.aio import AioRpcError
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agentmesh.runtimes.sandbox import AllocationMode, AllocationResult
-from agentmesh.sidecar.sandbox import cleanup
-from agentmesh.spawner import UnresolvedAllocation
+from tachles.runtimes.sandbox import AllocationMode, AllocationResult
+from tachles.sidecar.sandbox import cleanup
+from tachles.spawner import UnresolvedAllocation
 from tests.toolkit.grants import PROFILE, PROVIDER
 from tests.toolkit.openshellpeer import Failure
 from tests.toolkit.sandboxes import alter_mount, compute, worker_config

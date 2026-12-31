@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh import AskError, Team, claude, codex, cursor, microvm
+from tachles import AskError, Team, claude, codex, cursor, microvm
 
 PROVIDER_ENV = {"CODEX_API_KEY": "scripted", "ANTHROPIC_API_KEY": "scripted"}
 

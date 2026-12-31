@@ -8,10 +8,10 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.credentials.grants import AuthBinding
-from agentmesh.database.allocations import enrollments, mounts, open_allocations
-from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.runtimes.sandbox import (
+from tachles.credentials.grants import AuthBinding
+from tachles.database.allocations import enrollments, mounts, open_allocations
+from tachles.database.tasks import JournalUnavailable
+from tachles.runtimes.sandbox import (
     Allocation,
     AllocationMode,
     Scope,

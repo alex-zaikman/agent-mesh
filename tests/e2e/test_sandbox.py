@@ -9,11 +9,11 @@ from pathlib import Path
 import grpc
 import pytest
 
-from agentmesh.contract.protocol import FailureCode, Reason, Refused, SendReceipt
-from agentmesh.contract.relay import RelayExit
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.settings.wire import WireSettings
-from agentmesh.spawner import (
+from tachles.contract.protocol import FailureCode, Reason, Refused, SendReceipt
+from tachles.contract.relay import RelayExit
+from tachles.settings.sidecar import SidecarSettings
+from tachles.settings.wire import WireSettings
+from tachles.spawner import (
     AgentNameInUse,
     AgentNotice,
     Mesh,
@@ -381,7 +381,7 @@ class TestDedicatedTurns:
     async def test_expiry_during_profiled_commit_withdraws_charge(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         settings = SidecarSettings(turn_timeout=5)
         async with (
             asyncio.timeout(HUNG_TEST_GUARD),
@@ -726,7 +726,7 @@ class TestDedicatedTurns:
     async def test_closed_relay_withdraws_admission_before_charging(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         async with compute(tmp_path) as (peer, factory), open_mesh(pinned()) as mesh:
             peer.relay = "disconnected"
             source = Participant()

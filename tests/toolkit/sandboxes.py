@@ -12,8 +12,8 @@ import grpc
 from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 
-from agentmesh.contract.conversation import Kind
-from agentmesh.contract.protocol import (
+from tachles.contract.conversation import Kind
+from tachles.contract.protocol import (
     FRAME_END,
     Delegation,
     Manage,
@@ -23,15 +23,15 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
-from agentmesh.contract.relay import (
+from tachles.contract.relay import (
     IDLE_COMMAND,
     RELAY_COMMAND,
     RelayExit,
     Setup,
     Start,
 )
-from agentmesh.contract.team import Action, ListAgents
-from agentmesh.spawner.openshell import OpenShell
+from tachles.contract.team import Action, ListAgents
+from tachles.spawner.openshell import OpenShell
 from tests.toolkit.openshellpeer import Failure, OpenShellPeer, serve_openshell
 
 WORKSPACE = "mesh"

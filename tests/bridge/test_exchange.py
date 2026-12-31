@@ -8,16 +8,16 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import BridgeClient, connect, parse_payload
-from agentmesh.bridge.errors import (
+from tachles.bridge import Kind
+from tachles.bridge.client import BridgeClient, connect, parse_payload
+from tachles.bridge.errors import (
     BridgeProtocolError,
     RemoteFailure,
     SendUnconfirmed,
     WaitPending,
 )
-from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.protocol import (
+from tachles.contract.errors import ProtocolError
+from tachles.contract.protocol import (
     MAX_FRAME_BYTES,
     Delivery,
     DurableDelivery,
@@ -28,7 +28,7 @@ from agentmesh.contract.protocol import (
     Sent,
     Wait,
 )
-from agentmesh.logs.context import bind_trace, current_delivery, current_trace_id
+from tachles.logs.context import bind_trace, current_delivery, current_trace_id
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.messages import (
     KNOWN_ID,

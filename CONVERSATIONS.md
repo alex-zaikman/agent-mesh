@@ -18,7 +18,7 @@ allows one question and enough turns for **request → question → answer → r
 ```python
 from pydantic import BaseModel
 
-from agentmesh.spawner import Budget, Refused, presets
+from tachles.spawner import Budget, Refused, presets
 
 
 class Message(BaseModel):
@@ -68,7 +68,7 @@ second parameter to receive the agent’s `bridge`, as the
 [review team](examples/review_team.py) does:
 
 ```python
-from agentmesh.spawner import BridgeClient, Kind, on_text
+from tachles.spawner import BridgeClient, Kind, on_text
 
 
 async def review(text: str, bridge: BridgeClient) -> None:
@@ -82,7 +82,7 @@ If the handler raises, the launcher logs the traceback and a `turn_failed`
 warning.
 
 ```python
-from agentmesh.bridge import Kind, Refused, current_delivery
+from tachles.bridge import Kind, Refused, current_delivery
 
 delivery = current_delivery()
 if delivery and any(action.kind == Kind.RESULT for action in delivery.actions):
@@ -107,7 +107,7 @@ For a single decision without revisions, let the requester accept or reject
 the worker’s draft. Read each rule as **last kind → who can reply → allowed kinds**.
 
 ```python
-from agentmesh.spawner import Conversation, CustomKind, Kind, Role
+from tachles.spawner import Conversation, CustomKind, Kind, Role
 
 REJECT = CustomKind("reject")
 approval = Conversation(

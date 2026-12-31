@@ -9,10 +9,10 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from agentmesh.contract.relay import Setup, Start, record
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.sidecar.tasks import open_tasks
-from agentmesh.spawner.paths import socket_path
+from tachles.contract.relay import Setup, Start, record
+from tachles.contract.trace import DeliveryContext
+from tachles.sidecar.tasks import open_tasks
+from tachles.spawner.paths import socket_path
 from tests.toolkit.conversations import WORKER, incoming, opening, reserve
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
@@ -38,7 +38,7 @@ async def guest(*argv: str) -> AsyncGenerator[asyncio.subprocess.Process]:
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "agentmesh.bridge.relay",
+        "tachles.bridge.relay",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

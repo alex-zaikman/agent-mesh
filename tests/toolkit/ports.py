@@ -7,7 +7,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from agentmesh.broker.server import HOST
+from tachles.broker.server import HOST
 
 # Asks the operating system for any free port.
 ANY_FREE_PORT = 0

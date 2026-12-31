@@ -20,8 +20,8 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
-from agentmesh.broker.server import HOST
-from agentmesh.contract.relay import GUEST_PYTHON
+from tachles.broker.server import HOST
+from tachles.contract.relay import GUEST_PYTHON
 from tests.toolkit.ports import ANY_FREE_PORT
 
 VERSION = version("openshell")
@@ -47,7 +47,7 @@ def docker(*args: str, stdin: str | None = None) -> str:
 
 @contextmanager
 def images() -> Generator[str]:
-    tag = f"agentmesh-test-{uuid4().hex}"
+    tag = f"tachles-test-{uuid4().hex}"
     original = f"{tag}:base"
     prepared = f"{tag}:prepared"
     docker("image", "inspect", BASE)
@@ -66,7 +66,7 @@ CMD ["touch","/tmp/unexpected"]
     try:
         subprocess.run(
             ["just", "sandbox-image", original, prepared],
-            cwd=os.getenv("AGENTMESH_IMAGE_BUILD_DIR"),
+            cwd=os.getenv("TACHLES_IMAGE_BUILD_DIR"),
             check=True,
         )
         try:
@@ -80,7 +80,7 @@ CMD ["touch","/tmp/unexpected"]
                 )
                 == '["NONE"]'
             )
-            if source := os.getenv("AGENTMESH_GUEST_SOURCE"):
+            if source := os.getenv("TACHLES_GUEST_SOURCE"):
                 verify_guest(prepared, Path(source))
             yield prepared
         finally:
@@ -281,8 +281,8 @@ def verify_guest(image: str, source: Path) -> None:
             "-I",
             "-c",
             """
-import agentmesh.bridge.relay, hashlib, json, pathlib
-root = pathlib.Path(agentmesh.__file__).parent
+import tachles.bridge.relay, hashlib, json, pathlib
+root = pathlib.Path(tachles.__file__).parent
 print(json.dumps({str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in root.rglob("*.py")}))
 """,

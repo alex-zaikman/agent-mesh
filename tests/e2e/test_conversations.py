@@ -10,7 +10,7 @@ from uuid import uuid7
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.bridge import (
+from tachles.bridge import (
     CustomKind,
     Kind,
     Reason,
@@ -18,11 +18,11 @@ from agentmesh.bridge import (
     Status,
     current_delivery,
 )
-from agentmesh.bridge.client import connect
-from agentmesh.contract.conversation import Action
-from agentmesh.logs.context import bind_trace
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import (
+from tachles.bridge.client import connect
+from tachles.contract.conversation import Action
+from tachles.logs.context import bind_trace
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import (
     Budget,
     Conversation,
     LifecycleError,
@@ -533,7 +533,7 @@ class TestConversations:
             await asyncio.Event().wait()
 
         owner, worker = Participant(), Participant(finish_before_ack)
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         async with open_mesh(config, settings=settings) as mesh:
             await owner.spawn(mesh, "owner", can_talk_to=[route])
             await worker.spawn(mesh, "worker", can_talk_to=["owner"], **subscriptions)
@@ -609,7 +609,7 @@ class TestConversations:
             await asyncio.Event().wait()
 
         a, b = Participant(), Participant(handle)
-        caplog.set_level(logging.INFO, logger="agentmesh.sidecar.tasks")
+        caplog.set_level(logging.INFO, logger="tachles.sidecar.tasks")
         async with open_mesh(config, settings=settings) as mesh:
             await a.spawn(mesh, "author", can_talk_to=["worker"])
             await b.spawn(mesh, "worker", can_talk_to=["author"])

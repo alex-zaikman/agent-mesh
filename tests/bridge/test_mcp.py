@@ -10,10 +10,10 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
-from agentmesh.contract.conversation import Action, Kind
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.presets import notification
-from agentmesh.contract.protocol import (
+from tachles.contract.conversation import Action, Kind
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES
+from tachles.contract.presets import notification
+from tachles.contract.protocol import (
     STORAGE_REFUSED,
     FailureCode,
     Reason,

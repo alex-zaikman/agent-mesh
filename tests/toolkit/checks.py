@@ -5,7 +5,7 @@ from __future__ import annotations
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import ValidationError
 
-from agentmesh.contract.protocol import wire_schema
+from tachles.contract.protocol import wire_schema
 
 
 def failed_fields(error: ValidationError) -> set[str]:

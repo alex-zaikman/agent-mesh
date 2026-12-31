@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.bus.errors import InvalidSubject, NotStored, PayloadTooLarge
-from agentmesh.bus.streams import Stored, add_stream, publish
+from tachles.bus.errors import InvalidSubject, NotStored, PayloadTooLarge
+from tachles.bus.streams import Stored, add_stream, publish
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 

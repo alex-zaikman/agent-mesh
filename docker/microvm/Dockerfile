@@ -19,7 +19,7 @@ RUN --mount=type=bind,from=assets,source=kernel.deb,target=/kernel.deb \
 WORKDIR /rootfs
 COPY drivers ./
 COPY --chmod=755 init ./init
-COPY --chmod=755 shim ./bin/agent-mesh-mcp
+COPY --chmod=755 shim ./bin/tachles-mcp
 COPY --chmod=755 build /usr/local/bin/build-guest
 
 ENTRYPOINT ["/usr/local/bin/build-guest"]

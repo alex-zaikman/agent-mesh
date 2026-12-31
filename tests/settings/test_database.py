@@ -6,9 +6,9 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.settings.database import DatabaseSettings
+from tachles.settings.database import DatabaseSettings
 
-LEGACY_DATABASE_URL_ENV = "agentmesh_credentials_database_url"
+LEGACY_DATABASE_URL_ENV = "tachles_credentials_database_url"
 
 
 class TestDatabaseSettings:

@@ -18,14 +18,14 @@ from pathlib import Path
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from agentmesh.spawner import (
+from tachles.spawner import (
     HarnessConfig,
     HarnessProfile,
     Manager,
     ServerConfig,
     open_mesh,
 )
-from agentmesh.steering.slack import Slack
+from tachles.steering.slack import Slack
 
 
 class Settings(BaseSettings):

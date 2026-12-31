@@ -2,8 +2,8 @@
 
 from itertools import combinations
 
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.team import Action, Participant, Topic
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.team import Action, Participant, Topic
 
 ACTION_SETS = tuple(
     frozenset(group)

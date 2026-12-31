@@ -298,8 +298,8 @@ def public_install(project: dict) -> None:
         for args in [
             ["python", "-m", "pip", "install", project["name"]],
             ["python", "-m", "pip", "show", project["name"]],
-            ["agent-mesh", "setup"],
-            ["agent-mesh", "demo"],
+            ["tachles", "setup"],
+            ["tachles", "demo"],
         ]:
             output = subprocess.check_output(args, cwd=root, env=env, text=True)
             sys.stdout.write(output)
@@ -316,7 +316,7 @@ def check_links(readme: str, repository: str) -> None:
     """Only publish immutable examples already present in main history."""
     base = re.escape(f"https://github.com/{repository}/blob/")
     for path in (
-        "src/agentmesh/spawner/demo.py",
+        "src/tachles/spawner/demo.py",
         "examples/request_reply.py",
         "examples/team.py",
     ):

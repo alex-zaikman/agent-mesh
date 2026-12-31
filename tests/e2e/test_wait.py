@@ -6,14 +6,14 @@ from contextlib import suppress
 
 import pytest
 
-from agentmesh.contract.protocol import (
+from tachles.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     Delivery,
     FailureCode,
     encode_frame,
 )
-from agentmesh.contract.spawn import SpawnContract
+from tachles.contract.spawn import SpawnContract
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import a_delivery, a_failure, a_wait
 from tests.toolkit.sidecars import Sidecars, large_delivery, pending_failure, wire_peer

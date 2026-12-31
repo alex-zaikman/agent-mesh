@@ -5,8 +5,8 @@ from uuid import UUID
 
 import pytest
 
-from agentmesh.logs.events import ExportEvent
-from agentmesh.telemetry import names
+from tachles.logs.events import ExportEvent
+from tachles.telemetry import names
 from tests.toolkit import reconfigure
 from tests.toolkit.otlp import (
     host_process,

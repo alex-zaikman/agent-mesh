@@ -26,7 +26,7 @@ def main() -> None:
         telemetry = {
             key: value
             for key, value in os.environ.items()
-            if key.startswith(("TRACE", "AGENTMESH_TRACE", "OTEL_"))
+            if key.startswith(("TRACE", "TACHLES_TRACE", "OTEL_"))
         }
         Path("telemetry.json").write_text(json.dumps(telemetry))
     receive("initialize")

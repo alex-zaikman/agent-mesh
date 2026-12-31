@@ -4,8 +4,8 @@ from collections import Counter
 
 import pytest
 
-from agentmesh.logs.events import ExportEvent
-from agentmesh.telemetry import names
+from tachles.logs.events import ExportEvent
+from tachles.telemetry import names
 from tests.toolkit import loghost
 from tests.toolkit.otlp import log_records, trace_spans
 
@@ -46,9 +46,9 @@ def test_log_levels(
     stderr: list[tuple[str, str]],
     otlp: list[tuple[str, str]],
 ) -> None:
-    monkeypatch.setenv("AGENTMESH_LOG_LEVEL", local)
-    monkeypatch.setenv("AGENTMESH_LOG_OTLP_LEVEL", export)
-    monkeypatch.setenv("AGENTMESH_LOG_FORMAT", "json")
+    monkeypatch.setenv("TACHLES_LOG_LEVEL", local)
+    monkeypatch.setenv("TACHLES_LOG_OTLP_LEVEL", export)
+    monkeypatch.setenv("TACHLES_LOG_FORMAT", "json")
     lines, peer = loghost.capture(first)
     assert Counter((line["level"], line["message"]) for line in lines) == Counter(
         stderr
@@ -62,9 +62,9 @@ def test_log_levels(
 def test_export_preserves_context_and_removes_private_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("AGENTMESH_LOG_LEVEL", "WARNING")
-    monkeypatch.setenv("AGENTMESH_LOG_OTLP_LEVEL", "WARNING")
-    monkeypatch.setenv("AGENTMESH_LOG_FORMAT", "json")
+    monkeypatch.setenv("TACHLES_LOG_LEVEL", "WARNING")
+    monkeypatch.setenv("TACHLES_LOG_OTLP_LEVEL", "WARNING")
+    monkeypatch.setenv("TACHLES_LOG_FORMAT", "json")
     lines, peer = loghost.capture("local")
     (failure,) = (
         line for line in lines if line["message"] == ExportEvent.LAUNCH_FAILED

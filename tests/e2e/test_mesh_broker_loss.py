@@ -11,10 +11,10 @@ from pathlib import Path
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bus.errors import ConnectionClosed
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.spawner import (
+from tachles.bridge.client import BridgeClient, connect
+from tachles.bus.errors import ConnectionClosed
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.spawner import (
     MeshClosed,
     ServerExited,
     SpawnContract,

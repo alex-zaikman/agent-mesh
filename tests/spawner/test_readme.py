@@ -7,7 +7,7 @@ from runpy import run_path
 
 import pytest
 
-from agentmesh.contract.errors import SendRefused
+from tachles.contract.errors import SendRefused
 from tests.paths import REPO_ROOT
 
 

@@ -10,21 +10,21 @@ from uuid import uuid4
 import pydantic
 
 assert pydantic.__version__ == "2.12.5"
-assert os.getuid() != 0 and not os.access("/bin/agent-mesh-mcp", os.W_OK)
+assert os.getuid() != 0 and not os.access("/bin/tachles-mcp", os.W_OK)
 assert not any(Path("/proc/self/fd", str(i)).exists() for i in range(3, 128))
 assert Path("id").read_text() == sys.argv[1]
 assert Path("/input/id").read_text() == sys.argv[1]
 Path("id").write_text("edited")
 assert Path("/input/id").read_text() == sys.argv[1]
 assert not Path(
-    "/usr/local/agentmesh/lib/python3.14/site-packages/agentmesh/credentials"
+    "/usr/local/tachles/lib/python3.14/site-packages/tachles/credentials"
 ).exists()
 assert not any(key.startswith(("NATS_", "AWS_")) for key in os.environ)
 Path("fresh").touch(exist_ok=False)
 payload = sys.stdin.read()
-delivery = json.loads(os.environ["AGENTMESH_DELIVERY"])
+delivery = json.loads(os.environ["TACHLES_DELIVERY"])
 with subprocess.Popen(
-    ["/bin/agent-mesh-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ["/bin/tachles-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
 ) as shim:
 
     def call(method, params, number=None):

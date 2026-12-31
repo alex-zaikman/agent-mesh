@@ -10,9 +10,9 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.broker.server import HOST
-from agentmesh.contract.remote import Result
-from agentmesh.spawner import (
+from tachles.broker.server import HOST
+from tachles.contract.remote import Result
+from tachles.spawner import (
     Kind,
     Reason,
     Refused,
@@ -22,8 +22,8 @@ from agentmesh.spawner import (
     presets,
     serve_worker,
 )
-from agentmesh.spawner.remote import binding
-from agentmesh.spawner.transport import RemoteUnavailable, Session
+from tachles.spawner.remote import binding
+from tachles.spawner.transport import RemoteUnavailable, Session
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.chat import Participant
 from tests.toolkit.clock import loop_clock

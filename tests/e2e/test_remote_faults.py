@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.spawner import Kind, RemoteUnavailable, serve_worker
-from agentmesh.steering.chat import Update
+from tachles.spawner import Kind, RemoteUnavailable, serve_worker
+from tachles.steering.chat import Update
 from tests.toolkit.chat import Workforce
 from tests.toolkit.faults import Loss, Relay, interrupt, restart, split
 from tests.toolkit.hub import PEER, ROUTE

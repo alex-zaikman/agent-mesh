@@ -6,9 +6,9 @@ import json
 
 import pytest
 
-from agentmesh.contract.conversation import CustomKind
-from agentmesh.contract.envelope import Envelope, encode_envelope
-from agentmesh.contract.protocol import (
+from tachles.contract.conversation import CustomKind
+from tachles.contract.envelope import Envelope, encode_envelope
+from tachles.contract.protocol import (
     Delegation,
     Delivery,
     Failure,

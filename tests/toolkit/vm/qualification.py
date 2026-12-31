@@ -4,9 +4,9 @@ import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agentmesh.contract.protocol import Reason, Refused
-from agentmesh.runtimes.vfkit import Job, digest
-from agentmesh.spawner import SpawnContract, open_mesh
+from tachles.contract.protocol import Reason, Refused
+from tachles.runtimes.vfkit import Job, digest
+from tachles.spawner import SpawnContract, open_mesh
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned
 from tests.toolkit.vm.assets import ASSETS

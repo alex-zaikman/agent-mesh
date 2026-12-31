@@ -13,25 +13,25 @@ import pytest
 from jsonschema import Draft202012Validator
 from mcp import Client
 
-from agentmesh.bridge.storage import Entry, StateClient, StateError
-from agentmesh.broker.errors import ServerStartError
-from agentmesh.broker.server import local_server
-from agentmesh.bus.client import connect
-from agentmesh.bus.errors import ConnectionFailed
-from agentmesh.contract.errors import ContractError
-from agentmesh.contract.files import Chunk, Upload, pack, unpack
-from agentmesh.contract.storage import (
+from tachles.bridge.storage import Entry, StateClient, StateError
+from tachles.broker.errors import ServerStartError
+from tachles.broker.server import local_server
+from tachles.bus.client import connect
+from tachles.bus.errors import ConnectionFailed
+from tachles.contract.errors import ContractError
+from tachles.contract.files import Chunk, Upload, pack, unpack
+from tachles.contract.storage import (
     BLOCK_BYTES,
     Access,
     Op,
     StateGrant,
     Status,
 )
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import SpawnContract, Team, open_mesh
-from agentmesh.spawner.harness import local_builder
-from agentmesh.spawner.microvm import MicroVM
-from agentmesh.spawner.remote import binding
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import SpawnContract, Team, open_mesh
+from tachles.spawner.harness import local_builder
+from tachles.spawner.microvm import MicroVM
+from tachles.spawner.remote import binding
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD

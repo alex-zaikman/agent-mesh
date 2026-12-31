@@ -2,8 +2,8 @@
 
 from uuid import uuid4
 
-from agentmesh.runtimes.microvm import VM, MicroVMRuntime
-from agentmesh.runtimes.vm_owner import Outcome
+from tachles.runtimes.microvm import VM, MicroVMRuntime
+from tachles.runtimes.vm_owner import Outcome
 
 
 async def interrupted(

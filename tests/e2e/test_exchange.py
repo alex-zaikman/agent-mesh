@@ -7,21 +7,21 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import CustomKind, Kind
-from agentmesh.bridge.client import connect
-from agentmesh.bridge.errors import RemoteFailure
-from agentmesh.bus.errors import Timeout
-from agentmesh.contract.conversation import Status
-from agentmesh.contract.envelope import (
+from tachles.bridge import CustomKind, Kind
+from tachles.bridge.client import connect
+from tachles.bridge.errors import RemoteFailure
+from tachles.bus.errors import Timeout
+from tachles.contract.conversation import Status
+from tachles.contract.envelope import (
     MAX_ENVELOPE_BYTES,
     decode_envelope,
     encode_envelope,
 )
-from agentmesh.contract.protocol import Delivery, FailureCode, Reason, SendReceipt
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import agent_subject
-from agentmesh.logs.context import bind_trace
-from agentmesh.spawner import presets
+from tachles.contract.protocol import Delivery, FailureCode, Reason, SendReceipt
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import agent_subject
+from tachles.logs.context import bind_trace
+from tachles.spawner import presets
 from tests.toolkit.grants import PROFILE
 from tests.toolkit.messages import a_send, an_envelope
 from tests.toolkit.processes import HUNG_TEST_GUARD

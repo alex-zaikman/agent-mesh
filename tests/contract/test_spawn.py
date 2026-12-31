@@ -6,9 +6,9 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from agentmesh.contract.errors import ContractError, SendRefused
-from agentmesh.contract.spawn import SpawnContract, Subscription
-from agentmesh.contract.subjects import agent_subject
+from tachles.contract.errors import ContractError, SendRefused
+from tachles.contract.spawn import SpawnContract, Subscription
+from tachles.contract.subjects import agent_subject
 from tests.contract.cases import (
     INVALID_NAMES,
     MALFORMED_ENTRIES,

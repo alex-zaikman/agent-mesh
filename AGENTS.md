@@ -1,4 +1,4 @@
-# agent-mesh
+# Tachles
 
 A lightweight layer for spawning agents and enforcing how they communicate:
 explicit `can_talk_to` / `listen_to` boundaries over NATS and JetStream, with
@@ -32,11 +32,11 @@ one is a design change: raise it with the developer first.
 
 ## Code Structure
 
-One package per concern, under `src/agentmesh/`. Each package's docstring
+One package per concern, under `src/tachles/`. Each package's docstring
 states what it owns.
 
 ```
-src/agentmesh/
+src/tachles/
 ├── spawner/      # public entry point; wires the other packages together
 ├── sidecar/      # trusted per-agent daemon: enforcement, delivery, wake-up
 ├── steering/     # bridges for people to observe and steer (e.g. Slack)
@@ -127,7 +127,7 @@ broker must refuse any other subscription.
 
 ## Documentation
 
-Keep `README.md` short and written for someone discovering agent-mesh.
+Keep `README.md` short and written for someone discovering Tachles.
 Cover what it does, why someone would use it, and how to try it. Use at
 most one short example and link to runnable examples for more.
 

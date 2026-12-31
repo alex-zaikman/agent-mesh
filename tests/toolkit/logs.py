@@ -28,7 +28,7 @@ def first_record(logger: logging.Logger) -> Iterator[asyncio.Event]:
         logger.removeHandler(gate)
 
 
-LIBRARY_LOGGER = "agentmesh"
+LIBRARY_LOGGER = "tachles"
 
 
 class Queued(logging.Handler):

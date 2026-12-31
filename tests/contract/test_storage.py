@@ -7,11 +7,11 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.errors import ContractError
-from agentmesh.contract.files import Key, Put, StateRequest
-from agentmesh.contract.protocol import decode_request, encode_frame
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.storage import Access, Op, StateGrant
+from tachles.contract.errors import ContractError
+from tachles.contract.files import Key, Put, StateRequest
+from tachles.contract.protocol import decode_request, encode_frame
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.storage import Access, Op, StateGrant
 
 
 @pytest.mark.parametrize("key", ["*", "a.b", "a.>", "$JS", "x\n", "a" * 129])

@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.contract.remote import Outcome
-from agentmesh.database.evidence import Ledger
-from agentmesh.spawner import Kind, serve_worker
-from agentmesh.spawner.manager import REMOTE_UNCONFIRMED
-from agentmesh.spawner.remote import binding
-from agentmesh.steering.chat import Update
+from tachles.contract.remote import Outcome
+from tachles.database.evidence import Ledger
+from tachles.spawner import Kind, serve_worker
+from tachles.spawner.manager import REMOTE_UNCONFIRMED
+from tachles.spawner.remote import binding
+from tachles.steering.chat import Update
 from tests.toolkit.chat import Participant, Workforce
 from tests.toolkit.faults import Loss, Relay, restart, split
 from tests.toolkit.filepeer import INTERRUPT_BEFORE_COMPLETION

@@ -9,10 +9,10 @@ from time import time
 
 import pytest
 
-from agentmesh import AskError, Team, ask, codex
-from agentmesh.contract.conversation import Budget
-from agentmesh.runtimes.harness.codex import Codex
-from agentmesh.spawner.declare import (
+from tachles import AskError, Team, ask, codex
+from tachles.contract.conversation import Budget
+from tachles.runtimes.harness.codex import Codex
+from tachles.spawner.declare import (
     ALREADY_WORKING,
     FRESHNESS,
     FUTURE_SKEW,
@@ -20,8 +20,8 @@ from agentmesh.spawner.declare import (
     MAX_EVENTS,
     REPLY_NOT_APPLIED,
 )
-from agentmesh.steering.chat import Request, Update, now
-from agentmesh.steering.slack import MAX_TEXT, OVERSIZE
+from tachles.steering.chat import Request, Update, now
+from tachles.steering.slack import MAX_TEXT, OVERSIZE
 from tests.toolkit.chat import LocalChat
 from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
@@ -216,7 +216,7 @@ class TestTeamSteer:
         peer = SlackPeer()
         async with peer.server, peer.client() as chat:
             peer.ws = await peer.sessions.get()
-            with pytest.raises(AskError, match="agent-mesh setup"):
+            with pytest.raises(AskError, match="tachles setup"):
                 await team.steer(chat, owner=chat.owner)
             assert peer.posts == []
 

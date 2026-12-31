@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from agentmesh import Team, ask
+from tachles import Team, ask
 
 team = Team("factory", transcript=True)
 

@@ -8,8 +8,8 @@ import json
 import sys
 from pathlib import Path
 
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.spawner import Action, ManagementPolicy, SpawnContract, Team, open_mesh
+from tachles.contract.trace import DeliveryContext
+from tachles.spawner import Action, ManagementPolicy, SpawnContract, Team, open_mesh
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned

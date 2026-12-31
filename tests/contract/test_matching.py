@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.contract.subjects import matches
+from tachles.contract.subjects import matches
 
 
 class TestSubjectMatching:

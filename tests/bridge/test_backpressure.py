@@ -8,13 +8,13 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bridge.client import logger as bridge_log
-from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, Wait, encode_frame
-from agentmesh.logs.context import ContextFilter, bind_trace, log_identity
-from agentmesh.settings.wire import WireSettings
+from tachles.bridge import Kind
+from tachles.bridge.client import BridgeClient, connect
+from tachles.bridge.client import logger as bridge_log
+from tachles.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
+from tachles.contract.protocol import MAX_FRAME_BYTES, Wait, encode_frame
+from tachles.logs.context import ContextFilter, bind_trace, log_identity
+from tachles.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import (

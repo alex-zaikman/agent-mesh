@@ -2,8 +2,8 @@
 
 import pytest
 
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.team import project
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.team import project
 from tests.toolkit.team import roster, topic
 
 

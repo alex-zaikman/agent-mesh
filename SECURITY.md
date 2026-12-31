@@ -1,6 +1,6 @@
 # Security Policy
 
-agent-mesh exists to enforce boundaries between agents and to keep
+Tachles exists to enforce boundaries between agents and to keep
 credentials out of their reach. A flaw in either is a security issue, and
 reports are welcome.
 
@@ -32,7 +32,7 @@ the issue publicly; you will be credited unless you prefer otherwise.
 
 ## Scope
 
-In scope: any way to break the guarantees agent-mesh makes, such as:
+In scope: any way to break the guarantees Tachles makes, such as:
 
 - sending to or subscribing on a subject outside an agent's `can_talk_to` or
   `listen_to`;
@@ -47,8 +47,8 @@ In scope: any way to break the guarantees agent-mesh makes, such as:
 Out of scope:
 
 - vulnerabilities in NATS, a hypervisor, or another dependency itself:
-  report them to that project. A report that agent-mesh configures or uses
+  report them to that project. A report that Tachles configures or uses
   one unsafely is in scope;
 - an agent misbehaving within its own allowed boundary, for example after a
   prompt injection, when it cannot exceed its contract;
-- deployments that disable the enforcement agent-mesh provides.
+- deployments that disable the enforcement Tachles provides.

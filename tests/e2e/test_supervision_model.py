@@ -5,9 +5,9 @@ from __future__ import annotations
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agentmesh.broker.server import local_server
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.tasks import open_tasks
+from tachles.broker.server import local_server
+from tachles.contract.spawn import SpawnContract
+from tachles.sidecar.tasks import open_tasks
 from tests.toolkit.messages import a_delivery, a_wait
 from tests.toolkit.processes import guard_process_test
 from tests.toolkit.servers import pinned

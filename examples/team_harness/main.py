@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 
-from agentmesh import Team, claude, codex, cursor
+from tachles import Team, claude, codex, cursor
 
 codex_api_key = os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY")
 if not codex_api_key:

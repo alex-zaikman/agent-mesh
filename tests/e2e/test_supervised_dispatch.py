@@ -11,17 +11,17 @@ from pathlib import Path
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.contract.envelope import Envelope, encode_envelope
-from agentmesh.contract.protocol import Delivery
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.runtimes.subprocess import SubprocessRuntime
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.generation import StartedRuntime
-from agentmesh.sidecar.notices import Notice, NoticeKind
-from agentmesh.spawner import presets
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.contract.envelope import Envelope, encode_envelope
+from tachles.contract.protocol import Delivery
+from tachles.contract.spawn import SpawnContract
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.runtimes.subprocess import SubprocessRuntime
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.generation import StartedRuntime
+from tachles.sidecar.notices import Notice, NoticeKind
+from tachles.spawner import presets
 from tests.toolkit.children import agent_program
 from tests.toolkit.messages import an_envelope
 from tests.toolkit.processes import guard_process_test

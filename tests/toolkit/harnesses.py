@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from agentmesh.spawner import HarnessConfig, Launch
-from agentmesh.spawner.declare import RESULT_APPENDIX
+from tachles.spawner import HarnessConfig, Launch
+from tachles.spawner.declare import RESULT_APPENDIX
 from tests.toolkit.mcpprocess import shim_parameters
 
 
@@ -20,7 +20,7 @@ class Harnesses:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.binary = root / "vendor"
-        # Pass the prompt marker once so each scripted CLI avoids importing agentmesh.
+        # Pass the prompt marker once so each scripted CLI avoids importing tachles.
         self.binary.write_text(
             f"#!{sys.executable} -I\n"
             + Path(__file__).with_name("vendor.py").read_text()

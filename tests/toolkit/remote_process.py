@@ -12,13 +12,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from agentmesh.database.evidence import Record
-from agentmesh.proc.child import spawn, stop
-from agentmesh.spawner import RemoteLink, serve_worker
-from agentmesh.spawner.manager import REMOTE_UNCONFIRMED
-from agentmesh.spawner.remote import binding
-from agentmesh.spawner.transport import Session
-from agentmesh.steering.chat import Update
+from tachles.database.evidence import Record
+from tachles.proc.child import spawn, stop
+from tachles.spawner import RemoteLink, serve_worker
+from tachles.spawner.manager import REMOTE_UNCONFIRMED
+from tachles.spawner.remote import binding
+from tachles.spawner.transport import Session
+from tachles.steering.chat import Update
 from tests.toolkit.chat import Participant, Workforce
 from tests.toolkit.faults import Loss, Relay, approve_file, entry, file_spec
 from tests.toolkit.harnesses import Harnesses

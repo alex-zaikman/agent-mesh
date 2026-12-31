@@ -1,1 +1,1 @@
-"""The agent-mesh test suite."""
+"""The tachles test suite."""

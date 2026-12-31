@@ -24,7 +24,7 @@ from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
 from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
-from agentmesh.telemetry import names
+from tachles.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 type Batch = (

@@ -8,17 +8,17 @@ from typing import TYPE_CHECKING
 
 from opentelemetry import trace
 
-from agentmesh.bridge import Kind, MessageRef
-from agentmesh.bus.streams import publish
-from agentmesh.contract.subjects import (
+from tachles.bridge import Kind, MessageRef
+from tachles.bus.streams import publish
+from tachles.contract.subjects import (
     AGENT_PREFIX,
     MESH_STREAM,
     ConsumerEvent,
     agent_subject,
 )
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import open_mesh
-from agentmesh.telemetry import names
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import open_mesh
+from tachles.telemetry import names
 from tests.toolkit.jetstream_metrics import controlled_polls, manual_consumer
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD

@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.runtimes.harness.claude import ClaudeCode
-from agentmesh.runtimes.harness.codex import Codex
-from agentmesh.runtimes.harness.cursor import Cursor
-from agentmesh.runtimes.launch import Child
-from agentmesh.spawner import Launch, load_harness
+from tachles.runtimes.harness.claude import ClaudeCode
+from tachles.runtimes.harness.codex import Codex
+from tachles.runtimes.harness.cursor import Cursor
+from tachles.runtimes.launch import Child
+from tachles.spawner import Launch, load_harness
 from tests.toolkit.harnesses import Harnesses, cli_launch
 from tests.toolkit.processes import guard_process_test, kill
 
@@ -87,7 +87,7 @@ def test_duplicate_or_broken_plugins_are_isolated(
     dist.mkdir()
     (dist / "METADATA").write_text("Name: example\nVersion: 1\n")
     (dist / "entry_points.txt").write_text(
-        "[agent_mesh.harnesses.v1]\ncodex = missing_provider:Broken\nbroken = missing_provider:Broken\n"
+        "[tachles.harnesses.v1]\ncodex = missing_provider:Broken\nbroken = missing_provider:Broken\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     assert load_harness("claude") is ClaudeCode

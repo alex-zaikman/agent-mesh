@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.contract.envelope import decode_envelope
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, Delegation, encode_frame
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.generation import StartedRuntime
-from agentmesh.spawner import presets
+from tachles.contract.envelope import decode_envelope
+from tachles.contract.protocol import MAX_FRAME_BYTES, Delegation, encode_frame
+from tachles.contract.spawn import SpawnContract
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.generation import StartedRuntime
+from tachles.spawner import presets
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.messages import a_delivery, a_send, a_wait, an_envelope
 from tests.toolkit.processes import guard_process_test

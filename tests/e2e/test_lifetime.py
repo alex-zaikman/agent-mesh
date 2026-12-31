@@ -12,21 +12,21 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
-from agentmesh.broker.server import HOST, RunningServer
-from agentmesh.bus.errors import ConnectionFailed
-from agentmesh.contract.envelope import (
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
+from tachles.broker.server import HOST, RunningServer
+from tachles.bus.errors import ConnectionFailed
+from tachles.contract.envelope import (
     MAX_ENVELOPE_BYTES,
     decode_envelope,
 )
-from agentmesh.contract.errors import ContractError
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, encode_frame
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.service import serve
-from agentmesh.sidecar.tasks import Tasks
+from tachles.contract.errors import ContractError
+from tachles.contract.protocol import MAX_FRAME_BYTES, encode_frame
+from tachles.contract.spawn import SpawnContract
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.service import serve
+from tachles.sidecar.tasks import Tasks
 from tests.toolkit.messages import (
     a_delivery,
     a_send,
@@ -148,7 +148,7 @@ class TestLifetime:
         assert [
             (record.levelno, record.getMessage())
             for record in caplog.records
-            if record.name == "agentmesh.sidecar.service"
+            if record.name == "tachles.sidecar.service"
         ] == [(logging.WARNING, DROP_LOG)]
 
     async def test_a_publish_followed_by_a_lost_flush_is_unconfirmed(

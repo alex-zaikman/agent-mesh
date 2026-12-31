@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.runtimes.harness.cursor import Cursor
+from tachles.runtimes.harness.cursor import Cursor
 from tests.paths import REPO_ROOT
 from tests.toolkit.examples import example_command, run_example, run_example_result
 from tests.toolkit.harnesses import Harnesses

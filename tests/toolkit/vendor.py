@@ -18,7 +18,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
 # A launcher forwards this variable to select a script instead of a role.
-PLAY_ENV = "AGENTMESH_VENDOR_PLAY"
+PLAY_ENV = "TACHLES_VENDOR_PLAY"
 DEV_TEAM = "dev_team"
 FIRST_PATCH, REVISED_PATCH, SHIPPED = "patch", "patch with a test", "shipped"
 
@@ -104,7 +104,7 @@ async def main(result_appendix: str) -> None:
                     key: value
                     for key, value in os.environ.items()
                     if key.startswith(
-                        ("TRACE", "AGENTMESH_TRACE", "OTEL_", "CLAUDE_CODE_")
+                        ("TRACE", "TACHLES_TRACE", "OTEL_", "CLAUDE_CODE_")
                     )
                 }
                 | {"arguments": sys.argv[1:]}

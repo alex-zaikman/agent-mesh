@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh import AskError, Team, claude, codex, cursor
-from agentmesh.runtimes.harness.claude import ClaudeCode
-from agentmesh.runtimes.harness.codex import Codex
-from agentmesh.runtimes.harness.cursor import Cursor
-from agentmesh.spawner.declare import SKILL_FILE, HarnessMember
+from tachles import AskError, Team, claude, codex, cursor
+from tachles.runtimes.harness.claude import ClaudeCode
+from tachles.runtimes.harness.codex import Codex
+from tachles.runtimes.harness.cursor import Cursor
+from tachles.spawner.declare import SKILL_FILE, HarnessMember
 from tests.toolkit.harnesses import Harnesses
 
 SKILL_NAME = "echo-skill"

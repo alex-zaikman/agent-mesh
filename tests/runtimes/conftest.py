@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 import pytest
 
-from agentmesh.runtimes.daemon import DaemonRuntime
+from tachles.runtimes.daemon import DaemonRuntime
 from tests.toolkit.daemons import DaemonProgram
 from tests.toolkit.processes import guard_process_test
 

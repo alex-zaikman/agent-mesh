@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.trace import DeliveryContext
+from tachles.contract.trace import DeliveryContext
 from tests.toolkit.messages import redelivery
 
 

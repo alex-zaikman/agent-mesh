@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.proc.child import spawn
+from tachles.proc.child import spawn
 from tests.toolkit.children import agent_program
 from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
 

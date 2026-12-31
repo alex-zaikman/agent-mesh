@@ -5,7 +5,7 @@ review, the reviewer asks for at most one round of changes, and only the
 reviewer can hand an approved patch to release. Every message prints as it
 is delivered, so you can watch the two harnesses talk.
 
-Needs agent-mesh-kit[mcp] and both CLIs on PATH. Each CLI runs with an empty
+Needs tachles[mcp] and both CLIs on PATH. Each CLI runs with an empty
 environment under ROOT, so name the variables it needs with --pass-env.
 """
 
@@ -17,7 +17,7 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from agentmesh.spawner import (
+from tachles.spawner import (
     AgentNotice,
     Budget,
     Conversation,

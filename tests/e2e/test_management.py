@@ -8,10 +8,10 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.contract.team import ListAgents, ReplaceAgent, SpawnAgent, StopAgent
-from agentmesh.spawner import (
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.contract.team import ListAgents, ReplaceAgent, SpawnAgent, StopAgent
+from tachles.spawner import (
     Action,
     HarnessProfile,
     LifecycleError,

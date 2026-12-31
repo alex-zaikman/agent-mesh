@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.spawner import SpawnContract
-from agentmesh.spawner.harness import prepare
+from tachles.spawner import SpawnContract
+from tachles.spawner.harness import prepare
 from tests.toolkit.harnesses import Harnesses
 
 

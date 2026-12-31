@@ -2,7 +2,7 @@
 
 A Python lead with sandboxed Codex and Claude peers. Same edges as team_ask. Lead asks developer, then reviewer, and prints the reply.
 
-    agent-mesh setup
+    tachles setup
     just microvm-harness-image
     export CODEX_API_KEY=...
     export ANTHROPIC_API_KEY=...

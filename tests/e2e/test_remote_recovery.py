@@ -7,12 +7,12 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
-from agentmesh.bridge.client import connect
-from agentmesh.contract.approval import Proposal, Verdict
-from agentmesh.contract.remote import Effect, Outcome
-from agentmesh.database.evidence import PAGE_SIZE, Address
-from agentmesh.spawner import Kind, serve_worker
-from agentmesh.steering.chat import Update
+from tachles.bridge.client import connect
+from tachles.contract.approval import Proposal, Verdict
+from tachles.contract.remote import Effect, Outcome
+from tachles.database.evidence import PAGE_SIZE, Address
+from tachles.spawner import Kind, serve_worker
+from tachles.steering.chat import Update
 from tests.toolkit.chat import Workforce, arguments, card
 from tests.toolkit.hub import (
     PEER,

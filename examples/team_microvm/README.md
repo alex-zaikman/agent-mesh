@@ -2,7 +2,7 @@
 
 A sandboxed Claude, Codex, and Claude team. Lead asks developer, then reviewer, and prints the reply.
 
-    agent-mesh setup
+    tachles setup
     just microvm-harness-image
     export CODEX_API_KEY=...
     export ANTHROPIC_API_KEY=...

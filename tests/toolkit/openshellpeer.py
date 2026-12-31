@@ -17,8 +17,8 @@ from openshell._proto.openshell_pb2_grpc import (
     add_OpenShellServicer_to_server,
 )
 
-from agentmesh.broker.server import HOST
-from agentmesh.contract.sandbox import GATEWAY_ERROR_DOMAIN
+from tachles.broker.server import HOST
+from tachles.contract.sandbox import GATEWAY_ERROR_DOMAIN
 from tests.toolkit.ports import ANY_FREE_PORT
 
 

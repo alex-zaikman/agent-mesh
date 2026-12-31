@@ -18,11 +18,11 @@ from opentelemetry.sdk.metrics import MeterProvider
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 
-from agentmesh.database.connection import open_engine
-from agentmesh.sidecar.publication import sent
-from agentmesh.spawner import open_mesh
-from agentmesh.spawner.telemetry import MAX_SERIES, configure_telemetry
-from agentmesh.telemetry import context as ot
+from tachles.database.connection import open_engine
+from tachles.sidecar.publication import sent
+from tachles.spawner import open_mesh
+from tachles.spawner.telemetry import MAX_SERIES, configure_telemetry
+from tachles.telemetry import context as ot
 from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.messages import an_envelope
 from tests.toolkit.otlp import host_process

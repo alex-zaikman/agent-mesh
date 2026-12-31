@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.broker.server import server_info
+from tachles.broker.server import server_info
 from tests.toolkit.peers import greeting_peer
 from tests.toolkit.processes import HUNG_TEST_GUARD
 

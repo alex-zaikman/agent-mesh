@@ -8,9 +8,9 @@ import pytest
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolRequestParams
 
-from agentmesh.bridge.mcp import Shim
-from agentmesh.contract.team import Action, Participant, TeamView
-from agentmesh.settings.wire import WireSettings
+from tachles.bridge.mcp import Shim
+from tachles.contract.team import Action, Participant, TeamView
+from tachles.settings.wire import WireSettings
 from tests.toolkit.team import ACTION_SETS
 
 

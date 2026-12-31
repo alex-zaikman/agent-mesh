@@ -18,7 +18,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from agentmesh.broker.installer import (
+from tachles.broker.installer import (
     BINARY_NAME,
     CHECKSUMS,
     VERSION,
@@ -66,7 +66,7 @@ def pin(monkeypatch: pytest.MonkeyPatch, archive: bytes, binary: bytes) -> Check
 
 def command(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(Path(sys.executable).with_name("agent-mesh")), *args],
+        [str(Path(sys.executable).with_name("tachles")), *args],
         env={**os.environ, "HOME": str(home)},
         capture_output=True,
         check=False,
@@ -77,7 +77,7 @@ def command(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 async def interrupt_demo(server: StandIn) -> tuple[int, int]:
     process = await asyncio.create_subprocess_exec(
-        Path(sys.executable).with_name("agent-mesh"),
+        Path(sys.executable).with_name("tachles"),
         "demo",
         "--nats-server",
         server.executable,
@@ -102,7 +102,7 @@ def kill_writer(path: Path, stage: str, binary: bytes) -> None:
             """
 import os, signal, sys, hashlib
 from pathlib import Path
-from agentmesh.broker.installer import Checksums, unpack
+from tachles.broker.installer import Checksums, unpack
 from tests.toolkit.installation import packed
 path, stage = sys.argv[1:]
 binary = sys.stdin.buffer.read()

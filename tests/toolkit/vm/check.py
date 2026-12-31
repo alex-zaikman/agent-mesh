@@ -14,12 +14,12 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.contract.relay import SOCKET_ENV
-from agentmesh.proc.tasks import run_blocking
-from agentmesh.runtimes.sandbox import SandboxError, UnresolvedAllocation
-from agentmesh.runtimes.vfkit import Job
-from agentmesh.sidecar.sandbox import cleanup, recover
-from agentmesh.spawner.microvm import MicroVM
+from tachles.contract.relay import SOCKET_ENV
+from tachles.proc.tasks import run_blocking
+from tachles.runtimes.sandbox import SandboxError, UnresolvedAllocation
+from tachles.runtimes.vfkit import Job
+from tachles.sidecar.sandbox import cleanup, recover
+from tachles.spawner.microvm import MicroVM
 from tests.toolkit.guest import admitted_work
 from tests.toolkit.vm.assets import ASSETS
 from tests.toolkit.vm.streams import pair

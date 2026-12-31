@@ -7,9 +7,9 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.runtimes.harness.api import TurnResult
-from agentmesh.spawner import Command, Harness, Launch
+from tachles.contract.trace import DeliveryContext
+from tachles.runtimes.harness.api import TurnResult
+from tachles.spawner import Command, Harness, Launch
 
 
 def _input(delivery: DeliveryContext, payload: str) -> bytes:

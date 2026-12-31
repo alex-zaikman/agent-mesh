@@ -6,9 +6,9 @@ import asyncio
 
 import pytest
 
-from agentmesh.bus.consumers import Consumer, Deliver, add_consumer, bind_consumer
-from agentmesh.bus.errors import Rejected, Timeout
-from agentmesh.bus.streams import Retention, add_stream, publish
+from tachles.bus.consumers import Consumer, Deliver, add_consumer, bind_consumer
+from tachles.bus.errors import Rejected, Timeout
+from tachles.bus.streams import Retention, add_stream, publish
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 

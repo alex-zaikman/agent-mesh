@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 
-from agentmesh.broker.server import HOST, RunningServer, ServerConfig, mesh_server
+from tachles.broker.server import HOST, RunningServer, ServerConfig, mesh_server
 from tests.toolkit.ports import ANY_FREE_PORT
 
 RELAY_CHUNK_BYTES = 64 * 1024

@@ -13,16 +13,16 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.contract.trace import DELIVERY_ENV, TRACE_ENV
-from agentmesh.contract.wire import UnknownFields
-from agentmesh.logs.context import (
+from tachles.contract.trace import DELIVERY_ENV, TRACE_ENV
+from tachles.contract.wire import UnknownFields
+from tachles.logs.context import (
     bind_trace,
     child_trace,
     current_delivery,
     message_context,
 )
-from agentmesh.runtimes.errors import ExitError, InputError, LaunchError, LifecycleError
-from agentmesh.runtimes.subprocess import SubprocessRuntime, logger
+from tachles.runtimes.errors import ExitError, InputError, LaunchError, LifecycleError
+from tachles.runtimes.subprocess import SubprocessRuntime, logger
 from tests.toolkit.children import agent_program
 from tests.toolkit.environment import WIRE_UNKNOWN_FIELDS
 from tests.toolkit.messages import redelivery
@@ -30,7 +30,7 @@ from tests.toolkit.processes import HUNG_TEST_GUARD, is_running
 
 # Larger than a default pipe buffer, so a child that does not read blocks the write.
 _BLOCKED = "x" * (1024 * 1024)
-_HOST_SENTINEL = "AGENTMESH_HOST_SENTINEL"
+_HOST_SENTINEL = "TACHLES_HOST_SENTINEL"
 _PATH_SENTINEL = "secret-executable-path"
 
 

@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 from mcp import Client
 
-from agentmesh.bridge.storage import StateError
-from agentmesh.contract.storage import Status
-from agentmesh.spawner import Mesh, SpawnContract, Team, open_mesh
-from agentmesh.spawner.approvals import Approvals
+from tachles.bridge.storage import StateError
+from tachles.contract.storage import Status
+from tachles.spawner import Mesh, SpawnContract, Team, open_mesh
+from tachles.spawner.approvals import Approvals
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned

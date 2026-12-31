@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from agentmesh.contract.sandbox import SandboxIdentity
-from agentmesh.credentials.grants import Grant, TaskBinding
-from agentmesh.credentials.journal import Action, Mutation
+from tachles.contract.sandbox import SandboxIdentity
+from tachles.credentials.grants import Grant, TaskBinding
+from tachles.credentials.journal import Action, Mutation
 
 DEADLINE = datetime(2030, 1, 1, tzinfo=UTC)
 PROFILE = "repo-pr"

@@ -13,10 +13,10 @@ from hypothesis import strategies as st
 from sqlalchemy import URL
 from sqlalchemy.exc import IntegrityError
 
-from agentmesh.credentials.grants import GrantDenied
-from agentmesh.credentials.journal import Action
-from agentmesh.database.journal import open_journal
-from agentmesh.settings.database import DatabaseSettings
+from tachles.credentials.grants import GrantDenied
+from tachles.credentials.journal import Action
+from tachles.database.journal import open_journal
+from tachles.settings.database import DatabaseSettings
 from tests.database.journalcases import race_claims
 from tests.toolkit.databases import local_database, single_connection_engine
 from tests.toolkit.grants import competing_grants, intent

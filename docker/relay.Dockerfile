@@ -1,5 +1,5 @@
 ARG IMAGE=scratch
 FROM ${IMAGE}
 
-COPY python/ /usr/local/agentmesh/
+COPY python/ /usr/local/tachles/
 HEALTHCHECK NONE

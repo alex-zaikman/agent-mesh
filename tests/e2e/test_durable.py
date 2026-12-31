@@ -11,16 +11,16 @@ from uuid import uuid7
 import pytest
 from mcp import Client
 
-from agentmesh.bridge import Kind, MessageRef, Reason
-from agentmesh.bridge.client import connect
-from agentmesh.bridge.errors import RemoteFailure
-from agentmesh.bridge.mcp import SEND_TOOL, WAIT_TOOL
-from agentmesh.bus.errors import Rejected
-from agentmesh.contract.errors import ContractError
-from agentmesh.contract.protocol import WAIT_REPLY_REQUIRES_LIVE, FailureCode
-from agentmesh.logs.context import bind_trace, current_delivery, current_trace_id
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import (
+from tachles.bridge import Kind, MessageRef, Reason
+from tachles.bridge.client import connect
+from tachles.bridge.errors import RemoteFailure
+from tachles.bridge.mcp import SEND_TOOL, WAIT_TOOL
+from tachles.bus.errors import Rejected
+from tachles.contract.errors import ContractError
+from tachles.contract.protocol import WAIT_REPLY_REQUIRES_LIVE, FailureCode
+from tachles.logs.context import bind_trace, current_delivery, current_trace_id
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import (
     NoticeKind,
     Refused,
     SpawnContract,

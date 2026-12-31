@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.spawner import HarnessConfig, installed_config
+from tachles.spawner import HarnessConfig, installed_config
 from tests.toolkit.harnesses import Harnesses
 
 

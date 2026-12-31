@@ -2,8 +2,8 @@
 
 A three-agent local team steered from an owner Slack DM. Lead asks developer, then reviewer, and the entry reply is posted to that thread.
 
-    pip install 'agent-mesh-kit[slack]'
-    agent-mesh setup
+    pip install 'tachles[slack]'
+    tachles setup
     export SLACK_APP_ID=...
     export SLACK_WORKSPACE_ID=...
     export SLACK_OWNER_ID=...

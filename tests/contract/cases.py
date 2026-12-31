@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.contract.wire import WireModel
+from tachles.contract.wire import WireModel
 from tests.toolkit.messages import REMOVED, wire_line
 
 INVALID_NAMES = [

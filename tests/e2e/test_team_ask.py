@@ -11,9 +11,9 @@ from time import time
 
 import pytest
 
-from agentmesh import AskError, Team, ask
-from agentmesh.contract.conversation import Budget
-from agentmesh.spawner import presets
+from tachles import AskError, Team, ask
+from tachles.contract.conversation import Budget
+from tachles.spawner import presets
 from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
 
@@ -444,7 +444,7 @@ class TestTeamAsk:
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
         team = Team("echo")
         team.add("echo", echo)
-        with pytest.raises(AskError, match="agent-mesh setup"):
+        with pytest.raises(AskError, match="tachles setup"):
             await team.ask("hello")
 
     async def test_overlapping_host_ask_raises(self, managed_broker: Path) -> None:
@@ -496,7 +496,7 @@ class TestTeamAsk:
         script.write_text(
             """\
 import asyncio
-from agentmesh import Team
+from tachles import Team
 
 team = Team("echo")
 

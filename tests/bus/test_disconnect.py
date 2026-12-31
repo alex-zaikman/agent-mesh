@@ -13,9 +13,9 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from agentmesh.broker.server import HOST, RunningServer
-from agentmesh.bus.client import ConnectionState, Message, connect
-from agentmesh.bus.errors import ConnectionClosed, Timeout
+from tachles.broker.server import HOST, RunningServer
+from tachles.bus.client import ConnectionState, Message, connect
+from tachles.bus.errors import ConnectionClosed, Timeout
 from tests.toolkit.clients import OpenConnection
 from tests.toolkit.logs import first_record
 from tests.toolkit.peers import SERVER_INFO, read_until
