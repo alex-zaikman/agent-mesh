@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 from opentelemetry import trace
 
-from agentmesh.bridge.client import BridgeClient
+from agentmesh.bridge.client import BridgeClient, connect
 from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.spawner import (
     AgentNotice,
@@ -287,6 +287,28 @@ async def test_a_handler_bug_after_the_bridge_closes_is_logged_with_its_tracebac
         await close_mid_reply(broker_relay, reply)
 
     assert (closed, drain(logged)) == ([True], [HANDLER_FAILED])
+
+
+async def test_a_closed_connection_is_logged_while_the_agents_own_bridge_is_open(
+    tmp_path: Path,
+) -> None:
+    async def dial(_text: str, _bridge: BridgeClient) -> None:
+        async with connect(tmp_path / "missing.sock"):
+            pass
+
+    with warnings() as logged:
+        async with open_mesh(pinned()) as mesh:
+            source = await mesh.spawn(SpawnContract("source", ["sink"]), on_text(idle))
+            await mesh.spawn(SpawnContract("sink"), on_text(dial))
+            await mesh.start_task(
+                source, "sink", "hello", conversation=presets.notification()
+            )
+            records = [summary(await logged.get()) for _ in range(2)]
+
+    assert records == [
+        HANDLER_FAILED,
+        ("agentmesh.spawner.agent", "turn_failed (BridgeClosed)", False),
+    ]
 
 
 async def test_an_unobserved_cli_failure_is_logged_without_a_traceback(
