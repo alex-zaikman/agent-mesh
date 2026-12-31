@@ -2,9 +2,6 @@
 
 # Tachles
 
-*Tachles* (תכל'ס, "TAKH-less") is Hebrew for "bottom line". Formerly
-agent-mesh.
-
 Run a team of AI agents on your machine and decide **who can message whom**.
 Write agents as Python handlers, run them as subprocesses, or connect MCP
 clients. A trusted sidecar checks every send against the rules you set.
