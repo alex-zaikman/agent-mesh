@@ -1,4 +1,4 @@
-![Tachles: three agents follow a message along a direct line, and the receiver winks.](assets/tachles.gif)
+![Tachles: three agents follow a message along a direct line, and the receiver winks.](https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/tachles.gif)
 
 # Tachles
 
@@ -23,7 +23,7 @@ tachles demo
 
 You should see **`hello → HELLO`**.
 
-<img src="assets/docs/tachles-reply-600x300.png" width="300" alt="Two agents exchange packets on parallel outbound and return routes.">
+<img src="https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/docs/tachles-reply-600x300.png" width="300" alt="Two agents exchange packets on parallel outbound and return routes.">
 
 Setup downloads and verifies NATS. The demo starts a local server,
 sends `hello` from one agent to another, prints the worker’s reply and
@@ -48,18 +48,18 @@ publisher = SpawnContract("publisher")
 ```
 
 If the writer tries to send a draft straight to the publisher, the
-sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONVERSATIONS.md) let
+sidecar refuses it. [Conversation rules](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/CONVERSATIONS.md) let
 the reviewer request changes or accept the draft and close the exchange.
 Enable durable delivery when work needs to survive a restart.
-The [review team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/review_team.py)
+The [review team example](https://github.com/alex-zaikman/tachles/blob/main/examples/review_team.py)
 runs this pattern with three Python functions, and the
-[dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
+[dev team example](https://github.com/alex-zaikman/tachles/blob/main/examples/dev_team.py)
 with a Codex developer and a Claude Code reviewer.
 
 <p>
-  <img src="assets/docs/tachles-allowed-600x300.png" width="32%" alt="Allowed: an open padlock lets a message pass to the next agent.">
-  <img src="assets/docs/tachles-blocked-600x300.png" width="32%" alt="Refused: a closed red padlock stops a packet between two agents.">
-  <img src="assets/docs/tachles-queued-600x300.png" width="32%" alt="Durable: three red packets wait in line between two agents.">
+  <img src="https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/docs/tachles-allowed-600x300.png" width="32%" alt="Allowed: an open padlock lets a message pass to the next agent.">
+  <img src="https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/docs/tachles-blocked-600x300.png" width="32%" alt="Refused: a closed red padlock stops a packet between two agents.">
+  <img src="https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/docs/tachles-queued-600x300.png" width="32%" alt="Durable: three red packets wait in line between two agents.">
 </p>
 
 ## Observe your agents
@@ -75,8 +75,8 @@ Install `tachles[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
 OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
 before opening the mesh.
 
-Follow the **[telemetry integration guide](https://github.com/alex-zaikman/agent-mesh/blob/0c8d24e8adda9c678c8dc4ca0e34d4fe4df0218a/TELEMETRY.md)**
-to run the [example](https://github.com/alex-zaikman/agent-mesh/blob/c1543ffc56373870373d09d8587c26109ce37791/examples/telemetry.py)
+Follow the **[telemetry integration guide](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/TELEMETRY.md)**
+to run the [example](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/examples/telemetry.py)
 with Grafana and Prometheus, connect Grafana Cloud or self-hosted SigNoz,
 or route data through an OpenTelemetry Collector.
 
@@ -89,13 +89,13 @@ on the host. Agent-authored telemetry requires separate opt-in.
 The base install runs Python agents. Install `tachles[mcp]` for
 the `tachles-mcp` command or `tachles[slack]` for Slack integration.
 
-- Read the [two-agent exchange](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/src/agentmesh/spawner/demo.py) or
-  [send your own message](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/request_reply.py).
-- See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/team.py).
-- Run the [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py). It brings questions, approvals and
-  results back to the original thread. [Get its avatar](assets/avatars/tachles-got-it-512.png).
-- On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#microvm-setup).
+- Read the [two-agent exchange](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/src/tachles/spawner/demo.py) or
+  [send your own message](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/examples/request_reply.py).
+- See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/examples/team.py).
+- Run the [Slack manager](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/examples/manager.py). It brings questions, approvals and
+  results back to the original thread. [Get its avatar](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/assets/avatars/tachles-got-it-512.png).
+- On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/CONTRIBUTING.md#microvm-setup).
 
-![](assets/docs/tachles-divider-1600x240.png)
+![](https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/docs/tachles-divider-1600x240.png)
 
-[Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/LICENSE)
+[Installation and optional integrations](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/LICENSE)
