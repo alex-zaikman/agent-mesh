@@ -31,7 +31,8 @@ def _cut_short(error: Exception, bridge: BridgeClient) -> bool:
     """Report whether the turn failed only because its connection closed.
 
     Shutdown reaches a handler this way. So does reusing a bridge that the
-    handler closed by cancelling its own request; the two look the same here.
+    handler closed by cancelling its own request; the type does not tell them
+    apart.
     """
     reason = error.reason if isinstance(error, SendUnconfirmed) else error
     return bridge.closed and isinstance(reason, BridgeClosed)
