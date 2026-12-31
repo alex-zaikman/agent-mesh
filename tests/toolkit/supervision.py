@@ -13,11 +13,11 @@ from uuid import UUID, uuid7
 
 from pydantic import RootModel
 
-from agentmesh.contract.conversation import Status
-from agentmesh.contract.protocol import Received, SendReceipt
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.runtimes.runtime import Runtime
-from agentmesh.sidecar.generation import RuntimeFactory, StartedRuntime
+from tachles.contract.conversation import Status
+from tachles.contract.protocol import Received, SendReceipt
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.runtimes.runtime import Runtime
+from tachles.sidecar.generation import RuntimeFactory, StartedRuntime
 from tests.toolkit.messages import received
 
 

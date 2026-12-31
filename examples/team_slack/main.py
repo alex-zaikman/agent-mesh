@@ -7,8 +7,8 @@ import asyncio
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from agentmesh import Team, ask
-from agentmesh.steering.slack import Slack
+from tachles import Team, ask
+from tachles.steering.slack import Slack
 
 
 class Settings(BaseSettings):

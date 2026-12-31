@@ -10,8 +10,8 @@ from typing import Any
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from agentmesh.steering.chat import now
-from agentmesh.steering.slack import Button, Slack
+from tachles.steering.chat import now
+from tachles.steering.slack import Button, Slack
 from tests.toolkit.ports import ANY_FREE_PORT
 
 

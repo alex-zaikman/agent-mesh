@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING
 import pytest
 from opentelemetry.trace import StatusCode
 
-from agentmesh.contract.conversation import Kind
-from agentmesh.contract.protocol import Reason, Sent
-from agentmesh.sidecar.management import Authority
-from agentmesh.sidecar.tasks import open_tasks
-from agentmesh.telemetry import names
+from tachles.contract.conversation import Kind
+from tachles.contract.protocol import Reason, Sent
+from tachles.sidecar.management import Authority
+from tachles.sidecar.tasks import open_tasks
+from tachles.telemetry import names
 from tests.toolkit.clock import LoopClock
 from tests.toolkit.conversations import (
     SOURCE,

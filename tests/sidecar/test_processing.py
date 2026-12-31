@@ -2,11 +2,11 @@
 
 import pytest
 
-from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.processing import DeliveryScope
-from agentmesh.sidecar.state import LinkGeneration
-from agentmesh.sidecar.tasks import open_tasks
+from tachles.contract.errors import ProtocolError
+from tachles.contract.spawn import SpawnContract
+from tachles.sidecar.processing import DeliveryScope
+from tachles.sidecar.state import LinkGeneration
+from tachles.sidecar.tasks import open_tasks
 from tests.toolkit.sidecars import opening_delivery
 
 

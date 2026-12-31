@@ -1,6 +1,6 @@
 """Development server location."""
 
-from agentmesh.broker.installer import BINARY_NAME, VERSION, install
+from tachles.broker.installer import BINARY_NAME, VERSION, install
 from tests.paths import TOOLS_DIR
 
 NATS_SERVER = TOOLS_DIR / f"{BINARY_NAME}-v{VERSION}" / BINARY_NAME

@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING
 import pytest
 from opentelemetry import trace
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
-from agentmesh.spawner import (
+from tachles.bridge.client import BridgeClient, connect
+from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
+from tachles.spawner import (
     AgentNotice,
     Kind,
     NoticeKind,
@@ -31,12 +31,12 @@ from tests.toolkit.logs import drain, summary, warnings
 from tests.toolkit.servers import pinned
 
 if TYPE_CHECKING:
-    from agentmesh.spawner.local import TextHandler
+    from tachles.spawner.local import TextHandler
     from tests.toolkit.telemetry import Capture
 
 pytest_plugins = ["tests.toolkit.telemetry"]
-TASK_LOGGER = "agentmesh.sidecar.tasks"
-HANDLER_FAILED = ("agentmesh.spawner.local", "handler failed", True)
+TASK_LOGGER = "tachles.sidecar.tasks"
+HANDLER_FAILED = ("tachles.spawner.local", "handler failed", True)
 HELD_REPLY = "held reply"
 
 
@@ -183,7 +183,7 @@ async def test_an_unobserved_handler_failure_is_logged_with_its_traceback() -> N
 
     assert records == [
         HANDLER_FAILED,
-        ("agentmesh.spawner.agent", "turn_failed (ValueError)", False),
+        ("tachles.spawner.agent", "turn_failed (ValueError)", False),
     ]
 
 
@@ -307,7 +307,7 @@ async def test_a_closed_connection_is_logged_while_the_agents_own_bridge_is_open
 
     assert records == [
         HANDLER_FAILED,
-        ("agentmesh.spawner.agent", "turn_failed (BridgeClosed)", False),
+        ("tachles.spawner.agent", "turn_failed (BridgeClosed)", False),
     ]
 
 
@@ -329,6 +329,6 @@ async def test_an_unobserved_cli_failure_is_logged_without_a_traceback(
             record = summary(await logged.get())
 
     assert (record, logged.qsize()) == (
-        ("agentmesh.spawner.agent", "turn_failed (RuntimeError)", False),
+        ("tachles.spawner.agent", "turn_failed (RuntimeError)", False),
         0,
     )

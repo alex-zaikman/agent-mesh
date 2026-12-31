@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from agentmesh.runtimes.errors import LifecycleError
+from tachles.runtimes.errors import LifecycleError
 from tests.toolkit.daemons import DaemonProgram
 from tests.toolkit.processes import guard_process_test, is_running
 

@@ -9,15 +9,15 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.broker.directory import Directory, _Flight
-from agentmesh.broker.directory import logger as directory_log
-from agentmesh.broker.errors import NotIssued, ReloadRejected, Unconfirmed
-from agentmesh.broker.server import RunningServer, ServerLog
-from agentmesh.bus.errors import ConnectionFailed
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import CONSUMER_ADVISORIES
-from agentmesh.logs.context import ContextFilter, bind_trace, log_identity
-from agentmesh.spawner.revocation import NotRevoked, confirm_revoked
+from tachles.broker.directory import Directory, _Flight
+from tachles.broker.directory import logger as directory_log
+from tachles.broker.errors import NotIssued, ReloadRejected, Unconfirmed
+from tachles.broker.server import RunningServer, ServerLog
+from tachles.bus.errors import ConnectionFailed
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import CONSUMER_ADVISORIES
+from tachles.logs.context import ContextFilter, bind_trace, log_identity
+from tachles.spawner.revocation import NotRevoked, confirm_revoked
 from tests.broker.kit import Mesh, mesh_test, stage
 
 _REFUSED = "[Aa]uthorization [Vv]iolation"

@@ -6,10 +6,10 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from agentmesh.bus.consumers import Consumer
-from agentmesh.contract.subjects import MESH_STREAM
-from agentmesh.spawner import Mesh, SpawnContract
-from agentmesh.spawner.advisories import monitor
+from tachles.bus.consumers import Consumer
+from tachles.contract.subjects import MESH_STREAM
+from tachles.spawner import Mesh, SpawnContract
+from tachles.spawner.advisories import monitor
 from tests.toolkit.streams import issued_connection
 
 

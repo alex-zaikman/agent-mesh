@@ -28,9 +28,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON
 from opentelemetry.util.types import Attributes
 
-from agentmesh.contract.subjects import ConsumerEvent
-from agentmesh.logs.events import ExportEvent, MeshLogs
-from agentmesh.telemetry import names
+from tachles.contract.subjects import ConsumerEvent
+from tachles.logs.events import ExportEvent, MeshLogs
+from tachles.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 

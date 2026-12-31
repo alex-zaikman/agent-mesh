@@ -7,9 +7,9 @@ from pathlib import Path
 
 from pydantic import RootModel
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.spawner import (
+from tachles.bridge.client import BridgeClient, connect
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.spawner import (
     AgentNotice,
     Mesh,
     NoticeKind,

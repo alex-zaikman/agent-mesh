@@ -11,15 +11,15 @@ from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 
-from agentmesh.bus.client import Connection, Subscription, connect
-from agentmesh.contract.remote import Challenge, ConsentRequest, Outcome, Result, packet
-from agentmesh.contract.subjects import relay_subject
-from agentmesh.database.evidence import Ledger, Record
-from agentmesh.spawner import HarnessSpec, RemoteLink, serve_worker
-from agentmesh.spawner.harness import prepare
-from agentmesh.spawner.remote import binding
-from agentmesh.spawner.transport import PROBES_PER_LEASE
-from agentmesh.steering.chat import Approval, Decision, Update
+from tachles.bus.client import Connection, Subscription, connect
+from tachles.contract.remote import Challenge, ConsentRequest, Outcome, Result, packet
+from tachles.contract.subjects import relay_subject
+from tachles.database.evidence import Ledger, Record
+from tachles.spawner import HarnessSpec, RemoteLink, serve_worker
+from tachles.spawner.harness import prepare
+from tachles.spawner.remote import binding
+from tachles.spawner.transport import PROBES_PER_LEASE
+from tachles.steering.chat import Approval, Decision, Update
 from tests.toolkit.chat import Workforce
 from tests.toolkit.filepeer import COMPLETION_LOCK, INTERRUPT_BEFORE_COMPLETION
 from tests.toolkit.harnesses import Harnesses

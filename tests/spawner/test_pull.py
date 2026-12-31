@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.broker.directory import Credential
-from agentmesh.broker.errors import NotIssued, Unconfirmed
-from agentmesh.bus.consumers import ConsumerView, consumer_view
-from agentmesh.bus.errors import Timeout
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.spawner.pull import NotGranted, Pulls
+from tachles.broker.directory import Credential
+from tachles.broker.errors import NotIssued, Unconfirmed
+from tachles.bus.consumers import ConsumerView, consumer_view
+from tachles.bus.errors import Timeout
+from tachles.contract.spawn import SpawnContract
+from tachles.spawner.pull import NotGranted, Pulls
 from tests.broker.kit import Mesh, mesh_test
 from tests.spawner.kit import (
     TIMEOUT,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.settings.logs import LogSettings
+from tachles.settings.logs import LogSettings
 
 
 class TestLogSettings:

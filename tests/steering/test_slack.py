@@ -7,8 +7,8 @@ from decimal import Decimal
 import pytest
 from slack_sdk.errors import SlackApiError
 
-from agentmesh.steering.chat import Approval, Decision, Reply, Request, Update
-from agentmesh.steering.slack import Slack
+from tachles.steering.chat import Approval, Decision, Reply, Request, Update
+from tachles.steering.slack import Slack
 from tests.toolkit.slack import SlackPeer
 
 

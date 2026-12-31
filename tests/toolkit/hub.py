@@ -17,10 +17,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from agentmesh.broker.leaf import principal
-from agentmesh.broker.server import HOST, configured_server, quoted
-from agentmesh.contract.approval import Verdict
-from agentmesh.contract.remote import (
+from tachles.broker.leaf import principal
+from tachles.broker.server import HOST, configured_server, quoted
+from tachles.contract.approval import Verdict
+from tachles.contract.remote import (
     Assignment,
     Evidence,
     Grant,
@@ -30,12 +30,12 @@ from agentmesh.contract.remote import (
     Result,
     Wake,
 )
-from agentmesh.contract.subjects import agent_subject
-from agentmesh.database.evidence import Address, Ledger
-from agentmesh.spawner import Participant, SpawnContract, StartedRuntime, serve_worker
-from agentmesh.spawner.remote import binding
-from agentmesh.spawner.transport import RemoteLink, Session
-from agentmesh.spawner.worker import Worker
+from tachles.contract.subjects import agent_subject
+from tachles.database.evidence import Address, Ledger
+from tachles.spawner import Participant, SpawnContract, StartedRuntime, serve_worker
+from tachles.spawner.remote import binding
+from tachles.spawner.transport import RemoteLink, Session
+from tachles.spawner.worker import Worker
 from tests.toolkit.binary import NATS_SERVER
 from tests.toolkit.chat import Participant as Actor
 from tests.toolkit.chat import Workforce

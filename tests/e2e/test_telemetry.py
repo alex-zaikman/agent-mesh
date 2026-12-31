@@ -9,10 +9,10 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import Kind, MessageRef
-from agentmesh.contract.protocol import SendReceipt
-from agentmesh.spawner import open_mesh, presets
-from agentmesh.telemetry import names, trace_scope
+from tachles.bridge import Kind, MessageRef
+from tachles.contract.protocol import SendReceipt
+from tachles.spawner import open_mesh, presets
+from tachles.telemetry import names, trace_scope
 from tests.toolkit.meshes import Participant
 from tests.toolkit.otelhost import run_host, send_and_replay
 from tests.toolkit.processes import HUNG_TEST_GUARD

@@ -8,7 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agentmesh.runtimes.errors import LifecycleError
+from tachles.runtimes.errors import LifecycleError
 from tests.toolkit.daemons import daemon_program
 from tests.toolkit.processes import guard_process_test, is_running
 

@@ -11,9 +11,9 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid7
 
-from agentmesh.contract.conversation import Status
-from agentmesh.contract.envelope import Envelope
-from agentmesh.contract.protocol import (
+from tachles.contract.conversation import Status
+from tachles.contract.envelope import Envelope
+from tachles.contract.protocol import (
     Delivery,
     Failure,
     FailureCode,
@@ -24,9 +24,9 @@ from agentmesh.contract.protocol import (
     Wait,
     WaitReply,
 )
-from agentmesh.contract.subjects import agent_subject
-from agentmesh.contract.trace import MessageRef
-from agentmesh.contract.wire import WireModel
+from tachles.contract.subjects import agent_subject
+from tachles.contract.trace import MessageRef
+from tachles.contract.wire import WireModel
 
 SENDER = "coordinator"
 RECEIVER = "worker-1"

@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid7
 
-from agentmesh.bridge import Status
-from agentmesh.contract.protocol import SendReceipt
-from agentmesh.logs.events import ExportEvent
-from agentmesh.telemetry import names
+from tachles.bridge import Status
+from tachles.contract.protocol import SendReceipt
+from tachles.logs.events import ExportEvent
+from tachles.telemetry import names
 from tests.toolkit import offline
 from tests.toolkit.exported import assert_child, message_span, total
 from tests.toolkit.otlp import host_process, log_records, receiver

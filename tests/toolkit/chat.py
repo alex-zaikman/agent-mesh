@@ -11,13 +11,13 @@ from uuid import uuid4
 
 from mcp import Client
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.contract.approval import APPROVAL_OPTION
-from agentmesh.contract.team import WAKE_OPTION, Action, ManagementStatus, SpawnAgent
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.logs.context import current_delivery, current_trace_id
-from agentmesh.runtimes.lifecycle import Lifecycle
-from agentmesh.spawner import (
+from tachles.bridge.client import BridgeClient, connect
+from tachles.contract.approval import APPROVAL_OPTION
+from tachles.contract.team import WAKE_OPTION, Action, ManagementStatus, SpawnAgent
+from tachles.contract.trace import DeliveryContext
+from tachles.logs.context import current_delivery, current_trace_id
+from tachles.runtimes.lifecycle import Lifecycle
+from tachles.spawner import (
     Budget,
     HarnessProfile,
     HarnessSpec,
@@ -28,7 +28,7 @@ from agentmesh.spawner import (
     StartedRuntime,
     open_mesh,
 )
-from agentmesh.steering.chat import (
+from tachles.steering.chat import (
     Approval,
     Chat,
     Decision,

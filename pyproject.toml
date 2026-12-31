@@ -1,6 +1,6 @@
 [project]
-name = "agent-mesh-kit"
-version = "0.1.0"
+name = "tachles"
+version = "0.2.0"
 description = "Run AI agents locally with enforced messaging permissions and durable delivery over NATS."
 readme = "README.md"
 keywords = ["ai-agents", "multi-agent", "messaging", "nats", "jetstream", "mcp"]
@@ -42,10 +42,10 @@ postgres = [
     "psycopg[binary]>=3.2,<4",
 ]
 
-[project.entry-points."agent_mesh.harnesses.v1"]
-codex = "agentmesh.runtimes.harness.codex:Codex"
-claude = "agentmesh.runtimes.harness.claude:ClaudeCode"
-cursor = "agentmesh.runtimes.harness.cursor:Cursor"
+[project.entry-points."tachles.harnesses.v1"]
+codex = "tachles.runtimes.harness.codex:Codex"
+claude = "tachles.runtimes.harness.claude:ClaudeCode"
+cursor = "tachles.runtimes.harness.cursor:Cursor"
 
 [project.urls]
 Documentation = "https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONTRIBUTING.md#running-an-installed-package"
@@ -55,12 +55,12 @@ Repository = "https://github.com/alex-zaikman/agent-mesh"
 Issues = "https://github.com/alex-zaikman/agent-mesh/issues"
 
 [project.scripts]
-agent-mesh = "agentmesh.spawner.cli:main"
-agent-mesh-mcp = "agentmesh.bridge.cli:main"
+tachles = "tachles.spawner.cli:main"
+tachles-mcp = "tachles.bridge.cli:main"
 
 [dependency-groups]
 dev = [
-    "agent-mesh-kit[mcp,openshell,otel,slack]",
+    "tachles[mcp,openshell,otel,slack]",
     "hypothesis>=6.173.0",
     "import-linter>=2.17",
     "jsonschema>=4.26.0",
@@ -80,7 +80,7 @@ requires = ["uv_build>=0.13.8,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "agentmesh"
+module-name = "tachles"
 
 [tool.ruff.lint]
 # Keep imports at module scope and runtime checks active under python -O.
@@ -110,7 +110,7 @@ name = "cz_conventional_commits"
 # The dependency rules between packages. This is their single source of
 # truth; `just imports` enforces it.
 [tool.importlinter]
-root_package = "agentmesh"
+root_package = "tachles"
 include_external_packages = true
 
 # A package may import only from layers below it. Packages on one line are
@@ -119,7 +119,7 @@ include_external_packages = true
 [[tool.importlinter.contracts]]
 name = "Packages depend only on the layers below them"
 type = "layers"
-containers = ["agentmesh"]
+containers = ["tachles"]
 exhaustive = true
 layers = [
     "spawner",
@@ -137,31 +137,31 @@ layers = [
 name = "Only the bus package talks to NATS"
 type = "forbidden"
 source_modules = [
-    "agentmesh.bridge",
-    "agentmesh.broker",
-    "agentmesh.contract",
-    "agentmesh.credentials",
-    "agentmesh.database",
-    "agentmesh.logs",
-    "agentmesh.proc",
-    "agentmesh.telemetry",
-    "agentmesh.runtimes",
-    "agentmesh.settings",
-    "agentmesh.sidecar",
-    "agentmesh.spawner",
-    "agentmesh.steering",
+    "tachles.bridge",
+    "tachles.broker",
+    "tachles.contract",
+    "tachles.credentials",
+    "tachles.database",
+    "tachles.logs",
+    "tachles.proc",
+    "tachles.telemetry",
+    "tachles.runtimes",
+    "tachles.settings",
+    "tachles.sidecar",
+    "tachles.spawner",
+    "tachles.steering",
 ]
 forbidden_modules = ["nats"]
 # Trusted callers use NATS through the bus adapter.
 ignore_imports = [
-    "agentmesh.sidecar.** -> agentmesh.bus.**",
-    "agentmesh.spawner.** -> agentmesh.bus.**",
+    "tachles.sidecar.** -> tachles.bus.**",
+    "tachles.spawner.** -> tachles.bus.**",
 ]
 
 [[tool.importlinter.contracts]]
 name = "Only the database package imports SQLAlchemy"
 type = "forbidden"
-source_modules = ["agentmesh"]
+source_modules = ["tachles"]
 forbidden_modules = ["sqlalchemy"]
 allow_indirect_imports = true
-ignore_imports = ["agentmesh.database.** -> sqlalchemy"]
+ignore_imports = ["tachles.database.** -> sqlalchemy"]

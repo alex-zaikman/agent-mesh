@@ -9,10 +9,10 @@ from uuid import UUID
 from sqlalchemy import URL, Engine, Select, event
 from sqlalchemy.engine import Connection, ExecutionContext
 
-from agentmesh.credentials.grants import GrantDenied
-from agentmesh.credentials.journal import Journal, Mutation
-from agentmesh.database.connection import open_engine
-from agentmesh.database.journal import open_journal
+from tachles.credentials.grants import GrantDenied
+from tachles.credentials.journal import Journal, Mutation
+from tachles.database.connection import open_engine
+from tachles.database.journal import open_journal
 
 
 def _attempt_claim(journal: Journal, claim: Mutation, start: Barrier) -> UUID | None:

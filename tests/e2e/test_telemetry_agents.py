@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING
 import pytest
 from opentelemetry import trace
 
-from agentmesh.contract.protocol import Refused
-from agentmesh.spawner import SpawnContract, open_mesh
-from agentmesh.telemetry import names, trace_scope
+from tachles.contract.protocol import Refused
+from tachles.spawner import SpawnContract, open_mesh
+from tachles.telemetry import names, trace_scope
 from tests.toolkit.chat import LocalChat, card
 from tests.toolkit.faults import file_spec
 from tests.toolkit.harnesses import Harnesses
@@ -37,7 +37,7 @@ W3C_PARENT = "00-{trace_id}-{span_id}-{flags:02x}"
     [
         ("codex", "TRACEPARENT", W3C_PARENT),
         ("claude", "TRACEPARENT", W3C_PARENT),
-        ("cursor", "AGENTMESH_TRACE_ID", "{trace_id}"),
+        ("cursor", "TACHLES_TRACE_ID", "{trace_id}"),
     ],
 )
 async def test_harness_isolation(
@@ -171,7 +171,7 @@ async def test_native_codex_child_gets_only_the_current_trace(
             "CAPTURE_TELEMETRY": "1",
             "TRACEPARENT": "stale",
             "TRACESTATE": "vendor=stale",
-            "AGENTMESH_TRACE_ID": "a" * 32,
+            "TACHLES_TRACE_ID": "a" * 32,
             "OTEL_EXPORTER_OTLP_HEADERS": "secret",
             "OTEL_EXPORTER_OTLP_ENDPOINT": "http://host",
         },
@@ -192,6 +192,4 @@ async def test_native_codex_child_gets_only_the_current_trace(
         assert (config.workspace / "sample.txt").read_bytes() == b"hello\n"
         assert span.context is not None
         env = json.loads((config.workspace / "telemetry.json").read_text())
-        assert env == {
-            "AGENTMESH_TRACE_ID": trace.format_trace_id(span.context.trace_id)
-        }
+        assert env == {"TACHLES_TRACE_ID": trace.format_trace_id(span.context.trace_id)}

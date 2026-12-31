@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.bus.client import Connection
-from agentmesh.bus.consumers import Consumer, Delivery, add_consumer
-from agentmesh.bus.errors import Timeout
-from agentmesh.bus.streams import add_stream, publish
+from tachles.bus.client import Connection
+from tachles.bus.consumers import Consumer, Delivery, add_consumer
+from tachles.bus.errors import Timeout
+from tachles.bus.streams import add_stream, publish
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 

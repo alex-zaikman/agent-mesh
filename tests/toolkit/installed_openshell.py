@@ -21,7 +21,7 @@ def qualify(directory: Path) -> None:
         (host.root / example.parent).mkdir()
         shutil.copy2(REPO_ROOT / example, host.root / example)
         source = host.probe(
-            "import agentmesh, pathlib; print(pathlib.Path(agentmesh.__file__).parent)"
+            "import tachles, pathlib; print(pathlib.Path(tachles.__file__).parent)"
         ).strip()
         env = {
             k: v
@@ -34,8 +34,8 @@ def qualify(directory: Path) -> None:
             check=True,
             env=dict(
                 env,
-                AGENTMESH_GUEST_SOURCE=source,
-                AGENTMESH_IMAGE_BUILD_DIR=str(REPO_ROOT),
+                TACHLES_GUEST_SOURCE=source,
+                TACHLES_IMAGE_BUILD_DIR=str(REPO_ROOT),
             ),
         )
 

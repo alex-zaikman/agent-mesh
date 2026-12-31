@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.broker.installer import managed_path
+from tachles.broker.installer import managed_path
 from tests.toolkit.binary import NATS_SERVER
 
 

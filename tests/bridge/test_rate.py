@@ -10,9 +10,9 @@ from mcp.server import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, CallToolRequestParams
 
-from agentmesh.bridge.mcp import CALLS_PER_SECOND, Shim
-from agentmesh.contract.protocol import Wait
-from agentmesh.settings.wire import WireSettings
+from tachles.bridge.mcp import CALLS_PER_SECOND, Shim
+from tachles.contract.protocol import Wait
+from tachles.settings.wire import WireSettings
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.messages import a_delivery
 from tests.toolkit.processes import guard_process_test

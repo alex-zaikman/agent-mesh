@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.protocol import MAX_FRAME_BYTES
-from agentmesh.settings.sidecar import SidecarSettings
+from tachles.contract.protocol import MAX_FRAME_BYTES
+from tachles.settings.sidecar import SidecarSettings
 
 
 class TestSidecarSettings:

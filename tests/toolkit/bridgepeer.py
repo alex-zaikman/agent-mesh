@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from agentmesh.contract.protocol import (
+from tachles.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     Request,

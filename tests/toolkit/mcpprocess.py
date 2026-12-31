@@ -13,7 +13,7 @@ from typing import Any
 
 from mcp.client.stdio import StdioServerParameters
 
-from agentmesh.spawner.harness import SHIM_COMMAND
+from tachles.spawner.harness import SHIM_COMMAND
 from tests.toolkit.processes import pause_stream_reads
 
 

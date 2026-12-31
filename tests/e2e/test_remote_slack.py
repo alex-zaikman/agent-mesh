@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from agentmesh.contract.approval import APPROVAL_TOOL, Verdict
-from agentmesh.spawner import Kind, serve_worker
-from agentmesh.steering.slack import Button
+from tachles.contract.approval import APPROVAL_TOOL, Verdict
+from tachles.spawner import Kind, serve_worker
+from tachles.steering.slack import Button
 from tests.toolkit.chat import Workforce, arguments, shim
 from tests.toolkit.hub import PEER, ROUTE, hub
 from tests.toolkit.slack import SlackPeer

@@ -5,9 +5,9 @@ from typing import TYPE_CHECKING
 
 from opentelemetry.proto.trace.v1.trace_pb2 import Status as SpanStatus
 
-from agentmesh.bridge import Reason, Status
-from agentmesh.logs.events import ExportEvent
-from agentmesh.telemetry import names
+from tachles.bridge import Reason, Status
+from tachles.logs.events import ExportEvent
+from tachles.telemetry import names
 from tests.toolkit.exported import assert_child, message_span, total
 from tests.toolkit.otlp import Receiver, log_records, trace_spans
 

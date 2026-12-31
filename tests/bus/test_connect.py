@@ -7,9 +7,9 @@ import json
 
 import pytest
 
-from agentmesh.broker.server import HOST
-from agentmesh.bus.client import ConnectionState, connect
-from agentmesh.bus.errors import ConnectionClosed, ConnectionFailed
+from tachles.broker.server import HOST
+from tachles.bus.client import ConnectionState, connect
+from tachles.bus.errors import ConnectionClosed, ConnectionFailed
 from tests.toolkit.clients import OpenConnection
 from tests.toolkit.peers import accepted_peer, rejecting_peer
 from tests.toolkit.processes import HUNG_TEST_GUARD

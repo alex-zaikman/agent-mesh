@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.bridge.forward import _rewrite_host
-from agentmesh.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
+from tachles.bridge.forward import _rewrite_host
+from tachles.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
 
 
 class TestGuestForwarder:

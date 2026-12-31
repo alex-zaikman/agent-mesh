@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import URL
 
-from agentmesh.database.connection import open_engine
+from tachles.database.connection import open_engine
 
 
 class TestDatabaseConnection:

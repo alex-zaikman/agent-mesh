@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from agentmesh.bridge import (
+from tachles.bridge import (
     CustomKind,
     Kind,
     MessageKind,
@@ -22,9 +22,9 @@ from agentmesh.bridge import (
     SendReceipt,
     current_delivery,
 )
-from agentmesh.bridge.client import connect
-from agentmesh.runtimes.handler import in_process
-from agentmesh.spawner import (
+from tachles.bridge.client import connect
+from tachles.runtimes.handler import in_process
+from tachles.spawner import (
     ServerConfig,
     SpawnContract,
     StartedRuntime,

@@ -10,20 +10,20 @@ from uuid import uuid4
 import pytest
 from grpc.aio import AioRpcError
 
-from agentmesh.contract.protocol import Reason, Received
-from agentmesh.contract.sandbox import SandboxIdentity
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.credentials.grants import (
+from tachles.contract.protocol import Reason, Received
+from tachles.contract.sandbox import SandboxIdentity
+from tachles.contract.spawn import SpawnContract
+from tachles.credentials.grants import (
     CredentialError,
     Grant,
     GrantDenied,
     TaskBinding,
 )
-from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.runtimes.openshell import MOUNT_CONFLICT, driver_config, logger
-from agentmesh.runtimes.sandbox import AllocationMode, UnresolvedAllocation
-from agentmesh.sidecar.sandbox import cleanup
-from agentmesh.sidecar.tasks import Handoff, Preparation, open_tasks
+from tachles.database.tasks import JournalUnavailable
+from tachles.runtimes.openshell import MOUNT_CONFLICT, driver_config, logger
+from tachles.runtimes.sandbox import AllocationMode, UnresolvedAllocation
+from tachles.sidecar.sandbox import cleanup
+from tachles.sidecar.tasks import Handoff, Preparation, open_tasks
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.databases import interrupt_commit
 from tests.toolkit.grants import DEADLINE, PROFILE, PROVIDER

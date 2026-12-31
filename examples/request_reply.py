@@ -6,7 +6,7 @@ import argparse
 import asyncio
 from pathlib import Path
 
-from agentmesh.spawner.demo import exchange
+from tachles.spawner.demo import exchange
 
 
 def main() -> None:

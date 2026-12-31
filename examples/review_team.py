@@ -1,6 +1,6 @@
 """A writer's draft reaches the publisher only through the reviewer.
 
-Three Python agents on one machine. Run `agent-mesh setup` once, then this file.
+Three Python agents on one machine. Run `tachles setup` once, then this file.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import argparse
 import asyncio
 from pathlib import Path
 
-from agentmesh.spawner import (
+from tachles.spawner import (
     BridgeClient,
     Kind,
     Refused,

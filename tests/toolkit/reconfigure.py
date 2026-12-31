@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 import pytest
 from opentelemetry import logs, metrics, trace
 
-from agentmesh.logs.configure import configure
-from agentmesh.settings.logs import LogFormat, LogSettings
-from agentmesh.spawner import SpawnContract
-from agentmesh.spawner.harness import prepare
-from agentmesh.spawner.telemetry import configure_telemetry
+from tachles.logs.configure import configure
+from tachles.settings.logs import LogFormat, LogSettings
+from tachles.spawner import SpawnContract
+from tachles.spawner.harness import prepare
+from tachles.spawner.telemetry import configure_telemetry
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.otelhost import send_and_replay
 

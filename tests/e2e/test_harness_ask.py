@@ -8,12 +8,12 @@ from dataclasses import replace
 from pathlib import Path
 from time import time
 
-from agentmesh.bridge.client import BridgeClient
-from agentmesh.contract.conversation import DEFAULT_CEILING, Budget
-from agentmesh.contract.protocol import Received
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import (
+from tachles.bridge.client import BridgeClient
+from tachles.contract.conversation import DEFAULT_CEILING, Budget
+from tachles.contract.protocol import Received
+from tachles.contract.trace import DeliveryContext
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import (
     AgentNotice,
     HarnessConfig,
     Kind,

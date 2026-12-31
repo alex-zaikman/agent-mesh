@@ -7,8 +7,8 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.contract.protocol import Manage, Received, decode_request, encode_frame
-from agentmesh.contract.team import (
+from tachles.contract.protocol import Manage, Received, decode_request, encode_frame
+from tachles.contract.team import (
     Action,
     ListAgents,
     ManagementResult,
@@ -17,7 +17,7 @@ from agentmesh.contract.team import (
     SpawnAgent,
     StopAgent,
 )
-from agentmesh.sidecar.management import Authority, manage
+from tachles.sidecar.management import Authority, manage
 from tests.toolkit.messages import received
 from tests.toolkit.team import ACTION_SETS
 

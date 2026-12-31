@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.bridge.relay import probe
-from agentmesh.contract.protocol import Wait, encode_frame
-from agentmesh.contract.relay import CHUNK_SIZE, RelayExit
+from tachles.bridge.relay import probe
+from tachles.contract.protocol import Wait, encode_frame
+from tachles.contract.relay import CHUNK_SIZE, RelayExit
 from tests.toolkit.guest import guest, one_way_socket, start
 
 
@@ -50,7 +50,7 @@ class TestGuestRelay:
         async with guest(
             "/bin/sh",
             "-c",
-            'printf "%s" "$AGENTMESH_PLACEHOLDER" > "$1"',
+            'printf "%s" "$TACHLES_PLACEHOLDER" > "$1"',
             "guest",
             str(log),
         ) as relay:
@@ -74,7 +74,7 @@ class TestGuestRelay:
     async def test_guest_can_exchange_before_draining_large_input(self) -> None:
         program = """
 import os,socket,sys
-from agentmesh.contract.relay import SOCKET_ENV
+from tachles.contract.relay import SOCKET_ENV
 with socket.socket(socket.AF_UNIX) as s:
     s.connect(os.environ[SOCKET_ENV])
     s.sendall(b"request")
@@ -91,7 +91,7 @@ with socket.socket(socket.AF_UNIX) as s:
     async def test_client_close_before_reply_fails_the_relay(self) -> None:
         program = """
 import os,socket,sys
-from agentmesh.contract.relay import SOCKET_ENV
+from tachles.contract.relay import SOCKET_ENV
 with socket.socket(socket.AF_UNIX) as client:
     client.connect(os.environ[SOCKET_ENV])
     client.sendall(sys.argv[1].encode())

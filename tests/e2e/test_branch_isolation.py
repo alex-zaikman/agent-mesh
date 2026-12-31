@@ -6,11 +6,11 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.bridge import Kind, MessageRef, Reason, Status
-from agentmesh.contract.conversation import Action
-from agentmesh.logs.context import bind_trace
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import Budget, open_mesh, presets
+from tachles.bridge import Kind, MessageRef, Reason, Status
+from tachles.contract.conversation import Action
+from tachles.logs.context import bind_trace
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import Budget, open_mesh, presets
 from tests.toolkit.conversations import assert_refused
 from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned

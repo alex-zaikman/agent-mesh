@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.logs.events import ExportEvent
-from agentmesh.spawner import open_mesh
-from agentmesh.telemetry import names
+from tachles.database.tasks import JournalUnavailable
+from tachles.logs.events import ExportEvent
+from tachles.spawner import open_mesh
+from tachles.telemetry import names
 from tests.toolkit.conversations import refuse_journal_updates
 from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.servers import pinned

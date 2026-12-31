@@ -14,8 +14,8 @@ from uuid import uuid4
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from agentmesh.contract.team import SEND_TOOL
-from agentmesh.spawner import (
+from tachles.contract.team import SEND_TOOL
+from tachles.spawner import (
     HarnessConfig,
     HarnessProfile,
     Kind,
@@ -24,8 +24,8 @@ from agentmesh.spawner import (
     open_mesh,
     serve_worker,
 )
-from agentmesh.spawner.harness import prepare
-from agentmesh.steering.chat import Approval, Decision, Update
+from tachles.spawner.harness import prepare
+from tachles.steering.chat import Approval, Decision, Update
 from tests.toolkit.chat import LocalChat, Workforce
 from tests.toolkit.faults import entry, file_card
 from tests.toolkit.hub import PEER, ROUTE, hub

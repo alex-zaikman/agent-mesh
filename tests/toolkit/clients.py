@@ -9,9 +9,9 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.broker.server import RunningServer
-from agentmesh.bus.client import Connection, Message, Subscription, connect
-from agentmesh.bus.errors import Timeout
+from tachles.broker.server import RunningServer
+from tachles.bus.client import Connection, Message, Subscription, connect
+from tachles.bus.errors import Timeout
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 

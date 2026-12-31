@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.broker.server import ServerConfig
+from tachles.broker.server import ServerConfig
 from tests.toolkit.checks import failed_fields
 from tests.toolkit.servers import pinned
 

@@ -10,7 +10,7 @@ import argparse
 import asyncio
 from pathlib import Path
 
-from agentmesh.spawner import (
+from tachles.spawner import (
     Action,
     HarnessConfig,
     HarnessProfile,

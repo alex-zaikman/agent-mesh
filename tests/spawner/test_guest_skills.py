@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.runtimes.harness.claude import ClaudeCode
-from agentmesh.runtimes.harness.codex import Codex
-from agentmesh.spawner.declare import SKILL_FILE
-from agentmesh.spawner.harness import install_skills
+from tachles.runtimes.harness.claude import ClaudeCode
+from tachles.runtimes.harness.codex import Codex
+from tachles.spawner.declare import SKILL_FILE
+from tachles.spawner.harness import install_skills
 
 SKILL_NAME = "echo-skill"
 

@@ -4,9 +4,9 @@ import asyncio
 import socket
 from contextlib import asynccontextmanager
 
-from agentmesh.contract.relay import Setup, Start, packet
-from agentmesh.runtimes.vsock import GuestStream
-from agentmesh.sidecar.sandbox import endpoint
+from tachles.contract.relay import Setup, Start, packet
+from tachles.runtimes.vsock import GuestStream
+from tachles.sidecar.sandbox import endpoint
 from tests.toolkit.guest import admitted_work
 from tests.toolkit.processes import HUNG_TEST_GUARD
 

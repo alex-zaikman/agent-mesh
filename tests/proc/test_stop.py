@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.proc.child import signal_group, spawn, stop
+from tachles.proc.child import signal_group, spawn, stop
 from tests.toolkit.children import agent_program
 from tests.toolkit.processes import (
     HUNG_TEST_GUARD,

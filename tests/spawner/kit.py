@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 
-from agentmesh.broker.directory import Credential, Directory
-from agentmesh.bus.client import Connection, connect
-from agentmesh.bus.consumers import Consumer, Delivery, add_consumer
-from agentmesh.bus.streams import Retention, add_stream
-from agentmesh.contract.spawn import SpawnContract, Subscription
-from agentmesh.spawner.pull import Pulls
+from tachles.broker.directory import Credential, Directory
+from tachles.bus.client import Connection, connect
+from tachles.bus.consumers import Consumer, Delivery, add_consumer
+from tachles.bus.streams import Retention, add_stream
+from tachles.contract.spawn import SpawnContract, Subscription
+from tachles.spawner.pull import Pulls
 
 TIMEOUT = 5.0
 

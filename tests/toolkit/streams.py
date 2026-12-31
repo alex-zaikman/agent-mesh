@@ -9,10 +9,10 @@ from typing import Any, Protocol
 
 import pytest
 
-from agentmesh.broker.server import RunningServer
-from agentmesh.bus.client import Connection, _jetstream, connect
-from agentmesh.contract.subjects import MESH_STREAM
-from agentmesh.spawner import Agent, Mesh
+from tachles.broker.server import RunningServer
+from tachles.bus.client import Connection, _jetstream, connect
+from tachles.contract.subjects import MESH_STREAM
+from tachles.spawner import Agent, Mesh
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
 

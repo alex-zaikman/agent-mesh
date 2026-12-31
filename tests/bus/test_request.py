@@ -7,8 +7,8 @@ from unittest.mock import ANY
 
 import pytest
 
-from agentmesh.bus.client import Message
-from agentmesh.bus.errors import NoResponders, PayloadTooLarge, Timeout
+from tachles.bus.client import Message
+from tachles.bus.errors import NoResponders, PayloadTooLarge, Timeout
 from tests.toolkit.clients import OpenConnection, queued
 from tests.toolkit.processes import HUNG_TEST_GUARD
 

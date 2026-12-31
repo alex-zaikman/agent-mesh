@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.broker.server import HOST
-from agentmesh.runtimes.daemon import DaemonRuntime
+from tachles.broker.server import HOST
+from tachles.runtimes.daemon import DaemonRuntime
 from tests.toolkit.ports import ANY_FREE_PORT
 from tests.toolkit.processes import HUNG_TEST_GUARD, kill, wait_through_guard
 from tests.toolkit.tasks import CompletionGate

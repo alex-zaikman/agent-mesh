@@ -8,14 +8,14 @@ from uuid import UUID, uuid7
 import pytest
 from pydantic import BaseModel
 
-from agentmesh.bridge import Kind
-from agentmesh.contract.envelope import decode_envelope
-from agentmesh.contract.protocol import Refused, SendReceipt
-from agentmesh.contract.subjects import agent_subject
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import Mesh, open_mesh
-from agentmesh.spawner.telemetry import configure_telemetry
+from tachles.bridge import Kind
+from tachles.contract.envelope import decode_envelope
+from tachles.contract.protocol import Refused, SendReceipt
+from tachles.contract.subjects import agent_subject
+from tachles.contract.trace import DeliveryContext
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import Mesh, open_mesh
+from tachles.spawner.telemetry import configure_telemetry
 from tests.toolkit.clients import queued
 from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.otlp import Receiver, host_process, receiver

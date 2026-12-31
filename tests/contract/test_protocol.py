@@ -11,10 +11,10 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
-from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.presets import notification
-from agentmesh.contract.protocol import (
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
+from tachles.contract.errors import ProtocolError
+from tachles.contract.presets import notification
+from tachles.contract.protocol import (
     MAX_DETAIL_CHARS,
     MAX_FRAME_BYTES,
     Delegation,
@@ -24,8 +24,8 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
-from agentmesh.contract.remote import Assignment, Binding, Packet, Wake, packet
-from agentmesh.contract.wire import MAX_COUNT, UnknownFields
+from tachles.contract.remote import Assignment, Binding, Packet, Wake, packet
+from tachles.contract.wire import MAX_COUNT, UnknownFields
 from tests.contract.cases import MALFORMED_BYTES, missing_each_field
 from tests.toolkit.checks import failed_fields
 from tests.toolkit.messages import (

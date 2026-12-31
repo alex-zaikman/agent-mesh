@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agentmesh.broker.server import RunningServer, ServerConfig, local_server
+from tachles.broker.server import RunningServer, ServerConfig, local_server
 from tests.toolkit.binary import NATS_SERVER
 
 

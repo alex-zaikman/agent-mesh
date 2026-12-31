@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 
-from agentmesh.broker.server import HOST
+from tachles.broker.server import HOST
 from tests.toolkit.ports import ANY_FREE_PORT
 from tests.toolkit.processes import kill
 

@@ -6,9 +6,9 @@ import os
 
 import pytest
 
-from agentmesh.settings.logs import LogSettings
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.settings.wire import WireSettings
+from tachles.settings.logs import LogSettings
+from tachles.settings.sidecar import SidecarSettings
+from tachles.settings.wire import WireSettings
 
 WIRE_UNKNOWN_FIELDS = WireSettings.env_var("unknown_fields")
 LOG_LEVEL = LogSettings.env_var("level")

@@ -7,14 +7,14 @@ import re
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.contract.envelope import (
+from tachles.contract.envelope import (
     MAX_ENVELOPE_BYTES,
     Envelope,
     decode_envelope,
     encode_envelope,
 )
-from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.wire import MAX_COUNT, UnknownFields
+from tachles.contract.errors import ProtocolError
+from tachles.contract.wire import MAX_COUNT, UnknownFields
 from tests.contract.cases import INVALID_NAMES, MALFORMED_BYTES, missing_each_field
 from tests.toolkit.checks import failed_fields, failure_types
 from tests.toolkit.messages import (

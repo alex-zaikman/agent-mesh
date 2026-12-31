@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.proc.child import spawn
-from agentmesh.runtimes import launch
-from agentmesh.runtimes.daemon import DaemonError, DaemonPhase, DaemonRuntime
-from agentmesh.runtimes.errors import LaunchError, LifecycleError
+from tachles.proc.child import spawn
+from tachles.runtimes import launch
+from tachles.runtimes.daemon import DaemonError, DaemonPhase, DaemonRuntime
+from tachles.runtimes.errors import LaunchError, LifecycleError
 from tests.toolkit.daemons import STARTUP_TIMEOUT, WAKE_TIMEOUT, DaemonProgram
 from tests.toolkit.processes import guard_process_test, is_running
 

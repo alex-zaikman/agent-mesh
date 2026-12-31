@@ -13,13 +13,13 @@ from uuid import UUID
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge import MessageKind
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.contract.protocol import Refused, SendReceipt
-from agentmesh.contract.trace import DeliveryContext, MessageRef
-from agentmesh.logs.context import current_delivery
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.spawner import (
+from tachles.bridge import MessageKind
+from tachles.bridge.client import BridgeClient, connect
+from tachles.contract.protocol import Refused, SendReceipt
+from tachles.contract.trace import DeliveryContext, MessageRef
+from tachles.logs.context import current_delivery
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.spawner import (
     Agent,
     AgentNotice,
     Mesh,
@@ -29,8 +29,8 @@ from agentmesh.spawner import (
     open_mesh,
     presets,
 )
-from agentmesh.spawner import storage as storage_module
-from agentmesh.spawner.revocation import confirm_revoked
+from tachles.spawner import storage as storage_module
+from tachles.spawner.revocation import confirm_revoked
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.journal import hold_commit
 from tests.toolkit.processes import HUNG_TEST_GUARD

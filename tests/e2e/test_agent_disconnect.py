@@ -12,9 +12,9 @@ from pathlib import Path
 import pytest
 from pydantic import RootModel
 
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.sidecar.notices import NoticeKind
-from agentmesh.spawner import (
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.sidecar.notices import NoticeKind
+from tachles.spawner import (
     AgentNotice,
     ServerExited,
     SidecarExited,
@@ -22,8 +22,8 @@ from agentmesh.spawner import (
     StartedRuntime,
     open_mesh,
 )
-from agentmesh.spawner import storage as storage_module
-from agentmesh.spawner.agent import logger as launch_logger
+from tachles.spawner import storage as storage_module
+from tachles.spawner.agent import logger as launch_logger
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.executables import StandIn
 from tests.toolkit.logs import first_record

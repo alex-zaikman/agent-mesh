@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.bridge.client import BridgeClient
-from agentmesh.bridge.errors import SendUnconfirmed
-from agentmesh.contract.protocol import FRAME_END
-from agentmesh.spawner import Kind, SpawnContract, on_text, open_mesh
+from tachles.bridge.client import BridgeClient
+from tachles.bridge.errors import SendUnconfirmed
+from tachles.contract.protocol import FRAME_END
+from tachles.spawner import Kind, SpawnContract, on_text, open_mesh
 from tests.toolkit.bridgepeer import sidecar_peer
 from tests.toolkit.logs import drain, warnings
 from tests.toolkit.messages import REPLY_OPTIONS
@@ -52,9 +52,9 @@ async def test_a_send_cut_short_by_a_protocol_fault_is_logged_with_its_traceback
 
     assert drain(logged) == [
         (
-            "agentmesh.bridge.client",
+            "tachles.bridge.client",
             "Sidecar connection retired: invalid sidecar reply frame",
             False,
         ),
-        ("agentmesh.spawner.local", "handler failed", True),
+        ("tachles.spawner.local", "handler failed", True),
     ]

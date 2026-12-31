@@ -7,10 +7,10 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import wraps
 
-from agentmesh.broker.directory import Credential, Directory
-from agentmesh.broker.server import RunningServer, ServerLog, local_server
-from agentmesh.bus.client import Connection, Subscription, connect
-from agentmesh.contract.spawn import SpawnContract
+from tachles.broker.directory import Credential, Directory
+from tachles.broker.server import RunningServer, ServerLog, local_server
+from tachles.bus.client import Connection, Subscription, connect
+from tachles.contract.spawn import SpawnContract
 from tests.toolkit.clients import carried, queued
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned

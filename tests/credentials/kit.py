@@ -12,11 +12,11 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from sqlalchemy import URL, Engine
 
-from agentmesh.credentials.grants import Grant
-from agentmesh.credentials.journal import Action, Journal
-from agentmesh.credentials.openshell import OpenShellCredentials
-from agentmesh.database.connection import open_engine
-from agentmesh.database.journal import MutationJournal, open_journal
+from tachles.credentials.grants import Grant
+from tachles.credentials.journal import Action, Journal
+from tachles.credentials.openshell import OpenShellCredentials
+from tachles.database.connection import open_engine
+from tachles.database.journal import MutationJournal, open_journal
 from tests.toolkit.clock import Clock
 from tests.toolkit.openshellpeer import Failure, OpenShellPeer
 

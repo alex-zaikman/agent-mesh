@@ -7,14 +7,14 @@ from collections.abc import Callable
 
 import pytest
 
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.runtimes.daemon import (
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES
+from tachles.runtimes.daemon import (
     DaemonClosure,
     DaemonInterrupted,
     DaemonPhase,
     DaemonRuntime,
 )
-from agentmesh.runtimes.errors import LifecycleError
+from tachles.runtimes.errors import LifecycleError
 from tests.toolkit.daemons import WAKE_TIMEOUT, DaemonProgram
 from tests.toolkit.processes import guard_process_test, is_running
 from tests.toolkit.tasks import CompletionGate

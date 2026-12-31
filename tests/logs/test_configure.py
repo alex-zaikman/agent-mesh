@@ -14,11 +14,11 @@ from uuid import UUID
 
 import pytest
 
-from agentmesh.logs.configure import TIME_FORMAT, configure
-from agentmesh.logs.context import ContextFilter, bind_trace, log_identity
-from agentmesh.settings.logs import LogFormat, LogSettings
+from tachles.logs.configure import TIME_FORMAT, configure
+from tachles.logs.context import ContextFilter, bind_trace, log_identity
+from tachles.settings.logs import LogFormat, LogSettings
 
-PROBE = "agentmesh.logs.probe"
+PROBE = "tachles.logs.probe"
 TRACE_ID = UUID(int=1)
 MESSAGE_ID = UUID(int=2)
 MESH_ID = UUID(int=3)

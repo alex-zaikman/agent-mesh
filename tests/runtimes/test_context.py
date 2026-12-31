@@ -7,8 +7,8 @@ import asyncio
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from agentmesh.runtimes.errors import LifecycleError
-from agentmesh.runtimes.handler import in_process
+from tachles.runtimes.errors import LifecycleError
+from tachles.runtimes.handler import in_process
 from tests.toolkit.handlers import Hold
 from tests.toolkit.processes import HUNG_TEST_GUARD
 

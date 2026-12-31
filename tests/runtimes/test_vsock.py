@@ -2,7 +2,7 @@
 
 import pytest
 
-from agentmesh.contract.relay import (
+from tachles.contract.relay import (
     CHUNK_SIZE,
     VM_HEADER,
     VM_VERSION,
@@ -10,8 +10,8 @@ from agentmesh.contract.relay import (
     packet,
     terminal,
 )
-from agentmesh.runtimes.sandbox import RelayFailure, SandboxError
-from agentmesh.runtimes.vsock import GuestStream
+from tachles.runtimes.sandbox import RelayFailure, SandboxError
+from tachles.runtimes.vsock import GuestStream
 from tests.toolkit.guest import admitted_work
 from tests.toolkit.vm.streams import exchange, pair, prepare
 

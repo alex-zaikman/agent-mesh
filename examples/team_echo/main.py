@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from agentmesh import Team
+from tachles import Team
 
 team = Team("echo")
 

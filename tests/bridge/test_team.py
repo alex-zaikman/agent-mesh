@@ -6,10 +6,10 @@ from uuid import uuid7
 
 from mcp import Client
 
-from agentmesh.bridge.mcp import call_tool, receive_message
-from agentmesh.contract.protocol import Send, Wait
-from agentmesh.contract.trace import TRACE_ENV
-from agentmesh.logs.context import bind_trace, current_trace_id
+from tachles.bridge.mcp import call_tool, receive_message
+from tachles.contract.protocol import Send, Wait
+from tachles.contract.trace import TRACE_ENV
+from tachles.logs.context import bind_trace, current_trace_id
 from tests.toolkit.bridgepeer import sidecar_peer
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.messages import (

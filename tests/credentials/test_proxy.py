@@ -8,8 +8,8 @@ import struct
 
 import pytest
 
-from agentmesh.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
-from agentmesh.credentials.proxy import ProviderProxy, Upstream, loopback_upstream
+from tachles.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
+from tachles.credentials.proxy import ProviderProxy, Upstream, loopback_upstream
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.provider import provider_peer
 

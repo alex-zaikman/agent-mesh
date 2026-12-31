@@ -5,7 +5,7 @@ from uuid import UUID
 
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
-from agentmesh.telemetry import names
+from tachles.telemetry import names
 from tests.toolkit.otlp import Batch, metrics_named, trace_spans
 
 

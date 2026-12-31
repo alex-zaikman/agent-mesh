@@ -10,7 +10,7 @@ default:
 # current patch before creating the environment.
 install:
     uv python install 3.14 --upgrade --no-bin
-    uv sync --locked --reinstall-package agent-mesh-kit
+    uv sync --locked --reinstall-package tachles
     uv run pre-commit install
     uv run python -m tests.toolkit.binary
 
@@ -47,7 +47,7 @@ sandbox-image image tag arch=`uname -m | sed 's/^arm64$/aarch64/'`:
     bundle=$(mktemp -d)
     trap 'rm -rf "$bundle"' EXIT
 
-    bash docker/bundle "$bundle" "$3" openshell "" "${AGENTMESH_GUEST_SOURCE:-src/agentmesh}"
+    bash docker/bundle "$bundle" "$3" openshell "" "${TACHLES_GUEST_SOURCE:-src/tachles}"
     docker build --network none --file docker/relay.Dockerfile \
         --build-arg "IMAGE=$1" --tag "$2" "$bundle"
 
@@ -59,7 +59,7 @@ qualify-openshell:
 qualify-manager:
     uv run --locked python -m tests.toolkit.manager
 
-vm_builder := "agentmesh-m19-builder"
+vm_builder := "tachles-m19-builder"
 vm_assets := ".tools/m19"
 
 # Build the offline ARM64 guest with a curated Linux app tree or the sample.

@@ -17,14 +17,14 @@ from uuid import uuid7
 
 import pytest
 
-from agentmesh.broker.directory import Credential, Directory
-from agentmesh.broker.server import RunningServer
-from agentmesh.bus.client import Connection, connect
-from agentmesh.bus.consumers import Delivery as BrokerDelivery
-from agentmesh.contract import presets
-from agentmesh.contract.conversation import Budget
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
-from agentmesh.contract.protocol import (
+from tachles.broker.directory import Credential, Directory
+from tachles.broker.server import RunningServer
+from tachles.bus.client import Connection, connect
+from tachles.bus.consumers import Delivery as BrokerDelivery
+from tachles.contract import presets
+from tachles.contract.conversation import Budget
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
+from tachles.contract.protocol import (
     FRAME_END,
     MAX_FRAME_BYTES,
     Delivery,
@@ -38,19 +38,19 @@ from agentmesh.contract.protocol import (
     decode_response,
     encode_frame,
 )
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.wire import UnknownFields
-from agentmesh.logs.context import bind_trace
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.durable import _deliver
-from agentmesh.sidecar.generation import RuntimeFactory
-from agentmesh.sidecar.link import AgentLink, Settlement
-from agentmesh.sidecar.notices import Notice
-from agentmesh.sidecar.service import serve, serve_supervised
-from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
-from agentmesh.sidecar.supervisor import Supervisor
-from agentmesh.sidecar.tasks import Tasks
-from agentmesh.spawner.paths import socket_path
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.wire import UnknownFields
+from tachles.logs.context import bind_trace
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.durable import _deliver
+from tachles.sidecar.generation import RuntimeFactory
+from tachles.sidecar.link import AgentLink, Settlement
+from tachles.sidecar.notices import Notice
+from tachles.sidecar.service import serve, serve_supervised
+from tachles.sidecar.state import Incoming, Opening, Reserved, envelope_digest
+from tachles.sidecar.supervisor import Supervisor
+from tachles.sidecar.tasks import Tasks
+from tachles.spawner.paths import socket_path
 from tests.toolkit.messages import a_failure, a_wait
 from tests.toolkit.processes import HUNG_TEST_GUARD, pause_stream_reads
 from tests.toolkit.supervision import Work

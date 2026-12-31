@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.broker.installer import managed_path
+from tachles.broker.installer import managed_path
 from tests.toolkit.binary import NATS_SERVER
 from tests.toolkit.executables import StandIn
 from tests.toolkit.installation import command, interrupt_demo
@@ -16,7 +16,7 @@ def test_version_names_the_installed_release(tmp_path: Path) -> None:
     result = command(tmp_path, "--version")
     assert (result.returncode, result.stdout) == (
         0,
-        f"agent-mesh {version('agent-mesh-kit')}\n",
+        f"tachles {version('tachles')}\n",
     )
 
 
@@ -28,7 +28,7 @@ def test_external_broker(tmp_path: Path) -> None:
 def test_missing_install(tmp_path: Path) -> None:
     result = command(tmp_path, "demo")
     assert result.returncode == 1
-    assert "agent-mesh setup" in result.stderr
+    assert "tachles setup" in result.stderr
 
 
 def test_managed_symlink_is_refused(
@@ -40,7 +40,7 @@ def test_managed_symlink_is_refused(
     path.symlink_to(NATS_SERVER)
     result = command(tmp_path, "demo")
     assert result.returncode == 1
-    assert "agent-mesh setup" in result.stderr
+    assert "tachles setup" in result.stderr
 
 
 async def test_interrupted_demo_reaps_server(idle_executable: StandIn) -> None:

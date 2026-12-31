@@ -1,5 +1,7 @@
 # Observe an agent mesh
 
+![Three agents watch a packet cross the full width of a transit map.](assets/headers/tachles-readme-1600x400.png)
+
 Start with a task receipt. Its `trace_id` follows the request through sends,
 deliveries and replies even when export is off. Search local logs for that
 ID. If several tasks share a trace, use `task_id` to isolate one.
@@ -35,8 +37,8 @@ save [the example](examples/telemetry.py) as `telemetry.py`. Start with a
 clean shell without existing OTLP endpoints or credentials.
 
 ```sh
-python -m pip install 'agent-mesh-kit[otel]'
-agent-mesh setup
+python -m pip install 'tachles[otel]'
+tachles setup
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 python telemetry.py
 ```
@@ -76,7 +78,7 @@ A fresh run should show **2** deliveries, one request and one reply. Metrics
 aggregate many tasks. Use the service label to filter them.
 
 ```promql
-sum(agentmesh_deliveries_total{job="review-team"})
+sum(tachles_deliveries_total{job="review-team"})
 ```
 
 Keep the container running for the next examples. When finished, run
@@ -90,24 +92,24 @@ host already installs OpenTelemetry providers, configure export there and
 skip this helper.
 
 ```python
-from agentmesh.spawner.telemetry import configure_telemetry
+from tachles.spawner.telemetry import configure_telemetry
 
 configure_telemetry(service_name="review-team")
 ```
 
-Handlers can read `agentmesh.bridge.current_trace_id()`. To group multiple
-task openings in one trace, import `trace_scope` from `agentmesh.telemetry`
+Handlers can read `tachles.bridge.current_trace_id()`. To group multiple
+task openings in one trace, import `trace_scope` from `tachles.telemetry`
 and start the tasks inside `with trace_scope():`. Each task keeps its own ID.
 
 ### Set log levels independently
 
 The host helper exports approved mesh events at `INFO` and above. Set
-`AGENTMESH_LOG_OTLP_LEVEL=WARNING` to reduce that volume. This also removes
+`TACHLES_LOG_OTLP_LEVEL=WARNING` to reduce that volume. This also removes
 routine task events from log searches. Traces and metrics are unaffected.
 
-For local stderr, call `agentmesh.logs.configure.configure()`. It defaults
-to `WARNING` and JSON. Set `AGENTMESH_LOG_LEVEL=DEBUG` for local debugging
-or `AGENTMESH_LOG_FORMAT=text` for plain text. Neither changes OTLP output.
+For local stderr, call `tachles.logs.configure.configure()`. It defaults
+to `WARNING` and JSON. Set `TACHLES_LOG_LEVEL=DEBUG` for local debugging
+or `TACHLES_LOG_FORMAT=text` for plain text. Neither changes OTLP output.
 Set these variables before startup. A host that owns its own logging
 handlers controls their levels directly.
 
@@ -181,8 +183,8 @@ in the examples above. Other backends may retain dotted OTLP names or
 map `service.name` to a different label.
 
 ```promql
-sum by (agentmesh_sender, agentmesh_recipient) (
-  agentmesh_messages_sent_total{job="review-team"}
+sum by (tachles_sender, tachles_recipient) (
+  tachles_messages_sent_total{job="review-team"}
 )
 ```
 
@@ -193,25 +195,25 @@ leave the panels empty.
 **Deliveries per second**
 
 ```promql
-sum(rate(agentmesh_deliveries_total{job="review-team"}[5m]))
+sum(rate(tachles_deliveries_total{job="review-team"}[5m]))
 ```
 
 **Mean delivery duration in seconds**
 
 ```promql
-sum(rate(agentmesh_delivery_duration_seconds_sum{job="review-team"}[5m]))
+sum(rate(tachles_delivery_duration_seconds_sum{job="review-team"}[5m]))
 /
-sum(rate(agentmesh_delivery_duration_seconds_count{job="review-team"}[5m]))
+sum(rate(tachles_delivery_duration_seconds_count{job="review-team"}[5m]))
 ```
 
 Use these native signals to investigate changes in the panels.
 
 | Question | Where to look |
 | --- | --- |
-| Is work backing up? | Compare `agentmesh.tasks.active` with `agentmesh.jetstream.consumer.pending` and `agentmesh.jetstream.consumer.ack_pending`. For a JetStream mesh, pass `jetstream_metrics=True` to `open_mesh` on a host with metrics configured. |
-| Why did a message repeat? | Check `agentmesh.redeliveries`, then inspect `agentmesh.delivery.attempt` on process spans. JetStream observation also exposes negative acknowledgements, terminations and maximum deliveries through `agentmesh.jetstream.advisories`. |
-| Why was a send refused? | Group `agentmesh.refusals` by `error.type`. Inspect the failed send and its destination in the trace. |
-| Which agents use the most tokens? | Group `agentmesh.tokens` by `agentmesh.agent` and `agentmesh.direction`. Check the delivery span for reported `agentmesh.turn.cost_usd`. Missing measurements mean unknown usage. Cached tokens can overlap input tokens. |
+| Is work backing up? | Compare `tachles.tasks.active` with `tachles.jetstream.consumer.pending` and `tachles.jetstream.consumer.ack_pending`. For a JetStream mesh, pass `jetstream_metrics=True` to `open_mesh` on a host with metrics configured. |
+| Why did a message repeat? | Check `tachles.redeliveries`, then inspect `tachles.delivery.attempt` on process spans. JetStream observation also exposes negative acknowledgements, terminations and maximum deliveries through `tachles.jetstream.advisories`. |
+| Why was a send refused? | Group `tachles.refusals` by `error.type`. Inspect the failed send and its destination in the trace. |
+| Which agents use the most tokens? | Group `tachles.tokens` by `tachles.agent` and `tachles.direction`. Check the delivery span for reported `tachles.turn.cost_usd`. Missing measurements mean unknown usage. Cached tokens can overlap input tokens. |
 
 JetStream gauges add up matching stream and consumer names across live
 meshes in the same host process. Use separate processes with distinct

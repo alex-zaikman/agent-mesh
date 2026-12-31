@@ -16,12 +16,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from agentmesh.contract.protocol import SendReceipt
-from agentmesh.credentials.journal import Action
-from agentmesh.database.allocations import allocations
-from agentmesh.database.connection import open_engine
-from agentmesh.database.journal import GrantRecord, MutationRecord
-from agentmesh.database.tasks import tasks
+from tachles.contract.protocol import SendReceipt
+from tachles.credentials.journal import Action
+from tachles.database.allocations import allocations
+from tachles.database.connection import open_engine
+from tachles.database.journal import GrantRecord, MutationRecord
+from tachles.database.tasks import tasks
 
 
 def local_database(path: Path) -> URL:
@@ -60,7 +60,7 @@ def assert_turn_trace(
 @contextmanager
 def postgres_schema(database_url: str) -> Iterator[URL]:
     """Isolate a test in a fresh schema on a disposable PostgreSQL instance."""
-    schema = f"agentmesh_test_{uuid4().hex}"
+    schema = f"tachles_test_{uuid4().hex}"
     engine = create_engine(database_url, hide_parameters=True)
     try:
         with engine.begin() as connection:
@@ -90,7 +90,7 @@ def single_connection_engine(database_url: URL) -> Iterator[tuple[Engine, QueueP
 
 @pytest.fixture
 def journal_url(tmp_path: Path) -> Iterator[URL]:
-    if postgres_url := getenv("AGENT_MESH_TEST_POSTGRES_URL"):
+    if postgres_url := getenv("TACHLES_TEST_POSTGRES_URL"):
         with postgres_schema(postgres_url) as isolated_url:
             yield isolated_url
     else:

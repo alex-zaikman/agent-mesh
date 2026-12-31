@@ -6,11 +6,11 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from agentmesh.bridge import Kind
-from agentmesh.contract.protocol import SendReceipt
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.spawner import open_mesh
-from agentmesh.spawner.telemetry import configure_telemetry
+from tachles.bridge import Kind
+from tachles.contract.protocol import SendReceipt
+from tachles.contract.trace import DeliveryContext
+from tachles.spawner import open_mesh
+from tachles.spawner.telemetry import configure_telemetry
 from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.servers import pinned
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from agentmesh.spawner.telemetry import MAX_SERIES
-from agentmesh.telemetry import names
+from tachles.spawner.telemetry import MAX_SERIES
+from tachles.telemetry import names
 from tests.toolkit.otelhost import churn, mixed_metrics, run_host
 from tests.toolkit.otlp import metrics_named, receiver
 from tests.toolkit.pressure import QUEUE_CAPACITY, blocked_batches

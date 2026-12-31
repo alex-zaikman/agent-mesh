@@ -9,8 +9,8 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import URL
 
-from agentmesh.contract.sandbox import SandboxIdentity
-from agentmesh.credentials.grants import (
+from tachles.contract.sandbox import SandboxIdentity
+from tachles.credentials.grants import (
     Grant,
     GrantPolicy,
     TaskBinding,

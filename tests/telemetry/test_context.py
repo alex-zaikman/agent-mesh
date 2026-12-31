@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 from opentelemetry.trace import INVALID_SPAN_CONTEXT
 
-from agentmesh.logs.context import current_trace_id, message_context
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from tachles.logs.context import current_trace_id, message_context
+from tachles.telemetry import context as ot
+from tachles.telemetry import names
 from tests.toolkit.messages import received
 
 pytest_plugins = ["tests.toolkit.telemetry"]

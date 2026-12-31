@@ -10,13 +10,13 @@ from uuid import uuid4
 
 import pytest
 
-from agentmesh.bridge.errors import BridgeClosed
-from agentmesh.broker.leaf import MAX_LEASE
-from agentmesh.broker.server import HOST
-from agentmesh.bus.client import connect
-from agentmesh.bus.errors import ConnectionFailed
-from agentmesh.contract.approval import APPROVAL_TOOL, Proposal, Verdict
-from agentmesh.contract.remote import (
+from tachles.bridge.errors import BridgeClosed
+from tachles.broker.leaf import MAX_LEASE
+from tachles.broker.server import HOST
+from tachles.bus.client import connect
+from tachles.bus.errors import ConnectionFailed
+from tachles.contract.approval import APPROVAL_TOOL, Proposal, Verdict
+from tachles.contract.remote import (
     Assignment,
     Binding,
     Effect,
@@ -25,10 +25,10 @@ from agentmesh.contract.remote import (
     Request,
     Result,
 )
-from agentmesh.contract.subjects import relay_subject
-from agentmesh.contract.trace import DeliveryContext
-from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.spawner import (
+from tachles.contract.subjects import relay_subject
+from tachles.contract.trace import DeliveryContext
+from tachles.database.tasks import JournalUnavailable
+from tachles.spawner import (
     AgentNameInUse,
     AgentNotice,
     Budget,
@@ -43,8 +43,8 @@ from agentmesh.spawner import (
     presets,
     serve_worker,
 )
-from agentmesh.spawner.transport import Session
-from agentmesh.steering.chat import Question, Update
+from tachles.spawner.transport import Session
+from tachles.steering.chat import Question, Update
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.chat import Participant as Actor
 from tests.toolkit.chat import Workforce, arguments, card, shim

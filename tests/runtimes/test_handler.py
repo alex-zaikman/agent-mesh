@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from agentmesh.runtimes.handler import InProcessRuntime, in_process
+from tachles.runtimes.handler import InProcessRuntime, in_process
 from tests.toolkit.checks import failure_types
 
 

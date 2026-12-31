@@ -7,11 +7,11 @@ from contextlib import asynccontextmanager
 
 from sqlalchemy import event
 
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.protocol import Send
-from agentmesh.sidecar.publication import PublicationScope
-from agentmesh.sidecar.state import LinkGeneration, Reserved
-from agentmesh.sidecar.tasks import Outcome, Tasks
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES
+from tachles.contract.protocol import Send
+from tachles.sidecar.publication import PublicationScope
+from tachles.sidecar.state import LinkGeneration, Reserved
+from tachles.sidecar.tasks import Outcome, Tasks
 from tests.toolkit.conversations import WORKER
 from tests.toolkit.processes import HUNG_TEST_GUARD
 

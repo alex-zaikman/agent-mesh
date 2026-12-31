@@ -10,11 +10,11 @@ import pytest
 from jsonschema import Draft202012Validator
 from mcp import Client
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.bridge.storage import StateClient, StateError
-from agentmesh.contract.files import Result, StateReply, pack
-from agentmesh.contract.storage import BLOCK_BYTES, Op, Status
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.bridge.storage import StateClient, StateError
+from tachles.contract.files import Result, StateReply, pack
+from tachles.contract.storage import BLOCK_BYTES, Op, Status
 from tests.toolkit.bridgepeer import SidecarPeer
 from tests.toolkit.mcpprocess import launch_shim
 from tests.toolkit.messages import KNOWN_ID, REPLY_OPTIONS, a_sent
@@ -103,7 +103,7 @@ async def test_mcp_rejects_incomplete_write_receipt(
 @guard_process_test
 async def test_stalled_state_output_retires_shim(peer: SidecarPeer) -> None:
     parameters = shim(peer.path)
-    parameters.env = {"AGENTMESH_WIRE_IO_TIMEOUT": "1"}
+    parameters.env = {"TACHLES_WIRE_IO_TIMEOUT": "1"}
     async with launch_shim(peer.path, parameters=parameters) as host:
         await host.initialize()
         with host.pause_stdout() as readable:

@@ -18,12 +18,12 @@ from uuid import UUID
 import grpc
 from pydantic import RootModel
 
-from agentmesh.contract.relay import GUEST_PYTHON
-from agentmesh.contract.sandbox import POLL_SECONDS
-from agentmesh.logs.context import current_delivery
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.spawner import (
+from tachles.contract.relay import GUEST_PYTHON
+from tachles.contract.sandbox import POLL_SECONDS
+from tachles.logs.context import current_delivery
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.settings.sidecar import SidecarSettings
+from tachles.spawner import (
     AgentNotice,
     NoticeKind,
     ProfileRefused,
@@ -34,15 +34,15 @@ from agentmesh.spawner import (
     open_mesh,
     presets,
 )
-from agentmesh.spawner.openshell import OpenShell
+from tachles.spawner.openshell import OpenShell
 
 PROFILE = "demo"
 GUEST = """
 import asyncio, os
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.contract.relay import SOCKET_ENV
-from agentmesh.logs.context import child_trace, current_delivery
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.contract.relay import SOCKET_ENV
+from tachles.logs.context import child_trace, current_delivery
 
 async def run():
     with child_trace(os.environ):

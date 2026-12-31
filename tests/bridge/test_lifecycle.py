@@ -11,10 +11,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
-from agentmesh.contract.protocol import FRAME_END, MAX_FRAME_BYTES, encode_frame
+from tachles.bridge import Kind
+from tachles.bridge.client import BridgeClient, connect
+from tachles.bridge.errors import BridgeClosed, BridgeProtocolError, SendUnconfirmed
+from tachles.contract.protocol import FRAME_END, MAX_FRAME_BYTES, encode_frame
 from tests.toolkit.bridgepeer import SidecarLink, SidecarPeer, sidecar_peer
 from tests.toolkit.messages import (
     REPLY_OPTIONS,
@@ -165,7 +165,7 @@ class TestLifecycle:
             assert await link.reader.read() == b""
             assert caplog.record_tuples == [
                 (
-                    "agentmesh.bridge.client",
+                    "tachles.bridge.client",
                     logging.WARNING,
                     "Sidecar connection retired: sidecar replied to an unknown request",
                 )
@@ -175,7 +175,7 @@ class TestLifecycle:
     async def test_nested_unknown_fields_are_rejected_by_default(
         self, peer: SidecarPeer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("AGENTMESH_WIRE_UNKNOWN_FIELDS", raising=False)
+        monkeypatch.delenv("TACHLES_WIRE_UNKNOWN_FIELDS", raising=False)
         async with connect(peer.path) as bridge:
             link = await peer.connection()
             wait = peer.task(bridge.wait())
@@ -190,10 +190,10 @@ class TestLifecycle:
     async def test_ignore_policy_is_loaded_once_and_applies_to_nested_envelope(
         self, peer: SidecarPeer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("AGENTMESH_WIRE_UNKNOWN_FIELDS", "ignore")
+        monkeypatch.setenv("TACHLES_WIRE_UNKNOWN_FIELDS", "ignore")
         async with connect(peer.path) as bridge:
             link = await peer.connection()
-            monkeypatch.setenv("AGENTMESH_WIRE_UNKNOWN_FIELDS", "reject")
+            monkeypatch.setenv("TACHLES_WIRE_UNKNOWN_FIELDS", "reject")
             wait = peer.task(bridge.wait())
             request = await link.request()
             message = received()

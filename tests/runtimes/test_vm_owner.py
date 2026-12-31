@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.runtimes.vm_owner import LAUNCH, Outcome, supervise
+from tachles.runtimes.vm_owner import LAUNCH, Outcome, supervise
 
 
 class TestLaunchAuthorization:

@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.broker.errors import ServerStartError
-from agentmesh.broker.server import (
+from tachles.broker.errors import ServerStartError
+from tachles.broker.server import (
     HOST,
     RunningServer,
     ServerInfo,

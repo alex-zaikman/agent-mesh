@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.bridge.client import connect
-from agentmesh.database.tasks import JournalUnavailable
-from agentmesh.spawner import Action
+from tachles.bridge.client import connect
+from tachles.database.tasks import JournalUnavailable
+from tachles.spawner import Action
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.conversations import refuse_journal_updates
 from tests.toolkit.management import manager_wake

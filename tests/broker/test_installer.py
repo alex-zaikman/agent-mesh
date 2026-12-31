@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.broker.installer import BINARY_NAME, install, unpack
+from tachles.broker.installer import BINARY_NAME, install, unpack
 from tests.toolkit.installation import kill_writer, packed, pin, release_peer
 
 BINARY = b"#!/bin/sh\n"

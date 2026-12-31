@@ -7,7 +7,7 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from agentmesh.spawner import (
+from tachles.spawner import (
     Budget,
     Conversation,
     CustomKind,

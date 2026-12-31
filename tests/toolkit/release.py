@@ -26,7 +26,7 @@ PROJECT = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]
 def sources() -> Iterator[Path]:
     return (
         path
-        for path in (REPO_ROOT / "src/agentmesh").rglob("*")
+        for path in (REPO_ROOT / "src/tachles").rglob("*")
         if path.suffix in {".py", ".typed"}
     )
 
@@ -144,10 +144,10 @@ class Consumer:
 
     def verify(self, artifact: Path) -> None:
         raw = self.probe("""
-import agentmesh, importlib.metadata as md, json, sys, sysconfig
-dist=md.distribution('agent-mesh-kit')
+import tachles, importlib.metadata as md, json, sys, sysconfig
+dist=md.distribution('tachles')
 sys.stdout.write(json.dumps(dict(
-    module=agentmesh.__file__,prefix=sys.prefix,paths=sys.path,
+    module=tachles.__file__,prefix=sys.prefix,paths=sys.path,
     python=sys.version.split()[0],scripts=sysconfig.get_path("scripts"),
     version=dist.version,extras=dist.metadata.get_all('Provides-Extra'),
     requires=dist.metadata["Requires-Python"],license=dist.metadata["License-Expression"],
@@ -173,13 +173,13 @@ sys.stdout.write(json.dumps(dict(
         assert set(info["extras"]) == PROJECT["optional-dependencies"].keys()
         assert (
             info["entry"]
-            == PROJECT["scripts"] | PROJECT["entry-points"]["agent_mesh.harnesses.v1"]
+            == PROJECT["scripts"] | PROJECT["entry-points"]["tachles.harnesses.v1"]
         )
         assert info["source"]["url"] == artifact.as_uri()
         module = Path(info["module"]).parent
         for path in sources():
             assert (
-                module / path.relative_to(REPO_ROOT / "src/agentmesh")
+                module / path.relative_to(REPO_ROOT / "src/tachles")
             ).read_bytes() == path.read_bytes()
         for name in PROJECT["scripts"]:
             assert (
@@ -242,7 +242,7 @@ from pathlib import Path
 evidence = Path(sys.prefix) / "origins.jsonl"
 
 def record(event, args):
-    if event == "exec" and args[0].co_filename.endswith("/agentmesh/__init__.py"):
+    if event == "exec" and args[0].co_filename.endswith("/tachles/__init__.py"):
         with evidence.open("a") as log:
             log.write(json.dumps([sys.executable,sys.argv[0],args[0].co_filename]) + "\\n")
 
@@ -257,7 +257,7 @@ sys.addaudithook(record)
             assert Path(python).parent == self.scripts
             assert Path(module).resolve().is_relative_to(self.root / "env")
             executables.add(Path(script))
-        assert self.scripts / "agent-mesh-mcp" in executables, executables
+        assert self.scripts / "tachles-mcp" in executables, executables
 
     def offline(self) -> None:
         """Deny nonlocal connections in consumer Python processes after provisioning."""

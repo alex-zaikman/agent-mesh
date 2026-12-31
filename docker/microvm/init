@@ -37,4 +37,4 @@ trap 'poweroff -f' EXIT
 mount_filesystems
 mount_inputs
 prepare_workspace
-env -i PATH=/bin /usr/local/agentmesh/bin/python3 -I -m agentmesh.bridge.vsock "$agent_uid"
+env -i PATH=/bin /usr/local/tachles/bin/python3 -I -m tachles.bridge.vsock "$agent_uid"

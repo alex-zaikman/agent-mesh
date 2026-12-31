@@ -18,14 +18,14 @@ from openshell._proto import datamodel_pb2 as dm
 from openshell._proto import openshell_pb2 as pb
 from openshell._proto.openshell_pb2_grpc import OpenShellStub
 
-import agentmesh
-from agentmesh.contract.relay import GUEST_PYTHON
-from agentmesh.credentials.grants import AuthBinding
-from agentmesh.runtimes.openshell import AuthVolume, volume_name
-from agentmesh.runtimes.sandbox import AllocationMode, SandboxError
-from agentmesh.sidecar.sandbox import cleanup
-from agentmesh.spawner import SpawnContract, UnresolvedAllocation, open_mesh
-from agentmesh.spawner.openshell import OpenShell
+import tachles
+from tachles.contract.relay import GUEST_PYTHON
+from tachles.credentials.grants import AuthBinding
+from tachles.runtimes.openshell import AuthVolume, volume_name
+from tachles.runtimes.sandbox import AllocationMode, SandboxError
+from tachles.sidecar.sandbox import cleanup
+from tachles.spawner import SpawnContract, UnresolvedAllocation, open_mesh
+from tachles.spawner.openshell import OpenShell
 from tests.toolkit.access import qualify_access
 from tests.toolkit.examples import run_example
 from tests.toolkit.gateway import (
@@ -47,11 +47,11 @@ PROGRAM = """
 import asyncio,os,sys,json,subprocess
 from importlib.util import find_spec
 from pathlib import Path
-from agentmesh.bridge import Kind
-from agentmesh.bridge.client import connect
-from agentmesh.logs.context import child_trace
-from agentmesh.contract.relay import SOCKET_ENV
-assert all(find_spec(p) is None for p in ('agentmesh.credentials','agentmesh.bus','nats','openshell'))
+from tachles.bridge import Kind
+from tachles.bridge.client import connect
+from tachles.logs.context import child_trace
+from tachles.contract.relay import SOCKET_ENV
+assert all(find_spec(p) is None for p in ('tachles.credentials','tachles.bus','nats','openshell'))
 assert not Path('/tmp/unexpected').exists()
 assert not Path('/tmp/ran').exists()
 Path('/tmp/ran').touch()
@@ -309,7 +309,7 @@ async def profiled_example(directory: Path, image: str) -> None:
 
 async def missing_image(channel: grpc.aio.Channel, state: Path) -> None:
     # Use a local-only registry address even if the driver's pull policy regresses.
-    tag = f"localhost:1/agentmesh-test-{uuid4().hex}:missing"
+    tag = f"localhost:1/tachles-test-{uuid4().hex}:missing"
     factory = factory_for(channel, state, tag)
     async with factory.open("worker") as runtime:
         sandbox = runtime.new(uuid4())
@@ -395,8 +395,8 @@ async def main() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    if source := os.getenv("AGENTMESH_GUEST_SOURCE"):
-        assert Path(agentmesh.__file__).parent == Path(source)
+    if source := os.getenv("TACHLES_GUEST_SOURCE"):
+        assert Path(tachles.__file__).parent == Path(source)
         assert Path(source).is_relative_to(sys.prefix)
         logger.info("installed host or recovery process: %s", source)
     if len(sys.argv) > 1:

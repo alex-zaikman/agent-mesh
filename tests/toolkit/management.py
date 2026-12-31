@@ -9,15 +9,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.contract.team import (
+from tachles.bridge.client import BridgeClient, connect
+from tachles.contract.team import (
     ListAgents,
     ManagementResult,
     ReplaceAgent,
     SpawnAgent,
     StopAgent,
 )
-from agentmesh.spawner import (
+from tachles.spawner import (
     Action,
     Budget,
     HarnessProfile,

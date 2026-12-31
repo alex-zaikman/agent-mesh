@@ -7,8 +7,8 @@ from collections.abc import Callable
 
 import pytest
 
-from agentmesh.contract.errors import ContractError
-from agentmesh.contract.subjects import (
+from tachles.contract.errors import ContractError
+from tachles.contract.subjects import (
     agent_subject,
     send_pattern,
     subject_pattern,

@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 from pydantic import RootModel
 
-from agentmesh.bridge.client import BridgeClient, connect
-from agentmesh.broker.directory import logger as directory_log
-from agentmesh.runtimes.handler import InProcessRuntime
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.sidecar.notices import NoticeKind
-from agentmesh.spawner import (
+from tachles.bridge.client import BridgeClient, connect
+from tachles.broker.directory import logger as directory_log
+from tachles.runtimes.handler import InProcessRuntime
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.notices import NoticeKind
+from tachles.spawner import (
     AgentNameInUse,
     AgentNotice,
     MeshClosed,
@@ -27,7 +27,7 @@ from agentmesh.spawner import (
     open_mesh,
     presets,
 )
-from agentmesh.spawner.revocation import logger as revocation_log
+from tachles.spawner.revocation import logger as revocation_log
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.daemons import DaemonProgram
 from tests.toolkit.executables import StandIn

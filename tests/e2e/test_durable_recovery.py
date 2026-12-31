@@ -7,19 +7,19 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.bridge.errors import RemoteFailure
-from agentmesh.bus.consumers import Consumer, add_consumer
-from agentmesh.bus.errors import Rejected, Timeout
-from agentmesh.bus.streams import ensure_stream, publish
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
-from agentmesh.contract.protocol import MAX_FRAME_BYTES, DurableDelivery, FailureCode
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.contract.subjects import MESH_STREAM
-from agentmesh.logs.context import current_delivery
-from agentmesh.settings.sidecar import SidecarSettings
-from agentmesh.settings.wire import WireSettings
-from agentmesh.sidecar.tasks import Tasks
-from agentmesh.spawner import NoticeKind, open_mesh, presets
+from tachles.bridge.errors import RemoteFailure
+from tachles.bus.consumers import Consumer, add_consumer
+from tachles.bus.errors import Rejected, Timeout
+from tachles.bus.streams import ensure_stream, publish
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
+from tachles.contract.protocol import MAX_FRAME_BYTES, DurableDelivery, FailureCode
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import MESH_STREAM
+from tachles.logs.context import current_delivery
+from tachles.settings.sidecar import SidecarSettings
+from tachles.settings.wire import WireSettings
+from tachles.sidecar.tasks import Tasks
+from tachles.spawner import NoticeKind, open_mesh, presets
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.conversations import SOURCE, opening

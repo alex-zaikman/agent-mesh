@@ -9,8 +9,8 @@ from functools import wraps
 
 import pytest
 
-from agentmesh.broker.server import RunningServer
-from agentmesh.sidecar.tasks import Tasks, open_tasks
+from tachles.broker.server import RunningServer
+from tachles.sidecar.tasks import Tasks, open_tasks
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.sidecars import Sidecars
 

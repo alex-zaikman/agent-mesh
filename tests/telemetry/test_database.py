@@ -4,7 +4,7 @@ from collections import Counter
 
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
-from agentmesh.telemetry import names
+from tachles.telemetry import names
 from tests.toolkit.otelhost import queries, run_host
 from tests.toolkit.otlp import receiver, trace_spans
 

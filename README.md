@@ -1,6 +1,6 @@
-<img src="https://raw.githubusercontent.com/alex-zaikman/agent-mesh/372061a71e5019c18c6ec0d009b10798bd1a9920/assets/chip-middleman.png" width="112" align="right" alt="Chip Middleman, a little computer in a crooked tie">
+![Tachles: three agents follow a message along a direct line, and the receiver winks.](assets/tachles.gif)
 
-# agent-mesh
+# Tachles
 
 Run a team of AI agents on your machine and decide **who can message whom**.
 Write agents as Python handlers, run them as subprocesses, or connect MCP
@@ -16,30 +16,31 @@ You need internet access for installation and setup. The demo runs
 offline without Docker, a model or an API key.
 
 ```sh
-python -m pip install agent-mesh-kit
-agent-mesh setup
-agent-mesh demo
+python -m pip install tachles
+tachles setup
+tachles demo
 ```
 
 You should see **`hello → HELLO`**.
+
+<img src="assets/docs/tachles-reply-600x300.png" width="300" alt="Two agents exchange packets on parallel outbound and return routes.">
 
 Setup downloads and verifies NATS. The demo starts a local server,
 sends `hello` from one agent to another, prints the worker’s reply and
 shuts everything down.
 
 If pip finds no matching package, check `python --version`. Run
-`agent-mesh setup` again to repair a damaged installation. To use your
+`tachles setup` again to repair a damaged installation. To use your
 own executable, skip setup and pass `--nats-server /path/to/nats-server`
-to `agent-mesh demo`.
+to `tachles demo`.
 
 ## Keep a reviewer in the loop
 
 Suppose a writer can send drafts to a reviewer, and only the reviewer
-can pass them to a publisher. Define those permissions in Python with
-the `agentmesh` import.
+can pass them to a publisher. Define those permissions in Python.
 
 ```python
-from agentmesh.spawner import SpawnContract
+from tachles.spawner import SpawnContract
 
 writer = SpawnContract("writer", can_talk_to=("reviewer",))
 reviewer = SpawnContract("reviewer", can_talk_to=("writer", "publisher"))
@@ -55,6 +56,12 @@ runs this pattern with three Python functions, and the
 [dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
 with a Codex developer and a Claude Code reviewer.
 
+<p>
+  <img src="assets/docs/tachles-allowed-600x300.png" width="32%" alt="Allowed: an open padlock lets a message pass to the next agent.">
+  <img src="assets/docs/tachles-blocked-600x300.png" width="32%" alt="Refused: a closed red padlock stops a packet between two agents.">
+  <img src="assets/docs/tachles-queued-600x300.png" width="32%" alt="Durable: three red packets wait in line between two agents.">
+</p>
+
 ## Observe your agents
 
 The mesh propagates `trace_id` automatically. Search local logs by that ID
@@ -64,7 +71,7 @@ that share a trace. Metrics show active tasks, delivery latency and reported
 token usage. Pass `jetstream_metrics=True` to `open_mesh` for backlog and
 delivery advisories.
 
-Install `agent-mesh-kit[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
+Install `tachles[otel]`, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your
 OTLP/HTTP receiver and call `configure_telemetry(service_name="review-team")`
 before opening the mesh.
 
@@ -79,15 +86,16 @@ on the host. Agent-authored telemetry requires separate opt-in.
 
 ## Explore the examples
 
-The base install runs Python agents. Install `agent-mesh-kit[mcp]` for
-the `agent-mesh-mcp` command or `agent-mesh-kit[slack]` for Slack integration.
+The base install runs Python agents. Install `tachles[mcp]` for
+the `tachles-mcp` command or `tachles[slack]` for Slack integration.
 
 - Read the [two-agent exchange](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/src/agentmesh/spawner/demo.py) or
   [send your own message](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/request_reply.py).
 - See how agents [discover teammates and permitted destinations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/team.py).
-- Meet [Chip Middleman](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py), the Slack manager
-  pictured above. He brings questions, approvals and results back to
-  the original thread. [Get his avatar](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/assets/chip-middleman.png).
+- Run the [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py). It brings questions, approvals and
+  results back to the original thread. [Get its avatar](assets/avatars/tachles-got-it-512.png).
 - On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#microvm-setup).
+
+![](assets/docs/tachles-divider-1600x240.png)
 
 [Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/LICENSE)

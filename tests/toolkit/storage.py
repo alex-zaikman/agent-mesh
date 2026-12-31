@@ -17,10 +17,10 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 from nats.js.kv import KeyValue
 
-from agentmesh.bridge.storage import StateClient
-from agentmesh.contract.files import Lease, Result, StateReply, StateRequest
-from agentmesh.contract.protocol import Request
-from agentmesh.contract.storage import (
+from tachles.bridge.storage import StateClient
+from tachles.contract.files import Lease, Result, StateReply, StateRequest
+from tachles.contract.protocol import Request
+from tachles.contract.storage import (
     BLOCK_BYTES,
     STATE_OPTION,
     Access,
@@ -30,9 +30,9 @@ from agentmesh.contract.storage import (
     Store,
     tools,
 )
-from agentmesh.contract.trace import TRACE_ID_FIELD, parse_trace_id
-from agentmesh.sidecar.storage import reply
-from agentmesh.spawner import Mesh
+from tachles.contract.trace import TRACE_ID_FIELD, parse_trace_id
+from tachles.sidecar.storage import reply
+from tachles.spawner import Mesh
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.mcpprocess import shim_parameters
 from tests.toolkit.meshes import Participant

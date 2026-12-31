@@ -32,18 +32,18 @@ from importlib.util import find_spec
 assert find_spec('opentelemetry') and find_spec('opentelemetry.sdk') is None
 assert all(find_spec(name) is None for name in ('mcp','openshell','slack_sdk','psycopg','pytest'))
 """)
-        hint = base.run("agent-mesh-mcp", "--socket", "unused", status=2)
-        assert "agent-mesh-kit[mcp]" in hint.stderr
-        assert "agent-mesh setup" in base.run("agent-mesh", "demo", status=1).stderr
-        setup = base.run("agent-mesh", "setup")
+        hint = base.run("tachles-mcp", "--socket", "unused", status=2)
+        assert "tachles[mcp]" in hint.stderr
+        assert "tachles setup" in base.run("tachles", "demo", status=1).stderr
+        setup = base.run("tachles", "setup")
         base.offline()
-        assert base.run("agent-mesh", "setup").stdout == setup.stdout
-        assert base.run("agent-mesh", "demo").stdout == "hello → HELLO\n"
-        assert base.run("agent-mesh", "demo").stdout == "hello → HELLO\n"
+        assert base.run("tachles", "setup").stdout == setup.stdout
+        assert base.run("tachles", "demo").stdout == "hello → HELLO\n"
+        assert base.run("tachles", "demo").stdout == "hello → HELLO\n"
         server = Path(setup.stdout.strip().removeprefix("Ready: "))
         assert server.is_relative_to(base.root)
         server.write_bytes(b"damaged")
-        assert "agent-mesh setup" in base.run("agent-mesh", "demo", status=1).stderr
+        assert "tachles setup" in base.run("tachles", "demo", status=1).stderr
 
 
 @pytest.mark.parametrize(
@@ -100,23 +100,23 @@ def test_same_schema_and_decoder_policy(pair: tuple[Path, Path]) -> None:
             base.verify(artifact)
             external = base.stage_server()
             assert (
-                base.run("agent-mesh", "demo", "--nats-server", str(external)).stdout
+                base.run("tachles", "demo", "--nats-server", str(external)).stdout
                 == "hello → HELLO\n"
             )
             schemas.append(
                 json.loads(
                     base.probe("""
 import json, sys
-from agentmesh.contract.protocol import wire_schema
+from tachles.contract.protocol import wire_schema
 sys.stdout.write(json.dumps(wire_schema()))
 """)
                 )
             )
             frame = """
 import json
-from agentmesh.contract.errors import ProtocolError
-from agentmesh.contract.protocol import Wait, decode_request, encode_frame
-from agentmesh.settings.wire import WireSettings
+from tachles.contract.errors import ProtocolError
+from tachles.contract.protocol import Wait, decode_request, encode_frame
+from tachles.settings.wire import WireSettings
 policy=WireSettings().unknown_fields
 frame=Wait(id=1,timeout=0)
 raw=encode_frame(frame)
@@ -136,7 +136,7 @@ else:
             )
             base.probe(
                 frame + "assert decode_request(extra,policy)==frame",
-                AGENTMESH_WIRE_UNKNOWN_FIELDS="ignore",
+                TACHLES_WIRE_UNKNOWN_FIELDS="ignore",
             )
     assert schemas[0] == schemas[1]
 
@@ -148,7 +148,7 @@ async def test_pristine_mcp_command(pair: tuple[Path, Path]) -> None:
         host.verify(wheel)
         path = host.root / "socket"
         parameters = StdioServerParameters(
-            command=str(host.scripts / "agent-mesh-mcp"),
+            command=str(host.scripts / "tachles-mcp"),
             args=["--socket", str(path)],
             cwd=host.root,
             env={"HOME": str(host.root), "PATH": f"{host.scripts}:{os.defpath}"},
@@ -183,7 +183,7 @@ def test_slack_without_mcp(pair: tuple[Path, Path]) -> None:
     with consumer(PYTHON) as host:
         host.install(f"{wheel}[slack]")
         host.verify(wheel)
-        host.probe("import agentmesh.steering.slack")
+        host.probe("import tachles.steering.slack")
         host.scenarios("tests/steering/test_slack.py")
 
 

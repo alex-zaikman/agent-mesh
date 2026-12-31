@@ -2,9 +2,9 @@
 name = "acme-mesh"
 version = "0.1.0"
 requires-python = ">=3.14.10"
-dependencies = ["agent-mesh-kit[mcp]"]
+dependencies = ["tachles[mcp]"]
 
-[project.entry-points."agent_mesh.harnesses.v1"]
+[project.entry-points."tachles.harnesses.v1"]
 acme = "acme_mesh.adapter:Acme"
 
 [build-system]

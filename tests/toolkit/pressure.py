@@ -17,9 +17,9 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from agentmesh.logs.events import ExportEvent
-from agentmesh.spawner.telemetry import MeshSpans
-from agentmesh.telemetry import names
+from tachles.logs.events import ExportEvent
+from tachles.spawner.telemetry import MeshSpans
+from tachles.telemetry import names
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.telemetry import Capture
 

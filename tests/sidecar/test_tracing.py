@@ -9,15 +9,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from agentmesh.bus.streams import header_size, publication_headers
-from agentmesh.contract.envelope import MAX_ENVELOPE_BYTES
-from agentmesh.contract.protocol import Reason, Received
-from agentmesh.sidecar.processing import DeliveryScope
-from agentmesh.sidecar.publication import PublicationScope
-from agentmesh.sidecar.state import LinkGeneration, Reserved
-from agentmesh.sidecar.tasks import open_tasks
-from agentmesh.telemetry import context as ot
-from agentmesh.telemetry import names
+from tachles.bus.streams import header_size, publication_headers
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES
+from tachles.contract.protocol import Reason, Received
+from tachles.sidecar.processing import DeliveryScope
+from tachles.sidecar.publication import PublicationScope
+from tachles.sidecar.state import LinkGeneration, Reserved
+from tachles.sidecar.tasks import open_tasks
+from tachles.telemetry import context as ot
+from tachles.telemetry import names
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,

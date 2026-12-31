@@ -6,9 +6,9 @@ import asyncio
 
 import pytest
 
-from agentmesh.broker.server import HOST
-from agentmesh.bus.client import DEFAULT_FLUSH_TIMEOUT, Message, connect
-from agentmesh.bus.errors import InvalidSubject, PayloadTooLarge
+from tachles.broker.server import HOST
+from tachles.bus.client import DEFAULT_FLUSH_TIMEOUT, Message, connect
+from tachles.bus.errors import InvalidSubject, PayloadTooLarge
 from tests.toolkit.clients import OpenConnection, queued
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.peers import (

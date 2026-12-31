@@ -5,7 +5,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from agentmesh.runtimes.vfkit import DIGEST, VERSION, digest, verify
+from tachles.runtimes.vfkit import DIGEST, VERSION, digest, verify
 from tests.paths import TOOLS_DIR
 
 ASSETS = TOOLS_DIR / "m19"

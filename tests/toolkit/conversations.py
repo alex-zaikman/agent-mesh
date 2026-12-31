@@ -11,14 +11,14 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid7
 
-from agentmesh.contract.conversation import Budget, Conversation, Role, Status
-from agentmesh.contract.envelope import Envelope, encode_envelope
-from agentmesh.contract.protocol import Reason, Received, Refused, Send, SendReceipt
-from agentmesh.contract.spawn import SpawnContract
-from agentmesh.sidecar.state import Incoming, Opening, Reserved, envelope_digest
-from agentmesh.sidecar.tasks import Tasks, open_tasks
-from agentmesh.spawner import presets
-from agentmesh.telemetry import context as ot
+from tachles.contract.conversation import Budget, Conversation, Role, Status
+from tachles.contract.envelope import Envelope, encode_envelope
+from tachles.contract.protocol import Reason, Received, Refused, Send, SendReceipt
+from tachles.contract.spawn import SpawnContract
+from tachles.sidecar.state import Incoming, Opening, Reserved, envelope_digest
+from tachles.sidecar.tasks import Tasks, open_tasks
+from tachles.spawner import presets
+from tachles.telemetry import context as ot
 
 SOURCE = SpawnContract("source", can_talk_to=["worker"])
 WORKER = SpawnContract("worker", can_talk_to=["source"])

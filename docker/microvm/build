@@ -11,7 +11,7 @@ copy_bundle() {
 }
 
 install_runtime() {
-    local python="$PWD/usr/local/agentmesh"
+    local python="$PWD/usr/local/tachles"
     mkdir -p dev input proc run sys tmp usr/local work
     cp /bin/busybox bin/
     copy_bundle python "$python"
@@ -20,14 +20,14 @@ install_runtime() {
     "${dracut[@]}" --resolvelazy "$python"/bin/python3 "$python"/lib/python*/lib-dynload/*.so
     # Verify native dependencies without access to the builder's libraries.
     chroot --userspec="$(id -u nobody):$(id -g nobody)" \
-        "$PWD" /usr/local/agentmesh/bin/python3 -I -B - <<'PYTHON'
+        "$PWD" /usr/local/tachles/bin/python3 -I -B - <<'PYTHON'
 import ctypes
 import sys
 import sysconfig
 from pathlib import Path
 
-import agentmesh.bridge.mcp
-from agentmesh.contract.relay import GUEST_PYTHON
+import tachles.bridge.mcp
+from tachles.contract.relay import GUEST_PYTHON
 
 if sys.executable != GUEST_PYTHON:
     sys.exit("guest interpreter path mismatch")

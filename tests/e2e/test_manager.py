@@ -8,15 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from agentmesh.bridge.client import connect
-from agentmesh.bridge.errors import BridgeError
-from agentmesh.contract.approval import APPROVAL_TOOL, Proposal
-from agentmesh.contract.errors import ContractError
-from agentmesh.contract.subjects import agent_subject
-from agentmesh.contract.team import SEND_TOOL, ManagementStatus
-from agentmesh.spawner import Kind, SpawnContract
-from agentmesh.spawner.manager import STEER
-from agentmesh.steering.chat import Question, Update
+from tachles.bridge.client import connect
+from tachles.bridge.errors import BridgeError
+from tachles.contract.approval import APPROVAL_TOOL, Proposal
+from tachles.contract.errors import ContractError
+from tachles.contract.subjects import agent_subject
+from tachles.contract.team import SEND_TOOL, ManagementStatus
+from tachles.spawner import Kind, SpawnContract
+from tachles.spawner.manager import STEER
+from tachles.steering.chat import Question, Update
 from tests.toolkit.chat import LocalChat, Workforce, arguments, card, hire, shim
 from tests.toolkit.slack import SlackPeer
 
