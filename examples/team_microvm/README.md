@@ -1,5 +1,7 @@
 # Team MicroVM
 
+<img src="../../assets/docs/tachles-allowed-600x300.png" width="300" alt="An open padlock lets a message pass to the next agent.">
+
 A sandboxed Claude, Codex, and Claude team. Lead asks developer, then reviewer, and prints the reply.
 
     tachles setup

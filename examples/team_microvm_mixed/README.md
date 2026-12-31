@@ -1,5 +1,7 @@
 # Team MicroVM mixed
 
+<img src="../../assets/docs/tachles-direct-600x300.png" width="300" alt="A red packet moves between two agents on a single straight route.">
+
 A Python lead with sandboxed Codex and Claude peers. Same edges as team_ask. Lead asks developer, then reviewer, and prints the reply.
 
     tachles setup

@@ -1,5 +1,7 @@
 # Contributing to Tachles
 
+![Five agents watch a packet pass between two peers.](assets/headers/tachles-cover-1500x500.png)
+
 Thank you for your interest in Tachles. This guide covers how to propose
 changes and what a change needs before it lands.
 

@@ -1,5 +1,7 @@
 # Team Slack
 
+<img src="../../assets/docs/tachles-reply-600x300.png" width="300" alt="Two agents exchange packets on parallel outbound and return routes.">
+
 A three-agent local team steered from an owner Slack DM. Lead asks developer, then reviewer, and the entry reply is posted to that thread.
 
     pip install 'tachles[slack]'

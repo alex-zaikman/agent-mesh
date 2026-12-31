@@ -1,5 +1,7 @@
 # Team harness
 
+<img src="../../assets/avatars/tachles-packet-256.png" width="128" alt="Three agents watch a red packet zip across a direct line.">
+
 A three-agent team of Claude, Codex, and Cursor. Lead asks developer, then reviewer, and prints the reply.
 
     tachles setup

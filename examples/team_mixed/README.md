@@ -1,5 +1,7 @@
 # Team mixed
 
+<img src="../../assets/avatars/tachles-paper-256.png" width="128" alt="A winking trio on green, violet and black lines against warm ivory.">
+
 A Python lead with Codex and Cursor peers. Same edges as team_ask. Lead asks developer, then reviewer, and prints the reply.
 
     tachles setup
