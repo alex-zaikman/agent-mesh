@@ -1,5 +1,7 @@
 # Observe an agent mesh
 
+![Three agents watch a packet cross the full width of a transit map.](assets/headers/tachles-readme-1600x400.png)
+
 Start with a task receipt. Its `trace_id` follows the request through sends,
 deliveries and replies even when export is off. Search local logs for that
 ID. If several tasks share a trace, use `task_id` to isolate one.

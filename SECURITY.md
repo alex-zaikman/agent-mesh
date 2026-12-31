@@ -1,5 +1,7 @@
 # Security Policy
 
+<img src="assets/docs/tachles-blocked-600x300.png" width="300" alt="A closed red padlock stops a packet between two agents.">
+
 Tachles exists to enforce boundaries between agents and to keep
 credentials out of their reach. A flaw in either is a security issue, and
 reports are welcome.

@@ -23,6 +23,8 @@ tachles demo
 
 You should see **`hello → HELLO`**.
 
+<img src="assets/docs/tachles-reply-600x300.png" width="300" alt="Two agents exchange packets on parallel outbound and return routes.">
+
 Setup downloads and verifies NATS. The demo starts a local server,
 sends `hello` from one agent to another, prints the worker’s reply and
 shuts everything down.
@@ -35,8 +37,7 @@ to `tachles demo`.
 ## Keep a reviewer in the loop
 
 Suppose a writer can send drafts to a reviewer, and only the reviewer
-can pass them to a publisher. Define those permissions in Python with
-the `tachles` import.
+can pass them to a publisher. Define those permissions in Python.
 
 ```python
 from tachles.spawner import SpawnContract
@@ -54,6 +55,12 @@ The [review team example](https://github.com/alex-zaikman/agent-mesh/blob/main/e
 runs this pattern with three Python functions, and the
 [dev team example](https://github.com/alex-zaikman/agent-mesh/blob/main/examples/dev_team.py)
 with a Codex developer and a Claude Code reviewer.
+
+<p>
+  <img src="assets/docs/tachles-allowed-600x300.png" width="32%" alt="Allowed: an open padlock lets a message pass to the next agent.">
+  <img src="assets/docs/tachles-blocked-600x300.png" width="32%" alt="Refused: a closed red padlock stops a packet between two agents.">
+  <img src="assets/docs/tachles-queued-600x300.png" width="32%" alt="Durable: three red packets wait in line between two agents.">
+</p>
 
 ## Observe your agents
 
@@ -88,5 +95,7 @@ the `tachles-mcp` command or `tachles[slack]` for Slack integration.
 - Run the [Slack manager](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/examples/manager.py). It brings questions, approvals and
   results back to the original thread. [Get its avatar](assets/avatars/tachles-got-it-512.png).
 - On Apple silicon, [run a turn in a fresh Linux VM](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#microvm-setup).
+
+![](assets/docs/tachles-divider-1600x240.png)
 
 [Installation and optional integrations](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/CONTRIBUTING.md#running-an-installed-package) · [Security](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/SECURITY.md) · [MIT license](https://github.com/alex-zaikman/agent-mesh/blob/372061a71e5019c18c6ec0d009b10798bd1a9920/LICENSE)

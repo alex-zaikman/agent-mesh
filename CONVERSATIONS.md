@@ -1,5 +1,7 @@
 # Conversation rules and task budgets
 
+<img src="assets/docs/tachles-received-600x300.png" width="300" alt="A lime check and a wink acknowledge receipt.">
+
 A worker needs a name before it can write a greeting. With the default
 **conversation rules**, it can ask “Who is it for?” and use the answer to
 send “Hello, Ada!” Once the result arrives, the mesh blocks a follow-up
