@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from agentmesh.bridge.client import BridgeClient, connect
+from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.runtimes.handler import require_async_handler
 from agentmesh.runtimes.lifecycle import Lifecycle
 from agentmesh.sidecar.generation import LocalFactory, StartedRuntime
@@ -24,6 +25,15 @@ _POSITIONAL = (
     inspect.Parameter.POSITIONAL_ONLY,
     inspect.Parameter.POSITIONAL_OR_KEYWORD,
 )
+
+
+def _cut_short(error: Exception, bridge: BridgeClient) -> bool:
+    """Report whether the turn failed only because its connection closed.
+
+    That is how shutdown reaches a handler, so it is not a handler bug.
+    """
+    reason = error.reason if isinstance(error, SendUnconfirmed) else error
+    return bridge.closed and isinstance(reason, BridgeClosed)
 
 
 def on_text(handler: TextHandler) -> LocalFactory:
@@ -48,10 +58,9 @@ def on_text(handler: TextHandler) -> LocalFactory:
             async def turn(text: str) -> None:
                 try:
                     await (handler(text) if bridge is None else handler(text, bridge))  # pyrefly: ignore[bad-argument-count, missing-argument]
-                except Exception:
-                    # A notice keeps no traceback. A closed bridge means the
-                    # agent is shutting down, which is not a handler bug.
-                    if bridge is None or not bridge.closed:
+                except Exception as error:
+                    # A notice keeps no traceback.
+                    if bridge is None or not _cut_short(error, bridge):
                         logger.warning("handler failed", exc_info=True)
                     raise
 

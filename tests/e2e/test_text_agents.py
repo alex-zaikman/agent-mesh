@@ -14,6 +14,7 @@ import pytest
 from opentelemetry import trace
 
 from agentmesh.bridge.client import BridgeClient
+from agentmesh.bridge.errors import BridgeClosed, SendUnconfirmed
 from agentmesh.spawner import (
     AgentNotice,
     Kind,
@@ -24,16 +25,19 @@ from agentmesh.spawner import (
     open_mesh,
     presets,
 )
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.harnesses import Harnesses
-from tests.toolkit.logs import summary, warnings
+from tests.toolkit.logs import drain, summary, warnings
 from tests.toolkit.servers import pinned
 
 if TYPE_CHECKING:
+    from agentmesh.spawner.local import TextHandler
     from tests.toolkit.telemetry import Capture
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 TASK_LOGGER = "agentmesh.sidecar.tasks"
 HANDLER_FAILED = ("agentmesh.spawner.local", "handler failed", True)
+HELD_REPLY = "held reply"
 
 
 async def test_text_agent_gets_the_text_and_the_observer_sees_the_delivery() -> None:
@@ -202,8 +206,87 @@ async def test_an_observed_handler_failure_reaches_the_callback_and_is_not_repea
     assert (
         notice.kind,
         notice.reason,
-        [summary(logged.get_nowait()) for _ in range(logged.qsize())],
+        drain(logged),
     ) == (NoticeKind.TURN_FAILED, "ValueError", [HANDLER_FAILED])
+
+
+async def close_mid_reply(relay: BrokerRelay, reply: TextHandler) -> None:
+    """Close the mesh while the broker has yet to confirm the sink's reply."""
+    async with open_mesh(pinned()) as mesh:
+        source = await mesh.spawn(SpawnContract("source", ["sink"]), on_text(idle))
+        await mesh.spawn(SpawnContract("sink", ["source"]), on_text(reply))
+        relay.hold_request = HELD_REPLY.encode()
+        relay.release.clear()
+        await mesh.start_task(
+            source, "sink", "hello", conversation=presets.request_reply()
+        )
+        await relay.held.wait()
+
+
+async def test_a_mesh_closed_mid_reply_logs_no_handler_failure(
+    broker_relay: BrokerRelay,
+) -> None:
+    cut_short: list[SendUnconfirmed] = []
+
+    async def reply(_text: str, bridge: BridgeClient) -> None:
+        try:
+            await bridge.reply(Kind.RESULT, HELD_REPLY)
+        except SendUnconfirmed as error:
+            cut_short.append(error)
+            raise
+
+    with warnings() as logged:
+        await close_mid_reply(broker_relay, reply)
+
+    assert (
+        [type(error.reason) for error in cut_short],
+        drain(logged),
+    ) == ([BridgeClosed], [])
+
+
+async def test_a_mesh_closed_during_a_wait_logs_no_handler_failure() -> None:
+    waiting = asyncio.Event()
+    cut_short: list[BridgeClosed] = []
+
+    async def wait(_text: str, bridge: BridgeClient) -> None:
+        waiting.set()
+        try:
+            await bridge.wait()
+        except BridgeClosed as error:
+            cut_short.append(error)
+            raise
+
+    with warnings() as logged:
+        async with open_mesh(pinned()) as mesh:
+            source = await mesh.spawn(SpawnContract("source", ["sink"]), on_text(idle))
+            await mesh.spawn(SpawnContract("sink"), on_text(wait))
+            await mesh.start_task(
+                source, "sink", "hello", conversation=presets.notification()
+            )
+            await waiting.wait()
+
+    assert (
+        len(cut_short),
+        drain(logged),
+    ) == (1, [])
+
+
+async def test_a_handler_bug_after_the_bridge_closes_is_logged_with_its_traceback(
+    broker_relay: BrokerRelay,
+) -> None:
+    closed: list[bool] = []
+
+    async def reply(_text: str, bridge: BridgeClient) -> None:
+        try:
+            await bridge.reply(Kind.RESULT, HELD_REPLY)
+        except SendUnconfirmed:
+            closed.append(bridge.closed)
+            await fail(HELD_REPLY)
+
+    with warnings() as logged:
+        await close_mid_reply(broker_relay, reply)
+
+    assert (closed, drain(logged)) == ([True], [HANDLER_FAILED])
 
 
 async def test_an_unobserved_cli_failure_is_logged_without_a_traceback(
