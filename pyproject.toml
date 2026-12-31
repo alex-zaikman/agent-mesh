@@ -48,11 +48,11 @@ claude = "tachles.runtimes.harness.claude:ClaudeCode"
 cursor = "tachles.runtimes.harness.cursor:Cursor"
 
 [project.urls]
-Documentation = "https://github.com/alex-zaikman/agent-mesh/blob/be78764877855f16ce5a7a9d4611f277cc97aab5/CONTRIBUTING.md#running-an-installed-package"
-Examples = "https://github.com/alex-zaikman/agent-mesh/tree/main/examples"
-Security = "https://github.com/alex-zaikman/agent-mesh/security/policy"
-Repository = "https://github.com/alex-zaikman/agent-mesh"
-Issues = "https://github.com/alex-zaikman/agent-mesh/issues"
+Documentation = "https://github.com/alex-zaikman/tachles/blob/ce8af86b04437a3a28d37673c412c433b5898021/CONTRIBUTING.md#running-an-installed-package"
+Examples = "https://github.com/alex-zaikman/tachles/tree/main/examples"
+Security = "https://github.com/alex-zaikman/tachles/security/policy"
+Repository = "https://github.com/alex-zaikman/tachles"
+Issues = "https://github.com/alex-zaikman/tachles/issues"
 
 [project.scripts]
 tachles = "tachles.spawner.cli:main"

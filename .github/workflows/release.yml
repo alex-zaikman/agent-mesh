@@ -41,7 +41,7 @@ env:
 
 jobs:
   stage:
-    if: github.ref == 'refs/heads/main' && github.repository == 'alex-zaikman/agent-mesh'
+    if: github.ref == 'refs/heads/main' && github.repository == 'alex-zaikman/tachles'
     runs-on: ubuntu-latest
     outputs:
       transfer: ${{ steps.transfer.outputs.artifact-id }}
