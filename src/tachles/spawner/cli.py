@@ -12,7 +12,7 @@ from tachles.broker.errors import ServerStartError
 from tachles.broker.installer import install, managed_path, ready_server
 from tachles.spawner.demo import exchange
 
-# The distribution name in pyproject.toml; the import package is `tachles`.
+# The distribution name in pyproject.toml.
 DISTRIBUTION = "tachles"
 
 
