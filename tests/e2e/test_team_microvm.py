@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform
 from pathlib import Path
 
@@ -22,16 +21,6 @@ def plant_assets(root: Path) -> None:
 
 def apple_silicon() -> bool:
     return platform.system() == "Darwin" and platform.machine() == "arm64"
-
-
-def fail_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = tmp_path / "bin" / "docker"
-    docker.parent.mkdir()
-    docker.write_text("#!/bin/sh\nexit 1\n")
-    docker.chmod(0o755)
-    monkeypatch.setenv(
-        "PATH", f"{docker.parent}{os.pathsep}{os.environ.get('PATH', '')}"
-    )
 
 
 class TestTeamMicroVM:
@@ -110,6 +99,7 @@ class TestTeamMicroVM:
         with pytest.raises(AskError, match="missing VM asset vfkit"):
             await team.ask("reverse")
 
+    @pytest.mark.usefixtures("failing_docker")
     async def test_caller_supplied_home_can_start_again_after_close(
         self,
         managed_broker: Path,
@@ -120,7 +110,6 @@ class TestTeamMicroVM:
             pytest.skip("home reuse reaches disk prep on Apple silicon")
         monkeypatch.chdir(tmp_path)
         plant_assets(tmp_path)
-        fail_docker(tmp_path, monkeypatch)
         home = tmp_path / "factory"
         team = Team("factory", home=home, placement=microvm(), env=PROVIDER_ENV)
         team.add("developer", codex("reverse"), peers=[])
@@ -144,6 +133,7 @@ class TestTeamMicroVM:
             await restarted.close()
         assert home.is_dir()
 
+    @pytest.mark.usefixtures("failing_docker")
     async def test_docker_disk_build_failure_is_an_ask_error(
         self,
         managed_broker: Path,
@@ -154,7 +144,6 @@ class TestTeamMicroVM:
             pytest.skip("disk build runs on Apple silicon")
         monkeypatch.chdir(tmp_path)
         plant_assets(tmp_path)
-        fail_docker(tmp_path, monkeypatch)
         team = Team("factory", placement=microvm(), env=PROVIDER_ENV)
         team.add("developer", codex("reverse"), peers=[])
         team.entry("developer")

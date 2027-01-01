@@ -9,6 +9,11 @@ mount_filesystems() {
     mount -t devtmpfs devtmpfs /dev
 }
 
+# The harness reaches its provider forwarder on the guest's own loopback.
+enable_loopback() {
+    ifconfig lo 127.0.0.1 up
+}
+
 mount_inputs() {
     while IFS= read -r driver; do
         modprobe "$driver"
@@ -35,6 +40,7 @@ prepare_workspace() {
 /bin/busybox --install -s /bin
 trap 'poweroff -f' EXIT
 mount_filesystems
+enable_loopback
 mount_inputs
 prepare_workspace
 env -i PATH=/bin /usr/local/tachles/bin/python3 -I -m tachles.bridge.vsock "$agent_uid"

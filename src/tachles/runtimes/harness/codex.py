@@ -15,6 +15,8 @@ from tachles.runtimes.harness.api import (
     TurnResult,
 )
 
+MESH_SERVER = "mcp_servers.mesh"
+
 
 def _session(output: bytes) -> TurnResult:
     events = [json.loads(line) for line in output.splitlines() if line.strip()]
@@ -45,14 +47,14 @@ class Codex(Harness):
             args.extend(("--model", self.model))
         settings = {
             "developer_instructions": launch.role,
-            "mcp_servers.mesh.command": launch.shim[0],
-            "mcp_servers.mesh.args": launch.shim[1:],
-            "mcp_servers.mesh.enabled_tools": launch.tools,
-            "mcp_servers.mesh.required": True,
+            f"{MESH_SERVER}.command": launch.shim[0],
+            f"{MESH_SERVER}.args": launch.shim[1:],
+            f"{MESH_SERVER}.enabled_tools": launch.tools,
+            f"{MESH_SERVER}.required": True,
         }
         # Only the tools granted to this launch can run unattended.
         for tool in launch.tools:
-            settings[f"mcp_servers.mesh.tools.{tool}.approval_mode"] = "approve"
+            settings[f"{MESH_SERVER}.tools.{tool}.approval_mode"] = "approve"
         if self.reasoning_effort:
             settings["model_reasoning_effort"] = self.reasoning_effort
         server = ["app-server"]
