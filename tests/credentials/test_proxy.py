@@ -25,6 +25,7 @@ from tests.toolkit.provider import (
     WS_NONCE,
     exchange,
     guest,
+    ok_response,
     provider_peer,
     request,
     reset_client,
@@ -227,6 +228,21 @@ class TestProviderProxy:
         finally:
             loop.set_exception_handler(previous)
         assert not any(isinstance(error, ConnectionResetError) for error in seen)
+
+    async def test_shutdown_releases_a_client_that_stops_reading(self) -> None:
+        # Exceed both socket buffers to hold the proxy in drain.
+        async with (
+            provider_peer(ok_response(b"x" * (8 << 20))) as (_, proxy, port),
+            guest(port, request()) as (reader, writer),
+        ):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                assert await reader.readexactly(1) == b"x"
+                await proxy.close()
+                with pytest.raises(ConnectionRefusedError):
+                    await asyncio.open_connection("127.0.0.1", port)
+            finally:
+                writer.transport.abort()
 
     async def test_close_returns_while_an_upstream_request_is_held(self) -> None:
         async with provider_peer(None) as (peer, proxy, port):

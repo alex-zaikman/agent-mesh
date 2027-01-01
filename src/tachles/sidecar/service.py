@@ -398,7 +398,14 @@ class Lifetime:
         if self._runtime_owner is not None:
             owner = self._runtime_owner
             if self.supervisor is None or not self.supervisor.stalled:
-                await asyncio.wait((owner,), timeout=settings.shutdown_timeout)
+                remaining = settings.shutdown_timeout
+                if self.supervisor and self.supervisor.shutdown_deadline is not None:
+                    remaining = max(
+                        0,
+                        self.supervisor.shutdown_deadline
+                        - asyncio.get_running_loop().time(),
+                    )
+                await asyncio.wait((owner,), timeout=remaining)
             if not owner.done():
                 owner.add_done_callback(retrieve_failure)
                 if self.supervisor is not None:

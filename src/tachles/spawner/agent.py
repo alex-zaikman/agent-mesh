@@ -200,7 +200,7 @@ class Launch:
         self.observed = True
         self._forget(self)
 
-    def request_stop(self, operation: Operation) -> None:
+    def request_stop(self, operation: Operation, deadline: float | None = None) -> None:
         """Close admission and interrupt blocked service entry once."""
         if self.stopped.is_set() or self.task.done():
             return
@@ -208,8 +208,12 @@ class Launch:
             self._state.stopped = True
         self._stop_operation = operation
         self.deadline = (
-            asyncio.get_running_loop().time() + self._settings.shutdown_timeout
+            deadline
+            if deadline is not None
+            else asyncio.get_running_loop().time() + self._settings.shutdown_timeout
         )
+        if self.ready.done() and not self.ready.cancelled():
+            self.ready.result().shutdown_deadline = self.deadline
         self.stopped.set()
         if self._issue is not None and not self._issue.done():
             self._issue.cancel()

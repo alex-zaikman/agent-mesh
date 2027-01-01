@@ -71,6 +71,7 @@ class ProviderProxy:
         self._placeholder = ""
         self._server: asyncio.AbstractServer | None = None
         self._unix: asyncio.AbstractServer | None = None
+        self._upstream_writers: set[asyncio.StreamWriter] = set()
         self._handlers: set[asyncio.Task[None]] = set()
 
     async def listen_unix(self, path: Path) -> None:
@@ -94,13 +95,21 @@ class ProviderProxy:
         self._placeholder = ""
         logger.info("provider proxy unbound")
 
-    async def close(self) -> None:
+    def interrupt(self) -> None:
+        """Withdraw access and discard queued data for a stopped guest."""
         self.unbind()
+        for server in (self._server, self._unix):
+            if server is not None:
+                server.close()
+                server.abort_clients()
+        for writer in self._upstream_writers:
+            writer.transport.abort()
+
+    async def close(self) -> None:
+        self.interrupt()
         servers = [
             server for server in (self._server, self._unix) if server is not None
         ]
-        for server in servers:
-            server.close()
         handlers = list(self._handlers)
         for handler in handlers:
             handler.cancel()
@@ -127,13 +136,14 @@ class ProviderProxy:
         ):
             logger.info("provider proxy refused a request")
         finally:
-            if handler is not None:
-                self._handlers.discard(handler)
             writer.close()
             try:
                 await writer.wait_closed()
             except ConnectionError, OSError:
                 logger.info("provider proxy client closed")
+            finally:
+                if handler is not None:
+                    self._handlers.discard(handler)
 
     async def _proxy(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -154,6 +164,7 @@ class ProviderProxy:
         body = await _body(reader, size)
         upstream = self._upstreams[host]
         remote_reader, remote_writer = await _connect(upstream)
+        self._upstream_writers.add(remote_writer)
         try:
             remote_writer.write(_render(request, headers) + body)
             await remote_writer.drain()
@@ -177,7 +188,10 @@ class ProviderProxy:
             logger.info("provider proxy allowed host=%s", host)
         finally:
             remote_writer.close()
-            await remote_writer.wait_closed()
+            try:
+                await remote_writer.wait_closed()
+            finally:
+                self._upstream_writers.discard(remote_writer)
 
     def _authorize(
         self, request: str, headers: Mapping[str, str]

@@ -34,7 +34,6 @@ UPGRADE = (
     f"Sec-WebSocket-Key: {WS_NONCE}",
 )
 BODY = b'{"input":"hello"}'
-OK = b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}'
 STREAM = (
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
     b'6\r\n{"ok":\r\n5\r\ntrue}\r\n0\r\n\r\n'
@@ -46,6 +45,13 @@ SWITCH = (
 CLIENT_FRAME = b"\x81\x82\x01\x02\x03\x04ik"
 SERVER_FRAME = b"\x81\x02ok"
 DENIED = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+
+
+def ok_response(body: bytes) -> bytes:
+    return f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+OK = ok_response(b'{"ok":true}')
 
 
 def request(

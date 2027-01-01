@@ -17,6 +17,8 @@ class BrokerRelay:
     """Observe progress and control delivery of real broker traffic."""
 
     def __init__(self) -> None:
+        self.broker: RunningServer
+        self.hold_delivery: bytes | None = None
         self.hold_request: bytes | None = None
         self.drop_publish: bytes | None = None
         self.on_accept: Callable[[], None] | None = None
@@ -52,6 +54,10 @@ class BrokerRelay:
         return False
 
     async def _inbound(self, data: bytes) -> bool:
+        if self.hold_delivery and self.hold_delivery in data:
+            self.hold_delivery = None
+            self.held.set()
+            await self.release.wait()
         if not self.release.is_set() and b"$JS.ACK." in data:
             self.held.set()
             await self.release.wait()
@@ -79,6 +85,7 @@ class BrokerRelay:
             mesh_server(config, extra, managed=managed) as broker,
             self.forward(broker.port) as port,
         ):
+            self.broker = broker
             yield replace(broker, url=f"nats://{HOST}:{port}")
 
     @asynccontextmanager
