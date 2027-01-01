@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from pathlib import Path
 
 import pytest
 
@@ -77,19 +76,20 @@ async def test_minority_cannot_confirm_and_majority_resolves_one_successor(
     assert row["isolated"]["outcome"] == "unknown"
     seed, winner = row["history"]
     assert seed[0] == row["isolated"]["base"] == row["contender"]["base"]
+    assert row["head"] == winner
     assert winner[1] in {row["isolated"]["value"], row["contender"]["value"]}
     assert row["progress"][0] > winner[0]
 
 
-async def test_partial_startup_reaps_the_first_node(
-    tmp_path: Path, held_port: int
+async def test_partial_startup_reaps_the_first_node_and_removes_stores(
+    held_port: int,
 ) -> None:
-    group = layout(tmp_path)
-    group.nodes[1].port = held_port
-    with pytest.raises(ServerStartError):
+    with pytest.raises(ServerStartError), layout() as group:
+        group.nodes[1].port = held_port
         async with running(group):
             pytest.fail("node started on an occupied port")
     assert_released(group.nodes[0])
+    assert not group.nodes[0].store.parent.exists()
 
 
 async def test_cancellation_releases_every_node() -> None:
@@ -126,10 +126,14 @@ def test_failed_probes_and_late_redelivery_stay_visible() -> None:
     assert [r["duplicate"] for r in rows[1]["late"]] == [True, False]
 
 
-def test_latency_uses_nearest_rank_for_the_tails() -> None:
-    assert distribution(list(range(100, 0, -1)), steady=True) == {
-        "count": 100,
-        "median": 50.5,
-        "p95": 95,
-        "p99": 99,
-    }
+@pytest.mark.parametrize(
+    ("size", "steady", "expected"),
+    [
+        (19, False, {"count": 19, "median": 10, "p95": 19}),
+        (102, True, {"count": 102, "median": 51.5, "p95": 97, "p99": 101}),
+    ],
+)
+def test_latency_uses_nearest_rank_for_the_tails(
+    size: int, steady: bool, expected: dict
+) -> None:
+    assert distribution(list(range(size, 0, -1)), steady=steady) == expected

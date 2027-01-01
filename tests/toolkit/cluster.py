@@ -6,8 +6,8 @@ import asyncio
 import signal
 import socket
 import tempfile
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic_ns
@@ -115,7 +115,13 @@ class Cluster:
         ]
 
 
-def layout(root: Path, replicas: int = REPLICAS) -> Cluster:
+@contextmanager
+def layout(replicas: int = REPLICAS) -> Iterator[Cluster]:
+    with tempfile.TemporaryDirectory(prefix="tachles-js-") as folder:
+        yield _layout(Path(folder), replicas)
+
+
+def _layout(root: Path, replicas: int) -> Cluster:
     ports: set[int] = set()
     while len(ports) < 2 * replicas:
         ports.add(available_port())
@@ -153,8 +159,8 @@ async def running(group: Cluster) -> AsyncIterator[Cluster]:
 
 @asynccontextmanager
 async def cluster(replicas: int = REPLICAS) -> AsyncIterator[Cluster]:
-    with tempfile.TemporaryDirectory(prefix="tachles-js-") as folder:
-        async with running(layout(Path(folder), replicas)) as group:
+    with layout(replicas) as group:
+        async with running(group):
             yield group
 
 
