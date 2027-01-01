@@ -36,17 +36,17 @@
       "sourceType": "github"
     },
     "knowledge-publish": {
-      "commit": "7587f35dd5149a9357bc23625972476cc8ab26a5",
-      "computedHash": "4f2e53b5ab0a51deb3829a59b03a22171dffee1f46b5538247c75340cda1c960",
-      "ref": "v0.6.0",
+      "commit": "3b8e0fb3aa84889736d6e2cfd95d90f3c147da71",
+      "computedHash": "9e13eba040c2eb944e157f540a51e85e74f3981f96133a6789e85293158af760",
+      "ref": "v0.6.1",
       "skillPath": "skills/knowledge-publish/SKILL.md",
       "source": "alex-zaikman/takdiff",
       "sourceType": "github"
     },
     "knowledge-search": {
-      "commit": "7587f35dd5149a9357bc23625972476cc8ab26a5",
-      "computedHash": "05e644e97eb55b975910b3969d60197ab4316d9c05398e990f6da75a59f2dd9f",
-      "ref": "v0.6.0",
+      "commit": "3b8e0fb3aa84889736d6e2cfd95d90f3c147da71",
+      "computedHash": "104b904adf54b9ea3c8188fa1abe5802177cad2359e952eea3ca9e39d2bffeaa",
+      "ref": "v0.6.1",
       "skillPath": "skills/knowledge-search/SKILL.md",
       "source": "alex-zaikman/takdiff",
       "sourceType": "github"
