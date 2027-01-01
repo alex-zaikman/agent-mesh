@@ -7,6 +7,7 @@ import atexit
 import logging
 import shutil
 import sys
+from collections import deque
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
@@ -30,7 +31,7 @@ from tachles.contract.errors import ContractError
 from tachles.contract.protocol import Received, Refused, SendReceipt
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import name_token
-from tachles.contract.trace import DeliveryContext, MessageRef
+from tachles.contract.trace import DeliveryContext
 from tachles.database.tasks import JOURNAL_DIRECTORY
 from tachles.logs.context import current_delivery, message_context
 from tachles.proc.tasks import join_shutdown
@@ -51,7 +52,6 @@ from tachles.steering.chat import Chat, Decision, Reply, Request, Update, now
 
 type Grants = Literal["connected", "explicit"]
 type Handler = Callable[[str], Coroutine[object, object, str | None]]
-type Parent = DeliveryContext | Received | MessageRef
 type HarnessName = Literal["codex", "claude", "cursor"]
 type SkillPath = str | PathLike[str]
 SKILL_FILE = "SKILL.md"
@@ -110,8 +110,8 @@ class Member:
 class Turn:
     team: Team
     bridge: BridgeClient
-    delivery: Parent
-    stashed: list[Received]
+    delivery: DeliveryContext | Received
+    stashed: deque[Received]
 
 
 class Team:
@@ -654,42 +654,45 @@ class Team:
                 raise AskError("ask is only valid inside a turn")
             self._enter_turn()
             try:
-                stashed = await self._run_turn(member, bridge, delivery, text)
-                for pending in stashed:
+                stashed: deque[Received] = deque()
+                wake = Turn(self, bridge, delivery, stashed)
+                error = await self._run_turn(member, wake, text)
+                # A wait may have claimed other requests even if this one failed.
+                while stashed:
+                    pending = stashed.popleft()
                     with message_context(pending):
-                        await self._run_turn(member, bridge, pending, pending.payload)
-            except AskError as error:
-                self._causes[delivery.task_id] = error
-                raise
+                        state = Turn(self, bridge, pending, stashed)
+                        await self._run_turn(member, state, pending.payload)
+                if error is not None:
+                    raise error
             finally:
                 self._leave_turn()
 
         return turn
 
     async def _run_turn(
-        self,
-        member: Member,
-        bridge: BridgeClient,
-        delivery: Parent,
-        text: str,
-    ) -> list[Received]:
-        state = Turn(self, bridge, delivery, [])
-        token = _CURRENT.set(state)
+        self, member: Member, state: Turn, text: str
+    ) -> AskError | None:
         handler = member.handler
         if handler is None:
             raise AskError("harness members have no python turn")
-        try:
-            result = await handler(text)
-            if result is None:
-                return list(state.stashed)
-            if not isinstance(result, str):
-                raise AskError(f"handler returned {type(result).__name__}")
-            sent = await bridge.reply(Kind.RESULT, result, parent=delivery)
-            if isinstance(sent, Refused):
-                raise AskError(str(sent.code))
-            return list(state.stashed)
-        finally:
-            _CURRENT.reset(token)
+        with _CURRENT.set(state):
+            try:
+                result = await handler(text)
+                if result is None:
+                    return None
+                if not isinstance(result, str):
+                    raise AskError(f"handler returned {type(result).__name__}")
+                sent = await state.bridge.reply(
+                    Kind.RESULT, result, parent=state.delivery
+                )
+                if isinstance(sent, Refused):
+                    raise AskError(str(sent.code))
+            except AskError as error:
+                self._causes[state.delivery.task_id] = error
+                self._failed.set()
+                return error
+        return None
 
     def _check_interruption(self, sent: SendReceipt, peer: str) -> None:
         event = self._interruptions.get(sent.operation_id)

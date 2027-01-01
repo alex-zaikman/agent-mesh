@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import platform
 import signal
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from time import time
 
@@ -13,11 +14,11 @@ import pytest
 from tachles import AskError, Team, ask, claude, codex, cursor, microvm
 from tachles.contract.conversation import Budget
 from tachles.contract.subjects import agent_subject
-from tachles.spawner import ServerExited, UnresolvedAllocation
+from tachles.spawner import NoticeKind, ServerExited, UnresolvedAllocation
 from tachles.spawner.manager import OWNER
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock, loop_clock
-from tests.toolkit.handlers import Hold
+from tests.toolkit.handlers import Hold, wait_for_request
 from tests.toolkit.processes import kill
 from tests.toolkit.sandboxes import PeerPlacement, compute
 
@@ -108,6 +109,69 @@ class TestTeamMicroVM:
                     held.release.set()
                 peer.finish.set()
                 assert await team.ask("worker") == "worker"
+
+    @pytest.mark.parametrize(
+        ("placed", "requested", "outcome"),
+        [
+            ("worker", "busy", nullcontext()),
+            (
+                "busy",
+                "worker",
+                pytest.raises(AskError, match=f"worker {NoticeKind.TURN_INTERRUPTED}"),
+            ),
+        ],
+    )
+    async def test_guest_interruption_only_affects_its_own_claimed_request(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        placed: str,
+        requested: str,
+        outcome: AbstractContextManager,
+    ) -> None:
+        task_clock = EpochClock(time())
+        budget = Budget(timeout=5)
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=task_clock,
+                transcript=True,
+            )
+            start = asyncio.Event()
+            held = Hold[str]()
+
+            @team.entry
+            @team.agent(peers=["worker", "busy"])
+            async def lead(target: str) -> str:
+                await start.wait()
+                return await ask(target, target)
+
+            @team.agent(peers=["lead"])
+            async def busy(text: str) -> str:
+                await held(text)
+                return text
+
+            team.add("worker", codex("sample"), peers=["lead"])
+
+            async def check_host() -> None:
+                with outcome:
+                    assert await team.ask(requested, budget=budget) == requested
+
+            async with team, asyncio.TaskGroup() as group:
+                with loop_clock() as clock:
+                    await team.place(placed)
+                    task_clock.advance(Budget().timeout - budget.timeout)
+                    start.set()
+                    group.create_task(check_host())
+                    await wait_for_request(capsys, "lead", requested)
+                    held.release.set()
+                    await peer.started.get()
+                    clock.advance(budget.timeout)
+                    assert await peer.deleted.get() == await peer.created.get()
 
     async def test_placed_handler_observes_guest_interruption_without_a_host_ask(
         self, managed_broker: Path, tmp_path: Path

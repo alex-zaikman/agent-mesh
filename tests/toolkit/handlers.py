@@ -1,8 +1,21 @@
-"""A handler a runtime test can hold open."""
+"""Hold a handler or observe a Team request consumed while it waits."""
 
 from __future__ import annotations
 
 import asyncio
+
+import pytest
+
+from tachles.contract.conversation import Kind
+
+
+async def wait_for_request(
+    capsys: pytest.CaptureFixture[str], recipient: str, text: str
+) -> None:
+    """Wait for a claimed request in a Team transcript."""
+    marker = f"→ {recipient} {Kind.REQUEST} {text}"
+    while marker not in capsys.readouterr().out:
+        await asyncio.sleep(0)
 
 
 class Hold[ModelT]:
