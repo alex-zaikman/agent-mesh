@@ -36,7 +36,7 @@ with socket.socket(socket.AF_UNIX) as client:
 def factory(
     state: Path, name: str, *, sample: tuple[str, str] | None = None
 ) -> MicroVM:
-    """Run the sample with its step, ("ask" or "refused") and that step's target."""
+    """Run the sample with its step ("ask" or "refused") and that step's target."""
     return MicroVM(
         state=state / name,
         workspace=ASSETS / f"{name}.img",

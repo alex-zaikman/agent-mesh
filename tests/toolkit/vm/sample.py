@@ -47,12 +47,12 @@ with subprocess.Popen(
     call("notifications/initialized", {})
     tools = {tool["name"] for tool in call("tools/list", {}, 1)["tools"]}
     assert tools == {"send_message", "ask"}
-    args = {
-        "action": "result",
+    message = {
         "payload": payload,
         "conversation_id": delivery["conversation_id"],
         "in_reply_to": delivery["message_id"],
     }
+    args = dict(message, action="result")
 
     def send(arguments, number):
         return call(
@@ -63,9 +63,8 @@ with subprocess.Popen(
     assert stale["isError"]
     step, target = sys.argv[2:]
     if step == "ask":
-        question = {key: args[key] for key in args if key != "action"}
         answer = call(
-            "tools/call", {"name": "ask", "arguments": dict(question, peer=target)}, 3
+            "tools/call", {"name": "ask", "arguments": dict(message, peer=target)}, 3
         )
         assert answer["structuredContent"]["payload"] == payload
     else:
