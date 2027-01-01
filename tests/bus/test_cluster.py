@@ -19,7 +19,7 @@ from tests.toolkit.cluster import (
     running,
 )
 from tests.toolkit.decisions import bucket, election, hidden, minority, races
-from tests.toolkit.latency import counts, distribution
+from tests.toolkit.latency import counts, distribution, record_receipts
 
 
 @pytest.fixture
@@ -99,14 +99,31 @@ async def test_cancellation_releases_every_node() -> None:
         group = await ready
         task.cancel()
     assert group.cleaned()
-    for node in group.nodes:
-        assert_released(node)
 
 
 def test_failed_probes_and_late_redelivery_stay_visible() -> None:
-    assert counts(
-        [{"error": "timeout", "late": []}, {"receipt_ns": 4, "late": [{"attempt": 2}]}]
-    ) == {"attempts": 2, "errors": 1, "misses": 1, "late": 1, "duplicates": 1}
+    seen = {"acked"}
+    rows = [
+        {"error": "timeout", "late": []},
+        {
+            "id": "fresh",
+            "receipt_ns": 4,
+            "late": [
+                {"id": "acked", "attempt": 1},
+                {"id": "delayed", "attempt": 2},
+            ],
+        },
+    ]
+    record_receipts(rows, seen)
+    assert counts(rows) == {
+        "attempts": 2,
+        "errors": 1,
+        "misses": 1,
+        "late": 2,
+        "duplicates": 1,
+        "redeliveries": 1,
+    }
+    assert [r["duplicate"] for r in rows[1]["late"]] == [True, False]
 
 
 def test_latency_uses_nearest_rank_for_the_tails() -> None:

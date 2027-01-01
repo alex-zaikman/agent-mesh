@@ -98,6 +98,8 @@ class Cluster:
         return {n.name for n in self.nodes if n.server.returncode is None}
 
     def cleaned(self) -> bool:
+        for node in self.nodes:
+            assert_released(node)
         return not self.live and all(not n.store.exists() for n in self.nodes)
 
     def topology(self) -> list[dict]:

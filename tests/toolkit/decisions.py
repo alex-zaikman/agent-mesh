@@ -69,7 +69,8 @@ class Client:
         return msg.seq, msg.data.decode()
 
     async def history(self, key: str) -> list[Entry]:
-        return [(e.revision, e.value.decode()) for e in await self.kv.history(key)]
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            return [(e.revision, e.value.decode()) for e in await self.kv.history(key)]
 
     async def observe(self, key: str, direct: bool) -> dict:
         sample = {

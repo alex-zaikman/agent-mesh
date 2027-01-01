@@ -81,6 +81,9 @@ def recovery_summary(trials: list[dict]) -> dict:
         for k in ("fault_to_receipt_ms", "next_ms", "recovered_ms", "setup_ms")
     }
     results["counts"] = counts([p for t in trials for p in t["probes"]])
+    results["setup_errors"] = sum(
+        "error" in setup for t in trials for setup in t.get("connections", [])
+    )
     results["incomplete"] = sum("incomplete" in row for row in trials)
     return results
 
@@ -89,14 +92,15 @@ async def benchmark(replicas: int, result: dict) -> None:
     async with cluster(replicas) as group:
         result.update(topology=group.topology(), steady={}, recovery={}, summary={})
         await provision(group)
-        await steady(group, result["steady"])
+        seen: set[str] = set()
+        await steady(group, result["steady"], seen)
         for fault in [STANDALONE] if replicas == 1 else [ELECTION, MINORITY]:
             trials = []
             result["recovery"][fault] = trials
             for index in range(LOAD.trials):
                 print(f"{fault} {index + 1}/{LOAD.trials}", flush=True)
                 trials.append({})
-                await recover(group, fault, trials[-1])
+                await recover(group, fault, trials[-1], seen)
             result["summary"][fault] = recovery_summary(trials)
     result["cleaned"] = group.cleaned()
 
@@ -125,6 +129,11 @@ async def run(order: str) -> None:
         assert report["decisions"]["cleaned"] and all(
             r["cleaned"] for r in report["latency"].values()
         )
+        for result in report["latency"].values():
+            assert not result["steady"]["changed"], "Steady placement changed"
+            assert not any(s["incomplete"] for s in result["summary"].values()), (
+                "Missing follow-up"
+            )
         report["complete"] = True
     except BaseException as exc:
         report["failure"] = repr(exc)

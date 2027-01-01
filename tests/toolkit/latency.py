@@ -71,7 +71,9 @@ async def provision(group: Cluster) -> None:
 
 
 async def placement(group: Cluster) -> dict:
-    node = next(n for n in group.nodes if n.name in group.live)
+    expected = {n.name for n in group.nodes}
+    assert group.live == expected
+    node = group.nodes[0]
     count = len(group.nodes)
     async with connect(node.url, reconnect=False) as connection:
         js = _jetstream(connection, REQUEST)
@@ -84,7 +86,7 @@ async def placement(group: Cluster) -> dict:
             while True:
                 try:
                     consumer = await js.consumer_info(STREAM, DURABLE)
-                    if count == 1 or current(consumer.cluster, group.live):
+                    if count == 1 or current(consumer.cluster, expected):
                         break
                 except UNAVAILABLE:
                     pass
@@ -93,6 +95,7 @@ async def placement(group: Cluster) -> dict:
             consumer.config.num_replicas == count
             and consumer.config.ack_policy == AckPolicy.EXPLICIT
         )
+        assert group.live == expected
         return {
             "stream": stream.cluster.leader if count > 1 else node.name,
             "consumer": consumer.cluster.leader if count > 1 else node.name,
@@ -160,6 +163,14 @@ async def probe(clients: Pair, rows: list[dict]) -> bool:
     return True
 
 
+def record_receipts(rows: list[dict], seen: set[str]) -> None:
+    # A restarted durable can replay an acknowledged ID as attempt one.
+    for row in rows:
+        for delivery in row["late"] + ([row] if "receipt_ns" in row else []):
+            delivery["duplicate"] = delivery["id"] in seen
+            seen.add(delivery["id"])
+
+
 def counts(rows: list[dict]) -> dict:
     late = [item for row in rows for item in row["late"]]
     return {
@@ -167,11 +178,12 @@ def counts(rows: list[dict]) -> dict:
         "errors": sum("error" in r for r in rows),
         "misses": sum("receipt_ns" not in r for r in rows),
         "late": len(late),
-        "duplicates": sum(r.get("attempt", 1) > 1 for r in rows + late),
+        "duplicates": sum(r.get("duplicate", False) for r in rows + late),
+        "redeliveries": sum(r.get("attempt", 1) > 1 for r in rows + late),
     }
 
 
-async def steady(group: Cluster, result: dict) -> None:
+async def steady(group: Cluster, result: dict, seen: set[str]) -> None:
     result["before"] = before = await placement(group)
     leader = group.node(before["stream"])
     reader = next(iter(group.others(leader.name)), leader)
@@ -185,7 +197,11 @@ async def steady(group: Cluster, result: dict) -> None:
     result["after"] = await placement(group)
     result["changed"] = before != result["after"]
     rows = result["samples"]
+    record_receipts(result["warmup"] + rows, seen)
     result["counts"] = counts(rows)
+    result["summary"] = {}
+    if result["changed"]:
+        return
     result["summary"] = {
         key: distribution([r[key] for r in rows if "error" not in r], steady=True)
         for key in ("receipt_ms", "ack_ms")
@@ -212,7 +228,29 @@ async def followup(clients: Pair, trial: dict) -> None:
         trial["incomplete"] = "follow-up failed"
 
 
-async def recover(group: Cluster, fault: str, trial: dict) -> None:
+async def restart_probes(leader: Node, trial: dict) -> None:
+    trial["connections"] = []
+    async with asyncio.timeout(HUNG_TEST_GUARD):
+        while True:
+            setup = {}
+            trial["connections"].append(setup)
+            start = monotonic_ns()
+            try:
+                async with pair(leader, leader, setup) as clients:
+                    if await probe(clients, trial["probes"]):
+                        trial.update(setup)
+                        await followup(clients, trial)
+                        return
+            except UNAVAILABLE as exc:
+                if "setup_ms" in setup:
+                    raise
+                setup.update(
+                    error=type(exc).__name__, setup_ms=ms(start, monotonic_ns())
+                )
+            await asyncio.sleep(POLL)
+
+
+async def recover(group: Cluster, fault: str, trial: dict, seen: set[str]) -> None:
     trial.update(fault=fault, probes=[], crashes=[])
     trial["before"] = before = await placement(group)
     leader = group.node(before["stream"])
@@ -220,15 +258,7 @@ async def recover(group: Cluster, fault: str, trial: dict) -> None:
         trial["crashes"].append(await leader.crash())
         trial["restore_ns"] = monotonic_ns()
         await leader.start()
-        async with asyncio.timeout(HUNG_TEST_GUARD):
-            while True:
-                setup = {}
-                trial.setdefault("connections", []).append(setup)
-                async with pair(leader, leader, setup) as clients:
-                    if await probe(clients, trial["probes"]):
-                        trial.update(setup)
-                        await followup(clients, trial)
-                        break
+        await restart_probes(leader, trial)
     else:
         followers = group.others(leader.name)
         target = followers[0] if fault == ELECTION else leader
@@ -247,4 +277,5 @@ async def recover(group: Cluster, fault: str, trial: dict) -> None:
             else:
                 await followers[1].start()
     trial["after"] = await placement(group)
+    record_receipts(trial["probes"], seen)
     trial["counts"] = counts(trial["probes"])
