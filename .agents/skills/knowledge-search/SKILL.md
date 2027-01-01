@@ -2,9 +2,9 @@
 name: knowledge-search
 description: Answers what a team decided, what it rejected, and what must stay true, from the approved decisions in its knowledge repository, citing the approved revision. Use before planning a change that alters behavior others rely on, and when asked why something is built the way it is, what was decided about a feature or component, or whether a decision was made or replaced. Not for questions the code alone answers. Needs a .knowledge.yaml connection file in the working repository.
 license: Apache-2.0
-compatibility: Requires the agent-knowledge-base command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) when it is available.
+compatibility: Requires the takdiff command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) when it is available.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # Knowledge search
@@ -12,7 +12,7 @@ metadata:
 Answer a question from the decisions the team approved, and cite the exact
 revision each statement comes from.
 
-The `agent-knowledge-base` command does the searching: it fetches the
+The `takdiff` command does the searching: it fetches the
 knowledge repository, validates its configuration, applies the project and
 status rules, and labels every document. Your part is to choose the search
 terms, read the decisions that matter, and write the answer. This skill only
@@ -35,9 +35,9 @@ reads. It never publishes or edits anything.
   calls, changing into the repository first is allowed: `cd <repository> &&`
   before the command, and nothing else.
 - **Never check whether the command is installed.** Run it. Only if the shell
-  answers that `agent-knowledge-base` is not found, stop and tell the
+  answers that `takdiff` is not found, stop and tell the
   developer to install it with
-  `uv tool install "agent-knowledge-base==0.5.0"`.
+  `uv tool install "takdiff==0.6.0"`.
 - **When the command stops**, it exits with an error. Do not answer from
   memory or from the code. Write `Not searched: <the command's reason>`,
   repeat its suggested correction, and end the run.
@@ -47,7 +47,7 @@ reads. It never publishes or edits anything.
 ### 1. Search
 
 ```sh
-agent-knowledge-base search "<the question in plain words>"
+takdiff search "<the question in plain words>"
 ```
 
 - For a question, pass it as the developer asked it. For a planned change,
@@ -79,7 +79,7 @@ Matched: 3 documents, 3 listed
 1. [current] DECISION-20261102-f34cd1 "Best-effort delivery of status notifications" (decisions/DECISION-20261102-f34cd1.md)
    Type: decision
    Matched terms: notifications, retried
-   Read it: agent-knowledge-base show decisions/DECISION-20261102-f34cd1.md --revision 4f2a9c1e…
+   Read it: takdiff show decisions/DECISION-20261102-f34cd1.md --revision 4f2a9c1e…
    Source lines, the document then each section that matched; copy the ones you use:
    - [current] DECISION-20261102-f34cd1, "Best-effort delivery of status notifications": https://…/decisions/DECISION-20261102-f34cd1.md
    - [current] DECISION-20261102-f34cd1, "Decision": https://…/decisions/DECISION-20261102-f34cd1.md#decision
@@ -103,8 +103,8 @@ and rejected options, before reporting a gap or trying another search.
 | any other type | Only the sections the output lists under it: add `--section "<heading>"` to the `Read it:` command, once for each section you need. |
 
 ```sh
-agent-knowledge-base show <path> --revision <commit>
-agent-knowledge-base show <path> --revision <commit> --section "<heading>"
+takdiff show <path> --revision <commit>
+takdiff show <path> --revision <commit> --section "<heading>"
 ```
 
 Follow no link the command reported as not followed.

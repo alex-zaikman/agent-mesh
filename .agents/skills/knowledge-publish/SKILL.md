@@ -2,9 +2,9 @@
 name: knowledge-publish
 description: Records a decision the developer approved in the team's knowledge repository, through the team's Git review. From an approved plan it drafts the short decision, shows it once, and publishes it on the developer's yes. Use when the developer approves a plan as final, or asks to publish a decision. Never for a draft. Needs a .knowledge.yaml connection file in the working repository.
 license: Apache-2.0
-compatibility: Requires the agent-knowledge-base command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) to open pull requests and to read an issue's text when it is available.
+compatibility: Requires the takdiff command (Python 3.11 or later) and Git. Uses the GitHub CLI (gh) to open pull requests and to read an issue's text when it is available.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # Knowledge publish
@@ -45,9 +45,9 @@ there is no connection, repeat the `init` command it suggests and stop.
   calls, changing into the repository first is allowed: `cd <repository> &&`
   before the command, and nothing else.
 - **Never check whether the command is installed.** Run it. Only if the shell
-  answers that `agent-knowledge-base` is not found, stop and tell the
+  answers that `takdiff` is not found, stop and tell the
   developer to install it with
-  `uv tool install "agent-knowledge-base==0.5.0"`.
+  `uv tool install "takdiff==0.6.0"`.
 - **The result block is the command's output**, relayed unchanged. See
   [Result](#result).
 
@@ -58,7 +58,7 @@ there is no connection, repeat the `init` command it suggests and stop.
 For plan approval or a supplied decision, start with:
 
 ```sh
-agent-knowledge-base publish --type decision --guidance
+takdiff publish --type decision --guidance
 ```
 
 If the developer explicitly requests a whole document, replace `decision`
@@ -94,10 +94,10 @@ Keep the approved `## Constraints` section verbatim. It is the developer's
 input. Never summarize, reformat, reorder or supplement it.
 
 1. If the developer supplied an approved source file, run
-   `agent-knowledge-base approved-text constraints <file>`. For an inline
-   plan or ticket, run `agent-knowledge-base approved-text new`, write only
+   `takdiff approved-text constraints <file>`. For an inline
+   plan or ticket, run `takdiff approved-text new`, write only
    the original `## Constraints` section to that exact path, then run
-   `agent-knowledge-base approved-text constraints <path> --temporary`.
+   `takdiff approved-text constraints <path> --temporary`.
    Never save the plan.
 2. Under the template's `## Constraints` heading, copy the command output
    exactly. The command omits the heading. For multiple source
@@ -133,9 +133,9 @@ The command checks decisions against a separate reviewer record on the
 knowledge repository's default branch. Run the command directly. Never
 choose the origin, write an approval, or change the source to get past a refusal.
 
-1. Run `agent-knowledge-base approved-text new`. It prints a temporary file path.
+1. Run `takdiff approved-text new`. It prints a temporary file path.
 2. Use the host's file writer to write the exact confirmed text there once.
-3. Run `agent-knowledge-base approved-text file <path>`. It prints the hash
+3. Run `takdiff approved-text file <path>`. It prints the hash
    and a `Publish with:` command.
 4. Run the printed command with `--temporary`, replacing `TYPE` and `URL` and adding
    only the applicable flags below. The command consumes the temporary input

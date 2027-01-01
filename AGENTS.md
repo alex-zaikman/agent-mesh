@@ -75,7 +75,7 @@ patterns consistent with that.
 ## Skills
 
 Shared skills from [alex-zaikman/skills](https://github.com/alex-zaikman/skills)
-and [alex-zaikman/agent-knowledge-base](https://github.com/alex-zaikman/agent-knowledge-base)
+and [alex-zaikman/takdiff](https://github.com/alex-zaikman/takdiff)
 are installed in `.agents/skills/` (Codex) and linked from `.claude/skills/`
 (Claude Code), pinned in `skills-lock.json`. Before starting work, identify,
 read, and apply the skills relevant to the task, and reassess when the work
@@ -192,7 +192,7 @@ This repository is connected to a knowledge repository through
 | --- | --- |
 | Before planning a change that alters behavior others rely on: a design, a public behavior, a guarantee, a default, a limit, a timeout | Run `knowledge-search` once. List the constraints that apply, and name the results that do not. |
 | When the developer approves a plan as final | Pass the plan and its ticket's URL to `knowledge-publish`. It drafts the short decision, shows it once, and publishes it on the developer's yes. |
-| Before implementing an approved plan | Run `agent-knowledge-base list --historical` once and check that each decision the plan cites is marked `[current]`. For one that is not, read what replaced it before going on. |
+| Before implementing an approved plan | Run `takdiff list --historical` once and check that each decision the plan cites is marked `[current]`. For one that is not, read what replaced it before going on. |
 | During pull request review, when a design choice is disputed | Run `knowledge-search` and cite the recorded reasoning. |
 
 What decides a search is what the change does, not what the task is called.

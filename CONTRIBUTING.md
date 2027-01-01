@@ -115,7 +115,7 @@ describes each package and the dependency rules between them, which
 
 The repository ships coding-agent skills from
 [alex-zaikman/skills](https://github.com/alex-zaikman/skills) and
-[alex-zaikman/agent-knowledge-base](https://github.com/alex-zaikman/agent-knowledge-base),
+[alex-zaikman/takdiff](https://github.com/alex-zaikman/takdiff),
 pinned in `skills-lock.json`. They live in `.agents/skills/` (Codex), and
 `.claude/skills/` links to them (Claude Code). They also hold the code and
 test conventions this project follows. A fresh clone already contains them;
@@ -130,7 +130,7 @@ npx skills update    # update, then review and commit the diff
 The knowledge skills use a separately installed CLI. After cloning or
 updating the skills, run the `uv tool install` command in
 [knowledge-publish](.agents/skills/knowledge-publish/SKILL.md) to install
-the matching version. Check it with `agent-knowledge-base --version`.
+the matching version. Check it with `takdiff --version`.
 
 Do not edit files under `.agents/skills/` here. Propose skill changes in
 the source repository named for that skill in `skills-lock.json`.
