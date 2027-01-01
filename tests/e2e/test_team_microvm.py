@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import platform
 from pathlib import Path
+from time import time
 
 import pytest
 
-from tachles import AskError, Team, claude, codex, cursor, microvm
+from tachles import AskError, Team, ask, claude, codex, cursor, microvm
+from tachles.contract.conversation import Budget
+from tachles.spawner import UnresolvedAllocation
+from tests.toolkit.clock import EpochClock, loop_clock
+from tests.toolkit.sandboxes import PeerPlacement, compute
 
 PROVIDER_ENV = {"CODEX_API_KEY": "scripted", "ANTHROPIC_API_KEY": "scripted"}
 
@@ -24,6 +30,100 @@ def apple_silicon() -> bool:
 
 
 class TestTeamMicroVM:
+    async def test_nested_guest_interruption_reaches_the_host(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=EpochClock(time()),
+            )
+
+            @team.entry
+            @team.agent(peers=["worker"])
+            async def lead(text: str) -> str:
+                return await ask("worker", text)
+
+            team.add("worker", codex("sample"), peers=["lead"])
+            async with team:
+                budget = Budget(timeout=5)
+                with loop_clock() as clock:
+                    asking = asyncio.create_task(team.ask("hang", budget=budget))
+                    await peer.started.get()
+                    clock.advance(budget.timeout)
+                    with pytest.raises(AskError, match="worker turn_interrupted"):
+                        await asking
+                    assert await peer.deleted.get() == await peer.created.get()
+                peer.finish.set()
+                assert await team.ask("again") == "again"
+
+    async def test_interrupted_sender_cannot_fail_the_next_delegation(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.after_reply.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=EpochClock(time()),
+            )
+            reviewing = asyncio.Event()
+            release = asyncio.Event()
+
+            @team.entry
+            @team.agent(peers=["worker", "reviewer"])
+            async def lead(text: str) -> str:
+                first = await ask("worker", text)
+                return await ask("reviewer", first)
+
+            @team.agent(peers=["lead"])
+            async def reviewer(text: str) -> str:
+                reviewing.set()
+                await release.wait()
+                return text + " reviewed"
+
+            team.add("worker", codex("sample"), peers=["lead"])
+            async with team:
+                budget = Budget(timeout=5)
+                with loop_clock() as clock:
+                    asking = asyncio.create_task(team.ask("first", budget=budget))
+                    await reviewing.wait()
+                    clock.advance(budget.timeout)
+                    await peer.deleted.get()
+                    release.set()
+                    assert await asking == "first reviewed"
+
+    async def test_concurrent_closers_observe_unconfirmed_stop(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            peer.stop.clear()
+            peer.stop_failed = True
+            team = Team("team", placement=PeerPlacement(backend), env=PROVIDER_ENV)
+            team.add("worker", codex("sample"))
+            asking = asyncio.create_task(team.ask("hang"))
+            await peer.started.get()
+            closing = asyncio.create_task(team.close())
+            try:
+                await peer.stopping.wait()
+                with pytest.raises(AskError, match="worker turn_interrupted"):
+                    await asking
+                with pytest.raises(AskError, match="closing"):
+                    await team.ask("again")
+                another = asyncio.create_task(team.close())
+            finally:
+                peer.stop.set()
+            results = await asyncio.gather(closing, another, return_exceptions=True)
+            for failure in results:
+                assert isinstance(failure, ExceptionGroup)
+                assert failure.subgroup(UnresolvedAllocation) is not None
+            assert peer.deleted.empty()
+
     async def test_linux_or_intel_start_names_apple_silicon(self) -> None:
         if apple_silicon():
             pytest.skip("Apple silicon reports a missing asset instead")

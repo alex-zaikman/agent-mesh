@@ -23,7 +23,9 @@ class ProviderPeer:
 
 
 @asynccontextmanager
-async def provider_peer(*, chunked: bool = False) -> AsyncIterator[ProviderPeer]:
+async def provider_peer(
+    *, chunked: bool = False, payload: bytes = b'{"ok":true}'
+) -> AsyncIterator[ProviderPeer]:
     peer = ProviderPeer("127.0.0.1", 0, chunked=chunked)
 
     async def accept(
@@ -64,7 +66,6 @@ async def provider_peer(*, chunked: bool = False) -> AsyncIterator[ProviderPeer]
             writer.close()
             await writer.wait_closed()
             return
-        payload = b'{"ok":true}'
         if peer.chunked:
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

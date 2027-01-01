@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import logging
 import shutil
+import sys
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
@@ -31,10 +32,12 @@ from tachles.contract.subjects import name_token
 from tachles.contract.trace import DeliveryContext, MessageRef
 from tachles.database.tasks import JOURNAL_DIRECTORY
 from tachles.logs.context import current_delivery, message_context
+from tachles.proc.tasks import join_shutdown
 from tachles.runtimes.handler import require_async_handler
 from tachles.settings.sidecar import SidecarSettings
 from tachles.sidecar.notices import NoticeKind
 from tachles.spawner.agent import Agent, AgentNotice
+from tachles.spawner.errors import ServerExited
 from tachles.spawner.harness import installed_config
 from tachles.spawner.local import on_text
 from tachles.spawner.manager import OWNER
@@ -42,9 +45,6 @@ from tachles.spawner.mesh import Mesh, open_mesh
 from tachles.spawner.placement import (
     Local,
     MicroVMPlacement,
-    factory,
-    prepare_member,
-    require_microvm_assets,
 )
 from tachles.steering.chat import Chat, Decision, Reply, Request, Update, now
 
@@ -81,6 +81,10 @@ _WAIT_SLICE = 0.05
 
 class AskError(Exception):
     """A team ask failed and named its cause."""
+
+
+class TurnInterrupted(AskError):
+    """The matching guest attempt stopped while its caller awaited a reply."""
 
 
 @dataclass(frozen=True)
@@ -149,6 +153,7 @@ class Team:
         self._seen: dict[str, Decimal] = {}
         self._reply: asyncio.Future[str] | None = None
         self._failures: dict[UUID, tuple[str, str]] = {}
+        self._interruptions: dict[tuple[UUID, UUID, str], TurnInterrupted] = {}
         self._causes: dict[UUID, AskError] = {}
         self._failed = asyncio.Event()
         self._turns = 0
@@ -157,6 +162,7 @@ class Team:
         self._host_task: UUID | None = None
         self._store: Path | None = None
         self._owned_store = True
+        self._closing: asyncio.Task[None] | None = None
         self._shutdown: asyncio.Task[None] | None = None
         _RUNNING.add(self)
 
@@ -237,6 +243,7 @@ class Team:
             self._failed = asyncio.Event()
             self._failures.clear()
             self._causes.clear()
+            self._interruptions.clear()
             opened = await mesh.start_task(
                 owner,
                 entry,
@@ -249,7 +256,9 @@ class Team:
                 raise AskError(str(opened.code))
             self._host_task = opened.task_id
             try:
-                reply = await self._await_host(opened)
+                reply = await self._await_host(opened, entry)
+            except TurnInterrupted:
+                raise
             except AskError:
                 leftover = self._turns > 0 and self._remaining(opened.task_id) <= 0
                 if not leftover and (
@@ -311,22 +320,64 @@ class Team:
 
     async def close(self) -> None:
         """Stop the local mesh this team started."""
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+        closing = self._closing
+        cause = sys.exception()
+        try:
+            await join_shutdown(closing)
+        except ServerExited as error:
+            # The foreground group can lose its private broker during cancellation.
+            caller = asyncio.current_task()
+            if (
+                isinstance(cause, asyncio.CancelledError)
+                and caller
+                and caller.cancelling()
+            ):
+                logger.warning("Broker exited during cancellation: %s", error)
+                raise cause from error
+            raise
+        finally:
+            if (
+                self._closing is closing
+                and closing.done()
+                and not closing.cancelled()
+                and closing.exception() is None
+            ):
+                self._closing = None
+
+    async def _close(self) -> None:
         runner = self._steer_runner
         if runner is not None and runner is not asyncio.current_task():
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
-        shutdown = self._shutdown
-        self._shutdown = None
+        # Join any startup already under way. New admissions see _closing.
+        async with self._start_lock:
+            shutdown, self._shutdown = self._shutdown, None
         if shutdown is not None and shutdown is not asyncio.current_task():
             shutdown.cancel()
             await asyncio.gather(shutdown, return_exceptions=True)
+        await self._close_mesh()
+
+    async def _close_mesh(self) -> None:
+        reply = self._reply
+        if (
+            isinstance(self._placement, MicroVMPlacement)
+            and self._host_task is not None
+            and reply is not None
+            and not reply.done()
+        ):
+            reply.set_exception(
+                TurnInterrupted(
+                    f"{self._resolved_entry()} {NoticeKind.TURN_INTERRUPTED} (team closed)"
+                )
+            )
         stack = self._stack
         store = self._store
         self._mesh = None
         self._stack = None
         self._owner = None
         self._store = None
-        self._asking = False
         if stack is not None:
             await stack.aclose()
         ask = self._steer_ask
@@ -348,6 +399,8 @@ class Team:
 
     async def _ensure_started(self) -> None:
         async with self._start_lock:
+            if self._closing is not None:
+                raise AskError("team is closing")
             await self._start_mesh()
 
     async def _start_mesh(self) -> None:
@@ -355,7 +408,7 @@ class Team:
             return
         self._validate()
         if isinstance(self._placement, MicroVMPlacement):
-            self._require_microvm()
+            self._require_microvm(self._placement)
         try:
             executable = ready_server()
         except RuntimeError as error:
@@ -403,18 +456,19 @@ class Team:
                 if isinstance(self._placement, MicroVMPlacement):
                     keys = _provider_env(self._env, member.spec.env)
                     try:
-                        image = await prepare_member(
+                        guest = await self._placement.prepare(
                             member.name,
                             member.spec.harness,
                             store,
                             _role(member),
                             member.spec.skills,
+                            keys,
                         )
                     except (RuntimeError, OSError) as error:
                         raise AskError(str(error)) from error
                     await mesh.spawn(
                         contract,
-                        factory(member.name, image, store, keys),
+                        guest,
                         on_notice=self._notice,
                     )
                     continue
@@ -453,7 +507,9 @@ class Team:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            await self.close()
+            if self._shutdown is asyncio.current_task():
+                self._shutdown = None
+                await self.close()
 
     def _validate(self) -> None:
         if not self._members:
@@ -478,7 +534,7 @@ class Team:
                 _require_skills(member.spec.skills)
         self._resolved_entry()
 
-    def _require_microvm(self) -> None:
+    def _require_microvm(self, placement: MicroVMPlacement) -> None:
         for member in self._members.values():
             spec = member.spec
             if spec is None:
@@ -493,7 +549,7 @@ class Team:
             if spec.harness == "claude" and not keys.get("ANTHROPIC_API_KEY"):
                 raise AskError("ANTHROPIC_API_KEY")
         try:
-            require_microvm_assets()
+            placement.validate()
         except Exception as error:
             raise AskError(str(error)) from error
 
@@ -533,7 +589,26 @@ class Team:
 
     def _notice(self, event: AgentNotice) -> None:
         notice = event.notice
-        if notice.kind != NoticeKind.TURN_FAILED or notice.task_id is None:
+        if notice.task_id is None:
+            return
+        if notice.kind == NoticeKind.TURN_INTERRUPTED:
+            member = self._members.get(event.name)
+            if (
+                isinstance(self._placement, MicroVMPlacement)
+                and member is not None
+                and member.spec is not None
+                and notice.envelope_id is not None
+                and notice.reply_owed is not False
+                and self._asking
+            ):
+                key = (notice.task_id, notice.envelope_id, event.name)
+                self._interruptions.setdefault(
+                    key,
+                    TurnInterrupted(f"{event.name} {notice.kind} ({notice.reason})"),
+                )
+                self._failed.set()
+            return
+        if notice.kind != NoticeKind.TURN_FAILED:
             return
         reason = notice.reason or str(notice.kind)
         self._failures[notice.task_id] = (event.name, reason)
@@ -619,13 +694,21 @@ class Team:
         finally:
             _CURRENT.reset(token)
 
-    async def _await_host(self, opened: SendReceipt) -> str:
+    def _check_interruption(self, sent: SendReceipt, peer: str) -> None:
+        interruption = self._interruptions.pop(
+            (sent.task_id, sent.message_id, peer), None
+        )
+        if interruption is not None:
+            raise interruption
+
+    async def _await_host(self, opened: SendReceipt, entry: str) -> str:
         reply = self._reply
         if reply is None or self._mesh is None:
             raise AskError("team is not running")
         while True:
             if reply.done():
                 return reply.result()
+            self._check_interruption(opened, entry)
             if opened.task_id in self._failures or opened.task_id in self._causes:
                 raise self._task_error(opened.task_id)
             remaining = self._remaining(opened.task_id)
@@ -733,6 +816,7 @@ async def ask(peer: str, text: str) -> str:
 
 async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
     while True:
+        state.team._check_interruption(sent, peer)
         if sent.task_id in state.team._failures or sent.task_id in state.team._causes:
             raise state.team._task_error(sent.task_id)
         remaining = state.team._remaining(sent.task_id)

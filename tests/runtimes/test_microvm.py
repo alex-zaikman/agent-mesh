@@ -18,8 +18,9 @@ from tachles.runtimes.sandbox import (
 )
 from tachles.runtimes.vfkit import Assets
 from tachles.runtimes.vm_owner import Outcome
-from tachles.sidecar.sandbox import recover
+from tachles.sidecar.sandbox import finish_attempt, recover
 from tachles.spawner.microvm import MicroVM
+from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.vm.assets import stage
 from tests.toolkit.vm.recovery import interrupted
 
@@ -200,3 +201,40 @@ def test_provider_keys_enable_the_provider_socket(tmp_path: Path) -> None:
     )
     assert vm.assets.provider is True
     assert vm.keys == {"OPENAI_API_KEY": "scripted"}
+
+
+async def test_proxy_drain_cannot_delay_deletion_or_undo_it(runtime):
+    vm = await interrupted(runtime, evidence=Outcome.EXITED)
+    loop = asyncio.get_running_loop()
+    drain = loop.create_future()
+    finishing = asyncio.create_task(
+        finish_attempt(vm, loop.time() + HUNG_TEST_GUARD, proxy_drain=drain)
+    )
+    try:
+        async with asyncio.timeout(HUNG_TEST_GUARD):
+            while await runtime.store.pending():
+                await asyncio.sleep(0)
+        assert not vm.job.directory.exists()
+        assert not finishing.done()
+    finally:
+        if not drain.done():
+            drain.set_exception(ConnectionResetError())
+        with pytest.raises(ConnectionResetError):
+            await finishing
+    assert vm.allocation.result == AllocationResult.DELETED
+    assert not vm.allocation.unresolved
+
+
+async def test_missing_receipt_and_proxy_failure_preserve_both_causes(runtime):
+    vm = await interrupted(runtime)
+    loop = asyncio.get_running_loop()
+    drain = loop.create_future()
+    drain.set_exception(ConnectionResetError())
+    with pytest.raises(UnresolvedAllocation) as failed:
+        await finish_attempt(vm, loop.time(), proxy_drain=drain)
+    causes = failed.value.__cause__
+    assert isinstance(causes, BaseExceptionGroup)
+    assert causes.subgroup(ConnectionResetError)
+    assert causes.subgroup(UnresolvedAllocation)
+    [pending] = await runtime.store.pending()
+    assert pending.unresolved and not pending.released and vm.job.directory.exists()

@@ -34,11 +34,16 @@ with socket.socket(socket.AF_UNIX) as client:
 
 
 def factory(
-    state: Path, name: str, *, sample: tuple[str, str] | None = None
+    state: Path,
+    name: str,
+    *,
+    sample: tuple[str, str] | None = None,
+    keys: dict[str, str] | None = None,
 ) -> MicroVM:
     """Run the sample with its step ("ask" or "refused") and that step's target."""
     return MicroVM(
         state=state / name,
+        keys=keys,
         workspace=ASSETS / f"{name}.img",
         vfkit=ASSETS / "vfkit",
         kernel=ASSETS / "kernel",
@@ -72,7 +77,7 @@ def watch(job, events):
                 flags=select.KQ_EV_ADD,
                 fflags=select.KQ_NOTE_EXIT,
             )
-            for pid in (child, vm)
+            for pid in (owner, child, vm)
         ],
         0,
     )
@@ -81,9 +86,9 @@ def watch(job, events):
 
 async def stopped(events):
     start = time.monotonic()
-    for _ in range(2):
+    for _ in range(3):
         assert await run_blocking(events.control, [], 1, 15), "orphaned compute"
-    print("both processes exited", round(time.monotonic() - start, 3), flush=True)
+    print("owner and compute exited", round(time.monotonic() - start, 3), flush=True)
 
 
 async def failed_boot(state: Path) -> None:
