@@ -49,6 +49,7 @@ class Notice:
     operation_id: UUID | None = None
     used: float | None = None
     conversation_id: UUID | None = None
+    reply_owed: bool | None = None
 
     @classmethod
     def unanswered(cls, wake: Received) -> Notice:

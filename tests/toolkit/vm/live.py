@@ -22,7 +22,7 @@ from tachles.settings.sidecar import SidecarSettings
 from tachles.spawner import SpawnContract, open_mesh
 from tachles.spawner.declare import RESULT_APPENDIX
 from tachles.spawner.local import on_text
-from tachles.spawner.placement import factory, prepare_member
+from tachles.spawner.placement import microvm
 from tachles.spawner.telemetry import configure_telemetry
 from tachles.telemetry import names
 from tests.toolkit.otlp import receiver, trace_spans
@@ -32,19 +32,20 @@ from tests.toolkit.vm.tap import TapLoop
 
 
 async def turn(harness, root, results, attempts):
-    image = await prepare_member(
+    keys = {
+        key: os.environ[key]
+        for key in (*OPENAI_KEYS, *ANTHROPIC_KEYS)
+        if os.getenv(key)
+    }
+    runtime = await microvm().prepare(
         "worker",
         harness,
         root,
         "Use send_message to reply with ok to source. Peers: source.\n"
         + RESULT_APPENDIX,
         (),
+        keys,
     )
-    keys = {
-        key: os.environ[key]
-        for key in (*OPENAI_KEYS, *ANTHROPIC_KEYS)
-        if os.getenv(key)
-    }
     reply = asyncio.Event()
 
     async def received(text):
@@ -60,7 +61,7 @@ async def turn(harness, root, results, attempts):
         )
         worker = await mesh.spawn(
             SpawnContract("worker", ["source"], durable=False),
-            factory("worker", image, root, keys),
+            runtime,
         )
 
         def observe(host):

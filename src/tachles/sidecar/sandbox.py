@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
@@ -15,6 +16,7 @@ from tachles.contract.relay import Start
 from tachles.credentials.grants import Grant, GrantDenied
 from tachles.credentials.proxy import ProviderProxy
 from tachles.logs.context import message_context
+from tachles.proc.tasks import join_shutdown
 from tachles.runtimes.lifecycle import join_operation
 from tachles.runtimes.microvm import MicroVMRuntime
 from tachles.runtimes.sandbox import (
@@ -80,6 +82,33 @@ async def cleanup(
         raise UnresolvedAllocation(sandbox.allocation.name) from error
 
 
+async def finish_attempt(
+    sandbox: Sandbox,
+    deadline: float,
+    grants: Grants | None = None,
+    grant: Grant | None = None,
+    proxy_drain: Awaitable[None] | None = None,
+) -> None:
+    """Join both resources without letting a proxy failure cancel compute cleanup."""
+    remaining = max(0, deadline - asyncio.get_running_loop().time())
+    if proxy_drain is None:
+        await cleanup(sandbox, remaining, grants, grant)
+        return
+    stop = asyncio.create_task(cleanup(sandbox, remaining, grants, grant))
+    try:
+        async with asyncio.timeout_at(deadline):
+            await proxy_drain
+    except BaseException as proxy_error:
+        try:
+            await join_shutdown(stop)
+        except UnresolvedAllocation as error:
+            raise UnresolvedAllocation(sandbox.allocation.name) from BaseExceptionGroup(
+                "compute and provider cleanup failed", [error, proxy_error]
+            )
+        raise
+    await join_shutdown(stop)
+
+
 async def recover(
     runtime: SandboxRuntime, timeout: float, grants: Grants | None = None
 ) -> None:
@@ -117,6 +146,7 @@ class DedicatedTurns:
         self.draining: asyncio.Task[None] | None = None
         self.cancelled = False
         self.deadline = 0.0
+        self.stop_by: float | None = None
 
     @property
     def attempt(self) -> UUID | None:
@@ -131,7 +161,7 @@ class DedicatedTurns:
             and asyncio.get_running_loop().time() < self.deadline
         )
 
-    def interrupt(self) -> bool:
+    def interrupt(self, deadline: float | None = None) -> bool:
         if self.active is None:
             return False
         if self.cancelled:
@@ -139,6 +169,11 @@ class DedicatedTurns:
         if not self.work or self.work.done():
             return False
         self.cancelled = True
+        self.stop_by = (
+            deadline
+            if deadline is not None
+            else asyncio.get_running_loop().time() + self.settings.shutdown_timeout
+        )
         self.active.interrupt()
         self.work.cancel()
         return True
@@ -162,6 +197,7 @@ class DedicatedTurns:
             loop.time() + min(window.remaining, self.settings.turn_timeout),
             self.link.delivery_deadline or float("inf"),
         )
+        self.stop_by = None
         self.link.turn_active = True
         self.link.ready.clear()
         self.cancelled = False
@@ -180,6 +216,7 @@ class DedicatedTurns:
             self._execute(sandbox, item.envelope.task_id, window.profile, delivery)
         )
         outcome = Settlement.RETRY
+        pending: Notice | None = None
         try:
             await self.work
             outcome = Settlement.ACK
@@ -204,42 +241,70 @@ class DedicatedTurns:
             )
             if self.diagnostics:
                 self.diagnostics.outcome(kind, error)
-            self.report(
-                Notice.from_failure(
-                    kind,
-                    error,
-                    envelope_id=item.envelope.id,
-                    task_id=item.envelope.task_id,
-                    operation_id=item.envelope.operation_id,
-                )
+            notice = Notice.from_failure(
+                kind,
+                error,
+                envelope_id=item.envelope.id,
+                task_id=item.envelope.task_id,
+                operation_id=item.envelope.operation_id,
             )
+            if (
+                kind == NoticeKind.TURN_INTERRUPTED
+                and self.link.reply_required
+                and self.link.wake is not None
+            ):
+                pending = notice
+            else:
+                self.report(notice)
         finally:
             self.work = None
             self.link.withdraw(item)
-            self.link.wake = None
             try:
-                if self.proxy is not None:
-                    await self.proxy.close()
-                    self.proxy = None
-                await cleanup(
-                    sandbox, self.settings.shutdown_timeout, self.grants, self.grant
-                )
+                await self._finish(sandbox, pending)
             except UnresolvedAllocation:
                 unresolved = True
                 self.link.settle(Settlement.LEAVE_PENDING)
                 raise
             finally:
-                if self.draining is not None:
-                    await join_operation(self.draining)
-                    self.draining = None
                 if self.diagnostics:
                     self.diagnostics.finish(unresolved)
                     self.diagnostics = None
                 self.active = None
+                self.link.wake = None
+                self.proxy = None
+                self.draining = None
             delivery.success = outcome == Settlement.ACK
             self.link.settle(outcome)
             self.link.turn_active = False
             self.link.notify()
+
+    async def _finish(self, sandbox: Sandbox, pending: Notice | None) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = (
+            self.stop_by
+            if self.stop_by is not None
+            else min(loop.time(), self.deadline) + self.settings.shutdown_timeout
+        )
+        # Close the control socket before either network or journal drain can block.
+        sandbox.interrupt()
+        finishing = asyncio.create_task(
+            finish_attempt(
+                sandbox,
+                deadline,
+                self.grants,
+                self.grant,
+                self.proxy.close() if self.proxy else None,
+            )
+        )
+        try:
+            if self.draining is not None:
+                await join_operation(self.draining)
+            if pending is not None and self.link.wake is not None:
+                self.report(
+                    replace(pending, reply_owed=self.link.owes_reply(self.link.wake))
+                )
+        finally:
+            await join_shutdown(finishing)
 
     async def _execute(
         self, sandbox: Sandbox, task: UUID, profile: str | None, delivery: DeliveryScope

@@ -35,6 +35,7 @@ class Supervisor:
         self._observer = observer
         self._stopped = stopped
         self.disconnected = False
+        self.shutdown_deadline: float | None = None
         self._on_replacement = on_replacement
         self._generation: Generation | None = Generation(stopped, self.report)
         self._retry = asyncio.Event()
@@ -92,7 +93,7 @@ class Supervisor:
     def stop(self, owner: asyncio.Task[None], link: AgentLink) -> None:
         """Unblock the owner wherever it is waiting."""
         if self._generation and self._generation.dedicated:
-            self._generation.dedicated.interrupt()
+            self._generation.dedicated.interrupt(self.shutdown_deadline)
         if self._generation is not None and self._generation.entering:
             owner.cancel()
         self._retry.set()

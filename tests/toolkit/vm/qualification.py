@@ -12,6 +12,7 @@ from tests.toolkit.meshes import Participant
 from tests.toolkit.servers import pinned
 from tests.toolkit.vm.assets import ASSETS
 from tests.toolkit.vm.check import crash_owner, crash_worker, factory, failed_boot
+from tests.toolkit.vm.teardown import run_case
 
 
 async def qualify(state: Path) -> None:
@@ -112,6 +113,8 @@ async def main():
             await redelivery(Path(directory) / "retry")
             await crash_worker(Path(directory) / "worker")
             await crash_owner(Path(directory) / "owner")
+        for case in ("guard", "waiter", "close", "interrupt"):
+            await run_case(Path(directory) / case, case)
         assert before == list(map(digest, images))
 
 
