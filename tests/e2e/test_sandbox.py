@@ -802,12 +802,9 @@ class TestDedicatedTurns:
             worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
             peer.relay = "silent"
             receipt = require_receipt(await source.send("worker", "work"))
-            notice = (await notices.get()).notice
-            assert (notice.kind, notice.reason, notice.envelope_id) == (
-                NoticeKind.TURN_FAILED,
-                NO_REPLY,
-                receipt.message_id,
-            )
+            event = await notices.get()
+            assert_delivery_notice(event, NoticeKind.TURN_FAILED, receipt)
+            assert event.notice.reason == NO_REPLY
             await worker.stop()
 
     async def test_cleanup_after_delivery_deadline_leaves_work_pending(
