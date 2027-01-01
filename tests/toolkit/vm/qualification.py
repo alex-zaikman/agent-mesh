@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tachles.contract import presets
 from tachles.contract.protocol import Reason, Refused
 from tachles.runtimes.vfkit import Job, digest
 from tachles.spawner import SpawnContract, open_mesh
@@ -20,9 +21,9 @@ async def qualify(state: Path) -> None:
         workers = [
             await mesh.spawn(
                 SpawnContract(name, can_talk_to=["requester"]),
-                factory(state, name, sample=True),
+                factory(state, name, sample=("refused", peer)),
             )
-            for name in "ab"
+            for name, peer in ("ab", "ba")
         ]
         refused = await source.send("a", "blocked", credential_profile="private")
         assert isinstance(refused, Refused) and refused.code == Reason.PERMISSION
@@ -48,13 +49,39 @@ async def qualify(state: Path) -> None:
             await worker.stop()
 
 
+async def ask(state: Path) -> None:
+    async with open_mesh(pinned()) as mesh:
+        source = Participant()
+        await source.spawn(mesh, "requester", durable=False, can_talk_to=["a"])
+        workers = [
+            await mesh.spawn(
+                SpawnContract("a", can_talk_to=["requester", "b"]),
+                factory(state, "a", sample=("ask", "b")),
+            ),
+            await mesh.spawn(
+                SpawnContract("b", can_talk_to=["a"]),
+                factory(state, "b", sample=("refused", "requester")),
+            ),
+        ]
+        receipt = await source.send(
+            "a", "asked", delegates={"a": presets.request_reply()}
+        )
+        assert await source.next() == "asked"
+        assert (await source.messages.get()).in_reply_to == receipt.message_id
+        while any(worker.active_turn_id for worker in workers):
+            await asyncio.sleep(0.1)
+        for worker in workers:
+            await worker.stop()
+        print("guest asked its peer guest", flush=True)
+
+
 async def redelivery(state: Path):
     async with open_mesh(pinned(jetstream=True)) as mesh:
         source = Participant()
         await source.spawn(mesh, "requester", can_talk_to=["a"])
         worker = await mesh.spawn(
             SpawnContract("a", durable=True, can_talk_to=["requester"]),
-            factory(state, "a", sample=True),
+            factory(state, "a", sample=("refused", "b")),
         )
         receipt = await source.send("a", "retry")
         while not (attempt := worker.active_turn_id):
@@ -81,6 +108,7 @@ async def main():
         async with asyncio.timeout(150):
             await failed_boot(Path(directory) / "boot")
             await qualify(Path(directory))
+            await ask(Path(directory) / "ask")
             await redelivery(Path(directory) / "retry")
             await crash_worker(Path(directory) / "worker")
             await crash_owner(Path(directory) / "owner")
