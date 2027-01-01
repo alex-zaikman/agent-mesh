@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from tachles.bridge.client import connect
 from tachles.database.tasks import JournalUnavailable, Kind
-from tachles.sidecar.tasks import open_tasks
+from tachles.sidecar.tasks import Tasks, open_tasks
 from tachles.spawner import Action
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.conversations import refuse_journal_updates
@@ -23,7 +26,7 @@ from tests.toolkit.journal import (
     read_task,
     reject_write,
 )
-from tests.toolkit.management import manager_wake
+from tests.toolkit.management import broken_view, manager_wake
 from tests.toolkit.processes import guard_process_test
 
 
@@ -212,33 +215,37 @@ async def test_release_finishes_when_view_refresh_fails(tmp_path: Path) -> None:
         for name in ("worker", "other"):
             child = await manager.client.manage(Action.SPAWN, manager.request(name))
             assert child.result == "ok"
-        manager.view.unlink()
-        manager.view.mkdir()
-        with pytest.raises(ExceptionGroup, match="view update failed"):
+        with (
+            broken_view(manager.view),
+            pytest.raises(ExceptionGroup, match="view update failed"),
+        ):
             await manager.team.release_children(manager.task_id)
-        manager.view.rmdir()
         assert await manager.roster() == []
 
 
-@pytest.mark.parametrize("refresh_error", [False, True])
+@pytest.mark.parametrize(
+    ("view", "refresh_error"), [(nullcontext, False), (broken_view, True)]
+)
 @guard_process_test
 async def test_release_cancellation_waits_for_seal_and_retirement(
-    tmp_path: Path, refresh_error: bool, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    view: Callable[[Path], AbstractContextManager[object]],
+    refresh_error: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async with manager_wake(tmp_path) as manager:
         assert (
             await manager.client.manage(Action.SPAWN, manager.request())
         ).result == "ok"
-        if refresh_error:
-            manager.view.unlink()
-            manager.view.mkdir()
-        with refuse_journal_updates(tmp_path), pytest.raises(asyncio.CancelledError):
+        with (
+            view(manager.view),
+            refuse_journal_updates(tmp_path),
+            pytest.raises(asyncio.CancelledError),
+        ):
             await cancel_waiter(
                 manager.team.tasks, manager.team.release_children(manager.task_id)
             )
-        if refresh_error:
-            manager.view.rmdir()
-            assert "ExceptionGroup" in caplog.text
+        assert ("ExceptionGroup" in caplog.text) is refresh_error
         assert await manager.roster() == []
         assert (
             await manager.client.manage(Action.SPAWN, manager.request("other"))
@@ -247,23 +254,25 @@ async def test_release_cancellation_waits_for_seal_and_retirement(
         assert read_task(manager.team.tasks, manager.task_id).sealed
 
 
-@pytest.mark.parametrize("fault", ["conflict", "lost_ack"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(partial(miss_guards, skip=1), id="conflict"),
+        pytest.param(partial(lost_ack, number=2), id="lost_ack"),
+    ],
+)
 @guard_process_test
 async def test_manager_finish_commits_one_child_and_one_result(
-    tmp_path: Path, fault: str
+    tmp_path: Path, fault: Callable[[Tasks], AbstractContextManager[None]]
 ) -> None:
     async with manager_wake(tmp_path) as manager:
         owner = manager.team.tasks
         request = manager.request()
-        injection = (
-            miss_guards(owner, skip=1)
-            if fault == "conflict"
-            else lost_ack(owner, number=2)
-        )
-        with injection:
+        with fault(owner):
             result = await manager.client.manage(Action.SPAWN, request)
         assert result.result == "ok"
         assert await manager.client.manage(Action.SPAWN, request) == result
+        assert len(manager.starts) == 1
         assert await manager.roster() == [result.launch_id]
         task = read_task(owner, manager.task_id)
         assert task.bindings == {"worker": result.launch_id}
@@ -296,16 +305,17 @@ async def test_failed_promotion_hides_child_while_rollback_waits(
     async with manager_wake(tmp_path) as manager:
         request = manager.request()
         owner = manager.team.tasks
-        manager.view.unlink()
-        manager.view.mkdir()
-        async with hold_commit(owner, number=3) as rollback:
-            call = asyncio.create_task(manager.client.manage(Action.SPAWN, request))
-            await rollback.wait()
-            assert [agent.name for agent in manager.team.members] == ["manager"]
-            assert not owner.authorities["worker"].ready
-            assert not owner._tasks[manager.task_id].bindings
-            manager.view.rmdir()
-        assert (await call).result == "unconfirmed"
+        async with (
+            asyncio.TaskGroup() as group,
+            hold_commit(owner, number=3) as rollback,
+        ):
+            with broken_view(manager.view):
+                call = group.create_task(manager.client.manage(Action.SPAWN, request))
+                await rollback.wait()
+                assert [agent.name for agent in manager.team.members] == ["manager"]
+                assert not owner.authorities["worker"].ready
+                assert not owner._tasks[manager.task_id].bindings
+        assert call.result().result == "unconfirmed"
         assert await manager.roster() == []
         task = read_task(owner, manager.task_id)
         assert not task.bindings and "worker" not in task.delegates
@@ -318,15 +328,15 @@ async def test_failed_promotion_and_rollback_leave_name_reusable(
 ) -> None:
     async with manager_wake(tmp_path) as manager:
         request = manager.request()
-        manager.view.unlink()
-        manager.view.mkdir()
-        with reject_write(
-            tmp_path / "store", "INSERT ON task_entries WHEN NEW.kind='reverse'"
+        with (
+            broken_view(manager.view),
+            reject_write(
+                tmp_path / "store", "INSERT ON task_entries WHEN NEW.kind='reverse'"
+            ),
         ):
             assert (
                 await manager.client.manage(Action.SPAWN, request)
             ).result == "unconfirmed"
-        manager.view.rmdir()
         assert await manager.roster() == []
         assert (
             await manager.client.manage(Action.SPAWN, request)

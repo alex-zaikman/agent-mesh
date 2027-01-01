@@ -6,6 +6,8 @@ import asyncio
 import gc
 import sys
 import weakref
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -171,9 +173,18 @@ async def test_retained_admissions_and_expiry(
             assert all(ref() is None for ref in refs)
 
 
-@pytest.mark.parametrize("withdraw", [True, False])
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        (asyncio.Event.clear, pytest.raises(BridgeClosed)),
+        (asyncio.Event.set, nullcontext()),
+    ],
+)
 async def test_inflight_attachment_survives_save_and_conflict_until_failed_handoff(
-    tmp_path: Path, recording: Capture, withdraw: bool
+    tmp_path: Path,
+    recording: Capture,
+    change: Callable[[asyncio.Event], None],
+    outcome: AbstractContextManager[object],
 ) -> None:
     async with open_tasks(tmp_path) as owner:
         generation = LinkGeneration()
@@ -192,12 +203,8 @@ async def test_inflight_attachment_survives_save_and_conflict_until_failed_hando
                 await writing.wait()
                 scope.attach()
                 owner.abandon(parent)
-                if withdraw:
-                    enabled.clear()
-            if withdraw:
-                with pytest.raises(BridgeClosed):
-                    await pending
-            else:
+                change(enabled)
+            with outcome:
                 await pending
             conflict(tmp_path, root.operation_id)
             await owner.admit(incoming(item.envelope), WORKER, lambda: True, wake=True)

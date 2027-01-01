@@ -28,6 +28,8 @@ from tachles.contract.trace import TraceId
 from tachles.logs.context import trace_or_new
 from tachles.telemetry.context import Parent
 
+OPERATION_SEPARATOR = ":"
+
 
 class Duplicate(StrEnum):
     COPY = "duplicate"
@@ -47,7 +49,7 @@ class Opening(BaseModel):
 
 
 def operation_key(sender: str | UUID, operation: UUID) -> str:
-    return f"{sender}:{operation}"
+    return f"{sender}{OPERATION_SEPARATOR}{operation}"
 
 
 def envelope_digest(payload: bytes) -> str:
@@ -155,6 +157,17 @@ class Admission(BaseModel):
     worker: str
     message_id: UUID
     hops: int
+
+    def duplicate(self, item: Incoming | Admission) -> Duplicate | None:
+        if (
+            not item.consumer
+            or self.consumer != item.consumer
+            or self.sequence != item.sequence
+        ):
+            return Duplicate.COPY
+        if self.attempt >= item.attempt:
+            return Duplicate.STALE
+        return None
 
 
 class Incoming(BaseModel):
@@ -380,15 +393,8 @@ class Task(BaseModel):
         self, item: Incoming, step: Publication, worker: str
     ) -> Reason | Duplicate | None:
         _, previous, branch_id = self.delivery(item, step, worker)
-        if previous:
-            if (
-                not item.consumer
-                or previous.consumer != item.consumer
-                or previous.sequence != item.sequence
-            ):
-                return Duplicate.COPY
-            if previous.attempt >= item.attempt:
-                return Duplicate.STALE
+        if previous and (duplicate := previous.duplicate(item)):
+            return duplicate
         branch = self.branches[branch_id] if branch_id else None
         if branch and not previous:
             to_worker = step.sender == branch.requester

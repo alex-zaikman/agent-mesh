@@ -21,6 +21,7 @@ from tachles.contract.errors import ProtocolError
 from tachles.contract.protocol import Reason, Received, SendReceipt, Sent
 from tachles.contract.spawn import SpawnContract
 from tachles.database.tasks import JournalUnavailable
+from tachles.database.tasks import Kind as EntryKind
 from tachles.sidecar.reservation import WAKE_CONTEXT_ALLOWANCE
 from tachles.sidecar.tasks import Preparation, open_tasks
 from tests.toolkit.clock import Clock
@@ -40,10 +41,30 @@ from tests.toolkit.conversations import (
     reserve,
     retiring_sender,
 )
-from tests.toolkit.journal import cancel_at_failed_read, conflict
+from tests.toolkit.journal import cancel_at_failed_read, conflict, disk
 
 
 class TestTasks:
+    async def test_redelivery_requires_a_consumer_on_restore(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, opening())
+            for attempt in (1, 2):
+                result = await owner.admit(
+                    incoming(message, attempt), WORKER, lambda: True, wake=True
+                )
+                assert isinstance(result, Received)
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,'$.change.delivery.consumer',NULL) WHERE kind=?",
+                (EntryKind.ADMIT,),
+            )
+            assert changed.rowcount == 2
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored a redelivery without a consumer")
+
     async def test_cancelled_expiry_lookup_can_retry_opening(
         self, tmp_path: Path
     ) -> None:

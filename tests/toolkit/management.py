@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -49,6 +49,7 @@ class Manager:
     view: Path
     stopping: asyncio.Event
     stopped: asyncio.Event
+    starts: list[Path]
     stops: list[Path]
 
     async def operate(
@@ -90,6 +91,16 @@ class Manager:
         return [child.launch_id for child in result.children]
 
 
+@contextmanager
+def broken_view(view: Path) -> Iterator[None]:
+    view.unlink()
+    view.mkdir()
+    try:
+        yield
+    finally:
+        view.rmdir()
+
+
 @asynccontextmanager
 async def manager_wake(
     root: Path, *, timeout: float = 60, capacity: int = 2, fail_stop: bool = False
@@ -110,11 +121,13 @@ async def manager_wake(
     stopping = asyncio.Event()
     stopped = asyncio.Event()
     stopped.set()
+    starts: list[Path] = []
     stops: list[Path] = []
 
     @asynccontextmanager
     async def start_worker(path: Path) -> AsyncGenerator[StartedRuntime]:
         async with worker.start(path) as runtime:
+            starts.append(path)
             starting.set()
             await ready.wait()
             yield runtime
@@ -179,6 +192,7 @@ async def manager_wake(
                     views["manager"],
                     stopping,
                     stopped,
+                    starts,
                     stops,
                 )
             finally:

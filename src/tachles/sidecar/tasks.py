@@ -269,6 +269,11 @@ class Tasks:
 
     async def confirm_remote(self, name: str, wake: Received) -> bool:
         async with self._lock:
+            try:
+                await self._ledger.resolve(wake.task_id)
+            except JournalUnavailable:
+                logger.warning("remote approval unavailable during task recovery")
+                return False
             return self.live_remote(name, wake, consent=True)
 
     def _route(

@@ -199,6 +199,13 @@ async def cancel_at_failed_read[T](owner: Tasks, work: Coroutine[Any, Any, T]) -
         event.remove(engine, "before_cursor_execute", fail)
 
 
+async def await_commit[T](
+    _: Tasks, work: Coroutine[Any, Any, T], *, fault: AbstractContextManager[None]
+) -> None:
+    with fault:
+        await work
+
+
 async def cancel_at_commit[T](
     owner: Tasks,
     work: Coroutine[Any, Any, T],
@@ -206,32 +213,39 @@ async def cancel_at_commit[T](
     number: int = 1,
     fault: AbstractContextManager[None] | None = None,
 ) -> None:
-    async with asyncio.timeout(HUNG_TEST_GUARD):
-        with ExitStack() as stack:
-            async with hold_commit(owner, number=number) as entered:
-                if fault:
-                    stack.enter_context(fault)
-                caller = asyncio.create_task(work)
-                await entered.wait()
-                caller.cancel()
-            await caller
+    with closing(work), ExitStack() as stack:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            asyncio.TaskGroup() as group,
+            hold_commit(owner, number=number) as entered,
+        ):
+            if fault:
+                stack.enter_context(fault)
+            caller = group.create_task(work)
+            await entered.wait()
+            caller.cancel()
+    caller.result()
 
 
 async def cancel_waiter[T](owner: Tasks, work: Coroutine[Any, Any, T]) -> None:
     """An unrelated task holds the lock until the caller has been cancelled."""
-    async with asyncio.timeout(HUNG_TEST_GUARD):
-        async with hold_commit(owner) as entered:
-            writer = asyncio.create_task(reserve(owner, opening()))
+    with closing(work):
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            asyncio.TaskGroup() as group,
+            hold_commit(owner) as entered,
+        ):
+            writer = group.create_task(reserve(owner, opening()))
             await entered.wait()
-            caller = asyncio.create_task(work)
+            caller = group.create_task(work)
             while not owner._lock._waiters:
                 if caller.done():
                     caller.result()
                     raise AssertionError("operation completed without waiting")
                 await asyncio.sleep(0)
             caller.cancel()
-        await writer
-        await caller
+    writer.result()
+    caller.result()
 
 
 def publishing_link(

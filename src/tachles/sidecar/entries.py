@@ -14,6 +14,7 @@ from tachles.contract.subjects import AgentName, agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.database.tasks import Entry, Head, Kind
 from tachles.sidecar.state import (
+    OPERATION_SEPARATOR,
     Admission,
     Incoming,
     MutationPhase,
@@ -186,12 +187,7 @@ class Admit(Record):
             != delivery_key(step.message_id, delivery.worker, self.group, step.subject)
         ):
             raise ValueError("delivery identity mismatch")
-        if prior and (
-            delivery.branch != prior.branch
-            or delivery.attempt <= prior.attempt
-            or delivery.consumer != prior.consumer
-            or delivery.sequence != prior.sequence
-        ):
+        if prior and (delivery.branch != prior.branch or prior.duplicate(delivery)):
             raise ValueError("invalid redelivery")
         if step.branch and delivery.branch != step.branch:
             raise ValueError("wrong delivery branch")
@@ -207,7 +203,7 @@ class Reserve(Record):
         return Kind.RESERVE
 
     def apply(self, task: Task) -> None:
-        operation = UUID(self.key.partition(":")[2])
+        operation = UUID(self.key.partition(OPERATION_SEPARATOR)[2])
         if (
             self.key in task.mutations
             or self.record.phase != MutationPhase.RESERVED

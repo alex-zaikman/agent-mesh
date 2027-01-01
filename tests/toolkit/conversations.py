@@ -13,11 +13,24 @@ from uuid import UUID, uuid7
 
 import pytest
 
-from tachles.contract.conversation import Budget, Conversation, Role, Status
+from tachles.contract.conversation import Budget, Conversation, Kind, Role, Status
 from tachles.contract.envelope import Envelope, encode_envelope
-from tachles.contract.protocol import Reason, Received, Refused, Send, SendReceipt
+from tachles.contract.protocol import (
+    Delegation,
+    Reason,
+    Received,
+    Refused,
+    Send,
+    SendReceipt,
+)
 from tachles.contract.spawn import SpawnContract
-from tachles.sidecar.state import Incoming, Opening, Reserved, envelope_digest
+from tachles.sidecar.state import (
+    Duplicate,
+    Incoming,
+    Opening,
+    Reserved,
+    envelope_digest,
+)
 from tachles.sidecar.tasks import Tasks, open_tasks
 from tachles.spawner import presets
 from tachles.telemetry import context as ot
@@ -131,7 +144,9 @@ async def admit_traced_opening(owner: Tasks) -> tuple[UUID, Opening, Received]:
     return identity, task, parent
 
 
-def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
+def reply(
+    parent: Received, kind: str | Delegation, operation: UUID | None = None
+) -> Send:
     return Send(
         id=1,
         payload="reply",
@@ -140,6 +155,27 @@ def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
         in_reply_to=parent.id,
         action=kind,
     )
+
+
+type LaterSave = Callable[
+    [Tasks, Envelope, Received], Awaitable[Reason | Duplicate | None]
+]
+
+
+async def refuse_revision(owner: Tasks, _: Envelope, parent: Received) -> Reason:
+    denied = await owner.reserve(reply(parent, Kind.REVISION), WORKER, lambda: True)
+    assert isinstance(denied.receipt, Refused)
+    return denied.receipt.code
+
+
+async def repeat_admission(owner: Tasks, message: Envelope, _: Received) -> Duplicate:
+    result = await owner.admit(incoming(message), WORKER, lambda: True, wake=False)
+    assert isinstance(result, Duplicate)
+    return result
+
+
+async def seal_task(owner: Tasks, message: Envelope, _: Received) -> None:
+    await owner.seal(message.task_id)
 
 
 @asynccontextmanager

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,9 +15,10 @@ import pytest
 from opentelemetry.trace import SpanKind, StatusCode
 
 from tachles.bridge.errors import BridgeClosed
-from tachles.contract.conversation import Budget, Kind
+from tachles.contract import presets
+from tachles.contract.conversation import Budget, Conversation, Kind
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES
-from tachles.contract.protocol import Reason, Received
+from tachles.contract.protocol import Delegation, Reason, Received
 from tachles.contract.spawn import SpawnContract
 from tachles.database.tasks import Entry, JournalUnavailable, Result, Version, Write
 from tachles.database.tasks import Kind as EntryKind
@@ -30,15 +33,20 @@ from tests.toolkit.clock import EpochClock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
+    LaterSave,
     assert_refused,
     incoming,
     opening,
     refuse_journal_updates,
+    refuse_revision,
+    repeat_admission,
     reply,
     reserve,
     retiring_sender,
+    seal_task,
 )
 from tests.toolkit.journal import (
+    await_commit,
     cancel_at_commit,
     conflict,
     database,
@@ -110,14 +118,15 @@ class TestEntries:
             message = await reserve(owner, request)
             assert message.task_id == request.operation_id
 
-    @pytest.mark.parametrize("offline", [False, True])
+    @pytest.mark.parametrize(
+        ("offline", "expected"), [(False, BridgeClosed), (True, JournalUnavailable)]
+    )
     async def test_lost_withdrawal_cannot_block_a_fresh_deadline(
-        self, tmp_path: Path, offline: bool
+        self, tmp_path: Path, offline: bool, expected: type[Exception]
     ) -> None:
         clock = EpochClock(1)
         request = opening(Budget(timeout=1))
         async with open_tasks(tmp_path, clock=clock) as owner:
-            expected = JournalUnavailable if offline else BridgeClosed
             with lost_ack(owner, number=2, offline=offline), pytest.raises(expected):
                 await owner.reserve(request, SOURCE, retiring_sender())
             clock.advance(2)
@@ -158,43 +167,48 @@ class TestEntries:
                 read_task(owner, stale.id).sends == owner._tasks[message.task_id].sends
             )
 
-    @pytest.mark.parametrize("commit", [True, False])
-    async def test_identical_error_distinguishes_a_proven_commit_from_absence(
-        self, tmp_path: Path, commit: bool
+    async def test_proven_commit_dispatches_once_despite_lost_ack(
+        self, tmp_path: Path
     ) -> None:
         async with open_tasks(tmp_path) as owner:
             message = await reserve(owner, opening(Budget(turns=1)))
             calls = []
             handoff = Handoff(None, lambda item: calls.append(item) is None)
-            with lost_ack(owner, commit=commit):
-                if commit:
-                    received = await owner.admit(
-                        incoming(message),
-                        WORKER,
-                        lambda: True,
-                        wake=True,
-                        handoff=handoff,
-                    )
-                else:
-                    with pytest.raises(JournalUnavailable):
-                        await owner.admit(
-                            incoming(message),
-                            WORKER,
-                            lambda: True,
-                            wake=True,
-                            handoff=handoff,
-                        )
-                    assert not calls
-            if not commit:
+            with lost_ack(owner):
                 received = await owner.admit(
                     incoming(message), WORKER, lambda: True, wake=True, handoff=handoff
                 )
             assert calls == [received]
             assert read_task(owner, message.task_id).turn_usage == (1, 1)
 
-    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_absent_commit_dispatches_only_on_retry(self, tmp_path: Path) -> None:
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, opening(Budget(turns=1)))
+            calls = []
+            handoff = Handoff(None, lambda item: calls.append(item) is None)
+            with lost_ack(owner, commit=False), pytest.raises(JournalUnavailable):
+                await owner.admit(
+                    incoming(message), WORKER, lambda: True, wake=True, handoff=handoff
+                )
+            assert not calls
+            received = await owner.admit(
+                incoming(message), WORKER, lambda: True, wake=True, handoff=handoff
+            )
+            assert calls == [received]
+            assert read_task(owner, message.task_id).turn_usage == (1, 1)
+
+    @pytest.mark.parametrize(
+        ("attempt", "error"),
+        [
+            (await_commit, JournalUnavailable),
+            (cancel_at_commit, asyncio.CancelledError),
+        ],
+    )
     async def test_abandoned_commit_refunds_after_storage_recovers(
-        self, tmp_path: Path, cancel: bool
+        self,
+        tmp_path: Path,
+        attempt: Callable[..., Awaitable[None]],
+        error: type[BaseException],
     ) -> None:
         request = opening(Budget(turns=1))
         async with open_tasks(tmp_path) as owner:
@@ -206,13 +220,8 @@ class TestEntries:
                 wake=True,
                 handoff=Handoff(None, lambda _: pytest.fail("abandoned handoff")),
             )
-            fault = lost_ack(owner, offline=True)
-            if cancel:
-                with pytest.raises(asyncio.CancelledError):
-                    await cancel_at_commit(owner, work, fault=fault)
-            else:
-                with fault, pytest.raises(JournalUnavailable):
-                    await work
+            with pytest.raises(error):
+                await attempt(owner, work, fault=lost_ack(owner, offline=True))
             with refuse_journal_updates(tmp_path), pytest.raises(JournalUnavailable):
                 await owner.admit(incoming(msg), WORKER, lambda: True, wake=True)
             assert owner._tasks[msg.task_id].turn_usage == (0, 1)
@@ -262,36 +271,45 @@ class TestEntries:
                 )
             assert not read_task(owner, msg.task_id).refusals
 
-    @pytest.mark.parametrize("withdraw", [False, True])
+    @pytest.mark.parametrize(
+        ("eligible", "outcome", "retries"),
+        [(True, nullcontext(), 1), (False, pytest.raises(InterruptedError), 0)],
+    )
     async def test_wake_and_abandonment_during_save_survive_view_change(
-        self, tmp_path: Path, withdraw: bool
+        self,
+        tmp_path: Path,
+        eligible: bool,
+        outcome: AbstractContextManager[object],
+        retries: int,
     ) -> None:
         async with open_tasks(tmp_path) as owner:
             msg = await reserve(owner, opening())
             parent = await owner.admit(incoming(msg), WORKER, lambda: True, wake=True)
             async with hold_commit(owner) as entered:
                 task = asyncio.create_task(
-                    owner.admit(
-                        incoming(msg, 2), WORKER, lambda: not withdraw, wake=True
-                    )
+                    owner.admit(incoming(msg, 2), WORKER, lambda: eligible, wake=True)
                 )
                 await entered.wait()
                 owner.observe_wake(WORKER.name, parent)
                 owner.abandon(parent)
-            if withdraw:
-                with pytest.raises(InterruptedError):
-                    await task
-            else:
+            with outcome:
                 assert (await task).delivery_attempt == 2
             assert owner.abandoned(msg.task_id, msg.id)
         async with open_tasks(tmp_path) as restored:
             task = restored._tasks[msg.task_id]
-            assert (task.wakes, task.retries) == (1, int(not withdraw))
+            assert (task.wakes, task.retries) == (1, retries)
             assert not restored.abandoned(msg.task_id, msg.id)
 
-    @pytest.mark.parametrize("action", ["refusal", "duplicate", "seal"])
+    @pytest.mark.parametrize(
+        ("save", "expected"),
+        [
+            (refuse_revision, Reason.KIND),
+            (repeat_admission, Duplicate.STALE),
+            (seal_task, None),
+        ],
+    )
     async def test_every_later_save_carries_old_proof(
-        self, tmp_path: Path, action: str
+        self, tmp_path: Path, save: LaterSave, expected: Reason | Duplicate | None
     ) -> None:
         async with open_tasks(tmp_path) as owner:
             msg = await reserve(owner, opening())
@@ -300,18 +318,7 @@ class TestEntries:
             sent = await reserve(owner, update)
             with refuse_journal_updates(tmp_path), pytest.raises(JournalUnavailable):
                 await owner.confirm(sent, update, WORKER, False)
-            if action == "refusal":
-                denied = await owner.reserve(
-                    reply(parent, Kind.REVISION), WORKER, lambda: True
-                )
-                assert_refused(denied.receipt, Reason.KIND)
-            elif action == "duplicate":
-                assert (
-                    await owner.admit(incoming(msg), WORKER, lambda: True, wake=False)
-                    == Duplicate.STALE
-                )
-            else:
-                await owner.seal(msg.task_id)
+            assert await save(owner, msg, parent) == expected
             async with open_tasks(tmp_path) as reader:
                 receipt = await reader.reserve(update, WORKER, lambda: True)
                 assert receipt.receipt.message_id == sent.id
@@ -493,6 +500,34 @@ class TestEntries:
                 message = await reserve(peer, request)
                 receipt = await peer.confirm(message, request, SOURCE, False)
             assert await owner.reserve(request, SOURCE, lambda: True) == receipt
+
+    @pytest.mark.parametrize(
+        ("grant", "remaining"),
+        [(presets.collaboration(), 0), (presets.request_reply(), Budget().timeout)],
+    )
+    async def test_delegated_result_closes_approval_only_for_equal_rules(
+        self, tmp_path: Path, grant: Conversation, remaining: float
+    ) -> None:
+        clock = EpochClock(1)
+        manager = SpawnContract(WORKER.name, can_talk_to=[SOURCE.name, "child"])
+        child = SpawnContract("child", can_talk_to=[manager.name])
+        root = opening()
+        root.delegates[manager.name] = grant
+        async with open_tasks(tmp_path, clock=clock) as owner:
+            msg = await reserve(owner, root)
+            parent = await owner.admit(incoming(msg), manager, lambda: True, wake=True)
+            request = reply(parent, Delegation(delegate_to=child.name))
+            delegated = await owner.reserve(request, manager, lambda: True)
+            work = await owner.admit(
+                incoming(delegated.envelope), child, lambda: True, wake=True
+            )
+            assert owner.approval_window(msg.task_id) == root.budget.timeout
+            response = reply(work, Kind.RESULT)
+            result = await owner.reserve(response, child, lambda: True)
+            await owner.confirm(result.envelope, response, child, False)
+            assert owner.approval_window(msg.task_id) == remaining
+        async with open_tasks(tmp_path, clock=clock) as restored:
+            assert restored.approval_window(msg.task_id) == remaining
 
     async def test_seal_survives_unresolved_admission(self, tmp_path: Path) -> None:
         async with open_tasks(tmp_path) as owner:
