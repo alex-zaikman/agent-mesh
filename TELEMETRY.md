@@ -8,6 +8,7 @@ ID. If several tasks share a trace, use `task_id` to isolate one.
 
 | Goal | Start here |
 | --- | --- |
+| Investigate a guest failure | [Diagnose a local MicroVM turn](#diagnose-a-local-microvm-turn) |
 | Follow a request and reply on a laptop | [Try Grafana locally](#try-grafana-locally) |
 | Use a managed or self-hosted backend | [Configure the host](#configure-the-host) |
 | Send metrics to your Prometheus server | [Route metrics to Prometheus](#route-metrics-to-prometheus) |
@@ -218,6 +219,53 @@ Use these native signals to investigate changes in the panels.
 JetStream gauges add up matching stream and consumer names across live
 meshes in the same host process. Use separate processes with distinct
 service names when you need per-mesh totals.
+
+## Diagnose a local MicroVM turn
+
+Use the stock harness image and configure export on the trusted host before
+starting the mesh. The host observes provider responses and guest status.
+It needs no agent exporter or inbound port.
+
+1. Find the process spans with the receipt's `tachles.task.id`. Group by
+   `tachles.recipient` and `messaging.message.id`. A durable redelivery keeps
+   that message ID. Check `tachles.delivery.attempt` and `tachles.turn.id`
+   (the allocation UUID returned by `active_turn_id`).
+2. Inspect `tachles.provider.contact` events. Each provider has separate flags
+   for admission, connection, connection failure and HTTP success. The first
+   upstream HTTP error appears as `http.response.status_code`, even after a
+   later success. An upgrade alone says nothing about model completion.
+3. Read `tachles.provider.response` events in the span. The response ordinal
+   is local to the allocation. Count a repeated export of that tuple once.
+   `tachles.provider.tool_requests` and its per-kind fields count requests.
+   A wrapper call may contain multiple actions. Only the guard decides which
+   actions run. Raw IDs, tool names, arguments, results, prompts, credentials
+   and guest output are excluded.
+4. Check `tachles.guest.phase`, `tachles.guest.outcome` and
+   `tachles.guest.reason`. A child exit gives a relay category without CLI
+   stderr. A team member ending silently reports `no_reply` and is acknowledged.
+   `tachles.guest.cleanup_unresolved` marks uncertain cleanup independently.
+
+For example, a 404 followed by HTTP success and a child failure on attempt 1
+shows that the provider was reachable and the guest failed during exchange.
+If attempt 2 completes, keep both allocations' observed usage. A bridge failure
+with no recorded contact cannot establish that a provider request failed.
+
+Codex Responses was observed over compressed WebSocket and Claude Messages
+over gzip-compressed SSE. The host also understands Responses SSE and JSON
+responses. WebSocket decoding needs the `otel` extra. Read reported token
+counts in `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` and
+`gen_ai.usage.cache_read.input_tokens`. Codex cached input overlaps input.
+Claude reports cache reads and cache writes separately from ordinary input.
+Writes appear on response events as `gen_ai.usage.cache_creation.input_tokens`.
+The `tachles.tokens` counter already includes observed MicroVM tokens.
+
+A missing measurement is unknown. An explicit zero is measured.
+`tachles.provider.partial` flags gaps such as interrupted streams, unknown
+formats or observation limits. Parsing is bounded per allocation (1 MiB per
+message, 16 MiB decoded, 8,192 records, four simultaneous decoders, 64
+responses and 256 tool identifiers). Forwarding continues beyond these
+limits. Sampling, host loss before export or a failed collector can hide an
+entire attempt. These signals cannot establish billing or authorize replay.
 
 ## Troubleshooting
 

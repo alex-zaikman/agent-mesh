@@ -17,6 +17,8 @@ from tachles.contract.relay import (
     OPENAI_HOST,
     OPENAI_KEYS,
 )
+from tachles.credentials.framing import Exchange
+from tachles.credentials.observations import Observations
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,10 @@ class ProviderProxy:
         self,
         keys: Mapping[str, str],
         upstreams: Mapping[str, Upstream] | None = None,
+        *,
+        observations: Observations | None = None,
     ) -> None:
+        self.observations = observations
         self._keys = dict(keys)
         self._upstreams = dict(upstreams or production_upstreams())
         self._placeholder = ""
@@ -139,22 +144,36 @@ class ProviderProxy:
         ):
             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
-            logger.info("provider proxy denied host=%s", host or "-")
+            logger.info("provider proxy denied request")
             return
         key = self._key_for(host)
         headers = _inject(headers, key)
         body = await _body(reader, headers)
         upstream = self._upstreams[host]
-        remote_reader, remote_writer = await _connect(upstream)
+        exchange = (
+            Exchange(self.observations, host, request, headers)
+            if self.observations
+            else None
+        )
+        try:
+            remote_reader, remote_writer = await _connect(upstream)
+        except OSError:
+            if exchange:
+                exchange.flags["connection_failed"] = True
+            raise
+        if exchange:
+            exchange.flags["connected"] = True
         try:
             remote_writer.write(_render(request, headers) + body)
             await remote_writer.drain()
             if headers.get("upgrade", "").lower() == "websocket":
-                await _tunnel(reader, writer, remote_reader, remote_writer)
+                await _tunnel(reader, writer, remote_reader, remote_writer, exchange)
                 return
-            await _copy_response(remote_reader, writer)
+            await _copy_response(remote_reader, writer, exchange)
             logger.info("provider proxy allowed host=%s", host)
         finally:
+            if exchange:
+                exchange.close()
             remote_writer.close()
             await remote_writer.wait_closed()
 
@@ -226,23 +245,33 @@ async def _connect(
 
 
 async def _copy_response(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    exchange: Exchange | None,
 ) -> None:
     header = await reader.readuntil(b"\r\n\r\n")
-    _, headers = _parse(b"HTTP/1.1 200 OK\r\n" + header.split(b"\r\n", 1)[1])
+    status, headers = _parse(header)
     writer.write(header)
+    if exchange:
+        exchange.begin(status, headers)
     if headers.get("transfer-encoding", "").lower() == "chunked":
         while True:
             line = await reader.readuntil(b"\r\n")
             writer.write(line)
             size = int(line.split(b";", 1)[0], 16)
-            writer.write(await reader.readexactly(size + 2))
+            chunk = await reader.readexactly(size + 2)
+            writer.write(chunk)
+            if exchange and size:
+                exchange.feed(memoryview(chunk)[:size])
             if size == 0:
                 break
     else:
         length = int(headers.get("content-length", "0") or 0)
         if length:
-            writer.write(await reader.readexactly(length))
+            body = await reader.readexactly(length)
+            writer.write(body)
+            if exchange:
+                exchange.feed(body)
     await writer.drain()
 
 
@@ -251,14 +280,19 @@ async def _tunnel(
     left_writer: asyncio.StreamWriter,
     right_reader: asyncio.StreamReader,
     right_writer: asyncio.StreamWriter,
+    exchange: Exchange | None,
 ) -> None:
     header = await right_reader.readuntil(b"\r\n\r\n")
     left_writer.write(header)
+    if exchange:
+        exchange.begin(*_parse(header))
     await left_writer.drain()
 
     async def copy(source: asyncio.StreamReader, dest: asyncio.StreamWriter) -> None:
         while data := await source.read(CHUNK_SIZE):
             dest.write(data)
+            if exchange and source is right_reader:
+                exchange.feed(data)
             await dest.drain()
 
     await asyncio.gather(

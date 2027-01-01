@@ -66,3 +66,19 @@ EVENT = "tachles.jetstream.event"
 
 def messaging_span(operation: str, destination: str) -> str:
     return f"{operation} {destination}"
+
+
+TURN = "tachles.turn.id"
+PHASE = "tachles.guest.phase"
+GUEST_OUTCOME = "tachles.guest.outcome"
+GUEST_REASON = "tachles.guest.reason"
+UNRESOLVED = "tachles.guest.cleanup_unresolved"
+PROVIDER = "tachles.provider"
+CONTACT = "tachles.provider.contact"
+RESPONSE = "tachles.provider.response"
+ORDINAL = "tachles.provider.ordinal"
+TRANSPORT = "tachles.provider.transport"
+PARTIAL = "tachles.provider.partial"
+TOOLS = "tachles.provider.tool_requests"
+CACHE_WRITE = "gen_ai.usage.cache_creation.input_tokens"
+HTTP_STATUS = "http.response.status_code"
