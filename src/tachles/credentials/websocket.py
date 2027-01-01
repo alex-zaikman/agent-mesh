@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 def websocket(decoder: Decoder, offer: str, selected: str) -> Callable[[bytes], None]:
     # The optional decoder never sends frames, logs wire data or owns the socket.
     reader = StreamReader()
+    owner = decoder.events.owner
+    limit = 0
     extensions = []
     if selected:
         [(name, params)] = parse_extension(selected)
@@ -29,18 +31,19 @@ def websocket(decoder: Decoder, offer: str, selected: str) -> Callable[[bytes], 
         extensions.append(factory.process_response_params(params, []))
 
     def consume() -> Generator[None]:
+        nonlocal limit
         fragmented = False
         while True:
             while not reader.buffer:
                 yield
             decoder.record()
             decoder.pending = True
-            owner = decoder.events.owner
+            limit = min(MAX_MESSAGE, owner.remaining + 1)
             try:
                 frame = yield from frames.Frame.parse(
                     reader.read_exact,
                     mask=False,
-                    max_size=min(MAX_MESSAGE, owner.remaining + 1),
+                    max_size=limit,
                     extensions=extensions,
                 )
             except PayloadTooBig:
@@ -64,6 +67,9 @@ def websocket(decoder: Decoder, offer: str, selected: str) -> Callable[[bytes], 
     stream = consume()
 
     def feed(data: bytes) -> None:
+        # Frame.parse captures max_size before yielding for the payload.
+        if decoder.pending and extensions and limit > owner.remaining + 1:
+            raise ValueError("shared inflation budget changed")
         reader.feed_data(data)
         next(stream)
 

@@ -20,12 +20,13 @@ from tests.toolkit.processes import HUNG_TEST_GUARD
 @dataclass
 class OpenStream:
     payload: bytes
+    content_type: str = "text/event-stream"
 
     @property
     def prefix(self) -> bytes:
         return (
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Transfer-Encoding: chunked\r\n\r\n"
+            f"HTTP/1.1 200 OK\r\nContent-Type: {self.content_type}\r\n".encode()
+            + b"Transfer-Encoding: chunked\r\n\r\n"
             + f"{len(self.payload):x}\r\n".encode()
             + self.payload
             + b"\r\n"

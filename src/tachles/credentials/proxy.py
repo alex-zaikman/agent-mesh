@@ -256,16 +256,21 @@ async def _copy_response(
     if exchange:
         exchange.begin(status, headers)
     if headers.get("transfer-encoding", "").lower() == "chunked":
-        while True:
-            line = await reader.readuntil(b"\r\n")
-            writer.write(line)
-            size = int(line.split(b";", 1)[0], 16)
-            chunk = await reader.readexactly(size + 2)
-            writer.write(chunk)
-            if exchange and size:
-                exchange.feed(memoryview(chunk)[:size])
-            if size == 0:
-                break
+        complete = False
+        try:
+            while not complete:
+                line = await reader.readuntil(b"\r\n")
+                writer.write(line)
+                size = int(line.split(b";", 1)[0], 16)
+                chunk = await reader.readexactly(size + 2)
+                writer.write(chunk)
+                complete = size == 0
+                if exchange and size:
+                    exchange.feed(memoryview(chunk)[:size])
+        finally:
+            if not complete and exchange and exchange.decoder:
+                exchange.owner.gap(exchange.host)
+                exchange.release(exchange.decoder)
     else:
         length = int(headers.get("content-length", "0") or 0)
         if length:

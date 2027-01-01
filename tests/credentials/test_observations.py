@@ -19,13 +19,18 @@ from tachles.credentials.observations import (
     MAX_TOOLS,
     Observations,
 )
+from tachles.telemetry import context as ot
 from tachles.telemetry import names
+from tachles.telemetry.usage import MEASUREMENT_LIMIT
 from tests.toolkit.provider import (
+    OpenStream,
     chunked_events,
     compressed_frames,
     http_response,
     observed_proxy,
 )
+
+pytest_plugins = ["tests.toolkit.telemetry"]
 
 UPGRADE = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
 CREATED = b'{"type":"response.created","response":{"id":"one"}}'
@@ -371,3 +376,75 @@ async def test_terminal_replay_cannot_remove_a_tool():
     (response,) = obs.responses.values()
     assert response.partial
     assert response.calls == {"function_call": 1}
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [(0, {"input": MEASUREMENT_LIMIT - 1, "output": 2}), (1, {"output": 2})],
+)
+async def test_aggregate_overflow_preserves_valid_directions(
+    extra, expected, recording
+):
+    values = [MEASUREMENT_LIMIT - 1, extra]
+    wires = [
+        http_response(
+            json.dumps(
+                {
+                    "id": str(i),
+                    "output": [],
+                    "usage": {"input_tokens": n, "output_tokens": 1},
+                }
+            ).encode()
+        )
+        for i, n in enumerate(values)
+    ]
+    async with observed_proxy(OPENAI_HOST, *wires) as (obs, request):
+        for wire in wires:
+            assert await request() == wire
+    with ot.operation("attempt") as span:
+        obs.export(span, "worker")
+    (attempt,) = recording.matching("attempt")
+    assert [
+        e.attributes[names.INPUT] for e in attempt.events if e.name == names.RESPONSE
+    ] == values
+    assert attempt.attributes.get(names.INPUT) == expected.get("input")
+    assert attempt.attributes[names.OUTPUT] == 2
+    assert attempt.attributes.get(names.PARTIAL, False) == ("input" not in expected)
+    assert {
+        p.attributes[names.DIRECTION]: p.value for p in recording.points(names.TOKENS)
+    } == expected
+
+
+async def test_truncated_chunked_json_never_commits_unfinished_usage():
+    wire = OpenStream(
+        b'{"id":"one","usage":{"input_tokens":9,"output_tokens":0},"output":[]}',
+        "application/json",
+    ).prefix
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request() == wire
+    assert obs.partial
+    assert not obs.responses
+
+
+def test_pending_compressed_frame_cannot_spend_another_streams_budget():
+    obs = Observations(remaining=1024)
+    socket = Exchange(
+        obs,
+        OPENAI_HOST,
+        "GET /v1/responses HTTP/1.1",
+        {"sec-websocket-extensions": "permessage-deflate"},
+    )
+    other = Exchange(obs, OPENAI_HOST, "POST /v1/responses HTTP/1.1", {})
+    socket.begin(
+        "HTTP/1.1 101 Switching Protocols",
+        {"sec-websocket-extensions": "permessage-deflate"},
+    )
+    other.begin("HTTP/1.1 200 OK", {"content-type": "text/event-stream"})
+    wire = compressed_frames(b"x" * 900)
+    socket.feed(wire[:-1])
+    other.feed(b":" + b"a" * (obs.remaining - 4) + b"\n\n")
+    socket.feed(wire[-1:])
+    socket.close()
+    other.close()
+    assert obs.partial
+    assert obs.remaining == 1
