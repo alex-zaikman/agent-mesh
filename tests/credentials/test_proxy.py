@@ -58,6 +58,31 @@ def _openai_record(**fields: str) -> dict[str, str]:
 
 
 class TestProviderProxy:
+    async def test_shutdown_releases_a_client_that_stops_reading(self) -> None:
+        # Exceed both socket buffers to hold the proxy in drain.
+        async with provider_peer(payload=b"x" * (8 << 20)) as peer:
+            proxy = ProviderProxy(
+                {"OPENAI_API_KEY": OPENAI_KEY},
+                {OPENAI_HOST: loopback_upstream(peer.url)},
+            )
+            port = await proxy.listen_tcp("127.0.0.1", 0)
+            proxy.bind(PLACEHOLDER)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(
+                    f"GET / HTTP/1.1\r\nHost: {OPENAI_HOST}\r\nAuthorization: Bearer {PLACEHOLDER}\r\n\r\n".encode()
+                )
+                await writer.drain()
+                async with asyncio.timeout(HUNG_TEST_GUARD):
+                    await reader.readuntil(b"\r\n\r\n")
+                    assert await reader.readexactly(1) == b"x"
+                    await proxy.close()
+                    with pytest.raises(ConnectionRefusedError):
+                        await asyncio.open_connection("127.0.0.1", port)
+            finally:
+                writer.transport.abort()
+                await proxy.close()
+
     async def test_injects_the_real_key_for_a_live_placeholder(self) -> None:
         async with provider_peer() as peer:
             proxy = ProviderProxy(

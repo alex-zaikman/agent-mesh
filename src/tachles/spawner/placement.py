@@ -43,6 +43,39 @@ class Local:
 class MicroVMPlacement:
     """Run Codex and Claude members in a local MicroVM."""
 
+    def validate(self) -> None:
+        check_host()
+        root = assets_dir()
+        for name in ("vfkit", "kernel", "harness-initrd"):
+            path = root / name
+            if not path.is_file() or not path.stat().st_size:
+                raise FileNotFoundError(f"missing VM asset {name}")
+        if shutil.which("docker") is None:
+            raise FileNotFoundError("docker is not on PATH")
+
+    async def prepare(
+        self,
+        member: str,
+        harness: str,
+        store: Path,
+        role: str,
+        skills: tuple[Path, ...],
+        keys: Mapping[str, str],
+    ) -> MicroVM:
+        image = await prepare_member(member, harness, store, role, skills)
+        root = assets_dir()
+        return MicroVM(
+            state=store / f"{member}-vm",
+            workspace=image,
+            vfkit=root / "vfkit",
+            kernel=root / "kernel",
+            initrd=root / "harness-initrd",
+            argv=HARNESS_ARGV,
+            keys=keys,
+            memory=HARNESS_MEMORY,
+            provider=True,
+        )
+
 
 def microvm() -> MicroVMPlacement:
     return MicroVMPlacement()
@@ -50,17 +83,6 @@ def microvm() -> MicroVMPlacement:
 
 def assets_dir() -> Path:
     return Path.cwd() / ".tools" / "m19"
-
-
-def require_microvm_assets() -> None:
-    check_host()
-    root = assets_dir()
-    for name in ("vfkit", "kernel", "harness-initrd"):
-        path = root / name
-        if not path.is_file() or not path.stat().st_size:
-            raise FileNotFoundError(f"missing VM asset {name}")
-    if shutil.which("docker") is None:
-        raise FileNotFoundError("docker is not on PATH")
 
 
 async def prepare_member(
@@ -116,21 +138,6 @@ async def prepare_member(
     image = home / "input.img"
     _image(staging, image)
     return image
-
-
-def factory(member: str, image: Path, store: Path, keys: Mapping[str, str]) -> MicroVM:
-    root = assets_dir()
-    return MicroVM(
-        state=store / f"{member}-vm",
-        workspace=image,
-        vfkit=root / "vfkit",
-        kernel=root / "kernel",
-        initrd=root / "harness-initrd",
-        argv=HARNESS_ARGV,
-        keys=keys,
-        memory=HARNESS_MEMORY,
-        provider=True,
-    )
 
 
 def _guest_env(harness: str) -> dict[str, str]:

@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import platform
+import signal
 from pathlib import Path
+from time import time
 
 import pytest
 
-from tachles import AskError, Team, claude, codex, cursor, microvm
+from tachles import AskError, Team, ask, claude, codex, cursor, microvm
+from tachles.contract.conversation import Budget
+from tachles.contract.subjects import agent_subject
+from tachles.spawner import ServerExited, UnresolvedAllocation
+from tachles.spawner.manager import OWNER
+from tests.toolkit.broker_relay import BrokerRelay
+from tests.toolkit.clock import EpochClock, loop_clock
+from tests.toolkit.handlers import Hold
+from tests.toolkit.processes import kill
+from tests.toolkit.sandboxes import PeerPlacement, compute
 
 PROVIDER_ENV = {"CODEX_API_KEY": "scripted", "ANTHROPIC_API_KEY": "scripted"}
 
@@ -24,6 +36,239 @@ def apple_silicon() -> bool:
 
 
 class TestTeamMicroVM:
+    async def test_caller_timeout_precedes_guard_expiry(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        task_clock = EpochClock(time())
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=task_clock,
+            )
+            team.add("worker", codex("sample"))
+            async with team:
+                budget = Budget(timeout=5)
+                with loop_clock() as guard_clock:
+                    asking = asyncio.create_task(team.ask("hang", budget=budget))
+                    await peer.started.get()
+                    task_clock.advance(budget.timeout)
+                    with pytest.raises(AskError, match="timeout waiting for entry"):
+                        await asking
+                    assert peer.deleted.empty()
+                    guard_clock.advance(budget.timeout)
+                    assert await peer.deleted.get() == await peer.created.get()
+                peer.finish.set()
+                assert await team.ask("again") == "again"
+
+    async def test_nested_guest_interruption_reaches_host_while_another_turn_runs(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            task_clock = EpochClock(time())
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=task_clock,
+            )
+            held = Hold[str]()
+            lead_free = asyncio.Event()
+
+            @team.entry
+            @team.agent(peers=["worker", "busy"])
+            async def lead(target: str) -> str:
+                try:
+                    return await ask(target, target)
+                finally:
+                    lead_free.set()
+
+            team.add("busy", held, peers=["lead"])
+            team.add("worker", codex("sample"), peers=["lead"])
+            async with team:
+                try:
+                    await team.place("busy")
+                    await held.entered.wait()
+                    # Expire the lead's wait while its Python peer remains active.
+                    task_clock.advance(Budget().timeout)
+                    await lead_free.wait()
+                    budget = Budget(timeout=5)
+                    with loop_clock() as clock:
+                        asking = asyncio.create_task(team.ask("worker", budget=budget))
+                        await peer.started.get()
+                        clock.advance(budget.timeout)
+                        with pytest.raises(AskError, match="worker turn_interrupted"):
+                            await asking
+                        assert not held.finished.is_set()
+                        assert await peer.deleted.get() == await peer.created.get()
+                finally:
+                    held.release.set()
+                peer.finish.set()
+                assert await team.ask("worker") == "worker"
+
+    async def test_placed_handler_observes_guest_interruption_without_a_host_ask(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        task_clock = EpochClock(time())
+        remaining = 5
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=task_clock,
+            )
+            outcomes = asyncio.Queue()
+
+            @team.entry
+            @team.agent(peers=["worker"])
+            async def lead(text: str) -> str:
+                task_clock.advance(Budget().timeout - remaining)
+                try:
+                    return await ask("worker", text)
+                except AskError as error:
+                    outcomes.put_nowait(str(error))
+                    return "handled"
+
+            team.add("worker", codex("sample"), peers=["lead"])
+            async with team:
+                with loop_clock() as clock:
+                    await team.place("hang")
+                    await peer.started.get()
+                    clock.advance(remaining)
+                    assert await peer.deleted.get() == await peer.created.get()
+                    assert (
+                        await outcomes.get() == "worker turn_interrupted (TimeoutError)"
+                    )
+
+    async def test_committed_reply_in_transit_survives_guest_expiry(
+        self, managed_broker: Path, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.after_reply.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=EpochClock(time()),
+            )
+            team.add("worker", codex("sample"))
+            async with team:
+                budget = Budget(timeout=5)
+                broker_relay.hold_delivery = agent_subject(OWNER).encode()
+                broker_relay.release.clear()
+                with loop_clock() as clock:
+                    asking = asyncio.create_task(team.ask("result", budget=budget))
+                    try:
+                        await broker_relay.held.wait()
+                        await peer.replied.wait()
+                        clock.advance(budget.timeout)
+                        await peer.deleted.get()
+                    finally:
+                        broker_relay.release.set()
+                    assert await asking == "result"
+
+    async def test_close_reports_unexpected_broker_exit(
+        self, managed_broker: Path, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        async with compute(tmp_path / "compute") as (_, backend):
+            team = Team(
+                "team",
+                home=tmp_path / "home-team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+            )
+            team.add("worker", codex("sample"))
+            # Broker loss cancels the task that opened the mesh. Let it finish first.
+            assert await asyncio.create_task(team.ask("ready")) == "ready"
+            kill(broker_relay.broker.pid)
+            await broker_relay.broker.wait_exited()
+            with pytest.raises(ServerExited) as error:
+                await team.close()
+            assert error.value.returncode == -signal.SIGKILL
+
+    async def test_interrupted_sender_cannot_fail_the_next_delegation(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.after_reply.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=EpochClock(time()),
+            )
+            reviewing = asyncio.Event()
+            release = asyncio.Event()
+
+            @team.entry
+            @team.agent(peers=["worker", "reviewer"])
+            async def lead(text: str) -> str:
+                first = await ask("worker", text)
+                return await ask("reviewer", first)
+
+            @team.agent(peers=["lead"])
+            async def reviewer(text: str) -> str:
+                reviewing.set()
+                await release.wait()
+                return text + " reviewed"
+
+            team.add("worker", codex("sample"), peers=["lead"])
+            async with team:
+                budget = Budget(timeout=5)
+                with loop_clock() as clock:
+                    asking = asyncio.create_task(team.ask("first", budget=budget))
+                    await reviewing.wait()
+                    clock.advance(budget.timeout)
+                    await peer.deleted.get()
+                    release.set()
+                    assert await asking == "first reviewed"
+
+    async def test_close_during_task_opening_rejects_the_ask_and_allows_restart(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (_, backend):
+            team = Team("team", placement=PeerPlacement(backend), env=PROVIDER_ENV)
+            team.add("worker", codex("sample"))
+            async with team:
+                result, closed = await asyncio.gather(
+                    team.ask("first"), team.close(), return_exceptions=True
+                )
+                assert isinstance(result, AskError)
+                assert closed is None
+                assert await team.ask("again") == "again"
+
+    async def test_concurrent_closers_observe_unconfirmed_stop(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            peer.stop.clear()
+            peer.stop_failed = True
+            team = Team("team", placement=PeerPlacement(backend), env=PROVIDER_ENV)
+            team.add("worker", codex("sample"))
+            asking = asyncio.create_task(team.ask("hang"))
+            await peer.started.get()
+            closing = asyncio.create_task(team.close())
+            try:
+                await peer.stopping.wait()
+                with pytest.raises(AskError, match="worker turn_interrupted"):
+                    await asking
+                with pytest.raises(AskError, match="closing"):
+                    await team.ask("again")
+                another = asyncio.create_task(team.close())
+            finally:
+                peer.stop.set()
+            results = await asyncio.gather(closing, another, return_exceptions=True)
+            for failure in results:
+                assert isinstance(failure, ExceptionGroup)
+                assert failure.subgroup(UnresolvedAllocation) is not None
+            assert peer.deleted.empty()
+
     async def test_linux_or_intel_start_names_apple_silicon(self) -> None:
         if apple_silicon():
             pytest.skip("Apple silicon reports a missing asset instead")

@@ -32,6 +32,7 @@ from tachles.contract.relay import (
 )
 from tachles.contract.team import Action, ListAgents
 from tachles.spawner.openshell import OpenShell
+from tachles.spawner.placement import MicroVMPlacement
 from tests.toolkit.openshellpeer import Failure, OpenShellPeer, serve_openshell
 
 WORKSPACE = "mesh"
@@ -49,6 +50,9 @@ class Compute(OpenShellPeer):
         self.probe.set()
         self.finish = asyncio.Event()
         self.finish.set()
+        self.replied = asyncio.Event()
+        self.after_reply = asyncio.Event()
+        self.after_reply.set()
         self.delete = asyncio.Event()
         self.delete.set()
         self.omit_next_mount = False
@@ -326,6 +330,8 @@ class Compute(OpenShellPeer):
             if self.relay != "unfinished":
                 reply = decode_response(await read_record(request_iterator))
                 assert isinstance(reply, Sent)
+                self.replied.set()
+                await self.after_reply.wait()
         if self.relay == "truncated":
             yield stdout(b"{")
         if self.relay != "missing":
@@ -434,3 +440,16 @@ def alter_mount(remote: pb.Sandbox, fault: str) -> None:
         config.Clear()
     else:
         mounts[0][fault] = True if fault == "read_only" else "different"
+
+
+class PeerPlacement(MicroVMPlacement):
+    """Exercise Team and its real guard against the local compute peer."""
+
+    def __init__(self, backend: OpenShell) -> None:
+        self.backend = backend
+
+    def validate(self) -> None:
+        assert self.backend.workspace == WORKSPACE
+
+    async def prepare(self, member, harness, store, role, skills, keys) -> OpenShell:
+        return self.backend

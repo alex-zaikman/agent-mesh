@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from uuid import uuid4
@@ -16,7 +17,8 @@ import pytest
 
 from tachles.contract.relay import SOCKET_ENV
 from tachles.proc.tasks import run_blocking
-from tachles.runtimes.sandbox import SandboxError, UnresolvedAllocation
+from tachles.runtimes.microvm import MicroVMRuntime
+from tachles.runtimes.sandbox import Allocations, SandboxError, UnresolvedAllocation
 from tachles.runtimes.vfkit import Job
 from tachles.sidecar.sandbox import cleanup, recover
 from tachles.spawner.microvm import MicroVM
@@ -33,12 +35,29 @@ with socket.socket(socket.AF_UNIX) as client:
 """
 
 
+class SampleVM(MicroVM):
+    """Expose the live allocation store before any mesh shutdown or recovery."""
+
+    store: Allocations
+
+    @asynccontextmanager
+    async def open(self, agent: str) -> AsyncGenerator[MicroVMRuntime]:
+        async with super().open(agent) as runtime:
+            self.store = runtime.store
+            yield runtime
+
+
 def factory(
-    state: Path, name: str, *, sample: tuple[str, str] | None = None
-) -> MicroVM:
+    state: Path,
+    name: str,
+    *,
+    sample: tuple[str, str] | None = None,
+    keys: dict[str, str] | None = None,
+) -> SampleVM:
     """Run the sample with its step ("ask" or "refused") and that step's target."""
-    return MicroVM(
+    return SampleVM(
         state=state / name,
+        keys=keys,
         workspace=ASSETS / f"{name}.img",
         vfkit=ASSETS / "vfkit",
         kernel=ASSETS / "kernel",
@@ -72,7 +91,7 @@ def watch(job, events):
                 flags=select.KQ_EV_ADD,
                 fflags=select.KQ_NOTE_EXIT,
             )
-            for pid in (child, vm)
+            for pid in (owner, child, vm)
         ],
         0,
     )
@@ -81,9 +100,9 @@ def watch(job, events):
 
 async def stopped(events):
     start = time.monotonic()
-    for _ in range(2):
+    for _ in range(3):
         assert await run_blocking(events.control, [], 1, 15), "orphaned compute"
-    print("both processes exited", round(time.monotonic() - start, 3), flush=True)
+    print("owner and compute exited", round(time.monotonic() - start, 3), flush=True)
 
 
 async def failed_boot(state: Path) -> None:
