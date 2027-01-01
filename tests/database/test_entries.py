@@ -107,6 +107,51 @@ class TestEntries:
             async with open_tasks(tmp_path):
                 pytest.fail("corrupt journal accepted")
 
+    async def test_restore_rejects_a_reply_forbidden_by_the_conversation(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            item = incoming(await reserve(owner, opening()))
+            parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+            denied = await owner.reserve(
+                reply(parent, Kind.ANSWER), WORKER, lambda: True
+            )
+            assert_refused(denied.receipt, Reason.KIND)
+            response = reply(parent, Kind.RESULT)
+            sent = await reserve(owner, response)
+            await owner.confirm(sent, response, WORKER, False)
+            assert owner.approval_window(sent.task_id) == 0
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,'$.change.step.kind',?) WHERE kind=?",
+                (Kind.ANSWER, EntryKind.SEND),
+            )
+            assert changed.rowcount == 1
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored a forbidden reply")
+
+    async def test_restore_rejects_pooled_delivery_to_the_requester(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            item = incoming(await reserve(owner, opening()))
+            item.group = item.consumer = "pool"
+            assert (
+                await owner.admit(item, SOURCE, lambda: True, wake=True) == Reason.SELF
+            )
+            parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+            assert isinstance(parent, Received)
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,'$.change.delivery.worker',?) WHERE kind=?",
+                (SOURCE.name, EntryKind.ADMIT),
+            )
+            assert changed.rowcount == 1
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored a pooled self-delivery")
+
     @pytest.mark.parametrize("target", ["INSERT ON tasks", "INSERT ON task_entries"])
     async def test_opening_is_atomic(self, tmp_path: Path, target: str) -> None:
         request = opening()

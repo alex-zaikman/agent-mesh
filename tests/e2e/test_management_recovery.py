@@ -13,7 +13,7 @@ import pytest
 from tachles.bridge.client import connect
 from tachles.database.tasks import JournalUnavailable, Kind
 from tachles.sidecar.tasks import Tasks, open_tasks
-from tachles.spawner import Action
+from tachles.spawner import Action, ManagementPolicy
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.conversations import refuse_journal_updates
 from tests.toolkit.journal import (
@@ -302,7 +302,8 @@ async def test_uncertain_finish_never_promotes_without_a_caller(tmp_path: Path) 
 async def test_failed_promotion_hides_child_while_rollback_waits(
     tmp_path: Path,
 ) -> None:
-    async with manager_wake(tmp_path) as manager:
+    child = ManagementPolicy(actions=frozenset({Action.SPAWN}), max_children=1)
+    async with manager_wake(tmp_path, child=child) as manager:
         request = manager.request()
         owner = manager.team.tasks
         async with (
@@ -315,6 +316,11 @@ async def test_failed_promotion_hides_child_while_rollback_waits(
                 assert [agent.name for agent in manager.team.members] == ["manager"]
                 assert not owner.authorities["worker"].ready
                 assert not owner._tasks[manager.task_id].bindings
+                provisional = read_task(owner, manager.task_id)
+                assert (
+                    provisional.delegates["worker"] == provisional.delegates["manager"]
+                )
+                assert "worker" not in owner._tasks[manager.task_id].delegates
         assert call.result().result == "unconfirmed"
         assert await manager.roster() == []
         task = read_task(owner, manager.task_id)

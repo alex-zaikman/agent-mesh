@@ -119,6 +119,25 @@ class Branch(BaseModel):
         kind = attempted if attempted in blocked else blocked[0]
         return self.counts.get(kind, 0), self.rules.limits[kind]
 
+    def authorize(self, sender: str, parent: UUID, kind: MessageKind) -> Reason | None:
+        role = self.role(sender)
+        if role is None:
+            return Reason.UNKNOWN
+        if self.pending:
+            return Reason.CONFLICT
+        decision = self.rules.evaluate(self.current, self.counts, role)
+        if decision.status == Status.CLOSED:
+            return Reason.CLOSED
+        if decision.status == Status.EXHAUSTED:
+            return Reason.EXHAUSTED
+        if not decision.kinds:
+            return Reason.WAITING
+        if self.parents.get(role) != parent:
+            return Reason.UNKNOWN
+        if kind not in decision.kinds:
+            return Reason.KIND
+        return None
+
     def advance(self, step: Publication) -> None:
         # A pooled responder may be replaced while its publication is in flight.
         actor = Role.REQUESTER if step.sender == self.requester else Role.RESPONDER
@@ -158,7 +177,7 @@ class Admission(BaseModel):
     message_id: UUID
     hops: int
 
-    def duplicate(self, item: Incoming | Admission) -> Duplicate | None:
+    def duplicate(self, item: Admission) -> Duplicate | None:
         if (
             not item.consumer
             or self.consumer != item.consumer
@@ -313,26 +332,6 @@ class Task(BaseModel):
             None,
         )
 
-    def authorize(self, request: Send, contract: SpawnContract) -> Reason | None:
-        branch = self.branches[request.conversation_id]
-        role = branch.role(contract.name)
-        if role is None:
-            return Reason.UNKNOWN
-        if branch.pending:
-            return Reason.CONFLICT
-        decision = branch.rules.evaluate(branch.current, branch.counts, role)
-        if decision.status == Status.CLOSED:
-            return Reason.CLOSED
-        if decision.status == Status.EXHAUSTED:
-            return Reason.EXHAUSTED
-        if not decision.kinds:
-            return Reason.WAITING
-        if branch.parents.get(role) != request.in_reply_to:
-            return Reason.UNKNOWN
-        if request.action not in decision.kinds:
-            return Reason.KIND
-        return None
-
     def confirm(self, key: str) -> None:
         step = self.sends[key]
         if not step.published:
@@ -380,39 +379,6 @@ class Task(BaseModel):
         if not step or item.digest != step.digest or step.subject != message.target:
             return None
         return step
-
-    def delivery(
-        self, item: Incoming, step: Publication, worker: str
-    ) -> tuple[str, Admission | None, UUID | None]:
-        message = item.envelope
-        key = delivery_key(message.id, worker, item.group, message.target)
-        previous = self.deliveries.get(key)
-        return key, previous, previous.branch if previous else step.branch
-
-    def refusal(
-        self, item: Incoming, step: Publication, worker: str
-    ) -> Reason | Duplicate | None:
-        _, previous, branch_id = self.delivery(item, step, worker)
-        if previous and (duplicate := previous.duplicate(item)):
-            return duplicate
-        branch = self.branches[branch_id] if branch_id else None
-        if branch and not previous:
-            to_worker = step.sender == branch.requester
-            group = branch.group if to_worker else None
-            recipient = branch.responder if to_worker else branch.requester
-            if item.group != group or (not group and worker != recipient):
-                return Reason.PERMISSION
-        requester = branch.requester if branch else step.sender
-        rules = branch.rules if branch else self.opening_rules(step)
-        if (
-            worker == requester
-            and (item.group or not step.branch)
-            and not rules.one_way
-        ):
-            return Reason.SELF
-        if not previous and self.turns_exhausted:
-            return Reason.TURNS
-        return None
 
     def accept(
         self, key: str, step: Publication, admission: Admission, group: str | None

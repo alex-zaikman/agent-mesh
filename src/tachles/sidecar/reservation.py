@@ -111,9 +111,9 @@ def _route(
         case Send(action=Delegation()):
             return _delegate(task, request, contract, subject)
         case Send(action=str() as kind):
-            if reason := task.authorize(request, contract):
-                return reason
             branch = task.branches[request.conversation_id]
+            if reason := branch.authorize(contract.name, request.in_reply_to, kind):
+                return reason
             recipient = (
                 Role.RESPONDER if contract.name == branch.requester else Role.REQUESTER
             )

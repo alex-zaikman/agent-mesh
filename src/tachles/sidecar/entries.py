@@ -16,6 +16,7 @@ from tachles.database.tasks import Entry, Head, Kind
 from tachles.sidecar.state import (
     OPERATION_SEPARATOR,
     Admission,
+    Duplicate,
     Incoming,
     MutationPhase,
     MutationRecord,
@@ -78,7 +79,16 @@ class SendEntry(Record):
                 raise ValueError("invalid opening")
         elif not step.source or not step.parent:
             raise ValueError("missing source branch")
-        elif not step.branch:
+        elif step.branch:
+            branch = task.branches[step.branch]
+            if (
+                step.branch != step.source
+                or branch.authorize(step.sender, step.parent, step.kind)
+                or step.previous != branch.current
+            ):
+                raise ValueError("invalid pending branch")
+            branch.pending = self.operation
+        else:
             grant = task.delegates.get(step.sender)
             if (
                 grant is None
@@ -93,18 +103,6 @@ class SendEntry(Record):
                 or task.bindings.setdefault(name, launch) != launch
             ):
                 raise ValueError("stale route binding")
-        if step.branch:
-            branch = task.branches[step.branch]
-            role = branch.role(step.sender)
-            if (
-                step.branch != step.source
-                or role is None
-                or branch.parents.get(role) != step.parent
-                or branch.pending
-                or step.previous != branch.current
-            ):
-                raise ValueError("invalid pending branch")
-            branch.pending = self.operation
         task.sends[key] = step
 
 
@@ -159,13 +157,14 @@ class Admit(Record):
         cls, task: Task, item: Incoming, step: Publication, worker: str, branch: UUID
     ) -> Admit:
         message = item.envelope
-        key, _, current = task.delivery(item, step, worker)
+        key = delivery_key(message.id, worker, item.group, message.target)
+        prior = task.deliveries.get(key)
         return cls(
             source=operation_key(message.sender, message.operation_id),
             key=key,
             group=item.group,
             delivery=Admission(
-                branch=current or branch,
+                branch=prior.branch if prior else step.branch or branch,
                 consumer=item.consumer,
                 sequence=item.sequence,
                 attempt=item.attempt,
@@ -174,6 +173,32 @@ class Admit(Record):
                 hops=message.hops,
             ),
         )
+
+    def refusal(self, task: Task, step: Publication) -> Reason | Duplicate | None:
+        worker = self.delivery.worker
+        previous = task.deliveries.get(self.key)
+        if previous and (duplicate := previous.duplicate(self.delivery)):
+            return duplicate
+        branch = (
+            task.branches[self.delivery.branch] if previous or step.branch else None
+        )
+        if branch and not previous:
+            to_worker = step.sender == branch.requester
+            group = branch.group if to_worker else None
+            recipient = branch.responder if to_worker else branch.requester
+            if self.group != group or (not group and worker != recipient):
+                return Reason.PERMISSION
+        requester = branch.requester if branch else step.sender
+        rules = branch.rules if branch else task.opening_rules(step)
+        if (
+            worker == requester
+            and (self.group or not step.branch)
+            and not rules.one_way
+        ):
+            return Reason.SELF
+        if not previous and task.turns_exhausted:
+            return Reason.TURNS
+        return None
 
     def apply(self, task: Task) -> None:
         step = task.sends[self.source]
@@ -187,7 +212,9 @@ class Admit(Record):
             != delivery_key(step.message_id, delivery.worker, self.group, step.subject)
         ):
             raise ValueError("delivery identity mismatch")
-        if prior and (delivery.branch != prior.branch or prior.duplicate(delivery)):
+        if self.refusal(task, step):
+            raise ValueError("invalid admission")
+        if prior and delivery.branch != prior.branch:
             raise ValueError("invalid redelivery")
         if step.branch and delivery.branch != step.branch:
             raise ValueError("wrong delivery branch")

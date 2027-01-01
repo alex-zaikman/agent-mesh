@@ -103,7 +103,12 @@ def broken_view(view: Path) -> Iterator[None]:
 
 @asynccontextmanager
 async def manager_wake(
-    root: Path, *, timeout: float = 60, capacity: int = 2, fail_stop: bool = False
+    root: Path,
+    *,
+    timeout: float = 60,
+    capacity: int = 2,
+    fail_stop: bool = False,
+    child: ManagementPolicy | None = None,
 ) -> AsyncGenerator[Manager]:
     clients = Harnesses(root)
     release = asyncio.Event()
@@ -145,6 +150,7 @@ async def manager_wake(
         actions=frozenset(Action),
         profiles=frozenset({"review"}),
         max_children=capacity - 1,
+        child=child,
     )
     views: dict[str, Path] = {}
 

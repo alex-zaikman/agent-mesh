@@ -822,7 +822,8 @@ class Tasks:
         step = prior.publication(item)
         if step is None:
             return Reason.UNKNOWN
-        refusal = prior.refusal(item, step, contract.name)
+        change = Admit.decide(prior, item, step, contract.name, branch)
+        refusal = change.refusal(prior, step)
         item._opening = prior.opening
         item._header_digest = step.header_digest
         profile = step.credential_profile
@@ -852,7 +853,6 @@ class Tasks:
                     task.record_refusal(Reason.TURNS)
                 await self._ledger.save(task)
                 return refusal
-            change = Admit.decide(task, item, step, contract.name, branch)
             change.apply(task)
             decision = task.received(item, contract, change.delivery)
 
