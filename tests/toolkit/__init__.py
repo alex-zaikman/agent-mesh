@@ -12,6 +12,7 @@ What to start with:
 | Bus publish, subscribe, or request | `nats_server` and `connections`. |
 | JetStream streams, consumers, or KV | `jetstream_server` and `jetstream`. |
 | Replicated JetStream | `cluster` for node lifecycle, `decisions` for CAS, `latency` for delivery and `jetstream` for the qualification runner. |
+| Host admission | `hub` for TLS and users, `admission` for the two physical host roles. |
 | Issued NATS permissions | `tests.broker.kit` on a real server. |
 | Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
 | Hold a real broker delivery or observe broker exit | `broker_relay` in `tests.toolkit.meshes`. |

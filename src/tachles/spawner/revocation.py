@@ -8,6 +8,7 @@ an unconfirmed reload.
 from __future__ import annotations
 
 import logging
+from ssl import SSLContext
 
 from tachles.broker.directory import Credential
 from tachles.broker.server import RunningServer
@@ -29,17 +30,21 @@ async def confirm_revoked(
     survivor: Credential,
 ) -> None:
     """Return once `retired` is refused and `survivor` still connects."""
-    await _refused(server, retired)
+    await confirm_refused(server.url, retired.user, retired.password)
     await _still_serving(server, survivor)
     logger.info("Verified credential retirement")
 
 
-async def _refused(server: RunningServer, retired: Credential) -> None:
+async def confirm_refused(
+    url: str, user: str, password: str, *, tls: SSLContext | None = None
+) -> None:
+    """Require an explicit authorization refusal, even when a dial fails."""
     try:
         async with connect(
-            server.url,
-            user=retired.user,
-            password=retired.password,
+            url,
+            user=user,
+            password=password,
+            tls=tls,
             reconnect=False,
             bounded_close=True,
         ):
@@ -48,7 +53,7 @@ async def _refused(server: RunningServer, retired: Credential) -> None:
         if _AUTHORIZATION not in str(error).lower():
             raise
         return
-    raise NotRevoked(f"{retired.user} is still authenticated")
+    raise NotRevoked(f"{user} is still authenticated")
 
 
 async def _still_serving(server: RunningServer, survivor: Credential) -> None:

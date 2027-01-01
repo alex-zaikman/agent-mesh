@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import wraps
 
-from tachles.broker.directory import Credential, Directory
+from tachles.broker.directory import RELOAD_CONFIRMED, Credential, Directory
 from tachles.broker.server import RunningServer, ServerLog, local_server
 from tachles.bus.client import Connection, Subscription, connect
 from tachles.contract.spawn import SpawnContract
@@ -17,7 +17,6 @@ from tests.toolkit.servers import pinned
 
 _MARK = b"mark"
 _PUBLISH_VIOLATION = "Publish Violation - Subject"
-_RELOADED = "Reloaded server configuration"
 
 
 class Ear:
@@ -136,7 +135,7 @@ class Mesh:
 
     def reloaded(self, start: int) -> bool:
         """Report whether a reload completed after `start`."""
-        return any(_RELOADED in line for line in self.server.log.since(start))
+        return any(RELOAD_CONFIRMED in line for line in self.server.log.since(start))
 
     def violation(self, start: int, subject: str) -> bool:
         """Report whether `subject` was refused after `start`."""
