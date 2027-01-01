@@ -9,10 +9,12 @@ from pathlib import Path
 from time import time
 
 from tachles.bridge.client import BridgeClient
+from tachles.bridge.errors import RemoteFailure
 from tachles.contract.conversation import DEFAULT_CEILING, Budget
 from tachles.contract.protocol import Received
 from tachles.contract.trace import DeliveryContext
 from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.notices import NO_REPLY
 from tachles.spawner import (
     AgentNotice,
     HarnessConfig,
@@ -27,6 +29,7 @@ from tests.toolkit.clock import EpochClock, loop_clock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant, require_receipt
+from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 
 TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
@@ -182,6 +185,93 @@ class TestHarnessAsk:
                 assert "timeout" in (config.workspace / "ask-error").read_text()
             finally:
                 hold.release.set()
+
+    async def test_ask_fails_at_once_when_the_peer_turn_ends_without_a_reply(
+        self, tmp_path: Path
+    ) -> None:
+        notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            raise AssertionError(text)
+
+        async def developer(_text: str) -> None:
+            return None
+
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(
+                pinned(),
+                settings=TURN.model_copy(update={"reply_required": True}),
+                default_conversation=presets.request_reply(),
+            ) as mesh,
+        ):
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(developer))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner", "developer"]),
+                harness="codex",
+                config=config,
+                on_notice=notices.put_nowait,
+            )
+            await mesh.start_task(
+                host,
+                "lead",
+                "abc",
+                conversation=presets.request_reply(),
+                delegates={"lead": presets.request_reply()},
+            )
+            notice = (await notices.get()).notice
+            assert notice.kind == NoticeKind.TURN_FAILED
+            assert (
+                config.workspace / "ask-error"
+            ).read_text() == NoticeKind.TURN_FAILED
+
+    async def test_wait_for_a_reply_fails_when_the_peer_turn_already_ended(
+        self,
+    ) -> None:
+        silent: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        failures: asyncio.Queue[str] = asyncio.Queue()
+
+        async def owner(text: str) -> None:
+            raise AssertionError(text)
+
+        async def lead(text: str, bridge: BridgeClient) -> None:
+            sent = require_receipt(await bridge.delegate("developer", text))
+            await silent.get()
+            try:
+                await bridge.wait_reply(HUNG_TEST_GUARD, sent.message_id)
+            except RemoteFailure as error:
+                failures.put_nowait(error.detail)
+
+        async def developer(_text: str) -> None:
+            return None
+
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(
+                pinned(),
+                settings=SidecarSettings(reply_required=True),
+                default_conversation=presets.request_reply(),
+            ) as mesh,
+        ):
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(
+                SpawnContract("developer", ["lead"]),
+                on_text(developer),
+                on_notice=silent.put_nowait,
+            )
+            await mesh.spawn(
+                SpawnContract("lead", ["owner", "developer"]), on_text(lead)
+            )
+            await mesh.start_task(
+                host,
+                "lead",
+                "abc",
+                conversation=presets.request_reply(),
+                delegates={"lead": presets.request_reply()},
+            )
+            assert await failures.get() == NO_REPLY
 
     async def test_unmatched_inbox_message_wakes_the_harness_after_the_ask(
         self, tmp_path: Path

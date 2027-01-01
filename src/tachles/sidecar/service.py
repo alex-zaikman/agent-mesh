@@ -297,7 +297,9 @@ class Lifetime:
             ]
             await bus.flush()
             try:
-                with self._tasks.register(contract.name, link.send, self._profiles):
+                with self._tasks.register(
+                    contract.name, link.send, self._profiles, link.notify
+                ):
                     await self._listen(
                         path,
                         bus,

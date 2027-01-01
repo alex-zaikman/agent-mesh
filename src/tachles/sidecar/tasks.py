@@ -139,6 +139,7 @@ class Tasks:
         self._budget = Budget().resolve(budget, ceiling)
         self._ceiling = ceiling
         self._publishers: dict[str, tuple[Publisher, frozenset[str]]] = {}
+        self._waiters: dict[str, Callable[[], None]] = {}
         self._tasks: dict[UUID, Task] = {}
         self._branches: dict[UUID, UUID] = {}
         self._dirty: set[UUID] = set()
@@ -274,15 +275,22 @@ class Tasks:
 
     @contextmanager
     def register(
-        self, name: str, publish: Publisher, profiles: frozenset[str] = frozenset()
+        self,
+        name: str,
+        publish: Publisher,
+        profiles: frozenset[str] = frozenset(),
+        recheck_waits: Callable[[], None] | None = None,
     ) -> Generator[None]:
         if name in self._publishers:
             raise ValueError("duplicate live requester")
         self._publishers[name] = publish, profiles
+        if recheck_waits:
+            self._waiters[name] = recheck_waits
         try:
             yield
         finally:
             del self._publishers[name]
+            self._waiters.pop(name, None)
 
     def _profile_error(self, name: str, profile: str) -> str | None:
         entry = self._publishers.get(name)
@@ -822,6 +830,19 @@ class Tasks:
             and step.branch == message.conversation_id
             for step in task.sends.values()
         )
+
+    def abandon(self, message: Received) -> None:
+        """Record that `message` gets no reply, and let its sender stop waiting."""
+        task = self._tasks.get(message.task_id)
+        if task is None:
+            return
+        task._unanswered.add(message.id)
+        if recheck_waits := self._waiters.get(message.sender):
+            recheck_waits()
+
+    def abandoned(self, task: UUID, message: UUID) -> bool:
+        found = self._tasks.get(task)
+        return found is not None and message in found._unanswered
 
     def observe_wake(self, recipient: str, message: Received) -> None:
         self.observe_delivery(recipient, message)

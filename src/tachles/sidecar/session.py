@@ -38,6 +38,7 @@ from tachles.contract.trace import new_trace_id
 from tachles.logs.context import bind_trace
 from tachles.sidecar.link import AgentLink, Settlement
 from tachles.sidecar.management import ask, manage
+from tachles.sidecar.notices import NO_REPLY
 from tachles.sidecar.processing import DeliveryScope
 from tachles.sidecar.storage import Authority as StateAuthority
 from tachles.sidecar.storage import StateSession, reply
@@ -357,6 +358,12 @@ class Session:
         if matching and self._link.durable:
             self._clear_wait()
             self._reject_request(request, WAIT_REPLY_REQUIRES_LIVE)
+            return False
+        if isinstance(request, WaitReply) and self._link.abandoned(request.in_reply_to):
+            self._clear_wait()
+            self._reply(
+                Failure(id=request.id, code=FailureCode.INTERNAL, detail=NO_REPLY)
+            )
             return False
         if not matching and not self._link.wait_allowed:
             self._clear_wait()
