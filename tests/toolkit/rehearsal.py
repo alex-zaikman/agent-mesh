@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -9,16 +10,19 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from zipfile import ZipFile
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tests.toolkit.promotion import digest, record
+from tests.toolkit.promotion import LINKED_EXAMPLES, digest, record
 
 PROJECT = {"name": "demo", "version": "1.0.0"}
 COMMIT = "a" * 40
 RUN = "101"
 WHEEL = "demo-1.0.0-py3-none-any.whl"
 SOURCE = "demo-1.0.0.tar.gz"
+REPOSITORY = "owner/demo"
+IMAGE = "assets/banner.png"
 
 
 def prepare(root: Path) -> dict:
@@ -26,6 +30,36 @@ def prepare(root: Path) -> dict:
     for name in (WHEEL, SOURCE):
         (root / name).write_bytes(name.encode())
     return record(root, PROJECT, COMMIT, RUN, build=True)
+
+
+def pinned_readme(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make `root` the checkout of the files a README links; return that README."""
+    # A commit hook exports GIT_DIR and GIT_INDEX_FILE, which would aim git
+    # at the developer's repository instead of `root`.
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    monkeypatch.chdir(root)
+
+    def git(*args: str) -> str:
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        return subprocess.check_output(["git", *identity, *args], text=True)
+
+    for path in (*LINKED_EXAMPLES, IMAGE):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(path)
+    git("init", "--quiet")
+    git("add", "--force", ".")
+    git("commit", "--quiet", "--message", "pin")
+    commit = git("rev-parse", "HEAD").strip()
+    examples = "".join(
+        f"[example](https://github.com/{REPOSITORY}/blob/{commit}/{path})\n"
+        for path in LINKED_EXAMPLES
+    )
+    image = f"https://raw.githubusercontent.com/{REPOSITORY}/{commit}/{IMAGE}"
+    return f"![banner]({image})\n{examples}"
 
 
 def backup(root: Path) -> Path:

@@ -140,9 +140,10 @@ of appending sections. Keep feature inventories, change history, design
 rationale, and implementation details out of the README. Express intent
 through clear names and focused functions in the code.
 
-Tracked Markdown is limited to `README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
-`SECURITY.md`, and skill files. Do not add other tracked `.md` files unless
-the developer asks.
+Tracked Markdown is limited to `README.md`, `AGENTS.md` and its `CLAUDE.md`
+link, `CONTRIBUTING.md`, `SECURITY.md`, `CONVERSATIONS.md`, `TELEMETRY.md`,
+the README of `assets/` and of each example, and skill files. Do not add
+other tracked `.md` files unless the developer asks.
 
 Save no design note or other working document as a file in this repository,
 tracked or ignored. [Knowledge base](#knowledge-base) says where plans and
