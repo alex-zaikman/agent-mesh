@@ -100,6 +100,7 @@ class AgentLink:
         self._tasks = tasks
         self._claiming = False
         self.turn_timeout: float | None = None
+        self.reply_required = False
 
     @contextmanager
     def listen(
@@ -329,6 +330,14 @@ class AgentLink:
                 self.settle(Settlement.RETRY)
             case _:
                 self.settle(Settlement.TERM)
+
+    def owes_reply(self, wake: Received) -> bool:
+        """Tell whether a finished turn left its offered reply actions unused."""
+        return (
+            self.reply_required
+            and bool(wake.actions)
+            and not self._tasks.answered(self._contract.name, wake)
+        )
 
     def observe_delivery(self, message: Received) -> None:
         self._tasks.observe_delivery(self._contract.name, message)

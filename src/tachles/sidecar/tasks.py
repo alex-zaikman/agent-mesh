@@ -813,6 +813,16 @@ class Tasks:
             except Exception:  # noqa: BLE001 - an observer cannot stop delivery
                 logger.warning("message observer failed")
 
+    def answered(self, recipient: str, message: Received) -> bool:
+        """Tell whether `recipient` replied to `message`. Delegating is not a reply."""
+        task = self._tasks.get(message.task_id)
+        return task is None or any(
+            step.sender == recipient
+            and step.parent == message.id
+            and step.branch == message.conversation_id
+            for step in task.sends.values()
+        )
+
     def observe_wake(self, recipient: str, message: Received) -> None:
         self.observe_delivery(recipient, message)
         task = self._tasks[message.task_id]

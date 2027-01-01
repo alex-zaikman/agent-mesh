@@ -286,6 +286,8 @@ class Generation:
                     )
                     delivery.success = success
                     link.settle(Settlement.ACK if success else Settlement.RETRY)
+                    if success and link.owes_reply(envelope):
+                        self._report(Notice.unanswered(envelope))
             finally:
                 if link.authority:
                     if link.authority.after_wake:

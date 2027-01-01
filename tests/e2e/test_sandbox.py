@@ -13,6 +13,7 @@ from tachles.contract.protocol import FailureCode, Reason, Refused, SendReceipt
 from tachles.contract.relay import RelayExit
 from tachles.settings.sidecar import SidecarSettings
 from tachles.settings.wire import WireSettings
+from tachles.sidecar.notices import NO_REPLY
 from tachles.spawner import (
     AgentNameInUse,
     AgentNotice,
@@ -28,7 +29,12 @@ from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.databases import assert_turn_trace
 from tests.toolkit.grants import PROFILE, PROVIDER
-from tests.toolkit.meshes import Participant, assert_delivery_notice, hold_task_commit
+from tests.toolkit.meshes import (
+    Participant,
+    assert_delivery_notice,
+    hold_task_commit,
+    require_receipt,
+)
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.sandboxes import WORKSPACE, compute
 from tests.toolkit.servers import pinned
@@ -780,6 +786,25 @@ class TestDedicatedTurns:
             ) == (receipt.message_id, receipt.message_id, 2)
             await peer.deleted.get()
             await peer.deleted.get()
+            await worker.stop()
+
+    async def test_silent_guest_reports_no_reply_where_replies_are_required(
+        self, tmp_path: Path
+    ) -> None:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            compute(tmp_path) as (peer, factory),
+            open_mesh(pinned(), settings=SidecarSettings(reply_required=True)) as mesh,
+        ):
+            notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            peer.relay = "silent"
+            receipt = require_receipt(await source.send("worker", "work"))
+            event = await notices.get()
+            assert_delivery_notice(event, NoticeKind.TURN_FAILED, receipt)
+            assert event.notice.reason == NO_REPLY
             await worker.stop()
 
     async def test_cleanup_after_delivery_deadline_leaves_work_pending(

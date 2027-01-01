@@ -12,6 +12,7 @@ import pytest
 from tachles import AskError, Team, ask, codex
 from tachles.contract.conversation import Budget
 from tachles.runtimes.harness.codex import Codex
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.declare import (
     ALREADY_WORKING,
     FRESHNESS,
@@ -183,16 +184,12 @@ class TestTeamSteer:
                 await asyncio.gather(steering, return_exceptions=True)
                 await team.close()
 
-    async def test_none_return_posts_timeout_after_the_default_budget(
-        self, managed_broker: Path
-    ) -> None:
-        clock = EpochClock(time())
-        team = Team("echo", clock=clock)
-        entered = asyncio.Event()
+    async def test_none_return_posts_no_reply(self, managed_broker: Path) -> None:
+        team = Team("echo")
 
         @team.agent()
         async def silent(_task: str) -> None:
-            entered.set()
+            return None
 
         peer = SlackPeer()
         async with peer.server, peer.client() as chat:
@@ -200,10 +197,37 @@ class TestTeamSteer:
             steering = asyncio.create_task(team.steer(chat, owner=chat.owner))
             try:
                 thread = await live_dm(peer, "hello", "silent")
-                await entered.wait()
+                await peer.expect(
+                    thread, f"silent {NoticeKind.TURN_FAILED} ({NO_REPLY})"
+                )
+            finally:
+                steering.cancel()
+                await asyncio.gather(steering, return_exceptions=True)
+                await team.close()
+
+    async def test_held_entry_posts_timeout_after_the_default_budget(
+        self, managed_broker: Path
+    ) -> None:
+        clock = EpochClock(time())
+        team = Team("echo", clock=clock)
+        held = Hold[str]()
+
+        @team.agent()
+        async def slow(task: str) -> str:
+            await held(task)
+            return task
+
+        peer = SlackPeer()
+        async with peer.server, peer.client() as chat:
+            peer.ws = await peer.sessions.get()
+            steering = asyncio.create_task(team.steer(chat, owner=chat.owner))
+            try:
+                thread = await live_dm(peer, "hello", "slow")
+                await held.entered.wait()
                 clock.advance(Budget().timeout)
                 await peer.expect(thread, "timeout waiting for entry")
             finally:
+                held.release.set()
                 steering.cancel()
                 await asyncio.gather(steering, return_exceptions=True)
                 await team.close()

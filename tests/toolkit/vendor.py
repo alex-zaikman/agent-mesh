@@ -205,6 +205,8 @@ async def main(result_appendix: str) -> None:
                 action="result",
                 payload=f"ok: {wake['payload']}",
             )
+        elif team and role == "silent":
+            receipt = {"message_id": delivery["message_id"]}
         elif team and role == "You lead.":
             assert (
                 "Ask developer to reverse the characters of the task text" in full_role
