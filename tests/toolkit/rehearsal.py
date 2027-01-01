@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -9,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from zipfile import ZipFile
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -30,22 +32,26 @@ def prepare(root: Path) -> dict:
     return record(root, PROJECT, COMMIT, RUN, build=True)
 
 
-def pinned_readme(root: Path) -> str:
-    """Commit the files a README links in `root` and return a README pinning them."""
+def pinned_readme(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make `root` the checkout of the files a README links; return that README."""
+    # A commit hook exports GIT_DIR and GIT_INDEX_FILE, which would aim git
+    # at the developer's repository instead of `root`.
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    monkeypatch.chdir(root)
 
     def git(*args: str) -> str:
-        return subprocess.check_output(
-            ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
-            + ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=", *args],
-            cwd=root,
-            text=True,
-        )
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        return subprocess.check_output(["git", *identity, *args], text=True)
 
     for path in (*LINKED_EXAMPLES, IMAGE):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text(path)
     git("init", "--quiet")
-    git("add", ".")
+    git("add", "--force", ".")
     git("commit", "--quiet", "--message", "pin")
     commit = git("rev-parse", "HEAD").strip()
     examples = "".join(

@@ -240,8 +240,7 @@ class TestPromotion:
     def test_readme_pinned_to_the_checkout_passes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        readme = pinned_readme(tmp_path)
-        monkeypatch.chdir(tmp_path)
+        readme = pinned_readme(tmp_path, monkeypatch)
 
         check_links(readme, REPOSITORY)
 
@@ -251,9 +250,8 @@ class TestPromotion:
     def test_file_changed_after_its_pin_blocks_release(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
     ) -> None:
-        readme = pinned_readme(tmp_path)
+        readme = pinned_readme(tmp_path, monkeypatch)
         (tmp_path / path).write_text("changed")
-        monkeypatch.chdir(tmp_path)
 
         with pytest.raises(ValueError, match="Stale link"):
             check_links(readme, REPOSITORY)
