@@ -45,25 +45,31 @@ with subprocess.Popen(
         0,
     )
     call("notifications/initialized", {})
-    [tool] = call("tools/list", {}, 1)["tools"]
-    assert tool["name"] == "send_message"
-    args = {
-        "action": "result",
+    tools = {tool["name"] for tool in call("tools/list", {}, 1)["tools"]}
+    assert tools == {"send_message", "ask"}
+    message = {
         "payload": payload,
         "conversation_id": delivery["conversation_id"],
         "in_reply_to": delivery["message_id"],
     }
+    args = dict(message, action="result")
 
     def send(arguments, number):
         return call(
-            "tools/call", {"name": tool["name"], "arguments": arguments}, number
+            "tools/call", {"name": "send_message", "arguments": arguments}, number
         )
 
     stale = send(dict(args, in_reply_to=str(uuid4())), 2)
     assert stale["isError"]
-    peer = "b" if sys.argv[1] == "a" else "a"
-    denied = send(dict(args, action={"delegate_to": peer}), 3)
-    assert denied["structuredContent"]["code"] == "permission"
+    step, target = sys.argv[2:]
+    if step == "ask":
+        answer = call(
+            "tools/call", {"name": "ask", "arguments": dict(message, peer=target)}, 3
+        )
+        assert answer["structuredContent"]["payload"] == payload
+    else:
+        denied = send(dict(args, action={"delegate_to": target}), 3)
+        assert denied["structuredContent"]["code"] == "permission"
     assert "message_id" in send(args, 4)["structuredContent"]
     shim.stdin.close()
     assert shim.wait() == 0

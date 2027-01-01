@@ -33,14 +33,17 @@ with socket.socket(socket.AF_UNIX) as client:
 """
 
 
-def factory(state: Path, name: str, *, sample=False) -> MicroVM:
+def factory(
+    state: Path, name: str, *, sample: tuple[str, str] | None = None
+) -> MicroVM:
+    """Run the sample with its step ("ask" or "refused") and that step's target."""
     return MicroVM(
         state=state / name,
         workspace=ASSETS / f"{name}.img",
         vfkit=ASSETS / "vfkit",
         kernel=ASSETS / "kernel",
         initrd=ASSETS / "initrd",
-        argv=("/app/python/bin/python3", "/app/sample.py", name)
+        argv=("/app/python/bin/python3", "/app/sample.py", name, *sample)
         if sample
         else ("/app/python/bin/python3", "-c", WAIT),
     )
