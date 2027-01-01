@@ -37,7 +37,7 @@ from tachles.logs.context import current_delivery, message_context
 from tachles.proc.tasks import join_shutdown
 from tachles.runtimes.handler import require_async_handler
 from tachles.settings.sidecar import SidecarSettings
-from tachles.sidecar.notices import NoticeKind
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.agent import Agent, AgentNotice
 from tachles.spawner.errors import ServerExited
 from tachles.spawner.harness import installed_config
@@ -605,14 +605,17 @@ class Team:
                 self._interruptions[notice.operation_id] = event
                 self._failed.set()
             return
-        if notice.kind != NoticeKind.TURN_FAILED:
-            return
-        reason = notice.reason or str(notice.kind)
-        self._failures[notice.task_id] = (event.name, reason)
+        if notice.kind == NoticeKind.TURN_FAILED:
+            self._turn_failed(
+                notice.task_id, event.name, notice.reason or str(notice.kind)
+            )
+
+    def _turn_failed(self, task_id: UUID, name: str, reason: str) -> None:
+        self._failures[task_id] = (name, reason)
         self._failed.set()
         reply = self._reply
-        if reply is not None and not reply.done() and notice.task_id == self._host_task:
-            reply.set_exception(self._task_error(notice.task_id))
+        if reply is not None and not reply.done() and task_id == self._host_task:
+            reply.set_exception(self._task_error(task_id))
 
     def _task_error(self, task_id: UUID) -> AskError:
         cause = self._causes.get(task_id)
@@ -672,25 +675,33 @@ class Team:
 
     async def _run_turn(
         self, member: Member, state: Turn, text: str
-    ) -> AskError | None:
+    ) -> Exception | None:
         handler = member.handler
         if handler is None:
             raise AskError("harness members have no python turn")
+        delivery = state.delivery
         with _CURRENT.set(state):
             try:
                 result = await handler(text)
                 if result is None:
+                    # Only the original wake gets the guard's reply check.
+                    if isinstance(delivery, Received) and delivery.actions:
+                        self._turn_failed(delivery.task_id, member.name, NO_REPLY)
                     return None
                 if not isinstance(result, str):
                     raise AskError(f"handler returned {type(result).__name__}")
-                sent = await state.bridge.reply(
-                    Kind.RESULT, result, parent=state.delivery
-                )
+                sent = await state.bridge.reply(Kind.RESULT, result, parent=delivery)
                 if isinstance(sent, Refused):
                     raise AskError(str(sent.code))
             except AskError as error:
-                self._causes[state.delivery.task_id] = error
+                self._causes[delivery.task_id] = error
                 self._failed.set()
+                return error
+            except Exception as error:  # noqa: BLE001 - finish other claims before re-raising the wake failure
+                if isinstance(delivery, Received):
+                    reason = type(error).__name__
+                    logger.warning("Claimed handler failed (%s)", reason)
+                    self._turn_failed(delivery.task_id, member.name, reason)
                 return error
         return None
 

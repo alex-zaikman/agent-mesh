@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import platform
+import re
 import signal
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -14,7 +15,8 @@ import pytest
 from tachles import AskError, Team, ask, claude, codex, cursor, microvm
 from tachles.contract.conversation import Budget
 from tachles.contract.subjects import agent_subject
-from tachles.spawner import NoticeKind, ServerExited, UnresolvedAllocation
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
+from tachles.spawner import ServerExited, UnresolvedAllocation
 from tachles.spawner.manager import OWNER
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock, loop_clock
@@ -111,11 +113,31 @@ class TestTeamMicroVM:
                 assert await team.ask("worker") == "worker"
 
     @pytest.mark.parametrize(
-        ("placed", "requested", "outcome"),
+        ("placed", "queued", "requested", "outcome"),
         [
-            ("worker", "busy", nullcontext()),
+            ("worker", (), "busy", nullcontext()),
+            ("worker", ("failure",), "busy", nullcontext()),
+            (
+                "worker",
+                (),
+                "failure",
+                pytest.raises(
+                    AskError,
+                    match=re.escape(f"lead {NoticeKind.TURN_FAILED} (RuntimeError)"),
+                ),
+            ),
+            (
+                "worker",
+                (),
+                "silent",
+                pytest.raises(
+                    AskError,
+                    match=re.escape(f"lead {NoticeKind.TURN_FAILED} ({NO_REPLY})"),
+                ),
+            ),
             (
                 "busy",
+                (),
                 "worker",
                 pytest.raises(AskError, match=f"worker {NoticeKind.TURN_INTERRUPTED}"),
             ),
@@ -127,6 +149,7 @@ class TestTeamMicroVM:
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
         placed: str,
+        queued: tuple[str, ...],
         requested: str,
         outcome: AbstractContextManager,
     ) -> None:
@@ -146,8 +169,12 @@ class TestTeamMicroVM:
 
             @team.entry
             @team.agent(peers=["worker", "busy"])
-            async def lead(target: str) -> str:
+            async def lead(target: str) -> str | None:
                 await start.wait()
+                if target == "failure":
+                    raise RuntimeError("handler bug")
+                if target == "silent":
+                    return None
                 return await ask(target, target)
 
             @team.agent(peers=["lead"])
@@ -166,6 +193,9 @@ class TestTeamMicroVM:
                     await team.place(placed)
                     task_clock.advance(Budget().timeout - budget.timeout)
                     start.set()
+                    for target in queued:
+                        await team.place(target)
+                        await wait_for_request(capsys, "lead", target)
                     group.create_task(check_host())
                     await wait_for_request(capsys, "lead", requested)
                     held.release.set()
