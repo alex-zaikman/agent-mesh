@@ -40,9 +40,11 @@ jobs:
           sed -i \
             -e 's/^version = "0\.1\.0"$/version = "0.1.1"/' \
             -e 's/^classifiers = \[$/&\n    "Development Status :: 7 - Inactive",/' \
+            -e 's#alex-zaikman/agent-mesh#alex-zaikman/tachles#g' \
             pyproject.toml
           grep -qx 'version = "0.1.1"' pyproject.toml
           grep -q 'Development Status :: 7 - Inactive' pyproject.toml
+          if grep -q 'alex-zaikman/agent-mesh' pyproject.toml; then exit 1; fi
           cat > README.md <<'EOF'
           ![Tachles: three agents follow a message along a direct line, and the receiver winks.](https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/tachles.gif)
 
