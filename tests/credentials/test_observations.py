@@ -1,17 +1,22 @@
 """Exercise provider framing over real proxy connections."""
 
 import asyncio
+import gzip
 import json
 
 import pytest
 
 from tachles.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
+from tachles.credentials.framing import Exchange
 from tachles.credentials.observations import (
+    MAX_BYTES,
     MAX_ID,
     MAX_MESSAGE,
     MAX_RECORDS,
     MAX_RESPONSES,
+    MAX_STREAMS,
     MAX_TOOLS,
+    Observations,
 )
 from tachles.telemetry import names
 from tests.toolkit.provider import (
@@ -211,3 +216,99 @@ async def test_item_identity_counts_one_request_per_response(kind):
         await request()
     (response,) = obs.responses.values()
     assert response.calls == {kind: 1}
+
+
+async def test_invalid_last_delta_does_not_export_stale_output():
+    wire = chunked_events(
+        CLAUDE.replace(b'"output_tokens":6', b'"output_tokens":false')
+    )
+    async with observed_proxy(ANTHROPIC_HOST, wire) as (obs, request):
+        assert await request() == wire
+    (response,) = obs.responses.values()
+    assert response.partial
+    assert response.usage == {"input_tokens": 11, "cached_input_tokens": 0}
+
+
+async def test_failed_then_completed_socket_retains_both_signals():
+    wire = UPGRADE + compressed_frames(b'{"type":"error"}', FINAL)
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request(upgrade=True) == wire
+    flags = obs.contacts[OPENAI_HOST]
+    assert flags[names.REJECTED] and flags[names.SUCCESS] and flags[names.PARTIAL]
+    assert names.HTTP_STATUS not in flags
+
+
+async def test_truncated_headers_leave_incomplete_contact():
+    wire = b"HTTP/1.1 200"
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request() == b""
+    assert obs.contacts[OPENAI_HOST][names.PARTIAL]
+    assert obs.partial
+
+
+async def test_decoded_budget_is_shared_across_compressed_streams():
+    wire = chunked_events((b":" + b"x" * 65532 + b"\n\n") * 15 + CLAUDE)
+    count = MAX_BYTES // (65535 * 15 + len(CLAUDE)) + 1
+    async with observed_proxy(ANTHROPIC_HOST, *([wire] * count)) as (obs, request):
+        for _ in range(count):
+            assert await request() == wire
+    assert obs.partial and obs.remaining <= 0
+    (response,) = obs.responses.values()
+    assert response.usage["output_tokens"] == 6
+
+
+async def test_truncated_next_frame_marks_gap_after_completed_response():
+    wire = UPGRADE + compressed_frames(FINAL, CREATED)[:-1]
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request(upgrade=True) == wire
+    assert obs.partial
+    (response,) = obs.responses.values()
+    assert response.usage["input_tokens"] == 11
+
+
+async def test_conflicting_terminal_cannot_add_a_second_tool():
+    wire = UPGRADE + compressed_frames(FINAL, FINAL.replace(b'"call"', b'"other"'))
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request(upgrade=True) == wire
+    (response,) = obs.responses.values()
+    assert response.partial
+    assert response.calls == {"function_call": 1}
+
+
+def test_active_stream_capacity_recovers_when_one_exchange_closes():
+    obs = Observations()
+    exchanges = [
+        Exchange(obs, OPENAI_HOST, "POST /v1/responses HTTP/1.1", {})
+        for _ in range(MAX_STREAMS + 2)
+    ]
+    headers = {"content-type": "application/json"}
+    for exchange in exchanges[:-1]:
+        exchange.begin("HTTP/1.1 200 OK", headers)
+    exchanges[-2].feed(b'{"id":"overflow"}')
+    exchanges[-2].close()
+    assert obs.partial
+    assert not obs.responses
+    exchanges[0].close()
+    exchanges[-1].begin("HTTP/1.1 200 OK", headers)
+    exchanges[-1].feed(
+        b'{"id":"recovered","usage":{"input_tokens":7,"output_tokens":0}}'
+    )
+    for exchange in exchanges[1:]:
+        exchange.close()
+    (response,) = obs.responses.values()
+    assert response.usage["input_tokens"] == 7
+
+
+def test_exhausted_budget_stops_an_already_open_compressed_decoder():
+    obs = Observations(remaining=3)
+    plain, compressed = [
+        Exchange(obs, OPENAI_HOST, "POST /v1/responses HTTP/1.1", {}) for _ in range(2)
+    ]
+    fields = {"content-type": "text/event-stream"}
+    plain.begin("HTTP/1.1 200 OK", fields)
+    compressed.begin("HTTP/1.1 200 OK", {**fields, "content-encoding": "gzip"})
+    plain.feed(b"abcd")
+    compressed.feed(gzip.compress(b"x" * (MAX_MESSAGE + 1)))
+    plain.close()
+    compressed.close()
+    assert obs.partial and obs.remaining == 0

@@ -10,8 +10,11 @@ from importlib import import_module
 
 from tachles.contract.relay import CHUNK_SIZE, OPENAI_HOST
 from tachles.credentials.observations import (
+    JSON,
     MAX_MESSAGE,
     MAX_STREAMS,
+    SSE,
+    WEBSOCKET,
     Events,
     Observations,
 )
@@ -27,36 +30,43 @@ class Exchange:
         self.owner = owner
         self.host = host
         self.flags = owner.contacts.setdefault(host, {})
-        self.flags["admitted"] = True
+        self.flags[names.ADMITTED] = True
         self.path = request.partition(" ")[2].partition(" ")[0].partition("?")[0]
         self.offer = headers.get("sec-websocket-extensions", "")
         self.decoder: Decoder | None = None
+        self.started = False
 
     def begin(self, status_line: str, fields: dict[str, str]) -> None:
         try:
             status = int(status_line.split()[1])
             if not 100 <= status <= 599:
                 raise ValueError
+            self.started = True
             if status >= 400:
+                self.flags[names.REJECTED] = True
                 self.flags.setdefault(names.HTTP_STATUS, status)
                 return
             if 200 <= status < 300:
-                self.flags["success"] = True
+                self.flags[names.SUCCESS] = True
             elif status != 101:
-                self.owner.partial = True
+                self.owner.gap(self.host)
                 return
             if self.path != (
                 "/v1/responses" if self.host == OPENAI_HOST else "/v1/messages"
             ):
                 return
-            if self.owner.streams >= MAX_STREAMS or self.owner.remaining <= 0:
+            if (
+                self.owner.streams >= MAX_STREAMS
+                or self.owner.remaining <= 0
+                or self.owner.records <= 0
+            ):
                 raise ValueError
             self.decoder = Decoder(
                 self.owner, self.host, fields, self.offer, status == 101
             )
             self.owner.streams += 1
         except Exception:  # noqa: BLE001 - observation must never interrupt forwarding
-            self.owner.partial = True
+            self.owner.gap(self.host)
 
     def feed(self, data: bytes | memoryview) -> None:
         if self.decoder is None:
@@ -65,20 +75,25 @@ class Exchange:
             for i in range(0, len(data), CHUNK_SIZE):
                 self.decoder.feed(bytes(data[i : i + CHUNK_SIZE]))
         except Exception:  # noqa: BLE001 - observation must never interrupt forwarding
-            self.owner.partial = True
+            self.owner.gap(self.host)
             if self.decoder.events.active is not None:
                 self.decoder.events.active.partial = True
-            self.owner.streams -= 1
-            self.decoder = None
+            self.release(self.decoder)
+
+    def release(self, decoder: Decoder) -> None:
+        decoder.socket = None
+        self.owner.streams -= 1
+        self.decoder = None
 
     def close(self) -> None:
+        if not self.started:
+            self.owner.gap(self.host)
         if self.decoder is not None:
-            self.owner.streams -= 1
             try:
                 self.decoder.finish()
             except Exception:  # noqa: BLE001 - observation must never interrupt forwarding
-                self.owner.partial = True
-            self.decoder = None
+                self.owner.gap(self.host)
+            self.release(self.decoder)
 
 
 class Decoder:
@@ -92,13 +107,14 @@ class Decoder:
     ):
         content = fields.get("content-type", "").partition(";")[0].strip().lower()
         transport = (
-            "websocket"
+            WEBSOCKET
             if upgrade
-            else {"text/event-stream": "sse", "application/json": "json"}[content]
+            else {"text/event-stream": SSE, "application/json": JSON}[content]
         )
         self.events = Events(owner, host, transport)
         self.buffer = bytearray()
         self.inflate = None
+        self.pending = False
         self.socket: Callable[[bytes], None] | None = None
         if upgrade:
             self.socket = websocket(
@@ -110,11 +126,15 @@ class Decoder:
             self.inflate = zlib.decompressobj({"gzip": 31, "deflate": 15}[encoding])
 
     def charge(self, count: int) -> None:
-        self.events.owner.remaining -= count
-        if self.events.owner.remaining < 0:
+        owner = self.events.owner
+        if count > owner.remaining:
+            owner.remaining = 0
             raise ValueError("observation byte budget")
+        owner.remaining -= count
 
     def feed(self, data: bytes) -> None:
+        if not self.events.owner.remaining:
+            raise ValueError("observation byte budget")
         if self.socket:
             self.socket(data)
             return
@@ -122,12 +142,12 @@ class Decoder:
             data = self.inflate.decompress(
                 data, min(MAX_MESSAGE, self.events.owner.remaining) + 1
             )
-            if self.inflate.unconsumed_tail or self.inflate.unused_data:
-                raise ValueError("compressed response limit")
         self.charge(len(data))
+        if self.inflate and (self.inflate.unconsumed_tail or self.inflate.unused_data):
+            raise ValueError("compressed response limit")
         previous = len(self.buffer)
         self.buffer.extend(data)
-        if self.events.transport == "sse":
+        if self.events.transport == SSE:
             # Revisit only a possible split CRLF delimiter, not the entire event.
             self.dispatch(max(0, previous - 3))
         if len(self.buffer) > MAX_MESSAGE:
@@ -159,12 +179,12 @@ class Decoder:
     def finish(self) -> None:
         if self.inflate and not self.inflate.eof:
             raise ValueError("truncated response")
-        if self.events.transport == "json":
+        if self.events.transport == JSON:
             self.message(bytes(self.buffer))
-        elif self.buffer.strip():
+        elif self.pending or self.buffer.strip():
             raise ValueError("partial message")
-        if not self.events.seen:
-            self.events.owner.partial = True
+        if not self.events.seen or self.events.active is not None:
+            self.events.owner.gap(self.events.host)
 
 
 def websocket(decoder: Decoder, offer: str, selected: str) -> Callable[[bytes], None]:
@@ -185,12 +205,16 @@ def websocket(decoder: Decoder, offer: str, selected: str) -> Callable[[bytes], 
     def consume() -> Generator[None]:
         fragmented = False
         while True:
+            while not reader.buffer:
+                yield
+            decoder.pending = True
             frame = yield from frames.Frame.parse(
                 reader.read_exact,
                 mask=False,
                 max_size=MAX_MESSAGE,
                 extensions=extensions,
             )
+            decoder.pending = False
             decoder.charge(len(frame.data))
             if frame.opcode in frames.CTRL_OPCODES:
                 continue

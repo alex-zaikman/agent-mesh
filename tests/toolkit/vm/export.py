@@ -16,18 +16,29 @@ from tachles.credentials.proxy import ProviderProxy, loopback_upstream
 from tachles.sidecar.diagnostics import Diagnostics
 from tachles.spawner.telemetry import configure_telemetry
 from tachles.telemetry import context as ot
-from tests.toolkit.vm.peer import PROMPT, RESPONSE, SECRET, vm_team
+from tests.toolkit.provider import http_response
+from tests.toolkit.vm.peer import PARTIAL_STREAM, PROMPT, RESPONSE, SECRET, vm_team
 
 
 async def exercise(enabled):
     with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
-        async with vm_team(Path(root), patch, durable=True, retry_delays=(0.02,)) as (
+        async with vm_team(
+            Path(root), patch, durable=True, concurrent=True, retry_delays=(0.02,)
+        ) as (
             source,
             worker,
             guest,
             peer,
         ):
-            peer.responses.extend([RESPONSE, RESPONSE])
+            guest.paths *= 2
+            peer.responses.extend(
+                [
+                    RESPONSE,
+                    http_response(PARTIAL_STREAM, content_type="text/event-stream"),
+                    RESPONSE,
+                    RESPONSE,
+                ]
+            )
             denied = await source.send("blocked", "forbidden")
             profile = await source.send(
                 "worker", "refused", credential_profile="private"
@@ -35,25 +46,42 @@ async def exercise(enabled):
             guest.finish.clear()
             receipt = await source.send("worker", PROMPT)
             first = await guest.started.get()
+            guest.paths.pop()
+            guest.reply = False
+            silent = await source.send("other", "unrelated")
+            unrelated = await guest.started.get()
+            guest.reply = True
             if enabled:
                 await asyncio.to_thread(trace.get_tracer_provider().force_flush)
             await worker.cancel_turn(worker.active_turn_id)
             second = await guest.started.get()
             guest.finish.set()
             answer = await source.next()
-            return [
-                denied.code,
-                profile.code,
-                first.delivery.message_id
+            notice = (await guest.notices.get()).notice
+            guest.paths.clear()
+            follow = await source.send("other", "follow-up")
+            next_start = await guest.started.get()
+            return {
+                "send": denied.code,
+                "profile": profile.code,
+                "same_message": first.delivery.message_id
                 == second.delivery.message_id
                 == receipt.message_id,
-                second.delivery.delivery_attempt,
-                answer == PROMPT,
-                len(peer.requests),
-            ]
+                "attempt": second.delivery.delivery_attempt,
+                "reply": answer == PROMPT,
+                "requests": len(peer.requests),
+                "silent_notice": unrelated.delivery.message_id
+                == silent.message_id
+                == notice.envelope_id,
+                "reason": notice.reason,
+                "follow_up": next_start.delivery.message_id == follow.message_id
+                and await source.next() == "follow-up",
+                "extra_starts": guest.started.qsize(),
+                "extra_notices": guest.notices.qsize(),
+            }
 
 
-async def exit_at(stage, url):
+async def exit_at(stage, url, enabled):
     # Leave the provider and collector in the parent. No broker or guest to orphan.
     with ot.operation("attempt") as span:
         diagnostic = Diagnostics(span, uuid4(), "worker")
@@ -77,7 +105,8 @@ async def exit_at(stage, url):
         await writer.wait_closed()
         await proxy.close()
         diagnostic.finish(False)
-    trace.get_tracer_provider().force_flush()
+    if enabled:
+        trace.get_tracer_provider().force_flush()
     os._exit(0)
 
 
@@ -85,9 +114,10 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "metrics":
         os.environ["OTEL_TRACES_SAMPLER"] = "always_off"
-    if mode != "disabled":
+    enabled = mode != "disabled"
+    if enabled:
         configure_telemetry(service_name="vm-host")
     if len(sys.argv) > 2:
-        asyncio.run(exit_at(mode, sys.argv[2]))
+        asyncio.run(exit_at(sys.argv[2], sys.argv[3], enabled))
     else:
-        print(json.dumps(asyncio.run(exercise(mode != "disabled"))))
+        print(json.dumps(asyncio.run(exercise(enabled))))

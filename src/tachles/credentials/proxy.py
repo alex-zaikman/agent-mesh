@@ -19,6 +19,7 @@ from tachles.contract.relay import (
 )
 from tachles.credentials.framing import Exchange
 from tachles.credentials.observations import Observations
+from tachles.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -159,10 +160,10 @@ class ProviderProxy:
             remote_reader, remote_writer = await _connect(upstream)
         except OSError:
             if exchange:
-                exchange.flags["connection_failed"] = True
+                exchange.flags[names.CONNECTION_FAILED] = True
             raise
         if exchange:
-            exchange.flags["connected"] = True
+            exchange.flags[names.CONNECTED] = True
         try:
             remote_writer.write(_render(request, headers) + body)
             await remote_writer.drain()

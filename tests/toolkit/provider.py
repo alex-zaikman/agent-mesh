@@ -18,11 +18,27 @@ from tests.toolkit.processes import HUNG_TEST_GUARD
 
 
 @dataclass
+class OpenStream:
+    payload: bytes
+
+    @property
+    def prefix(self) -> bytes:
+        return (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            + f"{len(self.payload):x}\r\n".encode()
+            + self.payload
+            + b"\r\n"
+        )
+
+
+@dataclass
 class ProviderPeer:
     host: str
     port: int
     chunked: bool = False
-    responses: list[bytes] = field(default_factory=list)
+    listener: asyncio.Server | None = None
+    responses: list[bytes | OpenStream] = field(default_factory=list)
     requests: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -57,8 +73,13 @@ async def provider_peer(*, chunked: bool = False) -> AsyncIterator[ProviderPeer]
             }
         )
         if peer.responses:
-            writer.write(peer.responses.pop(0))
+            response = peer.responses.pop(0)
+            writer.write(
+                response.prefix if isinstance(response, OpenStream) else response
+            )
             await writer.drain()
+            if isinstance(response, OpenStream):
+                await reader.read()
             writer.close()
             await writer.wait_closed()
             return
@@ -98,6 +119,7 @@ async def provider_peer(*, chunked: bool = False) -> AsyncIterator[ProviderPeer]
         await writer.wait_closed()
 
     server = await asyncio.start_server(accept, host=peer.host, port=0)
+    peer.listener = server
     sockets = server.sockets
     if not sockets:
         raise RuntimeError("provider peer did not bind")

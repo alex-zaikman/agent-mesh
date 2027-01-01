@@ -29,6 +29,11 @@ RESPONSE = http_response(
 )
 
 
+PARTIAL_STREAM = (
+    b'data: {"type":"response.created","response":{"id":"partial"}}\n\n'
+    b'data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"tool"}}\n\n'
+)
+
 REDACTION_MARKERS = (
     SECRET,
     PROMPT,
@@ -42,12 +47,15 @@ REDACTION_MARKERS = (
 
 class Guest:
     def __init__(self):
+        self.streaming = asyncio.Event()
         self.started = asyncio.Queue()
+        self.notices = asyncio.Queue()
         self.finish = asyncio.Event()
         self.finish.set()
         self.exit = 0
         self.reply = True
         self.bad_probe = False
+        self.confirm_exit = True
         self.paths = ["/v1/responses"]
 
     async def run(self, job):
@@ -63,7 +71,8 @@ class Guest:
                 work = Start.model_validate_json(await reader.readline())
                 writer.write(packet(work.admitted))
                 for path in self.paths:
-                    await exchange(job, work.placeholder, path)
+                    await exchange(job, work.placeholder, path, self.streaming)
+                reply = self.reply
                 self.started.put_nowait(work)
                 if not self.finish.is_set():
                     _done, pending = await asyncio.wait(
@@ -78,7 +87,7 @@ class Guest:
                     await asyncio.gather(*pending, return_exceptions=True)
                 if reader.at_eof():
                     return
-                if self.reply and not self.exit:
+                if reply and not self.exit:
                     writer.write(
                         packet(
                             encode_frame(
@@ -94,18 +103,20 @@ class Guest:
                         )
                     )
                     assert isinstance(decode_response(await reader.readline()), Sent)
-                writer.write(terminal(self.exit))
+                if self.exit is not None:
+                    writer.write(terminal(self.exit))
                 await writer.drain()
             finally:
                 writer.close()
                 await writer.wait_closed()
         finally:
-            job.receipt.write_text(Outcome.EXITED.receipt(job.attempt))
+            if self.confirm_exit:
+                job.receipt.write_text(Outcome.EXITED.receipt(job.attempt))
             owner.close()
             await owner.wait_closed()
 
 
-async def exchange(job, token, path):
+async def exchange(job, token, path, streaming):
     reader, writer = await asyncio.open_unix_connection(job.provider)
     try:
         writer.write(
@@ -115,6 +126,13 @@ async def exchange(job, token, path):
             ).encode()
         )
         await writer.drain()
+        header = await reader.readline()
+        if header:
+            fields = await reader.readuntil(b"\r\n\r\n")
+            if b"Transfer-Encoding: chunked" in fields:
+                size = int(await reader.readline(), 16)
+                await reader.readexactly(size + 2)
+                streaming.set()
         await reader.read()
     finally:
         writer.close()
@@ -122,7 +140,7 @@ async def exchange(job, token, path):
 
 
 @asynccontextmanager
-async def local_vm(tmp_path, monkeypatch):
+async def local_vm(tmp_path, monkeypatch, provider):
     loop = asyncio.get_running_loop()
     guest = Guest()
     jobs = {}
@@ -150,15 +168,18 @@ async def local_vm(tmp_path, monkeypatch):
                 "production_upstreams",
                 lambda: {OPENAI_HOST: proxy.loopback_upstream(peer.url)},
             )
-            factory = MicroVM(
-                state=tmp_path / "vm",
-                workspace=tmp_path,
-                vfkit=tmp_path,
-                kernel=tmp_path,
-                initrd=tmp_path,
-                argv=("/guest",),
-                keys={"OPENAI_API_KEY": SECRET},
-            )
+
+            def factory(name):
+                return MicroVM(
+                    state=tmp_path / name,
+                    workspace=tmp_path,
+                    vfkit=tmp_path,
+                    kernel=tmp_path,
+                    initrd=tmp_path,
+                    argv=("/guest",),
+                    keys={"OPENAI_API_KEY": SECRET} if provider else None,
+                )
+
             try:
                 yield guest, peer, factory
             finally:
@@ -167,10 +188,12 @@ async def local_vm(tmp_path, monkeypatch):
 
 
 @asynccontextmanager
-async def vm_team(tmp_path, monkeypatch, *, durable=False, **settings):
+async def vm_team(
+    tmp_path, monkeypatch, *, durable=False, concurrent=False, provider=True, **settings
+):
     async with (
         asyncio.timeout(HUNG_TEST_GUARD),
-        local_vm(tmp_path, monkeypatch) as (guest, peer, factory),
+        local_vm(tmp_path, monkeypatch, provider) as (guest, peer, factory),
         open_mesh(
             pinned(jetstream=durable),
             settings=SidecarSettings(reply_required=True, **settings),
@@ -178,8 +201,15 @@ async def vm_team(tmp_path, monkeypatch, *, durable=False, **settings):
         ) as mesh,
     ):
         source = Participant()
-        await source.spawn(mesh, "source", durable=durable, can_talk_to=["worker"])
+        targets = ["worker", "other"] if concurrent else ["worker"]
+        await source.spawn(mesh, "source", durable=durable, can_talk_to=targets)
+        if concurrent:
+            await mesh.spawn(
+                SpawnContract("other", ["source"], durable=durable),
+                factory("other"),
+                on_notice=guest.notices.put_nowait,
+            )
         worker = await mesh.spawn(
-            SpawnContract("worker", ["source"], durable=durable), factory
+            SpawnContract("worker", ["source"], durable=durable), factory("worker")
         )
         yield source, worker, guest, peer

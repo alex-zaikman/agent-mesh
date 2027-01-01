@@ -231,7 +231,9 @@ It needs no agent exporter or inbound port.
    that message ID. Check `tachles.delivery.attempt` and `tachles.turn.id`
    (the allocation UUID returned by `active_turn_id`).
 2. Inspect `tachles.provider.contact` events. Each provider has separate flags
-   for admission, connection, connection failure and HTTP success. The first
+   for admission, connection, connection failure, rejection, success and gaps.
+   A successful HTTP response or a WebSocket response terminal sets `success`.
+   HTTP errors and streamed errors set `rejected`. The first
    upstream HTTP error appears as `http.response.status_code`, even after a
    later success. An upgrade alone says nothing about model completion.
 3. Read `tachles.provider.response` events in the span. The response ordinal

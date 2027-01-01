@@ -14,6 +14,7 @@ from tachles.telemetry.usage import (
     DIRECTIONS,
     MEASUREMENT_LIMIT,
     TokenUsage,
+    measurement,
     report,
     tokens,
 )
@@ -26,6 +27,9 @@ MAX_STREAMS = 4
 MAX_RESPONSES = 64
 MAX_TOOLS = 256
 MAX_ID = 256
+JSON = "json"
+SSE = "sse"
+WEBSOCKET = "websocket"
 CALLS = frozenset(
     {
         "function_call",
@@ -58,13 +62,15 @@ class Response:
 
     def finish(self, raw: dict[str, Any]) -> None:
         values = tokens(raw)
-        cached = raw.get("input_tokens_details", {}).get("cached_tokens")
+        details = raw.get("input_tokens_details", {})
+        if not isinstance(details, dict):
+            self.partial = True
+            details = {}
+        cached = details.get("cached_tokens")
         if cached is not None:
             values.update(tokens({"cached_input_tokens": cached}))
         writes = raw.get("cache_creation_input_tokens")
-        if writes is not None and (
-            type(writes) is not int or not 0 <= writes < MEASUREMENT_LIMIT
-        ):
+        if "cache_creation_input_tokens" in raw and not measurement(writes):
             self.partial = True
             writes = None
         if self.usage is not None:
@@ -80,12 +86,16 @@ class Response:
             )
         )
 
+    @property
+    def incomplete(self) -> bool:
+        return self.partial or self.usage is None
+
     def attributes(self, ordinal: int) -> dict[str, str | int | bool]:
         fields: dict[str, str | int | bool] = {
             names.PROVIDER: self.provider,
             names.TRANSPORT: self.transport,
             names.ORDINAL: ordinal,
-            names.PARTIAL: self.partial or self.usage is None,
+            names.PARTIAL: self.incomplete,
         }
         if self.calls or not fields[names.PARTIAL]:
             fields[names.TOOLS] = self.calls.total()
@@ -109,6 +119,10 @@ class Observations:
     records: int = MAX_RECORDS
     streams: int = 0
     tools: int = 0
+
+    def gap(self, host: str) -> None:
+        self.partial = True
+        self.contacts.setdefault(host, {})[names.PARTIAL] = True
 
     def response(self, host: str, identity: object, transport: str) -> Response:
         key = host, identifier(identity)
@@ -142,6 +156,9 @@ class Observations:
         if any(response.aliases[i] != kind for i in known):
             response.partial = True
             return
+        if response.usage is not None:
+            response.partial |= not known
+            return
         self.tools += len(ids - known)
         if self.tools > MAX_TOOLS:
             raise ValueError("tool id limit")
@@ -150,8 +167,7 @@ class Observations:
         response.aliases.update(dict.fromkeys(ids, kind))
 
     def export(self, span: Span, agent: str) -> None:
-        for host, flags in self.contacts.items():
-            span.add_event(names.CONTACT, {names.PROVIDER: host, **flags})
+        lost_stream = self.partial
         totals: Counter[str] = Counter()
         missing = set()
         for ordinal, response in enumerate(self.responses.values(), 1):
@@ -163,9 +179,13 @@ class Observations:
                     totals[key] += value
                 else:
                     missing.add(key)
-            self.partial |= response.partial or response.usage is None
+            if response.incomplete:
+                self.gap(response.provider)
+        for host, flags in self.contacts.items():
+            span.add_event(names.CONTACT, {names.PROVIDER: host, **flags})
         if self.partial or any(n >= MEASUREMENT_LIMIT for n in totals.values()):
             span.set_attribute(names.PARTIAL, True)
+        if lost_stream:
             missing.update(totals)
         report(span, agent, tokens(dict(totals)), missing)
 
@@ -192,7 +212,7 @@ class Events:
         return self.active
 
     def accept(self, event: dict[str, Any]) -> None:
-        if self.transport == "json":
+        if self.transport == JSON:
             self.complete(event)
             return
         kind = event["type"]
@@ -204,7 +224,7 @@ class Events:
             elif kind in {"response.completed", "response.incomplete"}:
                 self.complete(event["response"])
             elif kind in {"response.failed", "error"}:
-                self.owner.partial = True
+                self.reject()
         elif kind == "message_start":
             message = event["message"]
             self.start(message)
@@ -217,9 +237,15 @@ class Events:
             self.active.finish(self.cumulative)
             self.active = None
         elif kind == "error":
-            self.owner.partial = True
+            self.reject()
+
+    def reject(self) -> None:
+        self.owner.contacts[self.host][names.REJECTED] = True
+        self.owner.gap(self.host)
+        self.active = None
 
     def complete(self, payload: dict[str, Any]) -> None:
+        self.owner.contacts[self.host][names.SUCCESS] = True
         response = self.start(payload)
         for item in payload.get(
             "output" if self.host == OPENAI_HOST else "content", []
@@ -231,7 +257,7 @@ class Events:
 
 def usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
     return {
-        key: value
+        key: value if measurement(value) else None
         for key, value in raw.items()
         if key
         in {
@@ -240,5 +266,4 @@ def usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
             "cache_read_input_tokens",
             "cache_creation_input_tokens",
         }
-        and type(value) is int
     }

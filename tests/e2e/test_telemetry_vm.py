@@ -6,12 +6,23 @@ import json
 import pytest
 
 from tachles.contract.relay import RelayExit
+from tachles.runtimes.sandbox import UnresolvedAllocation
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.telemetry import names
 from tests.toolkit.otlp import host_process, metrics_named, receiver, trace_spans
-from tests.toolkit.provider import http_response, provider_peer
+from tests.toolkit.provider import (
+    OpenStream,
+    http_response,
+    provider_peer,
+)
 from tests.toolkit.vm import export
-from tests.toolkit.vm.peer import PROMPT, REDACTION_MARKERS, RESPONSE, vm_team
+from tests.toolkit.vm.peer import (
+    PARTIAL_STREAM,
+    PROMPT,
+    REDACTION_MARKERS,
+    RESPONSE,
+    vm_team,
+)
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 
@@ -51,7 +62,7 @@ async def test_rejection_survives_success_and_guest_outcome(
         assert span.attributes.get(names.GUEST_REASON) == reason
         (contact,) = [e for e in span.events if e.name == names.CONTACT]
         assert contact.attributes[names.HTTP_STATUS] == 404
-        assert contact.attributes["success"]
+        assert contact.attributes[names.SUCCESS]
         assert [
             e.attributes[names.NOTICE] for e in span.events if e.name == names.NOTICES
         ] == [NoticeKind.TURN_FAILED]
@@ -81,18 +92,16 @@ async def test_interruption_preserves_usage_and_separates_redelivery(
         peer.responses.extend(
             [
                 RESPONSE,
-                http_response(
-                    b'data: {"type":"response.created","response":{"id":"partial"}}\n\n',
-                    content_type="text/event-stream",
-                ),
+                OpenStream(PARTIAL_STREAM),
                 RESPONSE,
                 RESPONSE,
             ]
         )
         receipt = await source.send("worker", "job")
-        await guest.started.get()
+        await guest.streaming.wait()
         first = worker.active_turn_id
         assert await worker.cancel_turn(first)
+        await guest.started.get()
         await guest.started.get()
         second = worker.active_turn_id
         guest.finish.set()
@@ -112,6 +121,13 @@ async def test_interruption_preserves_usage_and_separates_redelivery(
         ]
         assert a.attributes[names.GUEST_REASON] == "cancelled"
         assert a.attributes[names.PARTIAL]
+        complete, interrupted = [
+            e.attributes for e in a.events if e.name == names.RESPONSE
+        ]
+        assert complete[names.INPUT] == 12
+        assert interrupted[names.PARTIAL]
+        assert interrupted[names.TOOLS] == 1
+        assert names.INPUT not in interrupted
         assert names.INPUT not in a.attributes
         assert b.attributes[names.INPUT] == 12
         assert sorted(p.value for p in recording.points(names.TOKENS)) == [0, 24]
@@ -123,7 +139,19 @@ async def test_interruption_preserves_usage_and_separates_redelivery(
 def test_export_is_independent_of_authority_and_retries(mode, status):
     with receiver(status=status) as collector:
         result = host_process(export.__name__, mode, collector.url)
-    assert json.loads(result.stdout) == ["permission", "permission", True, 2, True, 2]
+    assert json.loads(result.stdout) == {
+        "send": "permission",
+        "profile": "permission",
+        "same_message": True,
+        "attempt": 2,
+        "reply": True,
+        "requests": 4,
+        "silent_notice": True,
+        "reason": NO_REPLY,
+        "follow_up": True,
+        "extra_starts": 0,
+        "extra_notices": 0,
+    }
     assert bool(collector.requests) == (mode == "enabled")
 
 
@@ -137,13 +165,35 @@ def test_actual_otlp_has_correlated_redacted_events():
         if any(a.key == names.TURN for a in s.attributes)
     ]
     attrs = [{a.key: a.value for a in s.attributes} for s in spans]
+    (other,) = [a for a in attrs if a[names.GUEST_OUTCOME].string_value == NO_REPLY]
+    assert other[names.INPUT].int_value == 12
+    attrs = [a for a in attrs if a[names.RECIPIENT].string_value == "worker"]
+    assert all(a[names.TASK] != other[names.TASK] for a in attrs)
+    first, second = sorted(attrs, key=lambda a: a[names.ATTEMPT].int_value)
+    assert first[names.PARTIAL].bool_value
+    assert names.INPUT not in first
+    assert first[names.GUEST_REASON].string_value == "cancelled"
+    assert second[names.INPUT].int_value == 12
     assert sorted(a[names.ATTEMPT].int_value for a in attrs) == [1, 2]
     assert len({a[names.TURN].string_value for a in attrs}) == 2
     assert len({a[names.MESSAGE].string_value for a in attrs}) == 1
     assert len({a[names.TASK].string_value for a in attrs}) == 1
-    assert [e.name for s in spans for e in s.events if e.name == names.RESPONSE] == [
-        names.RESPONSE
-    ] * 2
+    (interrupted,) = [
+        s
+        for s in spans
+        if any(
+            a.key == names.TURN and a.value == first[names.TURN] for a in s.attributes
+        )
+    ]
+    complete, gap = [
+        {a.key: a.value for a in e.attributes}
+        for e in interrupted.events
+        if e.name == names.RESPONSE
+    ]
+    assert complete[names.INPUT].int_value == 12
+    assert gap[names.PARTIAL].bool_value
+    assert gap[names.TOOLS].int_value == 1
+    assert names.INPUT not in gap
     assert metrics_named(batches, names.TOKENS)
     for marker in REDACTION_MARKERS:
         assert marker not in result.stderr
@@ -156,17 +206,26 @@ def test_actual_otlp_has_correlated_redacted_events():
     ("stage", "contacts", "exports"),
     [("before", 0, 0), ("effect", 1, 0), ("export", 1, 1)],
 )
-async def test_process_loss_does_not_create_or_replay_usage(stage, contacts, exports):
+@pytest.mark.parametrize("mode", ["enabled", "disabled"])
+async def test_process_loss_does_not_create_or_replay_usage(
+    stage, contacts, exports, mode
+):
+    exports = exports if mode == "enabled" else 0
     with receiver() as collector:
         async with provider_peer() as peer:
             peer.responses.extend([RESPONSE, RESPONSE])
             await asyncio.to_thread(
-                host_process, export.__name__, stage, collector.url, peer.url
+                host_process, export.__name__, mode, collector.url, stage, peer.url
             )
             assert len(peer.requests) == contacts
             assert len(trace_spans(collector.decode())) == exports
             await asyncio.to_thread(
-                host_process, export.__name__, "export", collector.url, peer.url
+                host_process,
+                export.__name__,
+                "enabled",
+                collector.url,
+                "export",
+                peer.url,
             )
             assert len(peer.requests) == contacts + 1
     spans = trace_spans(collector.decode())
@@ -199,3 +258,80 @@ def test_unsampled_turns_still_report_known_metrics():
         )
         == 24
     )
+
+
+@pytest.mark.parametrize(
+    ("stall", "outcome", "reason"),
+    [
+        (True, NoticeKind.TURN_INTERRUPTED, "timeout"),
+        (False, NoticeKind.TURN_FAILED, "unknown"),
+    ],
+)
+async def test_guest_exchange_ends_without_terminal(
+    tmp_path, monkeypatch, recording, stall, outcome, reason
+):
+    async with vm_team(tmp_path, monkeypatch, provider=False, turn_timeout=2) as (
+        source,
+        _,
+        guest,
+        _peer,
+    ):
+        guest.paths.clear()
+        guest.exit = None
+        guest.reply = False
+        if stall:
+            guest.finish.clear()
+        receipt = await source.send("worker", "job")
+        (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
+        assert span.attributes[names.PHASE] == "exchange"
+        assert span.attributes[names.GUEST_OUTCOME] == outcome
+        assert span.attributes[names.GUEST_REASON] == reason
+        assert [
+            e.attributes[names.NOTICE] for e in span.events if e.name == names.NOTICES
+        ] == [outcome]
+
+
+async def test_cleanup_uncertainty_preserves_child_failure(
+    tmp_path, monkeypatch, recording
+):
+    async with vm_team(tmp_path, monkeypatch, shutdown_timeout=0.5) as (
+        source,
+        worker,
+        guest,
+        peer,
+    ):
+        peer.responses.append(RESPONSE)
+        guest.confirm_exit = False
+        guest.exit = RelayExit.CHILD
+        receipt = await source.send("worker", "job")
+        (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
+        assert span.attributes[names.UNRESOLVED]
+        assert span.attributes[names.GUEST_REASON] == "child"
+        assert span.attributes[names.GUEST_OUTCOME] == NoticeKind.TURN_FAILED
+        with pytest.raises(UnresolvedAllocation):
+            await worker.stop()
+
+
+async def test_provider_connection_refused(tmp_path, monkeypatch, recording):
+    async with vm_team(tmp_path, monkeypatch) as (source, _, _guest, peer):
+        peer.listener.close()
+        await peer.listener.wait_closed()
+        receipt = await source.send("worker", "job")
+        (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
+        (contact,) = [e for e in span.events if e.name == names.CONTACT]
+        assert contact.attributes[names.CONNECTION_FAILED]
+        assert names.CONNECTED not in contact.attributes
+        assert names.HTTP_STATUS not in contact.attributes
+
+
+async def test_unmeasured_output_does_not_hide_known_input(
+    tmp_path, monkeypatch, recording
+):
+    async with vm_team(tmp_path, monkeypatch) as (source, _, _, peer):
+        peer.responses.append(http_response(b'{"id":"one","usage":{"input_tokens":8}}'))
+        receipt = await source.send("worker", "job")
+        (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
+        assert span.attributes[names.PARTIAL]
+        assert span.attributes[names.INPUT] == 8
+        assert names.OUTPUT not in span.attributes
+        assert [point.value for point in recording.points(names.TOKENS)] == [8]

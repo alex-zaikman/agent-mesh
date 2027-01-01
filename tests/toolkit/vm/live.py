@@ -1,11 +1,15 @@
 """Opt-in provider qualification with the stock harness image and loopback OTLP."""
 
+from __future__ import annotations
+
 import asyncio
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from opentelemetry import logs, metrics, trace
+from opentelemetry.proto.common.v1.common_pb2 import AnyValue
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
 from tachles.contract import presets
 from tachles.contract.relay import (
@@ -62,7 +66,7 @@ async def turn(harness, root, results, attempts):
         def observe(host):
             if host in (OPENAI_HOST, ANTHROPIC_HOST):
                 attempts.add(str(worker.active_turn_id))
-                return Reference(results).read
+                return Reference(results, host)
             return None
 
         loop = asyncio.get_running_loop()
@@ -72,8 +76,7 @@ async def turn(harness, root, results, attempts):
             await reply.wait()
             while worker.active_turn_id:
                 await asyncio.sleep(0.1)
-        assert not loop.lost
-        return receipt
+    return receipt
 
 
 def qualify(harness, collector):
@@ -84,6 +87,8 @@ def qualify(harness, collector):
         asyncio.Runner(loop_factory=lambda: TapLoop(lambda host: None)) as runner,
     ):
         receipt = runner.run(turn(harness, Path(directory), results, attempts))
+        loop = runner.get_loop()
+    assert not loop.lost and not loop.pending
     trace.get_tracer_provider().force_flush()
     (attempt,) = attempts
     (span,) = [
@@ -107,11 +112,17 @@ def qualify(harness, collector):
     events = [event for event in span.events if event.name == names.RESPONSE]
     assert sum(row[names.TOOLS] for row in results) > 0
     for event, expected in zip(events, results, strict=True):
-        actual = {
-            a.key: a.value.int_value for a in event.attributes if a.key in expected
-        }
-        assert actual == expected
-        print("PROOF", harness, actual)
+        check_response(event, expected)
+        print("PROOF", harness, expected)
+
+
+def check_response(event: Span.Event, expected: dict[str, str | int | bool]) -> None:
+    fields = {int: "int_value", bool: "bool_value", str: "string_value"}
+    assert not event.dropped_attributes_count
+    assert len(event.attributes) == len(expected)
+    assert {a.key: a.value for a in event.attributes} == {
+        key: AnyValue(**{fields[type(value)]: value}) for key, value in expected.items()
+    }
 
 
 if __name__ == "__main__":

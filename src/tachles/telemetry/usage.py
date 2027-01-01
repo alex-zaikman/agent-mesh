@@ -1,6 +1,6 @@
 """Validate token measurements once for native and guest turns."""
 
-from typing import TypedDict
+from typing import TypedDict, TypeGuard
 
 from opentelemetry.trace import Span
 
@@ -16,6 +16,10 @@ class TokenUsage(TypedDict, total=False):
     cached_input_tokens: int
 
 
+def measurement(value: object) -> TypeGuard[int]:
+    return type(value) is int and 0 <= value < MEASUREMENT_LIMIT
+
+
 def tokens(raw: object) -> TokenUsage:
     usage: TokenUsage = {}
     if not isinstance(raw, dict):
@@ -24,7 +28,7 @@ def tokens(raw: object) -> TokenUsage:
         value = raw.get(key)
         if key == "cached_input_tokens" and value is None:
             value = raw.get("cache_read_input_tokens")
-        if type(value) is int and 0 <= value < MEASUREMENT_LIMIT:
+        if measurement(value):
             usage[key] = value
     return usage
 
