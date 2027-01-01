@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from tachles.credentials.proxy import BODY_LIMIT
 from tests.toolkit.provider import (
     ANTHROPIC,
     ANTHROPIC_KEY,
@@ -203,6 +204,22 @@ class TestProviderProxy:
             proxy.unbind()
             assert await exchange(port, request(MESSAGES, host=ANTHROPIC)) == DENIED
             assert peer.accepts == []
+
+    async def test_forwards_the_full_body_at_the_limit(self) -> None:
+        body = b"x" * BODY_LIMIT
+        async with provider_peer() as (peer, _, port):
+            assert await exchange(port, request(body=body)) == OK
+            assert [data for _, _, data in peer.requests] == [body]
+
+    async def test_refuses_oversized_length_before_reading_and_allows_followup(
+        self,
+    ) -> None:
+        data = request(fields=(f"Content-Length: {BODY_LIMIT + 1}",), body=b"")
+        async with provider_peer() as (peer, _, port):
+            assert await exchange(port, data) == b""
+            assert peer.accepts == []
+            assert await exchange(port, request()) == OK
+            assert peer.accepts == [OPENAI]
 
     async def test_oversized_header_is_refused_and_the_listener_stays_up(self) -> None:
         async with provider_peer() as (peer, _, port):

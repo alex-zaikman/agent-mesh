@@ -24,12 +24,15 @@ logger = logging.getLogger(__name__)
 HEADER_LIMIT = 64 * 1024
 BODY_LIMIT = 16 * 1024 * 1024
 
+_HTTP = "http"
+_WEBSOCKET = "websocket"
+
 # Exact HTTP/1.1 request lines and transport recorded for the pinned guests.
 _ALLOWED = frozenset(
     {
-        (OPENAI_HOST, "GET /v1/responses HTTP/1.1", "websocket"),
-        (OPENAI_HOST, "POST /v1/responses HTTP/1.1", "http"),
-        (ANTHROPIC_HOST, "POST /v1/messages?beta=true HTTP/1.1", "http"),
+        (OPENAI_HOST, "GET /v1/responses HTTP/1.1", _WEBSOCKET),
+        (OPENAI_HOST, "POST /v1/responses HTTP/1.1", _HTTP),
+        (ANTHROPIC_HOST, "POST /v1/messages?beta=true HTTP/1.1", _HTTP),
     }
 )
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -174,8 +177,8 @@ class ProviderProxy:
             if code == "101":
                 if (
                     version != "HTTP/1.1"
-                    or transport != "websocket"
-                    or _transport(fields) != "websocket"
+                    or transport != _WEBSOCKET
+                    or _transport(fields) != _WEBSOCKET
                 ):
                     logger.info("provider proxy refused an unexpected protocol switch")
                     return
@@ -210,7 +213,7 @@ class ProviderProxy:
         if not re.fullmatch("[0-9]+", length):
             raise ValueError("invalid content length")
         size = int(length)
-        if transport == "websocket" and size:
+        if transport == _WEBSOCKET and size:
             raise ValueError("unexpected upgrade body")
         return host, transport, size
 
@@ -243,12 +246,12 @@ def _transport(headers: Mapping[str, str]) -> str:
     if "connection" in headers and not all(_TOKEN.fullmatch(item) for item in options):
         raise ValueError("invalid connection options")
     if "upgrade" not in headers and "upgrade" not in options:
-        return "http"
+        return _HTTP
     if (
         options.count("upgrade") == 1
-        and headers.get("upgrade", "").lower() == "websocket"
+        and headers.get("upgrade", "").lower() == _WEBSOCKET
     ):
-        return "websocket"
+        return _WEBSOCKET
     raise ValueError("invalid protocol upgrade")
 
 
