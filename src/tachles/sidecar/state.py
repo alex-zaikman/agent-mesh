@@ -22,6 +22,7 @@ from tachles.contract.errors import SendRefused
 from tachles.contract.protocol import Reason, Received, Send, SendReceipt
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import AgentName, agent_subject
+from tachles.contract.team import Action as ManagementAction
 from tachles.contract.team import ManagementResult
 from tachles.contract.trace import TraceId
 from tachles.logs.context import trace_or_new
@@ -45,7 +46,7 @@ class Opening(BaseModel):
     payload: str
 
 
-def operation_key(sender: str, operation: UUID) -> str:
+def operation_key(sender: str | UUID, operation: UUID) -> str:
     return f"{sender}:{operation}"
 
 
@@ -179,13 +180,19 @@ def delivery_key(
     )
 
 
+class MutationPhase(StrEnum):
+    RESERVED = "reserved"
+    RETIRED = "retired"
+    FINISHED = "finished"
+
+
 class MutationRecord(BaseModel, frozen=True):
     actor: UUID
     intent: str
-    action: str
+    action: ManagementAction
     target: UUID | None
     charged: bool
-    phase: str = "reserved"
+    phase: MutationPhase = MutationPhase.RESERVED
     outcome: ManagementResult | None = None
 
 
@@ -277,17 +284,18 @@ class Task(BaseModel):
         )
 
     def parent(self, request: Send, sender: str) -> Admission | None:
+        return self.delivered(request.conversation_id, sender, request.in_reply_to)
+
+    def delivered(self, source: UUID, sender: str, message: UUID) -> Admission | None:
         # Past deliveries survive a queue group changing responders.
-        branch = self.branches.get(request.conversation_id)
+        branch = self.branches.get(source)
         if branch is None or branch.role(sender) is None:
             return None
         return next(
             (
                 d
                 for d in self.deliveries.values()
-                if d.branch == request.conversation_id
-                and d.worker == sender
-                and d.message_id == request.in_reply_to
+                if d.branch == source and d.worker == sender and d.message_id == message
             ),
             None,
         )

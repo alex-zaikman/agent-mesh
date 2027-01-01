@@ -40,9 +40,32 @@ from tests.toolkit.conversations import (
     reserve,
     retiring_sender,
 )
+from tests.toolkit.journal import cancel_at_failed_read, conflict
 
 
 class TestTasks:
+    async def test_cancelled_expiry_lookup_can_retry_opening(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            request = opening()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_at_failed_read(owner, reserve(owner, request))
+            assert (await reserve(owner, request)).task_id == request.operation_id
+
+    async def test_cancelled_reload_can_retry_admission(self, tmp_path: Path) -> None:
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, opening())
+            conflict(tmp_path, message.task_id)
+            item = incoming(message)
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_at_failed_read(
+                    owner, owner.admit(item, WORKER, lambda: True, wake=True)
+                )
+            delivered = await owner.admit(item, WORKER, lambda: True, wake=True)
+            assert isinstance(delivered, Received)
+            assert delivered.id == message.id
+
     async def test_preparation_confirms_lost_flush_without_charging_or_claiming(
         self, tmp_path: Path
     ) -> None:

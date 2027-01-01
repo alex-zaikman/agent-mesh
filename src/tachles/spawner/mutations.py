@@ -19,7 +19,7 @@ from tachles.contract.team import (
 )
 from tachles.contract.trace import TRACE_ID_FIELD
 from tachles.sidecar.entries import Finish, Reserve, Retired
-from tachles.sidecar.state import MutationRecord, Task
+from tachles.sidecar.state import MutationRecord, Task, operation_key
 from tachles.sidecar.tasks import Tasks
 
 
@@ -39,7 +39,9 @@ class Reservation:
         self.wake = wake
         self.request = request
         self.current = current
-        self.key = f"{actor}:{request.operation_id}"
+        if request.operation_id is None:
+            raise ValueError("missing mutation operation")
+        self.key = operation_key(actor, request.operation_id)
         self.outcome = ManagementResult(
             result=ManagementStatus.UNCONFIRMED, operation_id=request.operation_id
         )

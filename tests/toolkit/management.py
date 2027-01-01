@@ -51,7 +51,9 @@ class Manager:
     stopped: asyncio.Event
     stops: list[Path]
 
-    async def operate(self, action: Action, mutation: StopAgent) -> ManagementResult:
+    async def operate(
+        self, action: Action, mutation: SpawnAgent | StopAgent
+    ) -> ManagementResult:
         """Drive the real authority directly so the test owns the caller's cancellation."""
         authority = self.team.tasks.authorities["manager"]
         assert authority.wake

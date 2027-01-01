@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -44,8 +46,12 @@ class TestPublicationRecovery:
             async with open_tasks(tmp_path) as reader:
                 assert await reader.reserve(request, SOURCE, lambda: True) == replay
 
+    @pytest.mark.parametrize("updates", [nullcontext, refuse_journal_updates])
     async def test_disconnect_after_storage_refusal_keeps_the_refusal(
-        self, tmp_path: Path, jetstream: OpenJetStream
+        self,
+        tmp_path: Path,
+        jetstream: OpenJetStream,
+        updates: Callable[[Path], AbstractContextManager[object]],
     ) -> None:
         async with open_tasks(tmp_path) as owner, jetstream() as bus:
             await add_stream(
@@ -60,12 +66,13 @@ class TestPublicationRecovery:
             request = opening()
             link = publishing_link(owner, bus, durable=True)
             result = await owner.reserve(request, SOURCE, lambda: True)
-            with pytest.raises(asyncio.CancelledError):
+            with updates(tmp_path), pytest.raises(asyncio.CancelledError):
                 await cancel_waiter(owner, link._publish_reserved(request, result, {}))
+            replay = await link.send(request)
+            assert isinstance(replay, StorageRefused)
+            assert replay.message_id == result.envelope.id
             async with open_tasks(tmp_path) as reader:
-                replay = await reader.reserve(request, SOURCE, lambda: True)
-                assert isinstance(replay, StorageRefused)
-                assert replay.message_id == result.envelope.id
+                assert await reader.reserve(request, SOURCE, lambda: True) == replay
 
     async def test_lost_reservation_acknowledgement_publishes_once(
         self, tmp_path: Path, jetstream: OpenJetStream

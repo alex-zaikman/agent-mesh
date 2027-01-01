@@ -11,11 +11,12 @@ from pydantic import BaseModel
 from tachles.contract.conversation import Budget, Conversation
 from tachles.contract.protocol import Reason
 from tachles.contract.subjects import AgentName, agent_subject
-from tachles.contract.team import ManagementResult, ManagementStatus
+from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.database.tasks import Entry, Head, Kind
 from tachles.sidecar.state import (
     Admission,
     Incoming,
+    MutationPhase,
     MutationRecord,
     Publication,
     Task,
@@ -74,8 +75,12 @@ class SendEntry(Record):
                 or step.kind != task.rules.start
             ):
                 raise ValueError("invalid opening")
-        elif not step.source or step.source not in task.branches or not step.parent:
+        elif not step.source or not step.parent:
             raise ValueError("missing source branch")
+        elif not step.branch and not task.delivered(
+            step.source, step.sender, step.parent
+        ):
+            raise ValueError("invalid delegation parent")
         if self.binding:
             name, launch = self.binding
             if (
@@ -85,8 +90,11 @@ class SendEntry(Record):
                 raise ValueError("stale route binding")
         if step.branch:
             branch = task.branches[step.branch]
+            role = branch.role(step.sender)
             if (
                 step.branch != step.source
+                or role is None
+                or branch.parents.get(role) != step.parent
                 or branch.pending
                 or step.previous != branch.current
             ):
@@ -123,7 +131,9 @@ class Retired(Record):
         record = task.mutations[self.key]
         if record.target != self.target or record.outcome:
             raise ValueError("wrong retired launch")
-        task.mutations[self.key] = record.model_copy(update={"phase": "retired"})
+        task.mutations[self.key] = record.model_copy(
+            update={"phase": MutationPhase.RETIRED}
+        )
 
 
 type Fact = Published | Retired | Seal
@@ -193,11 +203,12 @@ class Reserve(Record):
         return Kind.RESERVE
 
     def apply(self, task: Task) -> None:
+        operation = UUID(self.key.partition(":")[2])
         if (
             self.key in task.mutations
-            or self.record.phase != "reserved"
+            or self.record.phase != MutationPhase.RESERVED
             or self.record.outcome
-            or not self.key.startswith(f"{self.record.actor}:")
+            or self.key != operation_key(self.record.actor, operation)
         ):
             raise ValueError("invalid management reservation")
         task.mutations[self.key] = self.record
@@ -215,19 +226,42 @@ class Finish(Record):
     def apply(self, task: Task) -> None:
         record = task.mutations[self.key]
         result = self.outcome
-        if record.outcome or self.key != f"{record.actor}:{result.operation_id}":
+        if (
+            record.outcome
+            or result.operation_id is None
+            or self.key != operation_key(record.actor, result.operation_id)
+        ):
             raise ValueError("invalid management finish")
-        if result.name and result.launch_id:
+        if result.result == ManagementStatus.DENIED:
+            if result.name or result.launch_id or self.inherit:
+                raise ValueError("denied launch")
+        elif result.result != ManagementStatus.OK:
+            raise ValueError("unexpected management outcome")
+        elif record.action == Action.STOP:
+            if result.name or result.launch_id != record.target or self.inherit:
+                raise ValueError("invalid stop result")
+        else:
+            if (
+                not result.name
+                or not result.launch_id
+                or result.previous_launch_id != record.target
+            ):
+                raise ValueError("invalid launch result")
             if task.bindings.get(result.name, record.target) != record.target:
                 raise ValueError("stale management binding")
             task.bindings[result.name] = result.launch_id
             if self.inherit:
                 task.delegates.setdefault(result.name, task.delegates[self.inherit])
         charged = record.charged and (
-            record.phase == "retired" or result.result != ManagementStatus.DENIED
+            record.phase == MutationPhase.RETIRED
+            or result.result != ManagementStatus.DENIED
         )
         task.mutations[self.key] = record.model_copy(
-            update={"phase": "finished", "charged": charged, "outcome": result}
+            update={
+                "phase": MutationPhase.FINISHED,
+                "charged": charged,
+                "outcome": result,
+            }
         )
 
 

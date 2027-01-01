@@ -8,13 +8,15 @@ from pathlib import Path
 import pytest
 
 from tachles.bridge.client import connect
-from tachles.database.tasks import JournalUnavailable
+from tachles.database.tasks import JournalUnavailable, Kind
+from tachles.sidecar.tasks import open_tasks
 from tachles.spawner import Action
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.conversations import refuse_journal_updates
 from tests.toolkit.journal import (
     cancel_at_commit,
     cancel_waiter,
+    disk,
     hold_commit,
     lost_ack,
     miss_guards,
@@ -23,6 +25,44 @@ from tests.toolkit.journal import (
 )
 from tests.toolkit.management import manager_wake
 from tests.toolkit.processes import guard_process_test
+
+
+@guard_process_test
+async def test_denied_finish_cannot_restore_a_child_binding(tmp_path: Path) -> None:
+    async with manager_wake(tmp_path) as manager:
+        child = await manager.client.manage(Action.SPAWN, manager.request())
+        assert child.launch_id
+    store = tmp_path / "store"
+    with disk(store) as db:
+        changed = db.execute(
+            "UPDATE task_entries SET data=json_set(data,'$.change.outcome.result','denied') WHERE kind=?",
+            (Kind.FINISH,),
+        )
+        assert changed.rowcount == 1
+    with pytest.raises(JournalUnavailable):
+        async with open_tasks(store):
+            pytest.fail("restored a denied launch")
+
+
+@guard_process_test
+async def test_invalid_operation_cannot_restore_an_unfinished_charge(
+    tmp_path: Path,
+) -> None:
+    async with manager_wake(tmp_path) as manager:
+        with refuse_journal_updates(tmp_path, phase="finished"):
+            result = await manager.client.manage(Action.SPAWN, manager.request())
+            assert result.result == "unconfirmed"
+    store = tmp_path / "store"
+    with disk(store) as db:
+        changed = db.execute(
+            "UPDATE task_entries SET data=json_set(data,'$.change.key',"
+            "json_extract(data,'$.change.record.actor') || ':garbage') WHERE kind=?",
+            (Kind.RESERVE,),
+        )
+        assert changed.rowcount == 1
+    with pytest.raises(JournalUnavailable):
+        async with open_tasks(store):
+            pytest.fail("restored an unreachable management reservation")
 
 
 @guard_process_test
@@ -197,7 +237,7 @@ async def test_release_cancellation_waits_for_seal_and_retirement(
         assert (
             await manager.client.manage(Action.SPAWN, manager.request("other"))
         ).result == "denied"
-        await manager.team.tasks.seal(manager.task_id)
+        await manager.team.tasks.prune()
         assert read_task(manager.team.tasks, manager.task_id).sealed
 
 
@@ -313,6 +353,25 @@ async def test_cancelled_physical_stop_keeps_retirement(
         assert [(m.target, m.phase) for m in task.mutations.values() if m.target] == [
             (child.launch_id, "retired")
         ]
+
+
+@pytest.mark.parametrize("fail_stop", [False, True])
+@guard_process_test
+async def test_cancelled_spawn_finish_retires_worker_before_propagating(
+    tmp_path: Path, fail_stop: bool
+) -> None:
+    async with manager_wake(tmp_path, fail_stop=fail_stop) as manager:
+        request = manager.request()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_at_commit(
+                manager.team.tasks, manager.operate(Action.SPAWN, request), number=2
+            )
+        assert manager.exited.is_set()
+        assert await manager.roster() == []
+        assert not read_task(manager.team.tasks, manager.task_id).bindings
+        assert (
+            await manager.client.manage(Action.SPAWN, request)
+        ).result == "unconfirmed"
 
 
 @guard_process_test

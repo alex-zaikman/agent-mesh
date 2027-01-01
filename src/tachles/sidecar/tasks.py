@@ -7,7 +7,6 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from time import perf_counter, time
 from typing import Literal
@@ -40,7 +39,7 @@ from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import agent_subject, target_subject
 from tachles.contract.team import ManagementResult
 from tachles.credentials.grants import Grant
-from tachles.database.tasks import Journal, JournalUnavailable, finish, open_journal
+from tachles.database.tasks import Journal, JournalUnavailable, open_journal
 from tachles.logs.context import without_request_context
 from tachles.sidecar.entries import (
     Admit,
@@ -501,7 +500,7 @@ class Tasks:
         self, request: Opening, contract: SpawnContract, started: float
     ) -> Task | Sent:
         operation = request.operation_id
-        if await finish(partial(self._journal.expiry, operation)):
+        if await self._ledger.expiry(operation):
             return await self._refuse(request, contract, Reason.EXPIRED, None, started)
         if request.credential_profile is not None:
             detail = self._profile_error(request.target, request.credential_profile)
@@ -534,13 +533,13 @@ class Tasks:
         contract: SpawnContract,
         intent: str,
         started: float,
-    ) -> Task | Outcome:
+    ) -> Task | Outcome | Reason:
         if prior is None:
             if isinstance(request, Opening):
                 return await self._new_task(request, contract, started)
-            return await self._refuse(request, contract, Reason.UNKNOWN, None, started)
+            return Reason.UNKNOWN
         if prior.expired(self._clock()):
-            return await self._refuse(request, contract, Reason.EXPIRED, prior, started)
+            return Reason.EXPIRED
         with task_scope(prior):
             replay = await self._replay(prior, request, contract, intent)
             if replay is not None and not isinstance(replay, Reason):
@@ -552,10 +551,7 @@ class Tasks:
                     "replay",
                     started,
                 )
-                return replay
-        if isinstance(replay, Reason):
-            return await self._refuse(request, contract, replay, prior, started)
-        return prior.proposal()
+        return replay if replay is not None else prior.proposal()
 
     async def reserve(
         self,
@@ -572,38 +568,42 @@ class Tasks:
         message_id = uuid7()
         original: list[Reserved] = []
 
+        async def refuse(code: Reason, task: Task | None) -> Sent:
+            return await self._refuse(
+                request,
+                contract,
+                code,
+                task,
+                started,
+                publication if original else None,
+            )
+
         async def attempt() -> Reserved | Outcome:
             key = self._ledger.branches.get(branch) if branch else operation
             prior = self._tasks.get(key) if key else None
             if not active():
                 raise BridgeClosed("requester stopped")
             if key and not self._allows(contract.name, key, prior):
-                return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started
-                )
+                return await refuse(Reason.PERMISSION, prior)
             subject = send_subject(request, contract, prior)
             if isinstance(subject, Reason):
-                return await self._refuse(request, contract, subject, prior, started)
+                return await refuse(subject, prior)
             task = await self._proposal(prior, request, contract, intent, started)
+            if isinstance(task, Reason):
+                return await refuse(task, prior)
             if not isinstance(task, Task):
                 return task
             binding = self._route(task, subject, contract.name)
             if binding is False:
-                return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started
-                )
+                return await refuse(Reason.PERMISSION, prior)
             proposed = reserve_publication(
                 task, request, contract, subject, intent, max_payload, message_id
             )
             if isinstance(proposed, Reason):
-                return await self._refuse(
-                    request, contract, proposed, prior or task, started
-                )
+                return await refuse(proposed, prior or task)
             result, step = proposed
             if original and original[0] != result:
-                return await self._refuse(
-                    request, contract, Reason.CONFLICT, prior, started, publication
-                )
+                return await refuse(Reason.CONFLICT, prior)
             if publication:
                 digest = (
                     publication.begin(task, request, result)
@@ -641,9 +641,7 @@ class Tasks:
             try:
                 await self._ledger.save(task, change, check)
             except _Withdraw as error:
-                return await self._refuse(
-                    request, contract, error.args[0], prior, started, publication
-                )
+                return await refuse(error.args[0], prior)
             self._events.conversation(
                 task, branch, contract, request, "reserved", started
             )
@@ -747,9 +745,7 @@ class Tasks:
                 timing = (
                     task.timing
                     if task
-                    else await finish(
-                        partial(self._journal.expiry, item.envelope.task_id)
-                    )
+                    else await self._ledger.expiry(item.envelope.task_id)
                 )
                 if timing:
                     decision = reason = Reason.EXPIRED

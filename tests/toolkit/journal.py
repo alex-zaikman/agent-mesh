@@ -96,31 +96,33 @@ def read_task(owner: Tasks, key: UUID) -> Task:
     return record.task
 
 
+def _advance_write_id(db: sqlite3.Connection, key: str) -> int:
+    return db.execute(
+        "UPDATE tasks SET write_id=? WHERE id=?", (uuid7().hex, key)
+    ).rowcount
+
+
 def conflict(store: Path, key: UUID) -> None:
     """Advance just the summary token on a second connection."""
     with disk(store) as db:
-        cursor = db.execute(
-            "UPDATE tasks SET write_id=? WHERE id=?", (uuid7().hex, str(key))
-        )
-        assert cursor.rowcount == 1
+        assert _advance_write_id(db, str(key)) == 1
 
 
 @contextmanager
 def miss_guards(owner: Tasks, *, times: int = 1, skip: int = 0) -> Iterator[None]:
     engine = owner._journal._engine
     attempts = iter(range(skip + times))
+    changed: list[int] = []
 
     @event.listens_for(engine, "before_cursor_execute")
     def miss(connection, cursor, statement, parameters, context, many):
         if statement.startswith("UPDATE tasks SET") and next(attempts, -1) >= skip:
             with closing(sqlite3.connect(engine.url.database)) as peer, peer:
-                peer.execute(
-                    "UPDATE tasks SET write_id=? WHERE id=?",
-                    (uuid7().hex, parameters[-3]),
-                )
+                changed.append(_advance_write_id(peer, parameters[-3]))
 
     try:
         yield
+        assert changed == [1] * times
     finally:
         event.remove(engine, "before_cursor_execute", miss)
 
@@ -175,6 +177,26 @@ def reject_write(store: Path, target: str) -> Iterator[None]:
     finally:
         with disk(store) as db:
             db.execute("DROP TRIGGER reject")
+
+
+async def cancel_at_failed_read[T](owner: Tasks, work: Coroutine[Any, Any, T]) -> None:
+    """Queue caller cancellation before the SQLite worker reports its error."""
+    loop = asyncio.get_running_loop()
+    engine = owner._journal._engine
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def fail(connection, cursor, statement, parameters, context, many):
+        if statement.startswith("SELECT"):
+            loop.call_soon_threadsafe(caller.cancel)
+            raise OperationalError(
+                statement, parameters, sqlite3.OperationalError("offline")
+            )
+
+    try:
+        caller = asyncio.create_task(work)
+        await caller
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
 
 
 async def cancel_at_commit[T](

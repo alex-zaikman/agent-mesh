@@ -123,8 +123,14 @@ class Ledger:
         self.openings[key] = record.opening
         self._install(task)
 
+    async def expiry(self, key: UUID) -> tuple[float, float] | None:
+        return await drain(finish(partial(self.journal.expiry, key)))
+
+    async def _read(self, key: UUID | None = None) -> list[Restored]:
+        return await drain(finish(partial(self.journal.read, replay, key)))
+
     async def restore(self) -> None:
-        for record in await finish(partial(self.journal.read, replay)):
+        for record in await self._read():
             self._restore(record)
 
     async def decide[T](
@@ -137,7 +143,7 @@ class Ledger:
         except Conflict:
             if key is None:
                 raise JournalUnavailable("unknown task") from None
-        records = await finish(partial(self.journal.read, replay, key))
+        records = await self._read(key)
         if not records:
             raise JournalUnavailable("task no longer active")
         self._restore(records[0])

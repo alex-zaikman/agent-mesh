@@ -486,8 +486,17 @@ class Team:
                     scope,
                     context=self._context.copy(),
                 )
-        except BaseException:
-            await self._retire(member)
+        except BaseException as failure:
+            try:
+                await self._retire(member)
+            except Exception as error:
+                if not isinstance(failure, asyncio.CancelledError):
+                    raise
+                logger.warning(
+                    "retirement failed during cancellation launch=%s error=%s",
+                    agent.launch_id,
+                    type(error).__name__,
+                )
             raise
         return member
 

@@ -6,20 +6,26 @@ import asyncio
 import logging
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid7
 
 import pytest
+from opentelemetry.trace import SpanKind, StatusCode
 
 from tachles.bridge.errors import BridgeClosed
 from tachles.contract.conversation import Budget, Kind
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES
 from tachles.contract.protocol import Reason, Received
 from tachles.contract.spawn import SpawnContract
 from tachles.database.tasks import Entry, JournalUnavailable, Result, Version, Write
 from tachles.database.tasks import Kind as EntryKind
 from tachles.sidecar.entries import Batch, replay
 from tachles.sidecar.management import Authority
-from tachles.sidecar.state import Duplicate
+from tachles.sidecar.publication import PublicationScope
+from tachles.sidecar.state import Duplicate, LinkGeneration
 from tachles.sidecar.tasks import Handoff, open_tasks
+from tachles.telemetry import context as ot
+from tachles.telemetry import names
 from tests.toolkit.clock import EpochClock
 from tests.toolkit.conversations import (
     SOURCE,
@@ -43,6 +49,11 @@ from tests.toolkit.journal import (
     read_task,
     reject_write,
 )
+
+if TYPE_CHECKING:
+    from tests.toolkit.telemetry import Capture
+
+pytest_plugins = ["tests.toolkit.telemetry"]
 
 
 class TestEntries:
@@ -69,6 +80,7 @@ class TestEntries:
             "UPDATE task_entries SET data='{}' WHERE revision=1",
             "UPDATE tasks SET revision=revision+1",
             "UPDATE task_entries SET data=json_set(data,'$.facts[0].message','00000000-0000-0000-0000-000000000000') WHERE revision=2",
+            "UPDATE task_entries SET data=json_set(data,'$.change.step.parent','00000000-0000-0000-0000-000000000000') WHERE revision=3",
         ],
     )
     async def test_broken_history_aborts_restore(
@@ -76,7 +88,8 @@ class TestEntries:
     ) -> None:
         async with open_tasks(tmp_path) as owner:
             item = incoming(await reserve(owner, opening()))
-            await owner.admit(item, WORKER, lambda: True, wake=True)
+            parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+            await reserve(owner, reply(parent, Kind.RESULT))
         with disk(tmp_path) as db:
             db.execute(damage)
         with pytest.raises(JournalUnavailable):
@@ -440,20 +453,29 @@ class TestEntries:
             assert owner.answered(WORKER.name, parent)
 
     async def test_conflict_reauthorizes_against_replacement_worker(
-        self, tmp_path: Path
+        self, tmp_path: Path, recording: Capture
     ) -> None:
         async with open_tasks(tmp_path) as owner:
-            msg = await reserve(owner, opening())
+            with ot.operation(names.TASK_START):
+                msg = await reserve(owner, opening())
             item = incoming(msg)
             item.group = item.consumer = "pool"
             parent = await owner.admit(item, WORKER, lambda: True, wake=True)
             async with open_tasks(tmp_path) as peer:
                 item.attempt += 1
                 await peer.admit(item, SpawnContract("other"), lambda: True, wake=True)
-            result = await owner.reserve(
-                reply(parent, Kind.RESULT), WORKER, lambda: True
-            )
+            with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
+                result = await owner.reserve(
+                    reply(parent, Kind.RESULT), WORKER, lambda: True, publication=scope
+                )
             assert_refused(result.receipt, Reason.UNKNOWN)
+            (producer,) = [
+                span
+                for span in recording.spans.get_finished_spans()
+                if span.kind == SpanKind.PRODUCER
+            ]
+            assert producer.status.status_code == StatusCode.ERROR
+            assert result.receipt.trace_id != msg.trace_id
             saved = read_task(owner, msg.task_id)
             assert len(saved.sends) == 1
             assert saved.turn_usage[0] == 1
