@@ -18,7 +18,7 @@ from tachles.contract.relay import (
 )
 from tachles.contract.team import ASK_TIMEOUT_OPTION, SOCKET_OPTION, WAKE_OPTION
 from tachles.runtimes.harness.api import Launch, load_harness
-from tachles.runtimes.harness.codex import Codex
+from tachles.runtimes.harness.codex import MESH_SERVER, Codex
 from tachles.runtimes.vfkit import HARNESS_MEMORY, check_host
 from tachles.spawner.harness import install_skills
 from tachles.spawner.microvm import MicroVM
@@ -107,7 +107,7 @@ async def prepare_member(
             f"openai_base_url=http://127.0.0.1:{OPENAI_LOOPBACK_PORT}/v1",
             "-c",
             # Codex starts MCP servers with a reduced environment.
-            f"mcp_servers.mesh.env_vars={json.dumps([SOCKET_ENV])}",
+            f"{MESH_SERVER}.env_vars={json.dumps([SOCKET_ENV])}",
         ]
     argv = [_guest_path(staging, argument) for argument in argv]
     (staging / "launch.json").write_text(
