@@ -1,0 +1,69 @@
+name: Hand over agent-mesh-kit
+
+# One-off: publish agent-mesh-kit 0.1.1, the 0.1.0 code with a README that
+# points to tachles. Remove this workflow once the release is on PyPI.
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-mesh-kit-pypi
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'alex-zaikman/tachles'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The commit tagged v0.1.0.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 47a7b2e188b9618a1b9ba6d9a21c636392db2504
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
+        with:
+          just-version: "1.59.0"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version-file: .github/release-uv.txt
+          enable-cache: false
+          require-checksums: true
+      - name: Point the package at tachles
+        run: |
+          sed -i \
+            -e 's/^version = "0\.1\.0"$/version = "0.1.1"/' \
+            -e 's/^classifiers = \[$/&\n    "Development Status :: 7 - Inactive",/' \
+            -e 's#alex-zaikman/agent-mesh#alex-zaikman/tachles#g' \
+            pyproject.toml
+          grep -qx 'version = "0.1.1"' pyproject.toml
+          grep -q 'Development Status :: 7 - Inactive' pyproject.toml
+          if grep -q 'alex-zaikman/agent-mesh' pyproject.toml; then exit 1; fi
+          cat > README.md <<'EOF'
+          ![Tachles: three agents follow a message along a direct line, and the receiver winks.](https://raw.githubusercontent.com/alex-zaikman/tachles/ce8af86b04437a3a28d37673c412c433b5898021/assets/tachles.gif)
+
+          # agent-mesh-kit is now Tachles
+
+          Install [`tachles`](https://pypi.org/project/tachles/) instead. `agent-mesh-kit`
+          gets no further releases.
+
+          ```sh
+          python -m pip install tachles
+          ```
+
+          The import is `tachles`, and the commands are `tachles` and `tachles-mcp`.
+          Source and issues: [alex-zaikman/tachles](https://github.com/alex-zaikman/tachles).
+          EOF
+      - name: Build
+        run: just build-release dist
+      - name: Publish
+        run: >-
+          uv publish --trusted-publishing always
+          dist/agent_mesh_kit-0.1.1-py3-none-any.whl
+          dist/agent_mesh_kit-0.1.1.tar.gz
