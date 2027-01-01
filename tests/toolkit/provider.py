@@ -133,6 +133,8 @@ class ProviderPeer:
 @asynccontextmanager
 async def provider_peer(
     response: bytes | None = OK,
+    *,
+    anthropic_key: str | None = ANTHROPIC_KEY,
 ) -> AsyncIterator[tuple[ProviderPeer, ProviderProxy, int]]:
     peer = ProviderPeer(response)
     async with (
@@ -155,10 +157,10 @@ async def provider_peer(
             upstreams[host] = loopback_upstream(
                 f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             )
-        proxy = ProviderProxy(
-            {"OPENAI_API_KEY": OPENAI_KEY, "ANTHROPIC_API_KEY": ANTHROPIC_KEY},
-            upstreams,
-        )
+        keys = {"OPENAI_API_KEY": OPENAI_KEY}
+        if anthropic_key is not None:
+            keys["ANTHROPIC_API_KEY"] = anthropic_key
+        proxy = ProviderProxy(keys, upstreams)
         port = await proxy.listen_tcp("127.0.0.1", 0)
         proxy.bind(PLACEHOLDER)
         try:

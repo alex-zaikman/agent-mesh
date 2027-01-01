@@ -88,6 +88,13 @@ class TestProviderProxy:
             assert await exchange(port, request()) == OK
             assert peer.accepts == [OPENAI]
 
+    async def test_denies_unrecorded_route_before_key_lookup(self) -> None:
+        async with provider_peer(anthropic_key=None) as (peer, _, port):
+            assert await exchange(port, request(host=ANTHROPIC)) == DENIED
+            assert peer.accepts == []
+            assert await exchange(port, request()) == OK
+            assert peer.accepts == [OPENAI]
+
     @pytest.mark.parametrize(
         ("line", "host", "auth", "response"),
         [
@@ -104,6 +111,11 @@ class TestProviderProxy:
             assert peer.requests == [
                 (line, {"host": host, "content-length": str(len(BODY)), **auth}, BODY)
             ]
+
+    async def test_preserves_repeated_http_response_fields(self) -> None:
+        response = OK.replace(b"\r\n", b"\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n", 1)
+        async with provider_peer(response) as (_, _, port):
+            assert await exchange(port, request()) == response
 
     async def test_tunnels_only_after_a_websocket_switch(self) -> None:
         async with provider_peer(SWITCH) as (peer, _, port):
@@ -163,6 +175,10 @@ class TestProviderProxy:
             (
                 request(WS, fields=UPGRADE, body=b""),
                 b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                SWITCH.replace(b"\r\n", b"\r\nUpgrade: h2c\r\n", 1),
             ),
             (
                 request(WS, fields=UPGRADE, body=b""),
