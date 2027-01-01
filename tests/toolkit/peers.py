@@ -100,6 +100,11 @@ async def rejecting_peer() -> AsyncIterator[RejectedHandshake]:
         writer.write(SERVER_INFO)
         await writer.drain()
         handshake.command.extend(await _read_through(reader, b"PING"))
+        if not handshake.command:
+            handshake.closed.set()
+            writer.close()
+            await writer.wait_closed()
+            return
         writer.write(_ERR)
         await writer.drain()
         if await reader.read(1) == b"":

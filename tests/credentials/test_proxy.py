@@ -1,325 +1,255 @@
-"""The provider proxy injects a key only for a live placeholder and allowed host."""
+"""The trusted proxy lends provider credentials only for recorded operations."""
 
 from __future__ import annotations
 
 import asyncio
-import socket
-import struct
 
 import pytest
 
-from tachles.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
-from tachles.credentials.proxy import ProviderProxy, Upstream, loopback_upstream
-from tests.toolkit.processes import HUNG_TEST_GUARD
-from tests.toolkit.provider import provider_peer
-
-PLACEHOLDER = "turn-placeholder"
-OPENAI_KEY = "openai-real-key"
-ANTHROPIC_KEY = "anthropic-real-key"
-REQUEST_BODY = '{"input":"hello"}'
-
-
-async def _request(
-    port: int,
-    host: str,
-    token: str | None,
-    *,
-    api_key: bool = False,
-    body: str = "",
-) -> bytes:
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    headers = [
-        "POST /v1/messages HTTP/1.1",
-        f"Host: {host}",
-        f"Content-Length: {len(body.encode())}",
-    ]
-    if token is not None and api_key:
-        headers.append(f"x-api-key: {token}")
-    elif token is not None:
-        headers.append(f"Authorization: Bearer {token}")
-    writer.write(("\r\n".join(headers) + "\r\n\r\n" + body).encode())
-    await writer.drain()
-    response = await reader.read()
-    writer.close()
-    await writer.wait_closed()
-    return response
-
-
-def _openai_record(**fields: str) -> dict[str, str]:
-    record = {
-        "request": "POST /v1/messages HTTP/1.1",
-        "authorization": f"Bearer {OPENAI_KEY}",
-        "x_api_key": "",
-        "host": OPENAI_HOST,
-        "body": "",
-    }
-    record.update(fields)
-    return record
+from tests.toolkit.provider import (
+    ANTHROPIC,
+    ANTHROPIC_KEY,
+    BODY,
+    CLIENT_FRAME,
+    DENIED,
+    HTTP,
+    MESSAGES,
+    OK,
+    OPENAI,
+    OPENAI_KEY,
+    SERVER_FRAME,
+    STREAM,
+    SWITCH,
+    UPGRADE,
+    WS,
+    WS_NONCE,
+    exchange,
+    guest,
+    ok_response,
+    provider_peer,
+    request,
+    reset_client,
+)
 
 
 class TestProviderProxy:
-    async def test_shutdown_releases_a_client_that_stops_reading(self) -> None:
-        # Exceed both socket buffers to hold the proxy in drain.
-        async with provider_peer(payload=b"x" * (8 << 20)) as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY},
-                {OPENAI_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            try:
-                writer.write(
-                    f"GET / HTTP/1.1\r\nHost: {OPENAI_HOST}\r\nAuthorization: Bearer {PLACEHOLDER}\r\n\r\n".encode()
-                )
-                await writer.drain()
-                async with asyncio.timeout(HUNG_TEST_GUARD):
-                    await reader.readuntil(b"\r\n\r\n")
-                    assert await reader.readexactly(1) == b"x"
-                    await proxy.close()
-                    with pytest.raises(ConnectionRefusedError):
-                        await asyncio.open_connection("127.0.0.1", port)
-            finally:
-                writer.transport.abort()
-                await proxy.close()
-
-    async def test_injects_the_real_key_for_a_live_placeholder(self) -> None:
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY, "ANTHROPIC_API_KEY": ANTHROPIC_KEY},
-                {
-                    OPENAI_HOST: loopback_upstream(peer.url),
-                    ANTHROPIC_HOST: loopback_upstream(peer.url),
-                },
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            try:
-                response = await _request(
-                    port, OPENAI_HOST, PLACEHOLDER, body=REQUEST_BODY
-                )
-            finally:
-                await proxy.close()
-        assert response.startswith(b"HTTP/1.1 200")
-        assert peer.requests == [_openai_record(body=REQUEST_BODY)]
-
-    async def test_injects_the_anthropic_key_for_a_live_placeholder(self) -> None:
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"ANTHROPIC_API_KEY": ANTHROPIC_KEY},
-                {ANTHROPIC_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            try:
-                response = await _request(
-                    port, ANTHROPIC_HOST, PLACEHOLDER, api_key=True, body=REQUEST_BODY
-                )
-            finally:
-                await proxy.close()
-        assert response.startswith(b"HTTP/1.1 200")
-        assert peer.requests == [
-            {
-                "request": "POST /v1/messages HTTP/1.1",
-                "authorization": "",
-                "x_api_key": ANTHROPIC_KEY,
-                "host": ANTHROPIC_HOST,
-                "body": REQUEST_BODY,
-            }
-        ]
-
-    async def test_tunnels_a_websocket_upgrade_with_the_injected_key(self) -> None:
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY},
-                {OPENAI_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            writer.write(
-                (
-                    "GET /v1/responses HTTP/1.1\r\n"
-                    f"Host: {OPENAI_HOST}\r\n"
-                    f"Authorization: Bearer {PLACEHOLDER}\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n\r\n"
-                ).encode()
-            )
-            await writer.drain()
-            header = await reader.readuntil(b"\r\n\r\n")
-            writer.write(b"frame")
-            await writer.drain()
-            echoed = await reader.readexactly(5)
-            writer.close()
-            await writer.wait_closed()
-            await proxy.close()
-        assert header.startswith(b"HTTP/1.1 101")
-        assert echoed == b"frame"
-        assert peer.requests == [_openai_record(request="GET /v1/responses HTTP/1.1")]
-
-    async def test_copies_a_chunked_provider_response(self) -> None:
-        async with provider_peer(chunked=True) as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY},
-                {OPENAI_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            try:
-                response = await _request(port, OPENAI_HOST, PLACEHOLDER)
-            finally:
-                await proxy.close()
-        assert b"Transfer-Encoding: chunked" in response
-        assert b'{"ok":true}' in response
-        assert peer.requests == [_openai_record()]
-
     @pytest.mark.parametrize(
-        ("host", "token"),
+        "data",
         [
-            (OPENAI_HOST, None),
-            (OPENAI_HOST, "wrong-placeholder"),
-            ("example.invalid", PLACEHOLDER),
+            pytest.param(request("POST /v1/files HTTP/1.1"), id="files"),
+            request(MESSAGES),
+            request(host=ANTHROPIC),
+            request("POST /v1/messages HTTP/1.1", host=ANTHROPIC),
+            request("DELETE /v1/responses HTTP/1.1"),
+            request("post /v1/responses HTTP/1.1"),
+            request("POST /v1/responses HTTP/1.0"),
+            request("POST /v1/responses/extra HTTP/1.1"),
+            request("POST /v1/%72esponses HTTP/1.1"),
+            request("POST https://api.openai.com/v1/responses HTTP/1.1"),
+            request("POST /v1/responses?extra=1 HTTP/1.1"),
+            request(WS, body=b""),
+            request(WS, fields=UPGRADE),
+            request(
+                WS,
+                fields=("Connection: Upgrade, Upgrade", "Upgrade: websocket"),
+                body=b"",
+            ),
+            request(fields=("Connection: keep alive",)),
+            request(WS, fields=("Upgrade: websocket",), body=b""),
+            request(WS, fields=("Connection: Upgrade",), body=b""),
+            request(
+                WS, fields=("Connection: xupgrade", "Upgrade: websocket"), body=b""
+            ),
+            request(WS, fields=(*UPGRADE, "Upgrade: websocket"), body=b""),
+            request(WS, fields=(*UPGRADE, "Connection: Upgrade"), body=b""),
+            request(fields=UPGRADE),
+            request(fields=UPGRADE, body=b""),
+            request(fields=("Connection: Upgrade", "Upgrade: h2c")),
+            request(fields=("Upgrade: websocket",)),
+            request(fields=("Connection: Upgrade",)),
+            request(fields=(f"Host: {OPENAI}",)),
+            request(host=f"{OPENAI}:443"),
+            request(fields=("Invalid field: value",)),
+            request(fields=("Malformed",)),
+            request(fields=("X-Test: one\ntwo",)),
+            request(fields=("Content-Length: 0",)),
+            request(fields=("Content-Length: +0",), body=b""),
+            request(fields=("Transfer-Encoding: chunked",)),
+            request(fields=("Transfer-Encoding: chunked",), body=b""),
+            request("POST /v1/files HTTP/1.1", fields=("Content-Length: 1",), body=b""),
+            request(token=None),
+            request(token="wrong-placeholder"),
+            request(host="example.invalid"),
         ],
     )
-    async def test_refuses_missing_wrong_or_foreign_requests(
-        self, host: str, token: str | None
+    async def test_denies_before_connect_and_allows_followup(self, data: bytes) -> None:
+        async with provider_peer() as (peer, _, port):
+            response = await exchange(port, data)
+            assert (response, peer.accepts) == (DENIED, [])
+            assert await exchange(port, request()) == OK
+            assert peer.accepts == [OPENAI]
+
+    async def test_denies_unrecorded_route_before_key_lookup(self) -> None:
+        async with provider_peer(anthropic_key=None) as (peer, _, port):
+            assert await exchange(port, request(host=ANTHROPIC)) == DENIED
+            assert peer.accepts == []
+            assert await exchange(port, request()) == OK
+            assert peer.accepts == [OPENAI]
+
+    @pytest.mark.parametrize(
+        ("line", "host", "auth", "response"),
+        [
+            (HTTP, OPENAI, {"authorization": f"Bearer {OPENAI_KEY}"}, OK),
+            (MESSAGES, ANTHROPIC, {"x-api-key": ANTHROPIC_KEY}, STREAM),
+        ],
+    )
+    async def test_forwards_recorded_http_with_provider_key(
+        self, line: str, host: str, auth: dict[str, str], response: bytes
     ) -> None:
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY},
-                {OPENAI_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            try:
-                response = await _request(port, host, token)
-            finally:
-                await proxy.close()
-        assert response.startswith(b"HTTP/1.1 403")
-        assert peer.requests == []
+        async with provider_peer(response) as (peer, _, port):
+            assert await exchange(port, request(line, host=host)) == response
+            assert peer.accepts == [host]
+            assert peer.requests == [
+                (line, {"host": host, "content-length": str(len(BODY)), **auth}, BODY)
+            ]
+
+    async def test_preserves_repeated_http_response_fields(self) -> None:
+        response = OK.replace(b"\r\n", b"\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n", 1)
+        async with provider_peer(response) as (_, _, port):
+            assert await exchange(port, request()) == response
+
+    async def test_tunnels_only_after_a_websocket_switch(self) -> None:
+        async with provider_peer(SWITCH) as (peer, _, port):
+            async with guest(port, request(WS, fields=UPGRADE, body=b"")) as (
+                reader,
+                writer,
+            ):
+                assert await reader.readuntil(b"\r\n\r\n") == SWITCH
+                writer.write(CLIENT_FRAME)
+                await writer.drain()
+                assert await reader.readexactly(len(SERVER_FRAME)) == SERVER_FRAME
+                assert await peer.trailing.get() == CLIENT_FRAME
+            assert peer.requests == [
+                (
+                    WS,
+                    {
+                        "host": OPENAI,
+                        "authorization": f"Bearer {OPENAI_KEY}",
+                        "connection": "keep-alive, Upgrade",
+                        "upgrade": "WebSocket",
+                        "sec-websocket-version": "13",
+                        "sec-websocket-key": WS_NONCE,
+                    },
+                    b"",
+                )
+            ]
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nContent-Length: 2\r\n\r\nno",
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n",
+        ],
+    )
+    async def test_refused_upgrade_closes_before_fresh_http_fallback(
+        self, response: bytes
+    ) -> None:
+        async with provider_peer(response) as (peer, _, port):
+            queued = request(WS, fields=UPGRADE, body=b"") + request()
+            assert await exchange(port, queued) == response
+            assert await peer.trailing.get() == b""
+            peer.response = OK
+            assert await exchange(port, request()) == OK
+            assert peer.accepts == [OPENAI, OPENAI]
+
+    @pytest.mark.parametrize(
+        ("data", "response"),
+        [
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                SWITCH.replace(b"\r\n", b"\r\nUpgrade: h2c\r\n", 1),
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                SWITCH.replace(b"HTTP/1.1", b"HTTP/1.0"),
+            ),
+            (
+                request(),
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            ),
+        ],
+    )
+    async def test_invalid_switch_closes_without_a_tunnel(
+        self, data: bytes, response: bytes
+    ) -> None:
+        async with provider_peer(response) as (peer, _, port):
+            assert await exchange(port, data + request()) == b""
+            assert await peer.trailing.get() == b""
 
     async def test_refuses_a_replay_after_the_turn_unbinds(self) -> None:
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"ANTHROPIC_API_KEY": ANTHROPIC_KEY},
-                {ANTHROPIC_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
+        async with provider_peer() as (peer, proxy, port):
             proxy.unbind()
-            try:
-                response = await _request(
-                    port, ANTHROPIC_HOST, PLACEHOLDER, api_key=True
-                )
-            finally:
-                await proxy.close()
-        assert response.startswith(b"HTTP/1.1 403")
-        assert peer.requests == []
+            assert await exchange(port, request(MESSAGES, host=ANTHROPIC)) == DENIED
+            assert peer.accepts == []
 
     async def test_oversized_header_is_refused_and_the_listener_stays_up(self) -> None:
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY},
-                {OPENAI_HOST: loopback_upstream(peer.url)},
+        async with provider_peer() as (peer, _, port):
+            assert (
+                await exchange(port, request(fields=("X-Pad: " + "a" * 70000,))) == b""
             )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            writer.write(
-                b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nX-Pad: " + b"a" * 70000
-            )
-            await writer.drain()
-            refused = await reader.read()
-            writer.close()
-            await writer.wait_closed()
-            try:
-                response = await _request(port, OPENAI_HOST, PLACEHOLDER)
-            finally:
-                await proxy.close()
-        assert refused == b""
-        assert response.startswith(b"HTTP/1.1 200")
-        assert peer.requests == [_openai_record()]
+            assert await exchange(port, request(host=OPENAI.upper())) == OK
+            assert peer.accepts == [OPENAI]
 
     async def test_client_reset_after_a_request_does_not_break_the_listener(
         self,
     ) -> None:
         loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
         seen: list[BaseException | None] = []
         loop.set_exception_handler(
             lambda _loop, context: seen.append(context.get("exception"))
         )
-        async with provider_peer() as peer:
-            proxy = ProviderProxy(
-                {"OPENAI_API_KEY": OPENAI_KEY},
-                {OPENAI_HOST: loopback_upstream(peer.url)},
-            )
-            port = await proxy.listen_tcp("127.0.0.1", 0)
-            proxy.bind(PLACEHOLDER)
-            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            writer.write(
-                (
-                    "POST /v1/messages HTTP/1.1\r\n"
-                    f"Host: {OPENAI_HOST}\r\n"
-                    f"Authorization: Bearer {PLACEHOLDER}\r\n"
-                    "Content-Length: 0\r\n\r\n"
-                ).encode()
-            )
-            await writer.drain()
-            sock = writer.get_extra_info("socket")
-            sock.setsockopt(
-                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-            )
-            writer.transport.abort()
-            try:
-                response = await _request(port, OPENAI_HOST, PLACEHOLDER)
-            finally:
-                await proxy.close()
-        loop.set_exception_handler(None)
+        try:
+            async with provider_peer() as (_, _, port):
+                await reset_client(port)
+                assert await exchange(port, request()) == OK
+        finally:
+            loop.set_exception_handler(previous)
         assert not any(isinstance(error, ConnectionResetError) for error in seen)
-        assert response.startswith(b"HTTP/1.1 200")
+
+    async def test_shutdown_releases_a_client_that_stops_reading(self) -> None:
+        # Exceed both socket buffers to hold the proxy in drain.
+        async with (
+            provider_peer(ok_response(b"x" * (8 << 20))) as (_, proxy, port),
+            guest(port, request()) as (reader, writer),
+        ):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                assert await reader.readexactly(1) == b"x"
+                await proxy.close()
+                with pytest.raises(ConnectionRefusedError):
+                    await asyncio.open_connection("127.0.0.1", port)
+            finally:
+                writer.transport.abort()
 
     async def test_close_returns_while_an_upstream_request_is_held(self) -> None:
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def hold(
-            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
-            await reader.readuntil(b"\r\n\r\n")
-            started.set()
-            await release.wait()
-            writer.close()
-            await writer.wait_closed()
-
-        upstream = await asyncio.start_server(hold, "127.0.0.1", 0)
-        sockets = upstream.sockets
-        if not sockets:
-            raise RuntimeError("holding peer did not bind")
-        port = int(sockets[0].getsockname()[1])
-        proxy = ProviderProxy(
-            {"OPENAI_API_KEY": OPENAI_KEY},
-            {OPENAI_HOST: Upstream("127.0.0.1", port, False)},
-        )
-        listen = await proxy.listen_tcp("127.0.0.1", 0)
-        proxy.bind(PLACEHOLDER)
-        _reader, writer = await asyncio.open_connection("127.0.0.1", listen)
-        writer.write(
-            (
-                "POST /v1/messages HTTP/1.1\r\n"
-                f"Host: {OPENAI_HOST}\r\n"
-                f"Authorization: Bearer {PLACEHOLDER}\r\n"
-                "Content-Length: 0\r\n\r\n"
-            ).encode()
-        )
-        await writer.drain()
-        async with asyncio.timeout(HUNG_TEST_GUARD):
-            await started.wait()
-            await proxy.close()
-        writer.close()
-        await writer.wait_closed()
-        release.set()
-        upstream.close()
-        await upstream.wait_closed()
-        with pytest.raises((ConnectionError, OSError)):
-            await asyncio.open_connection("127.0.0.1", listen)
+        async with provider_peer(None) as (peer, proxy, port):
+            async with guest(port, request()) as (reader, _):
+                await peer.received.wait()
+                await proxy.close()
+                assert await reader.read() == b""
+                assert await peer.trailing.get() == b""
+            with pytest.raises((ConnectionError, OSError)):
+                await asyncio.open_connection("127.0.0.1", port)

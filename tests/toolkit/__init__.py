@@ -12,6 +12,7 @@ What to start with:
 | Bus publish, subscribe, or request | `nats_server` and `connections`. |
 | JetStream streams, consumers, or KV | `jetstream_server` and `jetstream`. |
 | Replicated JetStream | `cluster` for node lifecycle, `decisions` for CAS, `latency` for delivery and `jetstream` for the qualification runner. |
+| Host admission | `hub` for TLS and users, `admission` for the two physical host roles. |
 | Issued NATS permissions | `tests.broker.kit` on a real server. |
 | Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
 | Hold a Python handler or observe a Team request | `Hold` and `wait_for_request` in `handlers`. |
@@ -23,7 +24,7 @@ What to start with:
 | Installing or finding the pinned broker | `managed_broker` in `tests.toolkit.managed`. |
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |
-| Provider keys injected through the trusted proxy | `provider_peer` in `tests.toolkit.provider`. |
+| Provider keys injected through the trusted proxy | `provider_peer`, recorded requests and guest socket helpers in `tests.toolkit.provider`. |
 | Live VM teardown and process exit | `tests.toolkit.vm.teardown` and `tests.toolkit.vm.check`. |
 | MicroVM member preparation with no image builder | `failing_docker` and `codex_settings` in `tests.toolkit.placements`. |
 | In-process telemetry | `pytest_plugins = ["tests.toolkit.telemetry"]` and `recording`. |
