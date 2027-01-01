@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import platform
+import signal
 from pathlib import Path
 from time import time
 
@@ -11,8 +12,12 @@ import pytest
 
 from tachles import AskError, Team, ask, claude, codex, cursor, microvm
 from tachles.contract.conversation import Budget
-from tachles.spawner import UnresolvedAllocation
+from tachles.contract.subjects import agent_subject
+from tachles.spawner import ServerExited, UnresolvedAllocation
+from tachles.spawner.manager import OWNER
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock, loop_clock
+from tests.toolkit.processes import kill
 from tests.toolkit.sandboxes import PeerPlacement, compute
 
 PROVIDER_ENV = {"CODEX_API_KEY": "scripted", "ANTHROPIC_API_KEY": "scripted"}
@@ -86,6 +91,88 @@ class TestTeamMicroVM:
                     assert await peer.deleted.get() == await peer.created.get()
                 peer.finish.set()
                 assert await team.ask("again") == "again"
+
+    async def test_placed_handler_observes_guest_interruption_without_a_host_ask(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        task_clock = EpochClock(time())
+        remaining = 5
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=task_clock,
+            )
+            outcomes = asyncio.Queue()
+
+            @team.entry
+            @team.agent(peers=["worker"])
+            async def lead(text: str) -> str:
+                task_clock.advance(Budget().timeout - remaining)
+                try:
+                    return await ask("worker", text)
+                except AskError as error:
+                    outcomes.put_nowait(str(error))
+                    return "handled"
+
+            team.add("worker", codex("sample"), peers=["lead"])
+            async with team:
+                with loop_clock() as clock:
+                    await team.place("hang")
+                    await peer.started.get()
+                    clock.advance(remaining)
+                    assert await peer.deleted.get() == await peer.created.get()
+                    assert (
+                        await outcomes.get() == "worker turn_interrupted (TimeoutError)"
+                    )
+
+    async def test_committed_reply_in_transit_survives_guest_expiry(
+        self, managed_broker: Path, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.after_reply.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=EpochClock(time()),
+            )
+            team.add("worker", codex("sample"))
+            async with team:
+                budget = Budget(timeout=5)
+                broker_relay.hold_delivery = agent_subject(OWNER).encode()
+                broker_relay.release.clear()
+                with loop_clock() as clock:
+                    asking = asyncio.create_task(team.ask("result", budget=budget))
+                    try:
+                        await broker_relay.held.wait()
+                        await peer.replied.wait()
+                        clock.advance(budget.timeout)
+                        await peer.deleted.get()
+                    finally:
+                        broker_relay.release.set()
+                    assert await asking == "result"
+
+    async def test_close_reports_unexpected_broker_exit(
+        self, managed_broker: Path, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        async with compute(tmp_path / "compute") as (_, backend):
+            team = Team(
+                "team",
+                home=tmp_path / "home-team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+            )
+            team.add("worker", codex("sample"))
+            # Broker loss cancels the task that opened the mesh. Let it finish first.
+            assert await asyncio.create_task(team.ask("ready")) == "ready"
+            kill(broker_relay.broker.pid)
+            await broker_relay.broker.wait_exited()
+            with pytest.raises(ServerExited) as error:
+                await team.close()
+            assert error.value.returncode == -signal.SIGKILL
 
     async def test_interrupted_sender_cannot_fail_the_next_delegation(
         self, managed_broker: Path, tmp_path: Path

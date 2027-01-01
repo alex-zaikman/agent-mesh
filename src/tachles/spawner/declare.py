@@ -17,7 +17,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from time import time
 from typing import Literal, Self
-from uuid import UUID
+from uuid import UUID, uuid7
 from weakref import WeakSet
 
 from tachles.bridge.client import BridgeClient
@@ -146,15 +146,14 @@ class Team:
         self._owner: Agent | None = None
         self._asking = False
         self._start_lock = asyncio.Lock()
-        self._steering = False
         self._posting = False
         self._steer_pending = False
         self._steer_ask: asyncio.Task[None] | None = None
-        self._steer_runner: asyncio.Task[None] | None = None
+        self._intake: asyncio.Task[None] | None = None
         self._seen: dict[str, Decimal] = {}
         self._reply: asyncio.Future[str] | None = None
         self._failures: dict[UUID, tuple[str, str]] = {}
-        self._interruptions: dict[tuple[UUID, UUID, str], TurnInterrupted] = {}
+        self._interruptions: dict[UUID, AgentNotice | None] = {}
         self._causes: dict[UUID, AskError] = {}
         self._failed = asyncio.Event()
         self._turns = 0
@@ -231,6 +230,7 @@ class Team:
         ):
             raise AskError("an ask is already running")
         self._asking = True
+        operation = uuid7()
         try:
             entry = self._resolved_entry()
             if to is not None and to != entry:
@@ -244,7 +244,7 @@ class Team:
             self._failed = asyncio.Event()
             self._failures.clear()
             self._causes.clear()
-            self._interruptions.clear()
+            self._interruptions[operation] = None
             try:
                 opened = await mesh.start_task(
                     owner,
@@ -253,6 +253,7 @@ class Team:
                     conversation=presets.request_reply(),
                     budget=budget,
                     delegates=self._delegates(delegates),
+                    operation_id=operation,
                 )
             except BridgeClosed as error:
                 if self._mesh is mesh:
@@ -275,6 +276,7 @@ class Team:
             await self._idle.wait()
             return reply
         finally:
+            self._interruptions.pop(operation, None)
             self._reply = None
             self._host_task = None
             self._asking = False
@@ -304,25 +306,15 @@ class Team:
         chat_owner = getattr(chat, "owner", None)
         if isinstance(chat_owner, str) and chat_owner != owner:
             raise AskError(f"chat owner {chat_owner!r} does not match {owner!r}")
-        if self._steering:
+        if self._intake is not None:
             raise AskError("steer is already running")
-        self._steering = True
         self._posting = True
-        self._steer_runner = asyncio.current_task()
-        intake: asyncio.Task[None] | None = None
+        self._intake = asyncio.create_task(self._steer_intake(chat, owner))
         try:
-            await self._ensure_started()
-            intake = asyncio.create_task(self._steer_intake(chat, owner))
-            await intake
-        except asyncio.CancelledError:
-            if intake is not None:
-                intake.cancel()
-                await asyncio.gather(intake, return_exceptions=True)
-            raise
+            await self._intake
         finally:
             self._posting = False
-            self._steering = False
-            self._steer_runner = None
+            self._intake = None
 
     async def close(self) -> None:
         """Stop the local mesh this team started."""
@@ -353,10 +345,11 @@ class Team:
                 self._closing = None
 
     async def _close(self) -> None:
-        runner = self._steer_runner
-        if runner is not None and runner is not asyncio.current_task():
-            runner.cancel()
-            await asyncio.gather(runner, return_exceptions=True)
+        # A caller unwinding from steer may itself be joining this close.
+        intake = self._intake
+        if intake is not None:
+            intake.cancel()
+            await asyncio.gather(intake, return_exceptions=True)
         # Join any startup already under way. New admissions see _closing.
         async with self._start_lock:
             shutdown, self._shutdown = self._shutdown, None
@@ -605,13 +598,11 @@ class Team:
                 and member.spec is not None
                 and notice.envelope_id is not None
                 and notice.reply_owed is not False
-                and self._asking
+                and notice.operation_id is not None
+                and notice.operation_id in self._interruptions
+                and self._interruptions[notice.operation_id] is None
             ):
-                key = (notice.task_id, notice.envelope_id, event.name)
-                self._interruptions.setdefault(
-                    key,
-                    TurnInterrupted(f"{event.name} {notice.kind} ({notice.reason})"),
-                )
+                self._interruptions[notice.operation_id] = event
                 self._failed.set()
             return
         if notice.kind != NoticeKind.TURN_FAILED:
@@ -701,11 +692,12 @@ class Team:
             _CURRENT.reset(token)
 
     def _check_interruption(self, sent: SendReceipt, peer: str) -> None:
-        interruption = self._interruptions.pop(
-            (sent.task_id, sent.message_id, peer), None
-        )
-        if interruption is not None:
-            raise interruption
+        event = self._interruptions.get(sent.operation_id)
+        if event is None or event.name != peer:
+            return
+        notice = event.notice
+        if notice.task_id == sent.task_id and notice.envelope_id == sent.message_id:
+            raise TurnInterrupted(f"{peer} {notice.kind} ({notice.reason})")
 
     async def _await_host(self, opened: SendReceipt, entry: str) -> str:
         reply = self._reply
@@ -741,6 +733,7 @@ class Team:
         return mesh.remaining(task_id)
 
     async def _steer_intake(self, chat: Chat, owner: str) -> None:
+        await self._ensure_started()
         started = chat.started_at
         async for event in chat.inputs():
             await self._steer_event(chat, owner, started, event)
@@ -814,10 +807,16 @@ async def ask(peer: str, text: str) -> str:
     remaining = state.team._remaining(delivery.task_id)
     if remaining <= 0:
         raise AskError("expired")
-    sent = await state.bridge.delegate(peer, text)
-    if isinstance(sent, Refused):
-        raise AskError(str(sent.code))
-    return await _await_peer(state, sent, peer)
+    # The guest may stop before the bridge returns its receipt.
+    operation = uuid7()
+    state.team._interruptions[operation] = None
+    try:
+        sent = await state.bridge.delegate(peer, text, operation_id=operation)
+        if isinstance(sent, Refused):
+            raise AskError(str(sent.code))
+        return await _await_peer(state, sent, peer)
+    finally:
+        del state.team._interruptions[operation]
 
 
 async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:

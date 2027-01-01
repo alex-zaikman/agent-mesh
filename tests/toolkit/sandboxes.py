@@ -50,6 +50,7 @@ class Compute(OpenShellPeer):
         self.probe.set()
         self.finish = asyncio.Event()
         self.finish.set()
+        self.replied = asyncio.Event()
         self.after_reply = asyncio.Event()
         self.after_reply.set()
         self.delete = asyncio.Event()
@@ -329,6 +330,7 @@ class Compute(OpenShellPeer):
             if self.relay != "unfinished":
                 reply = decode_response(await read_record(request_iterator))
                 assert isinstance(reply, Sent)
+                self.replied.set()
                 await self.after_reply.wait()
         if self.relay == "truncated":
             yield stdout(b"{")

@@ -30,7 +30,7 @@ from tests.toolkit.clock import EpochClock
 from tests.toolkit.meshes import Participant, assert_delivery_notice, require_receipt
 from tests.toolkit.servers import pinned
 from tests.toolkit.vm.assets import ASSETS
-from tests.toolkit.vm.check import factory, watch
+from tests.toolkit.vm.check import SampleVM, factory, watch
 
 # Includes boot. A missing readiness message is a failure, never an expiry pass.
 BUDGET = Budget(timeout=20)
@@ -46,9 +46,10 @@ async def independent(state: Path) -> None:
         ready = Participant()
         await ready.spawn(mesh, "ready", durable=False, can_talk_to=["a"])
         notices = asyncio.Queue()
+        guest = factory(state, "a", sample=("hang", "ready"))
         worker = await mesh.spawn(
             SpawnContract("a", ["source", "ready"]),
-            factory(state, "a", sample=("hang", "ready")),
+            guest,
             on_notice=notices.put_nowait,
         )
         await mesh.spawn(
@@ -67,6 +68,7 @@ async def independent(state: Path) -> None:
         assert_delivery_notice(await notices.get(), NoticeKind.TURN_INTERRUPTED, sent)
         while worker.active_turn_id:
             await asyncio.sleep(0.01)
+        assert not await guest.store.pending()
         print("released", flush=True)
         await asyncio.to_thread(input)
         for target in ("b", "a"):
@@ -88,6 +90,7 @@ class SamplePlacement(MicroVMPlacement):
 
     def __init__(self, pair: bool):
         self.pair = pair
+        self.guests: dict[str, SampleVM] = {}
 
     def validate(self):
         for asset in ("vfkit", "kernel", "initrd", "a.img", "b.img"):
@@ -95,7 +98,9 @@ class SamplePlacement(MicroVMPlacement):
 
     async def prepare(self, member, harness, store, role, skills, keys):
         step = ("ask", "b") if self.pair and member == "a" else ("hang", "ready")
-        return factory(store, member, sample=step, keys=keys)
+        guest = factory(store, member, sample=step, keys=keys)
+        self.guests[member] = guest
+        return guest
 
 
 async def local(state: Path, case: str) -> None:
@@ -103,10 +108,11 @@ async def local(state: Path, case: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(NATS_SERVER, destination)
     pair = case != "waiter"
+    placement = SamplePlacement(pair)
     team = Team(
         "local",
         home=state,
-        placement=SamplePlacement(pair),
+        placement=placement,
         env={"CODEX_API_KEY": "scripted"},
         clock=EpochClock(time.time()),
     )
@@ -134,6 +140,9 @@ async def local(state: Path, case: str) -> None:
             await team.close()
         with pytest.raises(AskError, match="a turn_interrupted"):
             await asking
+        if not pair:
+            while await placement.guests["a"].store.pending():
+                await asyncio.sleep(0.01)
         print("released", flush=True)
         if not pair:
             await asyncio.to_thread(input)

@@ -14,6 +14,7 @@ What to start with:
 | Replicated JetStream | `cluster` for node lifecycle, `decisions` for CAS, `latency` for delivery and `jetstream` for the qualification runner. |
 | Issued NATS permissions | `tests.broker.kit` on a real server. |
 | Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
+| Hold a real broker delivery or observe broker exit | `broker_relay` in `tests.toolkit.meshes`. |
 | Sidecar Unix protocol with broker grants | e2e `sidecars` and `WirePeer`. |
 | Bridge requests against a sidecar socket | bridge `peer`. |
 | Handshake or read faults a real server will not show | `tests.toolkit.peers`. |

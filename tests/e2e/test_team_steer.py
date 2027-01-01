@@ -542,14 +542,19 @@ class TestTeamSteer:
             return task
 
         chat = LocalChat()
-        steering = asyncio.create_task(team.steer(chat, owner="owner"))
+
+        async def steer() -> None:
+            async with team:
+                await team.steer(chat, owner="owner")
+
+        steering = asyncio.create_task(steer())
         try:
             chat.send("one")
             await held.entered.wait()
             await team.close()
+            with pytest.raises(asyncio.CancelledError):
+                await steering
             held.release.set()
-            chat.incoming.put_nowait(None)
-            await asyncio.gather(steering, return_exceptions=True)
             assert await team.ask("two") == "two"
         finally:
             held.release.set()
