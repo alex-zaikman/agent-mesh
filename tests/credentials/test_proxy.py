@@ -98,20 +98,34 @@ class TestProviderProxy:
             assert peer.accepts == [OPENAI]
 
     @pytest.mark.parametrize(
-        ("line", "host", "auth", "response"),
+        ("line", "host", "auth", "response", "body_size"),
         [
-            (HTTP, OPENAI, {"authorization": f"Bearer {OPENAI_KEY}"}, OK),
-            (MESSAGES, ANTHROPIC, {"x-api-key": ANTHROPIC_KEY}, STREAM),
+            (HTTP, OPENAI, {"authorization": f"Bearer {OPENAI_KEY}"}, OK, len(BODY)),
+            (MESSAGES, ANTHROPIC, {"x-api-key": ANTHROPIC_KEY}, STREAM, len(BODY)),
+            pytest.param(
+                HTTP,
+                OPENAI,
+                {"authorization": f"Bearer {OPENAI_KEY}"},
+                OK,
+                BODY_LIMIT,
+                id="at-body-limit",
+            ),
         ],
     )
     async def test_forwards_recorded_http_with_provider_key(
-        self, line: str, host: str, auth: dict[str, str], response: bytes
+        self,
+        line: str,
+        host: str,
+        auth: dict[str, str],
+        response: bytes,
+        body_size: int,
     ) -> None:
+        body = BODY.ljust(body_size)
         async with provider_peer(response) as (peer, _, port):
-            assert await exchange(port, request(line, host=host)) == response
+            assert await exchange(port, request(line, host=host, body=body)) == response
             assert peer.accepts == [host]
             assert peer.requests == [
-                (line, {"host": host, "content-length": str(len(BODY)), **auth}, BODY)
+                (line, {"host": host, "content-length": str(body_size), **auth}, body)
             ]
 
     async def test_preserves_repeated_http_response_fields(self) -> None:
@@ -204,12 +218,6 @@ class TestProviderProxy:
             proxy.unbind()
             assert await exchange(port, request(MESSAGES, host=ANTHROPIC)) == DENIED
             assert peer.accepts == []
-
-    async def test_forwards_the_full_body_at_the_limit(self) -> None:
-        body = b"x" * BODY_LIMIT
-        async with provider_peer() as (peer, _, port):
-            assert await exchange(port, request(body=body)) == OK
-            assert [data for _, _, data in peer.requests] == [body]
 
     async def test_refuses_oversized_length_before_reading_and_allows_followup(
         self,
