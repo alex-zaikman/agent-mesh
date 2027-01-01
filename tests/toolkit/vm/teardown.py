@@ -155,7 +155,8 @@ async def run_case(state: Path, case: str) -> None:
         stdout=asyncio.subprocess.PIPE,
     )
     assert process.stdout and process.stdin
-    members = "ab" if case in ("close", "interrupt") else "a"
+    closing_team = case in ("close", "interrupt")
+    members = "ab" if closing_team else "a"
     jobs = []
     try:
         with closing(select.kqueue()) as events:
@@ -173,7 +174,6 @@ async def run_case(state: Path, case: str) -> None:
                 os.killpg(process.pid, signal.SIGINT)
             if case == "close":
                 process.stdin.write(b"go\n")
-            closing_team = len(members) == 2
             trigger = start if closing_team else opened + BUDGET.timeout
             deadline = trigger + LIMIT
             async with asyncio.timeout(deadline - start):

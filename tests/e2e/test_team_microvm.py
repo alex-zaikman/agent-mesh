@@ -30,6 +30,33 @@ def apple_silicon() -> bool:
 
 
 class TestTeamMicroVM:
+    async def test_caller_timeout_precedes_guard_expiry(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        task_clock = EpochClock(time())
+        async with compute(tmp_path / "compute") as (peer, backend):
+            peer.finish.clear()
+            team = Team(
+                "team",
+                placement=PeerPlacement(backend),
+                env=PROVIDER_ENV,
+                clock=task_clock,
+            )
+            team.add("worker", codex("sample"))
+            async with team:
+                budget = Budget(timeout=5)
+                with loop_clock() as guard_clock:
+                    asking = asyncio.create_task(team.ask("hang", budget=budget))
+                    await peer.started.get()
+                    task_clock.advance(budget.timeout)
+                    with pytest.raises(AskError, match="timeout waiting for entry"):
+                        await asking
+                    assert peer.deleted.empty()
+                    guard_clock.advance(budget.timeout)
+                    assert await peer.deleted.get() == await peer.created.get()
+                peer.finish.set()
+                assert await team.ask("again") == "again"
+
     async def test_nested_guest_interruption_reaches_the_host(
         self, managed_broker: Path, tmp_path: Path
     ) -> None:
@@ -96,6 +123,20 @@ class TestTeamMicroVM:
                     await peer.deleted.get()
                     release.set()
                     assert await asking == "first reviewed"
+
+    async def test_close_during_task_opening_rejects_the_ask_and_allows_restart(
+        self, managed_broker: Path, tmp_path: Path
+    ) -> None:
+        async with compute(tmp_path / "compute") as (_, backend):
+            team = Team("team", placement=PeerPlacement(backend), env=PROVIDER_ENV)
+            team.add("worker", codex("sample"))
+            async with team:
+                result, closed = await asyncio.gather(
+                    team.ask("first"), team.close(), return_exceptions=True
+                )
+                assert isinstance(result, AskError)
+                assert closed is None
+                assert await team.ask("again") == "again"
 
     async def test_concurrent_closers_observe_unconfirmed_stop(
         self, managed_broker: Path, tmp_path: Path

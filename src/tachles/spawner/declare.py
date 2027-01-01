@@ -21,6 +21,7 @@ from uuid import UUID
 from weakref import WeakSet
 
 from tachles.bridge.client import BridgeClient
+from tachles.bridge.errors import BridgeClosed
 from tachles.broker.installer import ready_server
 from tachles.broker.server import ServerConfig
 from tachles.contract import presets
@@ -244,14 +245,19 @@ class Team:
             self._failures.clear()
             self._causes.clear()
             self._interruptions.clear()
-            opened = await mesh.start_task(
-                owner,
-                entry,
-                text,
-                conversation=presets.request_reply(),
-                budget=budget,
-                delegates=self._delegates(delegates),
-            )
+            try:
+                opened = await mesh.start_task(
+                    owner,
+                    entry,
+                    text,
+                    conversation=presets.request_reply(),
+                    budget=budget,
+                    delegates=self._delegates(delegates),
+                )
+            except BridgeClosed as error:
+                if self._mesh is mesh:
+                    raise
+                raise AskError("team closed while opening task") from error
             if isinstance(opened, Refused):
                 raise AskError(str(opened.code))
             self._host_task = opened.task_id
