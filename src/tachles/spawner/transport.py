@@ -1,4 +1,4 @@
-"""One non-reconnecting, mutually challenged Core NATS session."""
+"""Trusted host endpoints and mutually challenged Core NATS sessions."""
 
 from __future__ import annotations
 
@@ -42,6 +42,30 @@ class RemoteUnavailable(Exception):
     """No confirmed outcome from this generation."""
 
 
+def _check_hub(hub: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9.-]+:[0-9]{1,5}", hub):
+        raise ValueError("invalid relay route")
+
+
+def _password(path: Path) -> str:
+    password = path.read_text().strip()
+    if not password or not password.isprintable():
+        raise ValueError("invalid relay configuration")
+    return password
+
+
+def direct_endpoint(
+    hub: str, ca: Path, password_file: Path
+) -> tuple[str, str, ssl.SSLContext]:
+    """Load the current host credential and trust only the provisioned CA."""
+    _check_hub(hub)
+    return (
+        "tls://" + hub,
+        _password(password_file),
+        ssl.create_default_context(cafile=str(ca)),
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class RemoteLink:
     host: str
@@ -55,29 +79,24 @@ class RemoteLink:
 
     def __post_init__(self) -> None:
         relay_subject(self.host, self.peer)
-        if (
-            self.host == self.peer
-            or not 0 < self.lease <= MAX_LEASE
-            or not re.fullmatch(r"[A-Za-z0-9.-]+:[0-9]{1,5}", self.hub)
-        ):
+        _check_hub(self.hub)
+        if self.host == self.peer or not 0 < self.lease <= MAX_LEASE:
             raise ValueError("invalid relay route")
 
     @asynccontextmanager
     async def endpoint(self) -> AsyncGenerator[tuple[str, str, ssl.SSLContext | None]]:
-        password = self.password_file.read_text().strip()
-        if not password or not password.isprintable():
-            raise ValueError("invalid relay configuration")
         if self.leaf_binary:
             async with leaf(
-                self.leaf_binary, self.hub, self.ca, self.host, self.peer, password
+                self.leaf_binary,
+                self.hub,
+                self.ca,
+                self.host,
+                self.peer,
+                _password(self.password_file),
             ) as (url, local):
                 yield url, local, None
         else:
-            yield (
-                "tls://" + self.hub,
-                password,
-                ssl.create_default_context(cafile=str(self.ca)),
-            )
+            yield direct_endpoint(self.hub, self.ca, self.password_file)
 
 
 def now() -> float:

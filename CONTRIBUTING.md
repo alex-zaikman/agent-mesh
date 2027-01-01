@@ -68,6 +68,67 @@ version into `.tools/` and checks it against a checksum pinned in the
 repository, so you do not install the server yourself. It needs network
 access once per clone or worktree.
 
+### Qualify two physical hosts
+
+Use the [qualify-admission recipe](justfile) on an isolated Core NATS bus.
+The operator runs the [pinned server](src/tachles/broker/installer.py)
+independently of both machines. Only the broker accepts incoming connections.
+Block inbound connections on A and B. Do not use a live relay or a guest.
+
+**Operator setup.** Verify who controls each machine. Provision the broker
+address, its dedicated CA and a different random password per host over an
+authenticated private channel. Use owner-only files outside the checkout.
+Keep the server key and verifiers on the broker machine. In a private staging
+directory put only the bcrypt outputs in `alpha.bcrypt` and `beta.bcrypt`.
+Use [NATS CLI v0.5.2](https://github.com/nats-io/natscli/blob/v0.5.2/cli/server_mkpasswd_command.go)
+interactive `server passwd` with `PASSWORD` unset. Keep passwords out of
+arguments, history and logs.
+
+Use action `render` with that directory. It stages `both.conf` and
+`survivor.conf`. Start with a private copy of `both.conf` named
+`active.conf` alongside the server configuration. Set `include ./active.conf`,
+require [TLS](https://docs.nats.io/learn/security/encryption) after INFO
+with the advertised name in the certificate SAN, and enable `debug` for
+connection IDs. Keep tracing, anonymous access and monitoring ports off.
+Restrict the listener to these hosts. Test the complete staged configuration
+with the server's `-t` check before startup and each reload.
+
+**Host setup.** The recipe takes an action and a local TOML path. Use
+`mode = "direct"`, `hub` (DNS name and port), `ca` and `password_file`
+(absolute paths). Set `host` and `peer` to `alpha` and `beta` on A,
+reversed on B. Both connections disable automatic reconnect.
+
+1. Start `survive` on B. After it reports readiness, start `initiate` on A.
+   Choose `exit` after the exchange. Confirm process exit before pressing
+   Enter on B. Wait for B's round trip before restarting A with `stay`.
+2. At the rotation prompt, provision a fresh A password and replace only
+   its verifier. Render again. Install the new `both.conf` and reload as
+   described below. Wait for A's old login refusal. Advance B, then resume
+   A with its updated password file.
+3. At the removal prompt install `survivor.conf` and reload. Wait for A's
+   refusal and exit before advancing B. Verify B's original connection
+   still responds and a fresh B login works. Leave A revoked.
+
+**Required evidence.** Client output alone cannot establish broker denials.
+Before each reload check fresh publish and subscription violations for each
+host's reversed permissions against its user, exact subject and connection
+ID. Confirm the allowed echo. Verify explicit refusals for an unknown user
+and for each host using its own password under the other name.
+
+Replace the active include atomically, mark the private log and send SIGHUP
+to the broker. Between the authorization change and reload completion,
+match A's active ID to an authentication error on rotation or
+[`Client connection closed: Client Closed` on removal](https://github.com/nats-io/nats-server/blob/v2.15.3/server/reload.go#L2485-L2499).
+Require a separate refused login and the same B ID throughout. Stop on
+failed reload, unexpected loss or missing evidence. Reconcile live access
+before repeating. Never restore retired credentials or load an empty list.
+
+Record the run ID, revision, actual versions, distinct physical host aliases,
+independent broker lifetime, inbound restrictions, ordered checkpoints and
+sanitized outcomes in the issue or PR. Omit raw logs, paths, endpoints,
+credentials, hashes and payloads. Stop the test service before deleting
+remaining test material. Local tests alone do not qualify physical hosts.
+
 ### MicroVM Setup
 
 The optional [MicroVM runtime](src/tachles/spawner/microvm.py) requires an
