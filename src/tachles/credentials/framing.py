@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 import re
 import zlib
-from collections.abc import Callable, Generator, Mapping
-from importlib import import_module
+from collections.abc import Callable, Mapping
 
 from tachles.contract.relay import CHUNK_SIZE, OPENAI_HOST
 from tachles.credentials.observations import (
@@ -117,6 +116,8 @@ class Decoder:
         self.pending = False
         self.socket: Callable[[bytes], None] | None = None
         if upgrade:
+            from tachles.credentials.websocket import websocket  # noqa: PLC0415 - otel extra
+
             self.socket = websocket(
                 self, offer, fields.get("sec-websocket-extensions", "")
             )
@@ -133,18 +134,22 @@ class Decoder:
         owner.remaining -= count
 
     def feed(self, data: bytes) -> None:
-        if not self.events.owner.remaining:
-            raise ValueError("observation byte budget")
         if self.socket:
             self.socket(data)
-            return
-        if self.inflate:
-            data = self.inflate.decompress(
-                data, min(MAX_MESSAGE, self.events.owner.remaining) + 1
-            )
+        elif self.inflate:
+            while data:
+                block = self.inflate.decompress(
+                    data, min(CHUNK_SIZE, self.events.owner.remaining + 1)
+                )
+                self.decoded(block)
+                if self.inflate.unused_data:
+                    raise ValueError("unexpected compressed data")
+                data = self.inflate.unconsumed_tail
+        else:
+            self.decoded(data)
+
+    def decoded(self, data: bytes) -> None:
         self.charge(len(data))
-        if self.inflate and (self.inflate.unconsumed_tail or self.inflate.unused_data):
-            raise ValueError("compressed response limit")
         previous = len(self.buffer)
         self.buffer.extend(data)
         if self.events.transport == SSE:
@@ -169,10 +174,16 @@ class Decoder:
                 self.message(b"\n".join(lines))
         del self.buffer[:start]
 
-    def message(self, data: bytes) -> None:
-        self.events.owner.records -= 1
-        if self.events.owner.records < 0 or len(data) > MAX_MESSAGE:
+    def record(self) -> None:
+        if not self.events.owner.records:
             raise ValueError("observation record budget")
+        self.events.owner.records -= 1
+
+    def message(self, data: bytes) -> None:
+        if self.events.transport != WEBSOCKET:
+            self.record()
+        if len(data) > MAX_MESSAGE:
+            raise ValueError("message limit")
         if data != b"[DONE]":
             self.events.accept(json.loads(data))
 
@@ -185,53 +196,3 @@ class Decoder:
             raise ValueError("partial message")
         if not self.events.seen or self.events.active is not None:
             self.events.owner.gap(self.events.host)
-
-
-def websocket(decoder: Decoder, offer: str, selected: str) -> Callable[[bytes], None]:
-    # The optional decoder never sends frames, logs wire data or owns the socket.
-    frames = import_module("websockets.frames")
-    reader = import_module("websockets.streams").StreamReader()
-    extensions = []
-    if selected:
-        parse = import_module("websockets.headers").parse_extension
-        [(name, params)] = parse(selected)
-        if name != "permessage-deflate" or name not in dict(parse(offer)):
-            raise ValueError("unknown extension")
-        factory = import_module(
-            "websockets.extensions.permessage_deflate"
-        ).ClientPerMessageDeflateFactory()
-        extensions.append(factory.process_response_params(params, []))
-
-    def consume() -> Generator[None]:
-        fragmented = False
-        while True:
-            while not reader.buffer:
-                yield
-            decoder.pending = True
-            frame = yield from frames.Frame.parse(
-                reader.read_exact,
-                mask=False,
-                max_size=MAX_MESSAGE,
-                extensions=extensions,
-            )
-            decoder.pending = False
-            decoder.charge(len(frame.data))
-            if frame.opcode in frames.CTRL_OPCODES:
-                continue
-            if frame.opcode != (frames.OP_CONT if fragmented else frames.OP_TEXT):
-                raise ValueError("unexpected frame")
-            decoder.buffer.extend(frame.data)
-            if len(decoder.buffer) > MAX_MESSAGE:
-                raise ValueError("message limit")
-            fragmented = not frame.fin
-            if frame.fin:
-                decoder.message(bytes(decoder.buffer))
-                decoder.buffer.clear()
-
-    stream = consume()
-
-    def feed(data: bytes) -> None:
-        reader.feed_data(data)
-        next(stream)
-
-    return feed

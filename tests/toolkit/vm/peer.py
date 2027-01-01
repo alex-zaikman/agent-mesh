@@ -34,7 +34,10 @@ PARTIAL_STREAM = (
     b'data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"tool"}}\n\n'
 )
 
+DENIED_HOST = "denied-canary.invalid"
+
 REDACTION_MARKERS = (
+    DENIED_HOST,
     SECRET,
     PROMPT,
     "response-secret",
@@ -48,6 +51,7 @@ REDACTION_MARKERS = (
 class Guest:
     def __init__(self):
         self.streaming = asyncio.Event()
+        self.deny_first = False
         self.started = asyncio.Queue()
         self.notices = asyncio.Queue()
         self.finish = asyncio.Event()
@@ -70,6 +74,16 @@ class Guest:
                     return
                 work = Start.model_validate_json(await reader.readline())
                 writer.write(packet(work.admitted))
+                if self.deny_first:
+                    self.deny_first = False
+                    status = await exchange(
+                        job,
+                        work.placeholder,
+                        self.paths[0],
+                        self.streaming,
+                        DENIED_HOST,
+                    )
+                    assert status.startswith(b"HTTP/1.1 403 ")
                 for path in self.paths:
                     await exchange(job, work.placeholder, path, self.streaming)
                 reply = self.reply
@@ -116,12 +130,12 @@ class Guest:
             await owner.wait_closed()
 
 
-async def exchange(job, token, path, streaming):
+async def exchange(job, token, path, streaming, host=OPENAI_HOST):
     reader, writer = await asyncio.open_unix_connection(job.provider)
     try:
         writer.write(
             (
-                f"POST {path} HTTP/1.1\r\nHost: {OPENAI_HOST}\r\nAuthorization: Bearer {token}\r\n"
+                f"POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n"
                 f"Content-Length: {len(PROMPT)}\r\n\r\n{PROMPT}"
             ).encode()
         )
@@ -134,6 +148,7 @@ async def exchange(job, token, path, streaming):
                 await reader.readexactly(size + 2)
                 streaming.set()
         await reader.read()
+        return header
     finally:
         writer.close()
         await writer.wait_closed()
@@ -149,7 +164,10 @@ async def local_vm(tmp_path, monkeypatch, provider):
         jobs[job.attempt] = asyncio.run_coroutine_threadsafe(guest.run(job), loop)
 
     def unload(job):
-        jobs.pop(job.attempt).result()
+        if job.attempt in jobs:
+            jobs.pop(job.attempt).result()
+        else:
+            assert job.receipt.is_file()
 
     def stage(assets, disk):
         disk.parent.mkdir()
@@ -204,7 +222,7 @@ async def vm_team(
         targets = ["worker", "other"] if concurrent else ["worker"]
         await source.spawn(mesh, "source", durable=durable, can_talk_to=targets)
         if concurrent:
-            await mesh.spawn(
+            guest.other = await mesh.spawn(
                 SpawnContract("other", ["source"], durable=durable),
                 factory("other"),
                 on_notice=guest.notices.put_nowait,

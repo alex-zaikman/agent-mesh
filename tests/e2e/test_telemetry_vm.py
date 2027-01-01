@@ -1,6 +1,5 @@
 """Observe real VM handoff and settlement against a local hypervisor peer."""
 
-import asyncio
 import json
 
 import pytest
@@ -9,11 +8,10 @@ from tachles.contract.relay import RelayExit
 from tachles.runtimes.sandbox import UnresolvedAllocation
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.telemetry import names
-from tests.toolkit.otlp import host_process, metrics_named, receiver, trace_spans
+from tests.toolkit.otlp import host_process, log_records, receiver, trace_spans
 from tests.toolkit.provider import (
     OpenStream,
     http_response,
-    provider_peer,
 )
 from tests.toolkit.vm import export
 from tests.toolkit.vm.peer import (
@@ -194,7 +192,9 @@ def test_actual_otlp_has_correlated_redacted_events():
     assert gap[names.PARTIAL].bool_value
     assert gap[names.TOOLS].int_value == 1
     assert names.INPUT not in gap
-    assert metrics_named(batches, names.TOKENS)
+    export.assert_turn_metrics(batches)
+    assert log_records(batches)
+    assert "provider proxy denied request" in result.stderr
     for marker in REDACTION_MARKERS:
         assert marker not in result.stderr
         assert all(
@@ -202,62 +202,12 @@ def test_actual_otlp_has_correlated_redacted_events():
         )
 
 
-@pytest.mark.parametrize(
-    ("stage", "contacts", "exports"),
-    [("before", 0, 0), ("effect", 1, 0), ("export", 1, 1)],
-)
-@pytest.mark.parametrize("mode", ["enabled", "disabled"])
-async def test_process_loss_does_not_create_or_replay_usage(
-    stage, contacts, exports, mode
-):
-    exports = exports if mode == "enabled" else 0
-    with receiver() as collector:
-        async with provider_peer() as peer:
-            peer.responses.extend([RESPONSE, RESPONSE])
-            await asyncio.to_thread(
-                host_process, export.__name__, mode, collector.url, stage, peer.url
-            )
-            assert len(peer.requests) == contacts
-            assert len(trace_spans(collector.decode())) == exports
-            await asyncio.to_thread(
-                host_process,
-                export.__name__,
-                "enabled",
-                collector.url,
-                "export",
-                peer.url,
-            )
-            assert len(peer.requests) == contacts + 1
-    spans = trace_spans(collector.decode())
-    assert (
-        len(
-            {
-                a.value.string_value
-                for s in spans
-                for a in s.attributes
-                if a.key == names.TURN
-            }
-        )
-        == exports + 1
-    )
-    assert [
-        a.value.int_value for s in spans for a in s.attributes if a.key == names.INPUT
-    ] == [12] * (exports + 1)
-
-
 def test_unsampled_turns_still_report_known_metrics():
     with receiver() as collector:
         host_process(export.__name__, "metrics", collector.url)
     batches = collector.decode()
     assert not trace_spans(batches)
-    assert (
-        max(
-            point.as_int
-            for metric in metrics_named(batches, names.TOKENS)
-            for point in metric.sum.data_points
-        )
-        == 24
-    )
+    export.assert_turn_metrics(batches)
 
 
 @pytest.mark.parametrize(

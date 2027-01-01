@@ -8,6 +8,8 @@ from tachles.telemetry import instruments, names
 
 # OTLP integer measurements are signed 64-bit values.
 MEASUREMENT_LIMIT = 1 << 63
+CACHED_INPUT = "cached_input_tokens"
+CACHE_READ = "cache_read_input_tokens"
 
 
 class TokenUsage(TypedDict, total=False):
@@ -26,8 +28,8 @@ def tokens(raw: object) -> TokenUsage:
         return usage
     for key, _, _ in DIRECTIONS:
         value = raw.get(key)
-        if key == "cached_input_tokens" and value is None:
-            value = raw.get("cache_read_input_tokens")
+        if key == CACHED_INPUT and value is None:
+            value = raw.get(CACHE_READ)
         if measurement(value):
             usage[key] = value
     return usage
@@ -36,7 +38,7 @@ def tokens(raw: object) -> TokenUsage:
 DIRECTIONS = (
     ("input_tokens", "input", names.INPUT),
     ("output_tokens", "output", names.OUTPUT),
-    ("cached_input_tokens", "cached", names.CACHED),
+    (CACHED_INPUT, "cached", names.CACHED),
 )
 
 

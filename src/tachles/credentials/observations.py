@@ -11,6 +11,8 @@ from opentelemetry.trace import Span
 from tachles.contract.relay import OPENAI_HOST
 from tachles.telemetry import names
 from tachles.telemetry.usage import (
+    CACHE_READ,
+    CACHED_INPUT,
     DIRECTIONS,
     MEASUREMENT_LIMIT,
     TokenUsage,
@@ -27,6 +29,7 @@ MAX_STREAMS = 4
 MAX_RESPONSES = 64
 MAX_TOOLS = 256
 MAX_ID = 256
+CACHE_CREATION = "cache_creation_input_tokens"
 JSON = "json"
 SSE = "sse"
 WEBSOCKET = "websocket"
@@ -57,7 +60,7 @@ class Response:
     usage: TokenUsage | None = None
     writes: int | None = None
     calls: Counter[str] = field(default_factory=Counter)
-    aliases: dict[str, str] = field(default_factory=dict, repr=False)
+    aliases: dict[str, tuple[str, int]] = field(default_factory=dict, repr=False)
     partial: bool = False
 
     def finish(self, raw: dict[str, Any]) -> None:
@@ -68,9 +71,9 @@ class Response:
             details = {}
         cached = details.get("cached_tokens")
         if cached is not None:
-            values.update(tokens({"cached_input_tokens": cached}))
-        writes = raw.get("cache_creation_input_tokens")
-        if "cache_creation_input_tokens" in raw and not measurement(writes):
+            values.update(tokens({CACHED_INPUT: cached}))
+        writes = raw.get(CACHE_CREATION)
+        if CACHE_CREATION in raw and not measurement(writes):
             self.partial = True
             writes = None
         if self.usage is not None:
@@ -81,8 +84,7 @@ class Response:
             "input_tokens" not in values
             or "output_tokens" not in values
             or (
-                "cached_input_tokens" not in values
-                and (cached is not None or "cache_read_input_tokens" in raw)
+                CACHED_INPUT not in values and (cached is not None or CACHE_READ in raw)
             )
         )
 
@@ -132,8 +134,10 @@ class Observations:
             self.responses[key] = Response(host, transport)
         return self.responses[key]
 
-    def tool(self, response: Response, item: dict[str, Any]) -> None:
-        kind = item["type"]
+    def tool(self, response: Response, item: dict[str, Any]) -> int | None:
+        if not isinstance(item, dict) or not isinstance(kind := item.get("type"), str):
+            response.partial = True
+            return None
         if kind not in CALLS:
             if kind not in {
                 "text",
@@ -145,26 +149,42 @@ class Observations:
                 "refusal",
             } and not kind.endswith(("_output", "_result")):
                 response.partial = True
-            return
-        ids = {
-            identifier(item[k]) for k in ("call_id", "id") if item.get(k) is not None
-        }
-        if not ids:
+            return None
+        try:
+            ids = {
+                identifier(item[k])
+                for k in ("call_id", "id")
+                if item.get(k) is not None
+            }
+        except ValueError:
             response.partial = True
-            return
-        known = ids.intersection(response.aliases)
-        if any(response.aliases[i] != kind for i in known):
+            return None
+        known = {response.aliases[i] for i in ids if i in response.aliases}
+        if not ids or len(known) > 1:
             response.partial = True
-            return
-        if response.usage is not None:
-            response.partial |= not known
-            return
-        self.tools += len(ids - known)
-        if self.tools > MAX_TOOLS:
-            raise ValueError("tool id limit")
-        if not known:
-            response.calls[kind] += 1
-        response.aliases.update(dict.fromkeys(ids, kind))
+            return None
+        new_call = not known
+        if known:
+            previous, ordinal = known.pop()
+            if previous != kind:
+                response.partial = True
+                return None
+        elif response.usage is not None:
+            response.partial = True
+            return None
+        else:
+            ordinal = response.calls.total() + 1
+        if response.usage is None:
+            added = len(ids - response.aliases.keys())
+            if self.tools + added > MAX_TOOLS:
+                response.partial = True
+                self.gap(response.provider)
+                return None
+            self.tools += added
+            if new_call:
+                response.calls[kind] += 1
+            response.aliases.update(dict.fromkeys(ids, (kind, ordinal)))
+        return ordinal
 
     def export(self, span: Span, agent: str) -> None:
         lost_stream = self.partial
@@ -247,10 +267,13 @@ class Events:
     def complete(self, payload: dict[str, Any]) -> None:
         self.owner.contacts[self.host][names.SUCCESS] = True
         response = self.start(payload)
-        for item in payload.get(
-            "output" if self.host == OPENAI_HOST else "content", []
-        ):
-            self.owner.tool(response, item)
+        items = payload.get("output" if self.host == OPENAI_HOST else "content")
+        if isinstance(items, list):
+            observed = {self.owner.tool(response, item) for item in items}
+            observed.discard(None)
+            response.partial |= len(observed) != response.calls.total()
+        else:
+            response.partial = True
         response.finish(payload.get("usage") or {})
         self.active = None
 
@@ -263,7 +286,7 @@ def usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
         in {
             "input_tokens",
             "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
+            CACHE_READ,
+            CACHE_CREATION,
         }
     }

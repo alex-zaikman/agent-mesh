@@ -5,6 +5,7 @@ import gzip
 import json
 
 import pytest
+from websockets.frames import OP_PING, Frame
 
 from tachles.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
 from tachles.credentials.framing import Exchange
@@ -123,6 +124,40 @@ async def test_inflated_websocket_limit_never_truncates_tunnel():
     assert obs.partial
 
 
+async def test_compressed_frame_overflow_stops_observing_reconnects():
+    wire = UPGRADE + compressed_frames(b"x" * (2 * MAX_MESSAGE))
+    follow = UPGRADE + compressed_frames(FINAL)
+    async with observed_proxy(OPENAI_HOST, wire, follow) as (obs, request):
+        assert await request(upgrade=True) == wire
+        assert await request(upgrade=True) == follow
+    assert obs.partial
+    assert not obs.responses
+
+
+async def test_empty_control_frames_exhaust_records_without_affecting_forwarding():
+    ping = Frame(OP_PING, b"").serialize(mask=False)
+    wire = UPGRADE + ping * MAX_RECORDS + compressed_frames(FINAL)
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request(upgrade=True) == wire
+    assert obs.partial
+    assert not obs.responses
+
+
+async def test_compressed_sse_dispatches_small_events_across_inflation_blocks():
+    delta = (
+        b'data: {"type":"response.output_text.delta","delta":"' + b"x" * 240 + b'"}\n\n'
+    )
+    body = delta * (MAX_MESSAGE // len(delta) + 1) + b"data: " + FINAL + b"\n\n"
+    wire = http_response(
+        gzip.compress(body), content_type="text/event-stream", encoding="gzip"
+    )
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request() == wire
+    (response,) = obs.responses.values()
+    assert response.usage["input_tokens"] == 11
+    assert not obs.partial
+
+
 @pytest.mark.parametrize("invalid", [None, True, -1, 1 << 63, "0"])
 async def test_invalid_measurements_do_not_turn_into_zero(invalid):
     wire = http_response(
@@ -154,20 +189,22 @@ async def test_response_limit_does_not_evict_deduplication_keys():
     ]
 
 
-async def test_tool_limit_preserves_known_calls():
+@pytest.mark.parametrize(
+    "ids, known", [(range(MAX_TOOLS + 1), MAX_TOOLS), (["x" * (MAX_ID + 1)], 0)]
+)
+async def test_tool_limit_preserves_known_calls_and_usage(ids, known):
     payload = {
         "id": "one",
-        "output": [
-            {"type": "custom_tool_call", "call_id": str(i)}
-            for i in range(MAX_TOOLS + 1)
-        ],
+        "usage": {"input_tokens": 7, "output_tokens": 1},
+        "output": [{"type": "custom_tool_call", "call_id": str(i)} for i in ids],
     }
     wire = http_response(json.dumps(payload).encode())
     async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
         assert await request() == wire
     (response,) = obs.responses.values()
-    assert response.calls == {"custom_tool_call": MAX_TOOLS}
-    assert obs.partial
+    assert response.calls["custom_tool_call"] == known
+    assert response.usage == {"input_tokens": 7, "output_tokens": 1}
+    assert response.partial
 
 
 async def test_conflicting_final_keeps_first_measurement_and_reports_gap():
@@ -312,3 +349,25 @@ def test_exhausted_budget_stops_an_already_open_compressed_decoder():
     plain.close()
     compressed.close()
     assert obs.partial and obs.remaining == 0
+
+
+@pytest.mark.parametrize("host", [OPENAI_HOST, ANTHROPIC_HOST])
+async def test_absent_items_do_not_imply_zero_requests(host):
+    wire = http_response(b'{"id":"one","usage":{"input_tokens":7,"output_tokens":1}}')
+    async with observed_proxy(host, wire) as (obs, request):
+        assert await request() == wire
+    (response,) = obs.responses.values()
+    assert names.TOOLS not in response.attributes(1)
+    assert response.partial
+    assert response.usage["input_tokens"] == 7
+
+
+async def test_terminal_replay_cannot_remove_a_tool():
+    replay = json.loads(FINAL)
+    replay["response"]["output"] = []
+    wire = UPGRADE + compressed_frames(FINAL, json.dumps(replay).encode())
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request(upgrade=True) == wire
+    (response,) = obs.responses.values()
+    assert response.partial
+    assert response.calls == {"function_call": 1}
