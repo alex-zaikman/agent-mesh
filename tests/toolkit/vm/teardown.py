@@ -190,6 +190,7 @@ async def run_case(state: Path, case: str) -> None:
                     assert await run_blocking(
                         events.control, [], 1, max(0, deadline - time.monotonic())
                     )
+                    assert time.monotonic() >= trigger, f"{case} exited before trigger"
                 for job in jobs:
                     while job.directory.exists() or job.receipt.exists():
                         await asyncio.sleep(0.01)

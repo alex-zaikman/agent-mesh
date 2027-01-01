@@ -20,6 +20,7 @@ from tachles.runtimes.vfkit import Assets
 from tachles.runtimes.vm_owner import Outcome
 from tachles.sidecar.sandbox import finish_attempt, recover
 from tachles.spawner.microvm import MicroVM
+from tests.toolkit.clock import loop_clock
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.vm.assets import stage
 from tests.toolkit.vm.recovery import interrupted
@@ -203,24 +204,39 @@ def test_provider_keys_enable_the_provider_socket(tmp_path: Path) -> None:
     assert vm.keys == {"OPENAI_API_KEY": "scripted"}
 
 
-async def test_proxy_drain_cannot_delay_deletion_or_undo_it(runtime):
+@pytest.mark.parametrize(
+    ("fail_drain", "error"),
+    [
+        (
+            lambda drain, clock: drain.set_exception(ConnectionResetError()),
+            ConnectionResetError,
+        ),
+        (lambda drain, clock: clock.advance(HUNG_TEST_GUARD), TimeoutError),
+    ],
+)
+async def test_proxy_drain_cannot_delay_deletion_or_undo_it(runtime, fail_drain, error):
     vm = await interrupted(runtime, evidence=Outcome.EXITED)
     loop = asyncio.get_running_loop()
     drain = loop.create_future()
-    finishing = asyncio.create_task(
-        finish_attempt(vm, loop.time() + HUNG_TEST_GUARD, proxy_drain=drain)
-    )
-    try:
-        async with asyncio.timeout(HUNG_TEST_GUARD):
-            while await runtime.store.pending():
-                await asyncio.sleep(0)
-        assert not vm.job.directory.exists()
-        assert not finishing.done()
-    finally:
-        if not drain.done():
-            drain.set_exception(ConnectionResetError())
-        with pytest.raises(ConnectionResetError):
-            await finishing
+    with loop_clock() as clock:
+        finishing = asyncio.create_task(
+            finish_attempt(vm, loop.time() + HUNG_TEST_GUARD, proxy_drain=drain)
+        )
+        try:
+            async with asyncio.timeout(HUNG_TEST_GUARD):
+                # The database commit can precede the VM observing its result.
+                while vm.allocation.result is None and not finishing.done():
+                    await asyncio.sleep(0)
+                assert not await runtime.store.pending()
+            assert not vm.job.directory.exists()
+            assert not finishing.done()
+            fail_drain(drain, clock)
+            async with asyncio.timeout(HUNG_TEST_GUARD):
+                with pytest.raises(error):
+                    await finishing
+        finally:
+            finishing.cancel()
+            await asyncio.gather(finishing, return_exceptions=True)
     assert vm.allocation.result == AllocationResult.DELETED
     assert not vm.allocation.unresolved
 

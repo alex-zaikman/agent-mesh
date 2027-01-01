@@ -17,6 +17,7 @@ from tachles.spawner import ServerExited, UnresolvedAllocation
 from tachles.spawner.manager import OWNER
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock, loop_clock
+from tests.toolkit.handlers import Hold
 from tests.toolkit.processes import kill
 from tests.toolkit.sandboxes import PeerPlacement, compute
 
@@ -62,35 +63,51 @@ class TestTeamMicroVM:
                 peer.finish.set()
                 assert await team.ask("again") == "again"
 
-    async def test_nested_guest_interruption_reaches_the_host(
+    async def test_nested_guest_interruption_reaches_host_while_another_turn_runs(
         self, managed_broker: Path, tmp_path: Path
     ) -> None:
         async with compute(tmp_path / "compute") as (peer, backend):
             peer.finish.clear()
+            task_clock = EpochClock(time())
             team = Team(
                 "team",
                 placement=PeerPlacement(backend),
                 env=PROVIDER_ENV,
-                clock=EpochClock(time()),
+                clock=task_clock,
             )
+            held = Hold[str]()
+            lead_free = asyncio.Event()
 
             @team.entry
-            @team.agent(peers=["worker"])
-            async def lead(text: str) -> str:
-                return await ask("worker", text)
+            @team.agent(peers=["worker", "busy"])
+            async def lead(target: str) -> str:
+                try:
+                    return await ask(target, target)
+                finally:
+                    lead_free.set()
 
+            team.add("busy", held, peers=["lead"])
             team.add("worker", codex("sample"), peers=["lead"])
             async with team:
-                budget = Budget(timeout=5)
-                with loop_clock() as clock:
-                    asking = asyncio.create_task(team.ask("hang", budget=budget))
-                    await peer.started.get()
-                    clock.advance(budget.timeout)
-                    with pytest.raises(AskError, match="worker turn_interrupted"):
-                        await asking
-                    assert await peer.deleted.get() == await peer.created.get()
+                try:
+                    await team.place("busy")
+                    await held.entered.wait()
+                    # Expire the lead's wait while its Python peer remains active.
+                    task_clock.advance(Budget().timeout)
+                    await lead_free.wait()
+                    budget = Budget(timeout=5)
+                    with loop_clock() as clock:
+                        asking = asyncio.create_task(team.ask("worker", budget=budget))
+                        await peer.started.get()
+                        clock.advance(budget.timeout)
+                        with pytest.raises(AskError, match="worker turn_interrupted"):
+                            await asking
+                        assert not held.finished.is_set()
+                        assert await peer.deleted.get() == await peer.created.get()
+                finally:
+                    held.release.set()
                 peer.finish.set()
-                assert await team.ask("again") == "again"
+                assert await team.ask("worker") == "worker"
 
     async def test_placed_handler_observes_guest_interruption_without_a_host_ask(
         self, managed_broker: Path, tmp_path: Path
