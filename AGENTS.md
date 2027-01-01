@@ -48,6 +48,10 @@ src/tachles/
 ├── credentials/  # short-lived task credentials; master secrets stay here
 ├── runtimes/     # ways to run an agent: in-process, subprocess, MicroVM
 ├── bridge/       # agent side of the sidecar link; runs inside the sandbox
+├── logs/         # contextual text and JSON logging
+├── proc/         # direct child processes, from launch through reap
+├── telemetry/    # telemetry API and trusted host scopes
+├── settings/     # process settings read from the environment
 └── contract/     # shared definitions: pure data and rules, no I/O
 ```
 
@@ -106,8 +110,7 @@ outdated rule or a recurring gap.
 
 There are two kinds of test. Unit tests cover one package and live in
 `tests/<package>/`. End-to-end tests run a whole scenario across packages
-against a real `nats-server` and live in `tests/e2e/`, created by the first
-such test.
+against a real `nats-server` and live in `tests/e2e/`.
 
 Toolkit first: `tests/toolkit/` holds all reusable test plumbing, such as
 fixtures, local peers, captures, and assertions. A test contains its scenario
