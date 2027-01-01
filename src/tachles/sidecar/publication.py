@@ -18,7 +18,6 @@ from tachles.sidecar.state import (
     Opening,
     Reserved,
     Task,
-    operation_key,
 )
 from tachles.sidecar.tracing import attributes, fingerprint, route_attributes
 from tachles.telemetry import context as ot
@@ -63,7 +62,9 @@ class PublicationScope(ExitStack):
                 return saved.parent
         return task.opening
 
-    def begin(self, task: Task, request: Send | Opening, result: Reserved) -> None:
+    def begin(
+        self, task: Task, request: Send | Opening, result: Reserved
+    ) -> str | None:
         message = result.envelope
         parent = self._parent(task, request, message.sender)
         self.enter_context(bind_message(message.id))
@@ -72,9 +73,11 @@ class PublicationScope(ExitStack):
         )
         span.set_attributes(attributes(message, names.SEND))
         self.headers = self._headers(result)
-        if self.headers:
-            step = task.sends[operation_key(message.sender, message.operation_id)]
-            step.header_digest = fingerprint(self.headers)
+        return self.digest
+
+    @property
+    def digest(self) -> str | None:
+        return fingerprint(self.headers) if self.headers else None
 
     def _headers(self, result: Reserved) -> dict[str, str]:
         headers = ot.inject()

@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from tachles.bridge.client import BridgeClient, connect
+from tachles.contract.protocol import Manage
 from tachles.contract.team import (
     ListAgents,
     ManagementResult,
@@ -46,6 +47,16 @@ class Manager:
     ready: asyncio.Event
     exited: asyncio.Event
     view: Path
+    stopping: asyncio.Event
+    stopped: asyncio.Event
+    stops: list[Path]
+
+    async def operate(self, action: Action, mutation: StopAgent) -> ManagementResult:
+        """Drive the real authority directly so the test owns the caller's cancellation."""
+        authority = self.team.tasks.authorities["manager"]
+        assert authority.wake
+        request = Manage(id=1, action=action, arguments=mutation)
+        return await authority.handle(request, authority.wake, lambda: True)
 
     def request(self, name: str = "worker") -> SpawnAgent:
         return SpawnAgent(
@@ -79,7 +90,7 @@ class Manager:
 
 @asynccontextmanager
 async def manager_wake(
-    root: Path, *, timeout: float = 60, capacity: int = 2
+    root: Path, *, timeout: float = 60, capacity: int = 2, fail_stop: bool = False
 ) -> AsyncGenerator[Manager]:
     clients = Harnesses(root)
     release = asyncio.Event()
@@ -94,6 +105,10 @@ async def manager_wake(
     ready.set()
     starting = asyncio.Event()
     exited = asyncio.Event()
+    stopping = asyncio.Event()
+    stopped = asyncio.Event()
+    stopped.set()
+    stops: list[Path] = []
 
     @asynccontextmanager
     async def start_worker(path: Path) -> AsyncGenerator[StartedRuntime]:
@@ -101,7 +116,12 @@ async def manager_wake(
             starting.set()
             await ready.wait()
             yield runtime
+        stops.append(path)
+        stopping.set()
+        await stopped.wait()
         exited.set()
+        if fail_stop:
+            raise RuntimeError("worker shutdown failed")
 
     profile = HarnessProfile(
         harness="claude", configure=clients.config, accepts=lambda _: True
@@ -155,6 +175,10 @@ async def manager_wake(
                     ready,
                     exited,
                     views["manager"],
+                    stopping,
+                    stopped,
+                    stops,
                 )
             finally:
                 release.set()
+                stopped.set()

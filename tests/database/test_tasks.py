@@ -651,7 +651,9 @@ class TestTasks:
 
     @given(
         st.lists(
-            st.sampled_from(["update", "result", "thanks", "redeliver", "replay"]),
+            st.sampled_from(
+                ["update", "result", "thanks", "redeliver", "replay", "withdraw"]
+            ),
             min_size=1,
             max_size=12,
         )

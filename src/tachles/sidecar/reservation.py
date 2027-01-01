@@ -26,7 +26,6 @@ from tachles.sidecar.state import (
     Reserved,
     Task,
     envelope_digest,
-    operation_key,
 )
 
 # Limit repeated destinations in action snapshots passed through the environment.
@@ -172,7 +171,8 @@ def reserve_publication(
     subject: str,
     intent: str,
     max_payload: int,
-) -> Reserved | Reason:
+    message_id: UUID,
+) -> tuple[Reserved, Publication] | Reason:
     route = _route(task, request, contract, subject)
     if isinstance(route, Reason):
         return route
@@ -184,6 +184,7 @@ def reserve_publication(
         return Reason.TURNS
     source = request.conversation_id if isinstance(request, Send) else None
     message = Envelope(
+        id=message_id,
         task_id=task.id,
         operation_id=request.operation_id,
         conversation_id=route.branch,
@@ -197,7 +198,7 @@ def reserve_publication(
         in_reply_to=request.in_reply_to if isinstance(request, Send) else None,
     )
     encoded = _encode(message, route, contract.subject, max_payload, task)
-    task.sends[operation_key(contract.name, request.operation_id)] = Publication(
+    step = Publication(
         credential_profile=request.credential_profile
         if isinstance(request, Opening)
         else None,
@@ -213,6 +214,4 @@ def reserve_publication(
         source=source,
         previous=task.branches[source].current if source else None,
     )
-    if route.branch:
-        task.branches[route.branch].pending = request.operation_id
-    return Reserved(message, encoded)
+    return Reserved(message, encoded), step

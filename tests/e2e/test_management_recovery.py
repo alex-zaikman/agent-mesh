@@ -12,6 +12,15 @@ from tachles.database.tasks import JournalUnavailable
 from tachles.spawner import Action
 from tests.toolkit.clock import loop_clock
 from tests.toolkit.conversations import refuse_journal_updates
+from tests.toolkit.journal import (
+    cancel_at_commit,
+    cancel_waiter,
+    hold_commit,
+    lost_ack,
+    miss_guards,
+    read_task,
+    reject_write,
+)
 from tests.toolkit.management import manager_wake
 from tests.toolkit.processes import guard_process_test
 
@@ -163,3 +172,177 @@ async def test_release_finishes_when_view_refresh_fails(tmp_path: Path) -> None:
             await manager.team.release_children(manager.task_id)
         manager.view.rmdir()
         assert await manager.roster() == []
+
+
+@pytest.mark.parametrize("refresh_error", [False, True])
+@guard_process_test
+async def test_release_cancellation_waits_for_seal_and_retirement(
+    tmp_path: Path, refresh_error: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with manager_wake(tmp_path) as manager:
+        assert (
+            await manager.client.manage(Action.SPAWN, manager.request())
+        ).result == "ok"
+        if refresh_error:
+            manager.view.unlink()
+            manager.view.mkdir()
+        with refuse_journal_updates(tmp_path), pytest.raises(asyncio.CancelledError):
+            await cancel_waiter(
+                manager.team.tasks, manager.team.release_children(manager.task_id)
+            )
+        if refresh_error:
+            manager.view.rmdir()
+            assert "ExceptionGroup" in caplog.text
+        assert await manager.roster() == []
+        assert (
+            await manager.client.manage(Action.SPAWN, manager.request("other"))
+        ).result == "denied"
+        await manager.team.tasks.seal(manager.task_id)
+        assert read_task(manager.team.tasks, manager.task_id).sealed
+
+
+@pytest.mark.parametrize("fault", ["conflict", "lost_ack"])
+@guard_process_test
+async def test_manager_finish_commits_one_child_and_one_result(
+    tmp_path: Path, fault: str
+) -> None:
+    async with manager_wake(tmp_path) as manager:
+        owner = manager.team.tasks
+        request = manager.request()
+        injection = (
+            miss_guards(owner, skip=1)
+            if fault == "conflict"
+            else lost_ack(owner, number=2)
+        )
+        with injection:
+            result = await manager.client.manage(Action.SPAWN, request)
+        assert result.result == "ok"
+        assert await manager.client.manage(Action.SPAWN, request) == result
+        assert await manager.roster() == [result.launch_id]
+        task = read_task(owner, manager.task_id)
+        assert task.bindings == {"worker": result.launch_id}
+        assert [record.outcome for record in task.mutations.values()] == [result]
+
+
+@guard_process_test
+async def test_uncertain_finish_never_promotes_without_a_caller(tmp_path: Path) -> None:
+    async with manager_wake(tmp_path) as manager:
+        owner = manager.team.tasks
+        request = manager.request()
+        with lost_ack(owner, number=2, offline=True):
+            assert (
+                await manager.client.manage(Action.SPAWN, request)
+            ).result == "unconfirmed"
+        assert await manager.roster() == []
+        assert (
+            await manager.client.manage(Action.SPAWN, request)
+        ).result == "unconfirmed"
+        assert not read_task(owner, manager.task_id).bindings
+        assert (
+            await manager.client.manage(Action.SPAWN, manager.request())
+        ).result == "ok"
+
+
+@guard_process_test
+async def test_failed_promotion_hides_child_while_rollback_waits(
+    tmp_path: Path,
+) -> None:
+    async with manager_wake(tmp_path) as manager:
+        request = manager.request()
+        owner = manager.team.tasks
+        manager.view.unlink()
+        manager.view.mkdir()
+        async with hold_commit(owner, number=3) as rollback:
+            call = asyncio.create_task(manager.client.manage(Action.SPAWN, request))
+            await rollback.wait()
+            assert [agent.name for agent in manager.team.members] == ["manager"]
+            assert not owner.authorities["worker"].ready
+            assert not owner._tasks[manager.task_id].bindings
+            manager.view.rmdir()
+        assert (await call).result == "unconfirmed"
+        assert await manager.roster() == []
+        task = read_task(owner, manager.task_id)
+        assert not task.bindings and "worker" not in task.delegates
+        assert [record.phase for record in task.mutations.values()] == ["reserved"]
+
+
+@guard_process_test
+async def test_failed_promotion_and_rollback_leave_name_reusable(
+    tmp_path: Path,
+) -> None:
+    async with manager_wake(tmp_path) as manager:
+        request = manager.request()
+        manager.view.unlink()
+        manager.view.mkdir()
+        with reject_write(
+            tmp_path / "store", "INSERT ON task_entries WHEN NEW.kind='reverse'"
+        ):
+            assert (
+                await manager.client.manage(Action.SPAWN, request)
+            ).result == "unconfirmed"
+        manager.view.rmdir()
+        assert await manager.roster() == []
+        assert (
+            await manager.client.manage(Action.SPAWN, request)
+        ).result == "unconfirmed"
+        assert (
+            await manager.client.manage(Action.SPAWN, manager.request())
+        ).result == "ok"
+
+
+@pytest.mark.parametrize("action", [Action.STOP, Action.REPLACE])
+@guard_process_test
+async def test_cancelled_physical_stop_keeps_retirement(
+    tmp_path: Path, action: Action
+) -> None:
+    async with manager_wake(tmp_path) as manager:
+        child = await manager.client.manage(Action.SPAWN, manager.request())
+        request = manager.mutation(action, child)
+        manager.stopped.clear()
+        operation = asyncio.create_task(manager.operate(action, request))
+        await manager.stopping.wait()
+        operation.cancel()
+        manager.stopped.set()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+        assert len(manager.stops) == 1
+        assert await manager.roster() == []
+        assert (await manager.client.manage(action, request)).result == "unconfirmed"
+        await manager.team.tasks.prune()
+        task = read_task(manager.team.tasks, manager.task_id)
+        assert [(m.target, m.phase) for m in task.mutations.values() if m.target] == [
+            (child.launch_id, "retired")
+        ]
+
+
+@guard_process_test
+async def test_cancelled_finish_reverses_only_result(tmp_path: Path) -> None:
+    async with manager_wake(tmp_path) as manager:
+        child = await manager.client.manage(Action.SPAWN, manager.request())
+        request = manager.mutation(Action.STOP, child)
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_at_commit(
+                manager.team.tasks, manager.operate(Action.STOP, request), number=2
+            )
+        assert await manager.roster() == []
+        assert (
+            await manager.client.manage(Action.STOP, request)
+        ).result == "unconfirmed"
+        task = read_task(manager.team.tasks, manager.task_id)
+        assert [
+            (r.target, r.phase, r.outcome) for r in task.mutations.values() if r.target
+        ] == [(child.launch_id, "retired", None)]
+
+
+@guard_process_test
+async def test_failed_stop_does_not_claim_retirement(tmp_path: Path) -> None:
+    async with manager_wake(tmp_path, fail_stop=True) as manager:
+        child = await manager.client.manage(Action.SPAWN, manager.request())
+        request = manager.mutation(Action.STOP, child)
+        assert (
+            await manager.client.manage(Action.STOP, request)
+        ).result == "unconfirmed"
+        task = read_task(manager.team.tasks, manager.task_id)
+        assert [
+            (r.target, r.phase, r.outcome) for r in task.mutations.values() if r.target
+        ] == [(child.launch_id, "reserved", None)]

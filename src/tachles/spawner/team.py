@@ -31,10 +31,11 @@ from tachles.logs.context import without_request_context
 from tachles.runtimes.errors import LifecycleError
 from tachles.runtimes.harness.api import Harness, load_harness
 from tachles.runtimes.harness.runner import Observer, atomic_write
-from tachles.runtimes.lifecycle import join_shutdown
 from tachles.sidecar.generation import RuntimeFactory
+from tachles.sidecar.ledger import drain
 from tachles.sidecar.management import Authority
 from tachles.sidecar.notices import Notice, NoticeKind
+from tachles.sidecar.state import Task
 from tachles.spawner.agent import Agent, AgentNotice
 from tachles.spawner.approvals import Approvals
 from tachles.spawner.consent import ReportingFailed
@@ -494,7 +495,11 @@ class Team:
         reservation.check()
         self._current(member.agent)
         member.authority.ready = True
-        self._refresh()
+        try:
+            self._refresh()
+        except BaseException:
+            member.authority.ready = False
+            raise
 
     async def stop(self, agent: Agent) -> None:
         _host()
@@ -520,10 +525,14 @@ class Team:
         async with self._lock:
             await self._retire(member)
 
-    async def _retire(self, *roots: Member) -> None:
-        await join_shutdown(asyncio.create_task(self._retire_owned(roots)))
+    async def _retire(
+        self, *roots: Member, reservation: Reservation | None = None
+    ) -> None:
+        await drain(self._retire_owned(roots, reservation))
 
-    async def _retire_owned(self, roots: tuple[Member, ...]) -> None:
+    async def _retire_owned(
+        self, roots: tuple[Member, ...], reservation: Reservation | None
+    ) -> None:
         # A parent always joins before its children. Persistent children stay live.
         retiring = {m.agent.launch_id: m for m in roots}
         for key, member in self._members.items():
@@ -540,6 +549,14 @@ class Team:
                 except Exception as error:  # noqa: BLE001 - finish retiring siblings before propagating
                     failures.append(error)
                 else:
+                    if reservation and member is roots[0]:
+                        try:
+                            await reservation.retired(
+                                member.agent.launch_id,
+                                defer=reservation.request.action == Action.STOP,
+                            )
+                        except JournalUnavailable as error:
+                            failures.append(error)
                     logger.info(
                         "team retired launch=%s owner=%s",
                         member.agent.launch_id,
@@ -579,13 +596,16 @@ class Team:
     async def release_children(self, task_id: UUID) -> None:
         _host()
         async with self._lock:
-            for member in self._members.values():
-                if member.spec.proxy:
-                    member.spec.proxy.cancel(task_id)
-            try:
-                await self.tasks.seal(task_id)
-            finally:
-                await self._release(task_id)
+            await drain(self._seal_and_release(task_id))
+
+    async def _seal_and_release(self, task_id: UUID) -> None:
+        for member in self._members.values():
+            if member.spec.proxy:
+                member.spec.proxy.cancel(task_id)
+        try:
+            await self.tasks.seal(task_id)
+        finally:
+            await self._release(task_id)
 
     async def _release(self, task_id: UUID) -> None:
         if timer := self._timers.pop(task_id, None):
@@ -722,7 +742,7 @@ class Team:
                 raise ValueError("unknown child")
             if not isinstance(args, ReplaceAgent):
                 reservation.check()
-                await self._retire(old)
+                await self._retire(old, reservation=reservation)
                 return await reservation.finish(
                     ManagementResult(
                         result=ManagementStatus.OK,
@@ -740,9 +760,12 @@ class Team:
             contract = old.spec.contract
         elif isinstance(args, SpawnAgent):
             spawn = args
-            async with self.tasks.mutation(reservation.wake.task_id) as task:
+
+            def check_grant(task: Task) -> None:
                 if parent.agent.name not in task.delegates:
                     raise ValueError("missing delegation grant")
+
+            await self.tasks.mutation(reservation.wake.task_id, check_grant)
             if (
                 parent.spec.depth >= policy.max_depth
                 or sum(
@@ -791,8 +814,7 @@ class Team:
         spec.depth = parent.spec.depth + 1
         reservation.check()
         if old:
-            await self._retire(old)
-            await reservation.retired()
+            await self._retire(old, reservation=reservation)
             reservation.check()
         await self._join(spec, reservation)
         return reservation.outcome

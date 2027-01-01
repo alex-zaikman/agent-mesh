@@ -18,6 +18,7 @@ from tachles.contract.team import (
     StopAgent,
 )
 from tachles.contract.trace import TRACE_ID_FIELD
+from tachles.sidecar.entries import Finish, Reserve, Retired
 from tachles.sidecar.state import MutationRecord, Task
 from tachles.sidecar.tasks import Tasks
 
@@ -59,7 +60,8 @@ class Reservation:
             },
         )
         intent = sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
-        async with self.tasks.mutation(self.wake.task_id) as task:
+
+        def decide(task: Task) -> ManagementResult | Reserve:
             if prior := task.mutations.get(self.key):
                 if prior.intent != intent:
                     return ManagementResult(
@@ -80,47 +82,37 @@ class Reservation:
                 or args.name in task.bindings
             ):
                 raise ValueError("cannot create child")
-            task.mutations[self.key] = MutationRecord(
-                actor=self.actor,
-                intent=intent,
-                action=self.request.action,
-                target=args.launch_id if isinstance(args, StopAgent) else None,
-                charged=charged,
+            return Reserve(
+                key=self.key,
+                record=MutationRecord(
+                    actor=self.actor,
+                    intent=intent,
+                    action=self.request.action,
+                    target=args.launch_id if isinstance(args, StopAgent) else None,
+                    charged=charged,
+                ),
             )
-        return None
+
+        return await self.tasks.mutation(self.wake.task_id, decide)
 
     async def check_replacement(self, name: str) -> None:
-        async with self.tasks.mutation(self.wake.task_id) as task:
-            self._check_binding(task, name)
+        await self.tasks.mutation(
+            self.wake.task_id, lambda task: self._check_binding(task, name)
+        )
 
     def _check_binding(self, task: Task, name: str) -> None:
         target = task.mutations[self.key].target
         if task.sealed or task.bindings.get(name, target) != target:
             raise ValueError("stale child")
 
-    async def retired(self) -> None:
-        async with self.tasks.mutation(self.wake.task_id) as task:
-            task.mutations[self.key] = task.mutations[self.key].model_copy(
-                update={"phase": "retired"}
-            )
-
-    def _complete(self, task: Task, outcome: ManagementResult) -> None:
-        record = task.mutations[self.key]
-        task.mutations[self.key] = record.model_copy(
-            update={
-                "outcome": outcome,
-                "phase": "finished",
-                "charged": record.charged
-                and (
-                    record.phase == "retired"
-                    or outcome.result != ManagementStatus.DENIED
-                ),
-            }
-        )
+    async def retired(self, target: UUID, *, defer: bool) -> None:
+        fact = Retired(key=self.key, target=target)
+        await self.tasks.retired(self.wake.task_id, fact, defer=defer)
 
     async def finish(self, outcome: ManagementResult) -> ManagementResult:
-        async with self.tasks.mutation(self.wake.task_id) as task:
-            self._complete(task, outcome)
+        await self.tasks.mutation(
+            self.wake.task_id, lambda task: Finish(key=self.key, outcome=outcome)
+        )
         return outcome
 
     async def commit(
@@ -131,14 +123,11 @@ class Reservation:
         recursive: bool,
         publish: Callable[[], None],
     ) -> None:
-        """Publish only after the binding and the replay receipt share a commit."""
         self.check()
-        async with self.tasks.mutation(self.wake.task_id, publish=publish) as task:
+
+        def decide(task: Task) -> Finish:
             self._check_binding(task, contract.name)
             record = task.mutations[self.key]
-            task.bindings[contract.name] = launch
-            if recursive and self.name in task.delegates:
-                task.delegates.setdefault(contract.name, task.delegates[self.name])
             outcome = ManagementResult(
                 result=ManagementStatus.OK,
                 operation_id=self.request.operation_id,
@@ -148,5 +137,14 @@ class Reservation:
                 previous_launch_id=record.target,
                 lifetime=lifetime,
             )
-            self._complete(task, outcome)
-        self.outcome = outcome
+            return Finish(
+                key=self.key,
+                outcome=outcome,
+                inherit=self.name
+                if recursive and self.name in task.delegates
+                else None,
+            )
+
+        outcome = await self.tasks.mutation(self.wake.task_id, decide, publish=publish)
+        if outcome:
+            self.outcome = outcome

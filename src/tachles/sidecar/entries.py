@@ -1,0 +1,302 @@
+"""Apply task decisions identically to an isolated proposal and a replay."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from uuid import UUID
+
+from pydantic import BaseModel
+
+from tachles.contract.conversation import Budget, Conversation
+from tachles.contract.protocol import Reason
+from tachles.contract.subjects import AgentName, agent_subject
+from tachles.contract.team import ManagementResult, ManagementStatus
+from tachles.database.tasks import Entry, Head, Kind
+from tachles.sidecar.state import (
+    Admission,
+    Incoming,
+    MutationRecord,
+    Publication,
+    Task,
+    delivery_key,
+    operation_key,
+)
+from tachles.telemetry.context import Parent
+
+
+class Record(BaseModel, frozen=True, extra="forbid"):
+    """Only the data needed to apply a decision, never its message body."""
+
+
+class Start(Record):
+    opening: Parent
+    rules: Conversation
+    budget: Budget
+    delegates: dict[AgentName, Conversation]
+
+    def create(self, head: Head) -> Task:
+        if self.budget.timeout != head.timeout:
+            raise ValueError("opening deadline mismatch")
+        return Task(
+            id=head.id,
+            trace_id=head.trace_id,
+            created=head.created,
+            opening=self.opening,
+            budget=self.budget,
+            rules=self.rules,
+            delegates=self.delegates.copy(),
+        )
+
+
+class SendEntry(Record):
+    operation: UUID
+    step: Publication
+    start: Start | None = None
+    binding: tuple[str, UUID] | None = None
+
+    @property
+    def kind(self) -> Kind:
+        return Kind.OPEN if self.start else Kind.SEND
+
+    def apply(self, task: Task) -> None:
+        step = self.step
+        key = operation_key(step.sender, self.operation)
+        if key in task.sends or step.published or step.storage_refused:
+            raise ValueError("invalid send reservation")
+        if self.start:
+            if (
+                task.id != self.operation
+                or task.sends
+                or step.source
+                or step.parent
+                or step.branch
+                or step.kind != task.rules.start
+            ):
+                raise ValueError("invalid opening")
+        elif not step.source or step.source not in task.branches or not step.parent:
+            raise ValueError("missing source branch")
+        if self.binding:
+            name, launch = self.binding
+            if (
+                step.subject != agent_subject(name)
+                or task.bindings.setdefault(name, launch) != launch
+            ):
+                raise ValueError("stale route binding")
+        if step.branch:
+            branch = task.branches[step.branch]
+            if (
+                step.branch != step.source
+                or branch.pending
+                or step.previous != branch.current
+            ):
+                raise ValueError("invalid pending branch")
+            branch.pending = self.operation
+        task.sends[key] = step
+
+
+class Published(Record):
+    key: str
+    message: UUID
+    refused: bool
+
+    def apply(self, task: Task) -> None:
+        step = task.sends[self.key]
+        if step.message_id != self.message:
+            raise ValueError("publication identity mismatch")
+        if self.refused:
+            task.sends[self.key] = step.model_copy(update={"storage_refused": True})
+        else:
+            task.confirm(self.key)
+
+
+class Seal(Record):
+    def apply(self, task: Task) -> None:
+        task.sealed = True
+
+
+class Retired(Record):
+    key: str
+    target: UUID
+
+    def apply(self, task: Task) -> None:
+        record = task.mutations[self.key]
+        if record.target != self.target or record.outcome:
+            raise ValueError("wrong retired launch")
+        task.mutations[self.key] = record.model_copy(update={"phase": "retired"})
+
+
+type Fact = Published | Retired | Seal
+
+
+class Admit(Record):
+    source: str
+    key: str
+    delivery: Admission
+    group: str | None
+
+    @property
+    def kind(self) -> Kind:
+        return Kind.ADMIT
+
+    @classmethod
+    def decide(
+        cls, task: Task, item: Incoming, step: Publication, worker: str, branch: UUID
+    ) -> Admit:
+        message = item.envelope
+        key, _, current = task.delivery(item, step, worker)
+        return cls(
+            source=operation_key(message.sender, message.operation_id),
+            key=key,
+            group=item.group,
+            delivery=Admission(
+                branch=current or branch,
+                consumer=item.consumer,
+                sequence=item.sequence,
+                attempt=item.attempt,
+                worker=worker,
+                message_id=message.id,
+                hops=message.hops,
+            ),
+        )
+
+    def apply(self, task: Task) -> None:
+        step = task.sends[self.source]
+        delivery = self.delivery
+        prior = task.deliveries.get(self.key)
+        if (
+            not step.published
+            or step.message_id != delivery.message_id
+            or step.hops != delivery.hops
+            or self.key
+            != delivery_key(step.message_id, delivery.worker, self.group, step.subject)
+        ):
+            raise ValueError("delivery identity mismatch")
+        if prior and (
+            delivery.branch != prior.branch
+            or delivery.attempt <= prior.attempt
+            or delivery.consumer != prior.consumer
+            or delivery.sequence != prior.sequence
+        ):
+            raise ValueError("invalid redelivery")
+        if step.branch and delivery.branch != step.branch:
+            raise ValueError("wrong delivery branch")
+        task.accept(self.key, step, delivery, self.group)
+
+
+class Reserve(Record):
+    key: str
+    record: MutationRecord
+
+    @property
+    def kind(self) -> Kind:
+        return Kind.RESERVE
+
+    def apply(self, task: Task) -> None:
+        if (
+            self.key in task.mutations
+            or self.record.phase != "reserved"
+            or self.record.outcome
+            or not self.key.startswith(f"{self.record.actor}:")
+        ):
+            raise ValueError("invalid management reservation")
+        task.mutations[self.key] = self.record
+
+
+class Finish(Record):
+    key: str
+    outcome: ManagementResult
+    inherit: str | None = None
+
+    @property
+    def kind(self) -> Kind:
+        return Kind.FINISH
+
+    def apply(self, task: Task) -> None:
+        record = task.mutations[self.key]
+        result = self.outcome
+        if record.outcome or self.key != f"{record.actor}:{result.operation_id}":
+            raise ValueError("invalid management finish")
+        if result.name and result.launch_id:
+            if task.bindings.get(result.name, record.target) != record.target:
+                raise ValueError("stale management binding")
+            task.bindings[result.name] = result.launch_id
+            if self.inherit:
+                task.delegates.setdefault(result.name, task.delegates[self.inherit])
+        charged = record.charged and (
+            record.phase == "retired" or result.result != ManagementStatus.DENIED
+        )
+        task.mutations[self.key] = record.model_copy(
+            update={"phase": "finished", "charged": charged, "outcome": result}
+        )
+
+
+type Change = SendEntry | Admit | Reserve | Finish
+
+
+class Batch(Record):
+    facts: tuple[Fact, ...] = ()
+    change: Change | None = None
+    reverse: bool = False
+
+    @property
+    def kind(self) -> Kind:
+        if self.reverse:
+            if self.change:
+                raise ValueError("reversal with change")
+            return Kind.REVERSE
+        if self.change:
+            return self.change.kind
+        if not self.facts:
+            raise ValueError("empty batch")
+        return (
+            Kind.RETIRE
+            if any(isinstance(f, Retired) for f in self.facts)
+            else Kind.FACTS
+        )
+
+
+@dataclass(frozen=True)
+class Restored:
+    head: Head
+    opening: UUID
+    task: Task
+
+
+def replay(head: Head, counts: dict[str, int], rows: Iterator[Entry]) -> Restored:
+    """Delay a change by one entry so a reversal never has to undo it."""
+    task = None
+    opening = None
+    pending: Change | None = None
+    revision = 0
+    for row in rows:
+        revision += 1
+        batch = Batch.model_validate_json(row.data)
+        if row.version.revision != revision or batch.kind != row.kind:
+            raise ValueError("invalid entry sequence")
+        if task is None:
+            if (
+                not isinstance(batch.change, SendEntry)
+                or not batch.change.start
+                or batch.facts
+            ):
+                raise ValueError("missing opening")
+            opening = row.version.write_id
+            task = batch.change.start.create(head)
+        elif batch.kind == Kind.OPEN:
+            raise ValueError("duplicate opening")
+        if batch.reverse:
+            if pending is None or pending.kind == Kind.OPEN:
+                raise ValueError("invalid reversal")
+        elif pending:
+            pending.apply(task)
+        for fact in batch.facts:
+            fact.apply(task)
+        pending = batch.change
+    if task is None or opening is None or revision != head.version.revision:
+        raise ValueError("incomplete task history")
+    if pending:
+        pending.apply(task)
+    task.wakes = head.wakes
+    task.refusals = {Reason(k): v for k, v in counts.items()}
+    return Restored(head, opening, task)

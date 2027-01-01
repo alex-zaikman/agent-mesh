@@ -19,6 +19,7 @@ What to start with:
 | Handshake or read faults a real server will not show | `tests.toolkit.peers`. |
 | Broker start or stop failures | `idle_executable`, `silent_executable`, `stubborn_executable`. |
 | Installing or finding the pinned broker | `managed_broker` in `tests.toolkit.managed`. |
+| Commit gates, lost acknowledgements, guard misses and journal readback | `tests.toolkit.journal`. |
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |
 | Provider keys injected through the trusted proxy | `provider_peer` in `tests.toolkit.provider`. |

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid7
+
+import pytest
 
 from tachles.contract.conversation import Budget, Conversation, Role, Status
 from tachles.contract.envelope import Envelope, encode_envelope
@@ -36,15 +38,11 @@ def refuse_journal_updates(
     """Keep reads available while real SQLite transactions fail."""
     (database,) = store.rglob("*.sqlite")
     with closing(sqlite3.connect(database)) as connection:
-        condition = ""
+        target = "UPDATE ON tasks"
         if phase:
-            condition = f"""WHEN EXISTS (
-                SELECT 1 FROM json_each(NEW.snapshot, '$.mutations') AS m
-                WHERE json_extract(m.value,'$.phase')='{phase}'
-                AND json_extract(OLD.snapshot, '$.mutations."' || m.key || '".phase') != '{phase}'
-            )"""
+            target = f"INSERT ON task_entries WHEN NEW.kind='{phase}'"
         connection.execute(
-            f"CREATE TRIGGER offline BEFORE UPDATE ON tasks {condition} BEGIN SELECT RAISE(FAIL,'offline'); END"
+            f"CREATE TRIGGER offline BEFORE {target} BEGIN SELECT RAISE(FAIL,'offline'); END"
         )
         try:
             yield
@@ -144,6 +142,16 @@ def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
     )
 
 
+@asynccontextmanager
+async def checked_prefix(store: Path) -> AsyncIterator[Tasks]:
+    async with open_tasks(store) as owner:
+        yield owner
+        async with open_tasks(store) as reader:
+            assert reader._tasks == owner._tasks
+    async with open_tasks(store) as reopened:
+        assert reopened._tasks == owner._tasks
+
+
 async def play(store: Path, commands: list[str]) -> None:
     """Compare an update/result conversation with an independent bounded counter."""
     request = opening()
@@ -154,7 +162,13 @@ async def play(store: Path, commands: list[str]) -> None:
     done = False
     last = None
     for action in commands:
-        async with open_tasks(store) as owner:
+        async with checked_prefix(store) as owner:
+            if action == "withdraw":
+                item.attempt += 1
+                with pytest.raises(InterruptedError):
+                    await owner.admit(item, WORKER, lambda: False, wake=True)
+
+                continue
             if action == "redeliver":
                 item.attempt += 1
                 retry = await owner.admit(item, WORKER, lambda: True, wake=True)
