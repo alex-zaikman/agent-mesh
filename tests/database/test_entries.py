@@ -81,6 +81,7 @@ class TestEntries:
             "UPDATE tasks SET revision=revision+1",
             "UPDATE task_entries SET data=json_set(data,'$.facts[0].message','00000000-0000-0000-0000-000000000000') WHERE revision=2",
             "UPDATE task_entries SET data=json_set(data,'$.change.step.parent','00000000-0000-0000-0000-000000000000') WHERE revision=3",
+            "UPDATE task_entries SET data=json_set(data,'$.change.step.branch',NULL) WHERE revision=3",
         ],
     )
     async def test_broken_history_aborts_restore(
@@ -89,7 +90,9 @@ class TestEntries:
         async with open_tasks(tmp_path) as owner:
             item = incoming(await reserve(owner, opening()))
             parent = await owner.admit(item, WORKER, lambda: True, wake=True)
-            await reserve(owner, reply(parent, Kind.RESULT))
+            response = reply(parent, Kind.RESULT)
+            sent = await reserve(owner, response)
+            await owner.confirm(sent, response, WORKER, False)
         with disk(tmp_path) as db:
             db.execute(damage)
         with pytest.raises(JournalUnavailable):

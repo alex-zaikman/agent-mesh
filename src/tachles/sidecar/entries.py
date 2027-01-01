@@ -77,10 +77,14 @@ class SendEntry(Record):
                 raise ValueError("invalid opening")
         elif not step.source or not step.parent:
             raise ValueError("missing source branch")
-        elif not step.branch and not task.delivered(
-            step.source, step.sender, step.parent
-        ):
-            raise ValueError("invalid delegation parent")
+        elif not step.branch:
+            grant = task.delegates.get(step.sender)
+            if (
+                grant is None
+                or step.kind != grant.start
+                or not task.delivered(step.source, step.sender, step.parent)
+            ):
+                raise ValueError("invalid delegation")
         if self.binding:
             name, launch = self.binding
             if (
@@ -243,6 +247,7 @@ class Finish(Record):
         else:
             if (
                 not result.name
+                or result.subject != agent_subject(result.name)
                 or not result.launch_id
                 or result.previous_launch_id != record.target
             ):

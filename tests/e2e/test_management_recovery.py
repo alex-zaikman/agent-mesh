@@ -27,21 +27,27 @@ from tests.toolkit.management import manager_wake
 from tests.toolkit.processes import guard_process_test
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("$.change.outcome.result", "denied"), ("$.change.outcome.name", "other")],
+)
 @guard_process_test
-async def test_denied_finish_cannot_restore_a_child_binding(tmp_path: Path) -> None:
+async def test_invalid_finish_cannot_restore_a_child_binding(
+    tmp_path: Path, field: str, value: str
+) -> None:
     async with manager_wake(tmp_path) as manager:
         child = await manager.client.manage(Action.SPAWN, manager.request())
         assert child.launch_id
     store = tmp_path / "store"
     with disk(store) as db:
         changed = db.execute(
-            "UPDATE task_entries SET data=json_set(data,'$.change.outcome.result','denied') WHERE kind=?",
-            (Kind.FINISH,),
+            "UPDATE task_entries SET data=json_set(data,?,?) WHERE kind=?",
+            (field, value, Kind.FINISH),
         )
         assert changed.rowcount == 1
     with pytest.raises(JournalUnavailable):
         async with open_tasks(store):
-            pytest.fail("restored a denied launch")
+            pytest.fail("restored an invalid launch")
 
 
 @guard_process_test

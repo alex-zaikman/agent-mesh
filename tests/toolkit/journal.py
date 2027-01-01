@@ -160,10 +160,10 @@ def lost_ack(
 
     try:
         yield
-        assert lost.is_set()
     finally:
         event.remove(engine, "commit", interrupt)
         event.remove(engine, "before_cursor_execute", refuse)
+        assert lost.is_set(), f"fault did not fire on commit {number}"
 
 
 @contextmanager
