@@ -62,6 +62,7 @@ class TestProviderProxy:
             request(WS, fields=(*UPGRADE, "Upgrade: websocket"), body=b""),
             request(WS, fields=(*UPGRADE, "Connection: Upgrade"), body=b""),
             request(fields=UPGRADE),
+            request(fields=UPGRADE, body=b""),
             request(fields=("Connection: Upgrade", "Upgrade: h2c")),
             request(fields=("Upgrade: websocket",)),
             request(fields=("Connection: Upgrade",)),
@@ -158,6 +159,14 @@ class TestProviderProxy:
             (
                 request(WS, fields=UPGRADE, body=b""),
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            ),
+            (
+                request(WS, fields=UPGRADE, body=b""),
+                SWITCH.replace(b"HTTP/1.1", b"HTTP/1.0"),
             ),
             (
                 request(),

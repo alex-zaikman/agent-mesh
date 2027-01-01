@@ -166,6 +166,7 @@ class ProviderProxy:
                     or transport != "websocket"
                     or _transport(fields) != "websocket"
                 ):
+                    logger.info("provider proxy refused an unexpected protocol switch")
                     return
                 writer.write(head)
                 await writer.drain()
