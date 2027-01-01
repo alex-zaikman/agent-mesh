@@ -55,6 +55,10 @@ sandbox-image image tag arch=`uname -m | sed 's/^arm64$/aarch64/'`:
 qualify-openshell:
     uv run --locked python -m tests.toolkit.qualification
 
+# Measure local JetStream decisions and delivery. Repeat with reverse for the second pass.
+qualify-jetstream order="forward":
+    uv run --locked python -m tests.toolkit.jetstream {{quote(order)}}
+
 # Exercise native file approvals with installed Codex and a local model peer.
 qualify-manager:
     uv run --locked python -m tests.toolkit.manager
