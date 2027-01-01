@@ -21,4 +21,5 @@ pytest_plugins = [
     "tests.toolkit.clients",
     "tests.toolkit.streams",
     "tests.toolkit.managed",
+    "tests.toolkit.placements",
 ]

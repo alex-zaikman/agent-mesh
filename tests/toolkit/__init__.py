@@ -21,6 +21,7 @@ What to start with:
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |
 | Provider keys injected through the trusted proxy | `provider_peer` in `tests.toolkit.provider`. |
+| MicroVM member preparation with no image builder | `failing_docker` and `codex_settings` in `tests.toolkit.placements`. |
 | In-process telemetry | `pytest_plugins = ["tests.toolkit.telemetry"]` and `recording`. |
 | OTLP export from a host process | `tests.toolkit.otlp.receiver` and `host_process`. |
 | Slack steering | `SlackPeer`. |
