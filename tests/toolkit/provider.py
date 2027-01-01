@@ -43,6 +43,8 @@ SWITCH = (
     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
     b"Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
 )
+CLIENT_FRAME = b"\x81\x82\x01\x02\x03\x04ik"
+SERVER_FRAME = b"\x81\x02ok"
 DENIED = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
 
 
@@ -115,9 +117,9 @@ class ProviderPeer:
                 writer.write(self.response)
                 await writer.drain()
             if self.response == SWITCH:
-                frame = await reader.readexactly(8)
+                frame = await reader.readexactly(len(CLIENT_FRAME))
                 self.trailing.put_nowait(frame)
-                writer.write(b"\x81\x02ok")
+                writer.write(SERVER_FRAME)
                 await writer.drain()
             else:
                 self.trailing.put_nowait(await reader.read())

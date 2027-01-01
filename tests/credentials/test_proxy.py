@@ -10,12 +10,14 @@ from tests.toolkit.provider import (
     ANTHROPIC,
     ANTHROPIC_KEY,
     BODY,
+    CLIENT_FRAME,
     DENIED,
     HTTP,
     MESSAGES,
     OK,
     OPENAI,
     OPENAI_KEY,
+    SERVER_FRAME,
     STREAM,
     SWITCH,
     UPGRADE,
@@ -103,17 +105,16 @@ class TestProviderProxy:
             ]
 
     async def test_tunnels_only_after_a_websocket_switch(self) -> None:
-        frame = b"\x81\x82\x01\x02\x03\x04ik"
         async with provider_peer(SWITCH) as (peer, _, port):
             async with guest(port, request(WS, fields=UPGRADE, body=b"")) as (
                 reader,
                 writer,
             ):
                 assert await reader.readuntil(b"\r\n\r\n") == SWITCH
-                writer.write(frame)
+                writer.write(CLIENT_FRAME)
                 await writer.drain()
-                assert await reader.readexactly(4) == b"\x81\x02ok"
-                assert await peer.trailing.get() == frame
+                assert await reader.readexactly(len(SERVER_FRAME)) == SERVER_FRAME
+                assert await peer.trailing.get() == CLIENT_FRAME
             assert peer.requests == [
                 (
                     WS,
