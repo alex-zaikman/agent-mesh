@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID
 
+from tachles.contract.protocol import Received
 from tachles.runtimes.daemon import DaemonError
 from tachles.runtimes.sandbox import RelayFailure
 
@@ -27,6 +28,9 @@ class NoticeKind(StrEnum):
     CONTEXT_LOST = "context_lost"
 
 
+NO_REPLY = "no_reply"
+
+
 @dataclass(frozen=True)
 class Notice:
     """Report an outcome without including payloads or launch arguments."""
@@ -45,6 +49,18 @@ class Notice:
     operation_id: UUID | None = None
     used: float | None = None
     conversation_id: UUID | None = None
+
+    @classmethod
+    def unanswered(cls, wake: Received) -> Notice:
+        """Describe a completed turn that used none of its reply actions."""
+        return cls(
+            NoticeKind.TURN_FAILED,
+            wake.id,
+            reason=NO_REPLY,
+            task_id=wake.task_id,
+            operation_id=wake.operation_id,
+            conversation_id=wake.conversation_id,
+        )
 
     @classmethod
     def from_failure(

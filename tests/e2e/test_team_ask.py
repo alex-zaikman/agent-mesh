@@ -13,6 +13,7 @@ import pytest
 
 from tachles import AskError, Team, ask
 from tachles.contract.conversation import Budget
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner import presets
 from tests.toolkit.clock import EpochClock
 from tests.toolkit.handlers import Hold
@@ -468,25 +469,41 @@ class TestTeamAsk:
             await first
             await team.close()
 
-    async def test_none_sends_no_reply(self, managed_broker: Path) -> None:
-        clock = EpochClock(time())
-        team = Team("echo", clock=clock)
-        entered = asyncio.Event()
+    async def test_none_names_the_agent_and_no_reply(
+        self, managed_broker: Path
+    ) -> None:
+        team = Team("echo")
 
         @team.agent()
         async def silent(_task: str) -> None:
-            entered.set()
+            return None
 
-        asking = asyncio.create_task(team.ask("hello", budget=Budget(timeout=1)))
         try:
-            await entered.wait()
-            clock.advance(1)
-            with pytest.raises(AskError, match="timeout"):
-                await asking
+            with pytest.raises(AskError) as failed:
+                await team.ask("hello")
+            assert str(failed.value) == f"silent {NoticeKind.TURN_FAILED} ({NO_REPLY})"
         finally:
-            if not asking.done():
-                asking.cancel()
-                await asyncio.gather(asking, return_exceptions=True)
+            await team.close()
+
+    async def test_ask_without_a_reply_names_the_asker_and_no_reply(
+        self, managed_broker: Path
+    ) -> None:
+        team = Team("factory")
+
+        @team.entry
+        @team.agent(peers=["developer"])
+        async def lead(task: str) -> None:
+            await ask("developer", task)
+
+        @team.agent(peers=["lead"])
+        async def developer(task: str) -> str:
+            return task[::-1]
+
+        try:
+            with pytest.raises(AskError) as failed:
+                await team.ask("drawer")
+            assert str(failed.value) == f"lead {NoticeKind.TURN_FAILED} ({NO_REPLY})"
+        finally:
             await team.close()
 
     async def test_process_exit_closes_a_running_team(

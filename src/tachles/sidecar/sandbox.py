@@ -177,6 +177,9 @@ class DedicatedTurns:
             await self.work
             outcome = Settlement.ACK
             self.link.settle(Settlement.ACK)
+            wake = self.link.wake
+            if wake is not None and self.link.owes_reply(wake):
+                self.report(Notice.unanswered(wake))
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the attempt
             while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
                 error = error.exceptions[0]

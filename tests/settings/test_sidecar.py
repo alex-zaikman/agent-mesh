@@ -21,6 +21,7 @@ class TestSidecarSettings:
             "socket_queue_bytes": MAX_FRAME_BYTES,
             "startup_timeout": 60,
             "turn_timeout": 300,
+            "reply_required": False,
             "shutdown_timeout": 30,
             "ack_wait": 30,
             "max_deliver": 5,

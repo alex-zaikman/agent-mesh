@@ -11,6 +11,7 @@ from tachles.database.tasks import JOURNAL_DIRECTORY
 from tachles.runtimes.harness.claude import ClaudeCode
 from tachles.runtimes.harness.codex import Codex
 from tachles.runtimes.harness.cursor import Cursor
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.declare import HarnessMember
 from tests.toolkit.harnesses import Harnesses
 
@@ -120,6 +121,27 @@ class TestTeamHarness:
         team.add(JOURNAL_DIRECTORY, codex("echo"))
         with pytest.raises(AskError, match=JOURNAL_DIRECTORY):
             await team.ask("hello")
+
+    async def test_silent_harness_turn_fails_the_waiting_ask(
+        self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scripted_clis(tmp_path, monkeypatch, Codex.command)
+        team = Team("factory")
+
+        async def lead(task: str) -> str:
+            return await ask("developer", task)
+
+        team.add("lead", lead, peers=["developer"])
+        team.add("developer", codex("silent"), peers=["lead"])
+        team.entry("lead")
+        try:
+            with pytest.raises(AskError) as failed:
+                await team.ask(REVERSE)
+            assert (
+                str(failed.value) == f"developer {NoticeKind.TURN_FAILED} ({NO_REPLY})"
+            )
+        finally:
+            await team.close()
 
     async def test_harness_entry_result_is_the_host_reply(
         self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

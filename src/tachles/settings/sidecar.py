@@ -24,6 +24,9 @@ class SidecarSettings(EnvSettings):
     socket_queue_bytes: int = Field(default=MAX_FRAME_BYTES, ge=MAX_FRAME_BYTES)
     startup_timeout: Seconds = 60
     turn_timeout: Seconds = 300
+    # For meshes where every turn answers, such as request and reply teams.
+    # Elsewhere an agent may answer a delivery from a later turn.
+    reply_required: bool = False
     shutdown_timeout: Seconds = 30
     ack_wait: Seconds = 30
     max_deliver: PositiveInt = 5

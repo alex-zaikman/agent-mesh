@@ -372,7 +372,9 @@ class Team:
             mesh = await stack.enter_async_context(
                 open_mesh(
                     ServerConfig(executable=executable),
-                    settings=SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout),
+                    settings=SidecarSettings(
+                        turn_timeout=DEFAULT_CEILING.timeout, reply_required=True
+                    ),
                     default_conversation=presets.request_reply(),
                     budget=Budget(),
                     on_message=self._transcript if self.transcript else None,
