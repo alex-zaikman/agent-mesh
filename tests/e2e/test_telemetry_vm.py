@@ -11,7 +11,7 @@ from tachles.telemetry import names
 from tests.toolkit.otlp import host_process, metrics_named, receiver, trace_spans
 from tests.toolkit.provider import http_response, provider_peer
 from tests.toolkit.vm import export
-from tests.toolkit.vm.peer import PROMPT, RESPONSE, SECRET, vm_team
+from tests.toolkit.vm.peer import PROMPT, REDACTION_MARKERS, RESPONSE, vm_team
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 
@@ -29,15 +29,7 @@ async def test_usage_is_scoped_and_redacted(tmp_path, monkeypatch, recording):
         (event,) = [e for e in span.events if e.name == names.RESPONSE]
         assert event.attributes[names.TOOLS] == 1
         assert sorted(p.value for p in recording.points(names.TOKENS)) == [0, 12]
-        for marker in (
-            SECRET,
-            PROMPT,
-            "response-secret",
-            "tool-secret",
-            "tool-canary",
-            "input-canary",
-            "output-canary",
-        ):
+        for marker in REDACTION_MARKERS:
             recording.assert_absent(marker)
 
 
@@ -153,15 +145,7 @@ def test_actual_otlp_has_correlated_redacted_events():
         names.RESPONSE
     ] * 2
     assert metrics_named(batches, names.TOKENS)
-    for marker in (
-        SECRET,
-        PROMPT,
-        "response-secret",
-        "tool-secret",
-        "tool-canary",
-        "input-canary",
-        "output-canary",
-    ):
+    for marker in REDACTION_MARKERS:
         assert marker not in result.stderr
         assert all(
             marker.encode() not in batch.SerializeToString() for batch in batches

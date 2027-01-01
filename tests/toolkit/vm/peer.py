@@ -29,6 +29,17 @@ RESPONSE = http_response(
 )
 
 
+REDACTION_MARKERS = (
+    SECRET,
+    PROMPT,
+    "response-secret",
+    "tool-secret",
+    "tool-canary",
+    "input-canary",
+    "output-canary",
+)
+
+
 class Guest:
     def __init__(self):
         self.started = asyncio.Queue()

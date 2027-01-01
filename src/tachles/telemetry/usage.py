@@ -20,7 +20,7 @@ def tokens(raw: object) -> TokenUsage:
     usage: TokenUsage = {}
     if not isinstance(raw, dict):
         return usage
-    for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+    for key, _, _ in DIRECTIONS:
         value = raw.get(key)
         if key == "cached_input_tokens" and value is None:
             value = raw.get("cache_read_input_tokens")
