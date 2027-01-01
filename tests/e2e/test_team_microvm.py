@@ -1,14 +1,17 @@
-"""A MicroVM Team reports placement, key, asset, home reuse, and disk-build failures."""
+"""A MicroVM Team reports start failures and records a working Codex guest launch."""
 
 from __future__ import annotations
 
+import json
 import os
 import platform
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
 
 from tachles import AskError, Team, claude, codex, cursor, microvm
+from tachles.contract.relay import OPENAI_LOOPBACK_PORT, SOCKET_ENV
 
 PROVIDER_ENV = {"CODEX_API_KEY": "scripted", "ANTHROPIC_API_KEY": "scripted"}
 
@@ -32,6 +35,13 @@ def fail_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(
         "PATH", f"{docker.parent}{os.pathsep}{os.environ.get('PATH', '')}"
     )
+
+
+def codex_settings(home: Path, member: str) -> dict[str, str]:
+    """The `-c key=value` settings recorded for the member's guest launch."""
+    argv = json.loads((home / member / "input" / "launch.json").read_text())["argv"]
+    pairs = (value for flag, value in pairwise(argv) if flag == "-c")
+    return dict(pair.split("=", 1) for pair in pairs)
 
 
 class TestTeamMicroVM:
@@ -160,3 +170,36 @@ class TestTeamMicroVM:
         team.entry("developer")
         with pytest.raises(AskError, match="docker could not build the member disk"):
             await team.ask("reverse")
+
+    @pytest.mark.parametrize(
+        ("setting", "expected"),
+        [
+            # Codex appends /responses, and the provider serves it under /v1.
+            ("openai_base_url", f"http://127.0.0.1:{OPENAI_LOOPBACK_PORT}/v1"),
+            # Codex hands an MCP server only the variables named here.
+            ("mcp_servers.mesh.env_vars", json.dumps([SOCKET_ENV])),
+        ],
+    )
+    async def test_codex_guest_launch_reaches_the_provider_and_the_mesh(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        setting: str,
+        expected: str,
+    ) -> None:
+        if not apple_silicon():
+            pytest.skip("the guest launch is recorded on Apple silicon")
+        monkeypatch.chdir(tmp_path)
+        plant_assets(tmp_path)
+        fail_docker(tmp_path, monkeypatch)
+        home = tmp_path / "factory"
+        team = Team("factory", home=home, placement=microvm(), env=PROVIDER_ENV)
+        team.add("developer", codex("reverse"), peers=[])
+        team.entry("developer")
+        try:
+            with pytest.raises(AskError, match="docker could not build"):
+                await team.ask("reverse")
+        finally:
+            await team.close()
+        assert codex_settings(home, "developer")[setting] == expected
