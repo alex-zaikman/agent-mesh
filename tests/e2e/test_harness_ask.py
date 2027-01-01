@@ -27,6 +27,7 @@ from tests.toolkit.clock import EpochClock, loop_clock
 from tests.toolkit.handlers import Hold
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant, require_receipt
+from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 
 TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
@@ -182,6 +183,47 @@ class TestHarnessAsk:
                 assert "timeout" in (config.workspace / "ask-error").read_text()
             finally:
                 hold.release.set()
+
+    async def test_ask_fails_at_once_when_the_peer_turn_ends_without_a_reply(
+        self, tmp_path: Path
+    ) -> None:
+        notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
+        config = _lead(tmp_path)
+
+        async def owner(text: str) -> None:
+            raise AssertionError(text)
+
+        async def developer(_text: str) -> None:
+            return None
+
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            open_mesh(
+                pinned(),
+                settings=TURN.model_copy(update={"reply_required": True}),
+                default_conversation=presets.request_reply(),
+            ) as mesh,
+        ):
+            host = await mesh.spawn(SpawnContract("owner", ["lead"]), on_text(owner))
+            await mesh.spawn(SpawnContract("developer", ["lead"]), on_text(developer))
+            await mesh.spawn_harness(
+                SpawnContract("lead", ["owner", "developer"]),
+                harness="codex",
+                config=config,
+                on_notice=notices.put_nowait,
+            )
+            await mesh.start_task(
+                host,
+                "lead",
+                "abc",
+                conversation=presets.request_reply(),
+                delegates={"lead": presets.request_reply()},
+            )
+            notice = (await notices.get()).notice
+            assert notice.kind == NoticeKind.TURN_FAILED
+            assert (
+                config.workspace / "ask-error"
+            ).read_text() == NoticeKind.TURN_FAILED
 
     async def test_unmatched_inbox_message_wakes_the_harness_after_the_ask(
         self, tmp_path: Path

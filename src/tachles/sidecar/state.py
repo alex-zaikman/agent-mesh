@@ -206,6 +206,8 @@ class Task(BaseModel):
     refusals: dict[Reason, int] = Field(default_factory=dict)
     retries: int = 0
     wakes: int = 0
+    # Messages whose recipient ended its turn without replying.
+    _unanswered: set[UUID] = PrivateAttr(default_factory=set)
 
     @property
     def deadline(self) -> float:

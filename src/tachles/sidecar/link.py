@@ -339,6 +339,15 @@ class AgentLink:
             and not self._tasks.answered(self._contract.name, wake)
         )
 
+    def abandon(self, wake: Received) -> None:
+        self._tasks.abandon(wake)
+
+    def abandoned(self, message: UUID) -> bool:
+        """Tell whether the reply this turn waits for will never come."""
+        return self.wake is not None and self._tasks.abandoned(
+            self.wake.task_id, message
+        )
+
     def observe_delivery(self, message: Received) -> None:
         self._tasks.observe_delivery(self._contract.name, message)
 
