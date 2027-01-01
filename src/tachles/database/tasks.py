@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -35,6 +37,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from tachles.database.connection import open_engine
 from tachles.proc.tasks import run_blocking
+
+logger = logging.getLogger(__name__)
 
 JOURNAL_DIRECTORY = "mesh-tasks"
 
@@ -150,15 +154,28 @@ def _head(db: Connection, key: UUID) -> Head | None:
     return _decode(row) if row else None
 
 
+def _counter(value: object, *, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise JournalUnavailable("invalid task counter")
+    return value
+
+
 def _decode(row: Row[Any]) -> Head:
+    if (
+        not isinstance(row.created, (int, float))
+        or not isinstance(row.timeout, (int, float))
+        or row.timeout <= 0
+        or not math.isfinite(row.created + row.timeout)
+    ):
+        raise JournalUnavailable("invalid task deadline")
     return Head(
         UUID(row.id),
         row.trace_id,
         row.created,
         row.timeout,
-        Version(row.revision, row.write_id),
+        Version(_counter(row.revision, minimum=1), row.write_id),
         row.expired,
-        row.wakes,
+        _counter(row.wakes, minimum=0),
     )
 
 
@@ -176,7 +193,7 @@ def _counts(db: Connection, key: UUID) -> dict[str, int]:
     query = select(refusals.c.reason, refusals.c.total).where(
         refusals.c.task_id == str(key)
     )
-    return {row.reason: row.total for row in db.execute(query)}
+    return {row.reason: _counter(row.total, minimum=1) for row in db.execute(query)}
 
 
 def _guard(db: Connection, write: Write) -> bool:
@@ -284,9 +301,15 @@ class Journal:
                 if not _guard(db, write):
                     return Result.CONFLICT
                 self._append(db, write)
-        except SQLAlchemyError:
-            # The connection has left its transaction, including on a lost acknowledgement.
-            return self.resolve(write)
+        except SQLAlchemyError as error:
+            # Read back only after the failed transaction has drained.
+            result = self.resolve(write)
+            logger.warning(
+                "task journal write error=%s readback=%s",
+                type(error).__name__,
+                result.name,
+            )
+            return result
         return Result.COMMITTED
 
     def _append(self, db: Connection, write: Write) -> None:
@@ -344,7 +367,7 @@ class Journal:
                 return Result.COMMITTED
         except SQLAlchemyError:
             return Result.UNKNOWN
-        except ValueError, LookupError, TypeError:
+        except JournalUnavailable, ValueError, LookupError, TypeError:
             return Result.INCONSISTENT
 
 

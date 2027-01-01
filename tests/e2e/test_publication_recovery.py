@@ -4,26 +4,96 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from pathlib import Path
 
 import pytest
 
+from tachles.bridge.errors import SendUnconfirmed
 from tachles.bus.errors import Timeout
 from tachles.bus.streams import Discard, add_stream, publish
-from tachles.contract.protocol import StorageRefused
+from tachles.contract.conversation import Budget
+from tachles.contract.protocol import Failure, FailureCode, Reason, StorageRefused
 from tachles.contract.subjects import MESH_STREAM
 from tachles.database.tasks import JournalUnavailable
 from tachles.sidecar.tasks import open_tasks
 from tachles.spawner import open_mesh
-from tests.toolkit.conversations import SOURCE, WORKER, opening, refuse_journal_updates
-from tests.toolkit.journal import cancel_waiter, disk, lost_ack, publishing_link
+from tests.toolkit.clock import EpochClock
+from tests.toolkit.conversations import (
+    SOURCE,
+    WORKER,
+    assert_refused,
+    opening,
+    refuse_journal_updates,
+    reserve,
+)
+from tests.toolkit.journal import (
+    cancel_at_commit,
+    cancel_waiter,
+    disk,
+    lost_ack,
+    publishing_link,
+)
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.streams import OpenJetStream
 
 
 class TestPublicationRecovery:
+    async def test_cancelled_shutdown_flushes_every_known_receipt(
+        self, tmp_path: Path
+    ) -> None:
+        async with AsyncExitStack() as stack:
+            owner = await stack.enter_async_context(open_tasks(tmp_path))
+            requests = [opening(), opening()]
+            messages = [await reserve(owner, request) for request in requests]
+            with refuse_journal_updates(tmp_path):
+                for request, message in zip(requests, messages, strict=True):
+                    with pytest.raises(JournalUnavailable):
+                        await owner.confirm(message, request, SOURCE, False)
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_at_commit(owner, stack.aclose())
+        async with open_tasks(tmp_path) as reader:
+            for request, message in zip(requests, messages, strict=True):
+                replay = await reader.reserve(request, SOURCE, lambda: True)
+                assert replay.receipt.message_id == message.id
+
+    async def test_failed_expiry_refusal_reports_storage_failure(
+        self, tmp_path: Path, jetstream: OpenJetStream
+    ) -> None:
+        clock = EpochClock(1)
+        async with open_tasks(tmp_path, clock=clock) as owner, jetstream() as bus:
+            link = publishing_link(owner, bus)
+            request = opening(Budget(timeout=1))
+            await link.send(request)
+            clock.advance(request.budget.timeout)
+            with lost_ack(owner, offline=True, commit=False):
+                first = await link.send(request)
+                retry = await link.send(request)
+            assert isinstance(first, Failure)
+            assert first.code == FailureCode.INTERNAL
+            assert retry == first
+            assert_refused((await link.send(request)).receipt, Reason.EXPIRED)
+
+    async def test_unsettled_confirmation_stays_unconfirmed_until_readback(
+        self, tmp_path: Path, jetstream: OpenJetStream
+    ) -> None:
+        async with open_tasks(tmp_path) as owner, jetstream() as bus:
+            link = publishing_link(owner, bus)
+            request = opening()
+            seen = await bus.subscribe(WORKER.subject)
+            with lost_ack(owner, number=2, offline=True):
+                with pytest.raises(SendUnconfirmed):
+                    await link.send(request)
+                with pytest.raises(SendUnconfirmed):
+                    await link.send(request)
+            sent = await link.send(request)
+            assert sent.receipt.operation_id == request.operation_id
+            await seen.next(HUNG_TEST_GUARD)
+            await bus.flush()
+            with pytest.raises(Timeout):
+                await seen.next(0)
+
     async def test_disconnect_after_flush_keeps_message_id_without_ingress(
         self, tmp_path: Path, jetstream: OpenJetStream
     ) -> None:

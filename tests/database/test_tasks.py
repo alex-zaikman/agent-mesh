@@ -30,6 +30,7 @@ from tests.toolkit.conversations import (
     WORKER,
     PublicationAttempt,
     assert_refused,
+    checked_owner,
     confirm_publication,
     disconnect_on_withdrawal,
     incoming,
@@ -703,8 +704,11 @@ class TestTasks:
         )
     )
     @settings(max_examples=30, deadline=None)
-    async def test_restored_steps_follow_the_reference_counter(
+    async def test_live_and_restored_steps_follow_the_reference_counter(
         self, commands: list[str]
     ) -> None:
         with TemporaryDirectory() as store:
-            await play(Path(store), commands)
+            live = Path(store) / "live"
+            async with checked_owner(live) as owner:
+                await play(live, commands, owner)
+            await play(Path(store) / "restart", commands)

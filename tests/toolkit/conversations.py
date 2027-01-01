@@ -6,7 +6,7 @@ import asyncio
 import sqlite3
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid7
@@ -179,26 +179,32 @@ async def seal_task(owner: Tasks, message: Envelope, _: Received) -> None:
 
 
 @asynccontextmanager
-async def checked_prefix(store: Path) -> AsyncIterator[Tasks]:
+async def checked_owner(store: Path) -> AsyncIterator[Tasks]:
     async with open_tasks(store) as owner:
         yield owner
-        async with open_tasks(store) as reader:
-            assert reader._tasks == owner._tasks
     async with open_tasks(store) as reopened:
         assert reopened._tasks == owner._tasks
 
 
-async def play(store: Path, commands: list[str]) -> None:
+@asynccontextmanager
+async def checked_prefix(store: Path, live: Tasks | None) -> AsyncIterator[Tasks]:
+    async with nullcontext(live) if live else checked_owner(store) as owner:
+        yield owner
+        async with open_tasks(store) as reader:
+            assert reader._tasks == owner._tasks
+
+
+async def play(store: Path, commands: list[str], live: Tasks | None = None) -> None:
     """Compare an update/result conversation with an independent bounded counter."""
     request = opening()
-    async with open_tasks(store) as owner:
+    async with checked_prefix(store, live) as owner:
         item = incoming(await reserve(owner, request))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
     updates = 0
     done = False
     last = None
     for action in commands:
-        async with checked_prefix(store) as owner:
+        async with checked_prefix(store, live) as owner:
             if action == "withdraw":
                 item.attempt += 1
                 with pytest.raises(InterruptedError):

@@ -22,7 +22,15 @@ from tachles.database.tasks import (
     finish,
 )
 from tachles.proc.tasks import join_shutdown
-from tachles.sidecar.entries import Batch, Change, Fact, Restored, Seal, replay
+from tachles.sidecar.entries import (
+    Batch,
+    Change,
+    Fact,
+    Published,
+    Restored,
+    Seal,
+    replay,
+)
 from tachles.sidecar.state import Task
 from tachles.sidecar.task_events import TaskEvents
 from tachles.telemetry import instruments, names
@@ -151,6 +159,12 @@ class Ledger:
             return await decide()
         except Conflict as error:
             raise JournalUnavailable("repeated task conflict") from error
+
+    def pending_publication(self, task: UUID, operation: str) -> bool:
+        return task in self.pending and any(
+            isinstance(fact, Published) and fact.key == operation
+            for fact in self.facts.get(task, ())
+        )
 
     def observe(self, task: Task, fact: Fact) -> None:
         facts = self.facts.setdefault(task.id, [])

@@ -34,6 +34,7 @@ from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
     LaterSave,
+    admit_traced_opening,
     assert_refused,
     incoming,
     opening,
@@ -57,6 +58,7 @@ from tests.toolkit.journal import (
     read_task,
     reject_write,
 )
+from tests.toolkit.processes import HUNG_TEST_GUARD
 
 if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
@@ -318,7 +320,7 @@ class TestEntries:
 
     @pytest.mark.parametrize(
         ("eligible", "outcome", "retries"),
-        [(True, nullcontext(), 1), (False, pytest.raises(InterruptedError), 0)],
+        [(True, nullcontext(), 1), (False, pytest.RaisesGroup(InterruptedError), 0)],
     )
     async def test_wake_and_abandonment_during_save_survive_view_change(
         self,
@@ -330,15 +332,21 @@ class TestEntries:
         async with open_tasks(tmp_path) as owner:
             msg = await reserve(owner, opening())
             parent = await owner.admit(incoming(msg), WORKER, lambda: True, wake=True)
-            async with hold_commit(owner) as entered:
-                task = asyncio.create_task(
-                    owner.admit(incoming(msg, 2), WORKER, lambda: eligible, wake=True)
-                )
-                await entered.wait()
-                owner.observe_wake(WORKER.name, parent)
-                owner.abandon(parent)
             with outcome:
-                assert (await task).delivery_attempt == 2
+                async with (
+                    asyncio.timeout(HUNG_TEST_GUARD),
+                    asyncio.TaskGroup() as group,
+                    hold_commit(owner) as entered,
+                ):
+                    task = group.create_task(
+                        owner.admit(
+                            incoming(msg, 2), WORKER, lambda: eligible, wake=True
+                        )
+                    )
+                    await entered.wait()
+                    owner.observe_wake(WORKER.name, parent)
+                    owner.abandon(parent)
+                assert task.result().delivery_attempt == 2
             assert owner.abandoned(msg.task_id, msg.id)
         async with open_tasks(tmp_path) as restored:
             task = restored._tasks[msg.task_id]
@@ -367,6 +375,24 @@ class TestEntries:
             async with open_tasks(tmp_path) as reader:
                 receipt = await reader.reserve(update, WORKER, lambda: True)
                 assert receipt.receipt.message_id == sent.id
+
+    async def test_duplicate_save_requires_its_own_write_id(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            msg = await reserve(owner, opening())
+            parent = await owner.admit(incoming(msg), WORKER, lambda: True, wake=True)
+            (before,) = owner._journal.read(replay, msg.task_id)
+            with lost_ack(owner, commit=False), pytest.raises(JournalUnavailable):
+                await repeat_admission(owner, msg, parent)
+            assert owner._journal.read(replay, msg.task_id) == [before]
+
+            with lost_ack(owner):
+                assert await repeat_admission(owner, msg, parent) == Duplicate.STALE
+            (after,) = owner._journal.read(replay, msg.task_id)
+            assert after.task == before.task
+            assert after.head.version.revision == before.head.version.revision
+            assert after.head.version.write_id != before.head.version.write_id
 
     async def test_summary_writes_are_bounded_and_clean_replay_is_read_only(
         self, tmp_path: Path
@@ -536,6 +562,51 @@ class TestEntries:
             assert saved.turn_usage[0] == 1
             assert saved.retries == 1
 
+    async def test_conflict_reuses_one_producer_for_an_unchanged_reply(
+        self, tmp_path: Path, recording: Capture
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            identity, _, parent = await admit_traced_opening(owner)
+            request = reply(parent, Kind.RESULT)
+            conflict(tmp_path, parent.task_id)
+            with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
+                result = await owner.reserve(
+                    request, WORKER, lambda: True, publication=scope
+                )
+            (producer,) = recording.matching(
+                names.messaging_span(names.SEND, SOURCE.subject), identity
+            )
+            assert producer.attributes[names.MESSAGE] == str(result.envelope.id)
+            saved = read_task(owner, parent.task_id)
+            step = saved.publication(incoming(result.envelope))
+            assert scope.digest is not None
+            assert step is not None and step.header_digest == scope.digest
+            assert len(saved.sends) == 2
+
+    async def test_conflict_refuses_a_changed_but_authorized_reply(
+        self, tmp_path: Path, recording: Capture
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            identity, _, parent = await admit_traced_opening(owner)
+            request = reply(parent, Kind.RESULT)
+            async with open_tasks(tmp_path) as peer:
+                update = reply(parent, Kind.UPDATE)
+                sent = await reserve(peer, update)
+                await peer.confirm(sent, update, WORKER, False)
+                before = read_task(peer, parent.task_id)
+            with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
+                result = await owner.reserve(
+                    request, WORKER, lambda: True, publication=scope
+                )
+            assert_refused(result.receipt, Reason.CONFLICT)
+            (producer,) = recording.matching(
+                names.messaging_span(names.SEND, SOURCE.subject), identity
+            )
+            assert producer.status.status_code == StatusCode.ERROR
+            assert producer.attributes[names.HOPS] == 1
+            assert read_task(owner, parent.task_id).sends == before.sends
+            assert (await reserve(owner, request)).hops == 2
+
     async def test_competing_opening_reuses_committed_receipt(
         self, tmp_path: Path
     ) -> None:
@@ -667,11 +738,15 @@ class TestEntries:
             ):
                 await reserve(owner, request)
             assert not read_task(owner, msg.task_id).bindings
-            async with hold_commit(owner) as entered:
-                sending = asyncio.create_task(reserve(owner, request))
+            async with (
+                asyncio.timeout(HUNG_TEST_GUARD),
+                asyncio.TaskGroup() as group,
+                hold_commit(owner) as entered,
+            ):
+                sending = group.create_task(reserve(owner, request))
                 await entered.wait()
                 assert not owner.bound(msg.task_id, SOURCE.name, launch)
                 assert not owner.answered(WORKER.name, parent)
-            await sending
+            sending.result()
             assert owner.bound(msg.task_id, SOURCE.name, launch)
             assert read_task(owner, msg.task_id).bindings == {SOURCE.name: launch}

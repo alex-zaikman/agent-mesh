@@ -32,6 +32,7 @@ from tests.toolkit.conversations import (
     reserve,
 )
 from tests.toolkit.journal import conflict, hold_commit, read_task
+from tests.toolkit.processes import HUNG_TEST_GUARD
 
 if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
@@ -176,7 +177,7 @@ async def test_retained_admissions_and_expiry(
 @pytest.mark.parametrize(
     ("change", "outcome"),
     [
-        (asyncio.Event.clear, pytest.raises(BridgeClosed)),
+        (asyncio.Event.clear, pytest.RaisesGroup(BridgeClosed)),
         (asyncio.Event.set, nullcontext()),
     ],
 )
@@ -193,19 +194,23 @@ async def test_inflight_attachment_survives_save_and_conflict_until_failed_hando
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
         with DeliveryScope(generation) as scope:
             scope.begin(item)
-            async with hold_commit(owner) as writing:
-                response = reply(parent, "update")
-                enabled = asyncio.Event()
-                enabled.set()
-                pending = asyncio.create_task(
-                    owner.reserve(response, WORKER, enabled.is_set)
-                )
-                await writing.wait()
-                scope.attach()
-                owner.abandon(parent)
-                change(enabled)
+            response = reply(parent, "update")
+            enabled = asyncio.Event()
+            enabled.set()
             with outcome:
-                await pending
+                async with (
+                    asyncio.timeout(HUNG_TEST_GUARD),
+                    asyncio.TaskGroup() as group,
+                    hold_commit(owner) as writing,
+                ):
+                    pending = group.create_task(
+                        owner.reserve(response, WORKER, enabled.is_set)
+                    )
+                    await writing.wait()
+                    scope.attach()
+                    owner.abandon(parent)
+                    change(enabled)
+                pending.result()
             conflict(tmp_path, root.operation_id)
             await owner.admit(incoming(item.envelope), WORKER, lambda: True, wake=True)
             (delivery,) = owner._tasks[root.operation_id].deliveries.values()

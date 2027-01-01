@@ -51,7 +51,7 @@ from tachles.sidecar.entries import (
     SendEntry,
     Start,
 )
-from tachles.sidecar.ledger import Ledger
+from tachles.sidecar.ledger import Ledger, drain
 from tachles.sidecar.management import Authority
 from tachles.sidecar.notices import Notice, NoticeKind
 from tachles.sidecar.publication import PublicationScope, refusal
@@ -573,6 +573,9 @@ class Tasks:
         message_id = uuid7()
         original: list[Reserved] = []
 
+        def task_key() -> UUID | None:
+            return self._ledger.branches.get(branch) if branch else operation
+
         async def refuse(code: Reason, task: Task | None) -> Sent:
             return await self._refuse(
                 request,
@@ -584,7 +587,7 @@ class Tasks:
             )
 
         async def attempt() -> Reserved | Outcome:
-            key = self._ledger.branches.get(branch) if branch else operation
+            key = task_key()
             prior = self._tasks.get(key) if key else None
             if not active():
                 raise BridgeClosed("requester stopped")
@@ -653,18 +656,15 @@ class Tasks:
             return result
 
         async with self._lock:
-            key = self._ledger.branches.get(branch) if branch else operation
+            key = task_key()
             try:
                 return await self._ledger.decide(key, attempt)
             except JournalUnavailable as error:
                 task = self._tasks.get(key) if key else None
-                if task and task.id in self._ledger.pending:
-                    step = task.sends.get(operation_key(contract.name, operation))
-                    if (
-                        step
-                        and step.intent == intent
-                        and (step.published or step.storage_refused)
-                    ):
+                send = operation_key(contract.name, operation)
+                if task and self._ledger.pending_publication(task.id, send):
+                    step = task.sends[send]
+                    if step.intent == intent:
                         raise _pending(request, task) from error
                 raise
 
@@ -911,7 +911,9 @@ class Tasks:
         self._ledger.dirty.add(task.id)
         self._events.wake(message)
 
-    async def close(self) -> None:
+    async def close(self, maintenance: asyncio.Task[None]) -> None:
+        maintenance.cancel()
+        await asyncio.gather(maintenance, return_exceptions=True)
         async with self._lock:
             await self._ledger.maintain(self._clock(), close=True)
 
@@ -951,6 +953,4 @@ async def open_tasks(
         try:
             yield owner
         finally:
-            maintenance.cancel()
-            await asyncio.gather(maintenance, return_exceptions=True)
-            await owner.close()
+            await drain(owner.close(maintenance))
