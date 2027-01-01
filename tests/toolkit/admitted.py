@@ -95,19 +95,29 @@ async def role(root: Path, action: str) -> AsyncIterator[Role]:
         await process.wait()
 
 
+def _denials(host: str, peer: str) -> tuple[str, str]:
+    return (
+        f'Publish Violation - Subject "{relay_subject(peer, host)}"',
+        f'Subscription Violation - Subject "{relay_subject(host, peer)}"',
+    )
+
+
+async def wait_for_violations(
+    server: RunningServer, start: int, host: str, peer: str
+) -> int:
+    # Client checkpoints and server diagnostics arrive on independent pipes.
+    for denial in _denials(host, peer):
+        assert await server.log.until(start, (denial,), server.ready_timeout)
+    return violations(server, start, host, peer)
+
+
 def violations(server: RunningServer, start: int, host: str, peer: str) -> int:
     """Require both denials on the same authenticated connection."""
     lines = server.log.since(start)
     ids = set()
-    for operation, subject in (
-        ("Publish", relay_subject(peer, host)),
-        ("Subscription", relay_subject(host, peer)),
-    ):
+    for denial in _denials(host, peer):
         entries = [
-            line
-            for line in lines
-            if f'/user:{host}"' in line
-            and f'{operation} Violation - Subject "{subject}"' in line
+            line for line in lines if f'/user:{host}"' in line and denial in line
         ]
         assert len(entries) == 1
         match = re.search(r"cid:(\d+) ", entries[0])
@@ -126,6 +136,15 @@ def refused_logins(server: RunningServer, start: int) -> set[str]:
             match := re.search(r'cid:\d+ - authentication error - User "([^"]+)"', line)
         )
     }
+
+
+async def assert_refused_logins(server: RunningServer, start: int, *users: str) -> None:
+    expected = set(users)
+    while (seen := refused_logins(server, start)) < expected:
+        assert await server.log.until(
+            server.log.mark(), ("authentication error",), server.ready_timeout
+        )
+    assert seen == expected
 
 
 def retired(server: RunningServer, start: int, cid: int, *, removed: bool) -> bool:

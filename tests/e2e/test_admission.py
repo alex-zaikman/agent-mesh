@@ -11,17 +11,18 @@ import pytest
 from tachles.broker.server import HOST
 from tachles.bus.client import connect
 from tachles.bus.errors import ConnectionFailed
-from tachles.spawner.revocation import confirm_refused
+from tachles.spawner.revocation import NotRevoked, confirm_refused
 from tachles.spawner.transport import direct_endpoint
 from tests.toolkit import admission
 from tests.toolkit.admitted import (
     admitted,
+    assert_refused_logins,
     credentials,
-    refused_logins,
     retired,
     role,
-    violations,
+    wait_for_violations,
 )
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.hub import BOTH, HOSTS, SURVIVOR, certificate, reload_users, render
 from tests.toolkit.peers import rejecting_peer
 from tests.toolkit.processes import HUNG_TEST_GUARD, kill
@@ -43,9 +44,9 @@ class TestAdmission:
                 await first.answer("exit")
                 await first.finished()
 
-            assert refused_logins(server, 0) == {"unknown", *HOSTS}
-            survivor = violations(server, 0, *HOSTS[::-1])
-            violations(server, 0, *HOSTS)
+            await assert_refused_logins(server, 0, "unknown", *HOSTS)
+            survivor = await wait_for_violations(server, 0, *HOSTS[::-1])
+            await wait_for_violations(server, 0, *HOSTS)
             start = server.log.mark()
             await b.answer()
             await b.expect(admission.RESTART)
@@ -54,15 +55,17 @@ class TestAdmission:
                 await b.expect(admission.ROTATED)
                 await a.answer("stay")
                 await a.expect(admission.ROTATE)
-                original = violations(server, start, *HOSTS)
-                assert violations(server, start, *HOSTS[::-1]) == survivor
+                original = await wait_for_violations(server, start, *HOSTS)
+                assert (
+                    await wait_for_violations(server, start, *HOSTS[::-1]) == survivor
+                )
 
                 credentials(tmp_path, rotate=True)
                 render(tmp_path)
                 rotation = server.log.mark()
                 assert await reload_users(server, tmp_path / BOTH)
                 await a.expect(admission.RESUME)
-                assert refused_logins(server, rotation) == {HOSTS[0]}
+                await assert_refused_logins(server, rotation, HOSTS[0])
                 assert retired(server, rotation, original, removed=False)
                 assert not retired(server, rotation, survivor, removed=False)
 
@@ -72,23 +75,25 @@ class TestAdmission:
                 await a.answer()
                 await a.expect(admission.REVOKE)
                 await b.expect(admission.REVOKED)
-                assert refused_logins(server, start) == set(HOSTS)
-                replacement = violations(server, start, *HOSTS)
+                await assert_refused_logins(server, start, *HOSTS)
+                replacement = await wait_for_violations(server, start, *HOSTS)
                 assert replacement != original
-                assert violations(server, start, *HOSTS[::-1]) == survivor
+                assert (
+                    await wait_for_violations(server, start, *HOSTS[::-1]) == survivor
+                )
 
                 removal = server.log.mark()
                 assert await reload_users(server, tmp_path / SURVIVOR)
                 await a.expect(admission.REMOVED)
                 await a.finished()
-                assert refused_logins(server, removal) == {HOSTS[0]}
+                await assert_refused_logins(server, removal, HOSTS[0])
                 assert retired(server, removal, replacement, removed=True)
                 assert not retired(server, removal, original, removed=True)
 
             await b.answer()
             await b.expect(admission.CONTINUITY)
             await b.finished()
-            assert violations(server, removal, *HOSTS[::-1]) == survivor
+            assert await wait_for_violations(server, removal, *HOSTS[::-1]) == survivor
 
     async def test_rejected_reload_leaves_the_original_login_active(
         self, tmp_path: Path
@@ -123,29 +128,52 @@ class TestAdmission:
                 == b"Admission incomplete (connection lost)"
             )
 
-    async def test_other_ca_and_wrong_server_name_are_certificate_failures(
+    async def test_network_loss_cannot_retire_a_valid_login(
         self, tmp_path: Path
+    ) -> None:
+        relay = BrokerRelay()
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            admitted(tmp_path) as server,
+            relay.forward(server.port) as port,
+        ):
+            name, peer = HOSTS
+            host = admission.Host(
+                name, f"{HOST}:{port}", tmp_path / "hub.pem", tmp_path / name
+            )
+            with pytest.raises(NotRevoked, match=name):
+                async with admission.online(host, peer) as active:
+                    active.retiring = True
+                    await relay.drop_next()
+
+    @pytest.mark.parametrize(
+        ("hostname", "authority"),
+        [(HOST, "unrelated"), ("localhost", "trusted")],
+        ids=["wrong-ca", "wrong-name"],
+    )
+    async def test_certificate_failure_prevents_login(
+        self, tmp_path: Path, hostname: str, authority: str
     ) -> None:
         other = tmp_path / "other"
         other.mkdir()
         unrelated, _ = certificate(other)
         async with admitted(tmp_path) as server:
             trusted = tmp_path / "hub.pem"
-            for hostname, ca in ((HOST, unrelated), ("localhost", trusted)):
-                url, password, tls = direct_endpoint(
-                    f"{hostname}:{server.port}", ca, tmp_path / HOSTS[0]
-                )
-                with pytest.raises(
-                    (ConnectionFailed, ssl.SSLCertVerificationError)
-                ) as failure:
-                    async with connect(
-                        url, user=HOSTS[0], password=password, tls=tls, reconnect=False
-                    ):
-                        pytest.fail("unexpected login")
-                assert isinstance(
-                    failure.value.__cause__ or failure.value,
-                    ssl.SSLCertVerificationError,
-                )
+            ca = {"trusted": trusted, "unrelated": unrelated}[authority]
+            url, password, tls = direct_endpoint(
+                f"{hostname}:{server.port}", ca, tmp_path / HOSTS[0]
+            )
+            with pytest.raises(
+                (ConnectionFailed, ssl.SSLCertVerificationError)
+            ) as failure:
+                async with connect(
+                    url, user=HOSTS[0], password=password, tls=tls, reconnect=False
+                ):
+                    pytest.fail("unexpected login")
+            assert isinstance(
+                failure.value.__cause__ or failure.value,
+                ssl.SSLCertVerificationError,
+            )
             url, password, tls = direct_endpoint(
                 f"{HOST}:{server.port}", trusted, tmp_path / HOSTS[0]
             )

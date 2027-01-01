@@ -125,15 +125,24 @@ async def prompt(reader: asyncio.StreamReader, message: str, *choices: str) -> s
     return answer
 
 
-async def initiate(host: Host, peer: str, reader: asyncio.StreamReader) -> None:
+async def _initial_exchange(
+    host: Host, peer: str, reader: asyncio.StreamReader
+) -> bool:
+    """Release the retired client before waiting for the replacement."""
     async with online(host, peer) as first:
         await first.exchange()
         answer = await prompt(reader, CHOICE, "exit", "stay")
         await first.connection.flush()
         if answer == "exit":
-            return
+            return False
         first.retiring = True
         print(ROTATE, flush=True)
+    return True
+
+
+async def initiate(host: Host, peer: str, reader: asyncio.StreamReader) -> None:
+    if not await _initial_exchange(host, peer, reader):
+        return
     await prompt(reader, RESUME)
     async with online(host, peer) as replacement:
         await replacement.exchange()
