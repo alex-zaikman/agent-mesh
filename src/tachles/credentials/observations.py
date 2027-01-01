@@ -14,7 +14,9 @@ from tachles.telemetry.usage import (
     CACHE_READ,
     CACHED_INPUT,
     DIRECTIONS,
+    INPUT_TOKENS,
     MEASUREMENT_LIMIT,
+    OUTPUT_TOKENS,
     TokenUsage,
     measurement,
     report,
@@ -58,6 +60,7 @@ class Response:
     provider: str
     transport: str
     usage: TokenUsage | None = None
+    disputed: set[str] = field(default_factory=set)
     writes: int | None = None
     calls: Counter[str] = field(default_factory=Counter)
     aliases: dict[str, tuple[str, int]] = field(default_factory=dict, repr=False)
@@ -77,12 +80,15 @@ class Response:
             self.partial = True
             writes = None
         if self.usage is not None:
-            self.partial |= (self.usage, self.writes) != (values, writes)
+            for key, _, _ in DIRECTIONS:
+                if self.usage.get(key) != values.get(key):
+                    self.disputed.add(key)
+            self.partial |= bool(self.disputed) or self.writes != writes
             return
         self.usage, self.writes = values, writes
         self.partial |= (
-            "input_tokens" not in values
-            or "output_tokens" not in values
+            INPUT_TOKENS not in values
+            or OUTPUT_TOKENS not in values
             or (
                 CACHED_INPUT not in values and (cached is not None or CACHE_READ in raw)
             )
@@ -178,7 +184,6 @@ class Observations:
             added = len(ids - response.aliases.keys())
             if self.tools + added > MAX_TOOLS:
                 response.partial = True
-                self.gap(response.provider)
                 return None
             self.tools += added
             if new_call:
@@ -187,11 +192,12 @@ class Observations:
         return ordinal
 
     def export(self, span: Span, agent: str) -> None:
-        lost_stream = self.partial
+        incomplete_hosts = set()
         totals: Counter[str] = Counter()
         missing = set()
         for ordinal, response in enumerate(self.responses.values(), 1):
             span.add_event(names.RESPONSE, response.attributes(ordinal))
+            missing.update(response.disputed)
             usage = response.usage or {}
             for key, _, _ in DIRECTIONS:
                 value = usage.get(key)
@@ -200,12 +206,19 @@ class Observations:
                 else:
                     missing.add(key)
             if response.incomplete:
-                self.gap(response.provider)
+                incomplete_hosts.add(response.provider)
         for host, flags in self.contacts.items():
-            span.add_event(names.CONTACT, {names.PROVIDER: host, **flags})
-        if self.partial or any(n >= MEASUREMENT_LIMIT for n in totals.values()):
+            contact = {names.PROVIDER: host, **flags}
+            if host in incomplete_hosts:
+                contact[names.PARTIAL] = True
+            span.add_event(names.CONTACT, contact)
+        if (
+            self.partial
+            or incomplete_hosts
+            or any(n >= MEASUREMENT_LIMIT for n in totals.values())
+        ):
             span.set_attribute(names.PARTIAL, True)
-        if lost_stream:
+        if self.partial:
             missing.update(totals)
         report(span, agent, tokens(dict(totals)), missing)
 
@@ -220,8 +233,10 @@ class Events:
     active: Response | None = None
     cumulative: dict[str, Any] = field(default_factory=dict, repr=False)
     seen: bool = False
+    observed_calls: set[int] = field(default_factory=set)
 
     def start(self, payload: dict[str, Any]) -> Response:
+        self.observed_calls.clear()
         self.seen = True
         self.active = self.owner.response(self.host, payload["id"], self.transport)
         return self.active
@@ -230,6 +245,17 @@ class Events:
         if self.active is None:
             raise ValueError("uncorrelated provider event")
         return self.active
+
+    def observe_tool(self, item: dict[str, Any]) -> None:
+        ordinal = self.owner.tool(self.current(), item)
+        if ordinal is not None:
+            self.observed_calls.add(ordinal)
+
+    def finish(self, usage: dict[str, Any]) -> None:
+        response = self.current()
+        response.partial |= len(self.observed_calls) != response.calls.total()
+        response.finish(usage)
+        self.active = None
 
     def accept(self, event: dict[str, Any]) -> None:
         if self.transport == JSON:
@@ -250,12 +276,11 @@ class Events:
             self.start(message)
             self.cumulative = usage_fields(message.get("usage", {}))
         elif kind == "content_block_start":
-            self.owner.tool(self.current(), event["content_block"])
+            self.observe_tool(event["content_block"])
         elif kind == "message_delta":
             self.cumulative.update(usage_fields(event.get("usage", {})))
         elif kind == "message_stop" and self.active is not None:
-            self.active.finish(self.cumulative)
-            self.active = None
+            self.finish(self.cumulative)
         elif kind == "error":
             self.reject()
 
@@ -269,13 +294,11 @@ class Events:
         response = self.start(payload)
         items = payload.get("output" if self.host == OPENAI_HOST else "content")
         if isinstance(items, list):
-            observed = {self.owner.tool(response, item) for item in items}
-            observed.discard(None)
-            response.partial |= len(observed) != response.calls.total()
+            for item in items:
+                self.observe_tool(item)
         else:
             response.partial = True
-        response.finish(payload.get("usage") or {})
-        self.active = None
+        self.finish(payload.get("usage") or {})
 
 
 def usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
@@ -284,8 +307,8 @@ def usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
         for key, value in raw.items()
         if key
         in {
-            "input_tokens",
-            "output_tokens",
+            INPUT_TOKENS,
+            OUTPUT_TOKENS,
             CACHE_READ,
             CACHE_CREATION,
         }

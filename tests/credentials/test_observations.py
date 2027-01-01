@@ -197,7 +197,7 @@ async def test_response_limit_does_not_evict_deduplication_keys():
 @pytest.mark.parametrize(
     "ids, known", [(range(MAX_TOOLS + 1), MAX_TOOLS), (["x" * (MAX_ID + 1)], 0)]
 )
-async def test_tool_limit_preserves_known_calls_and_usage(ids, known):
+async def test_tool_limit_preserves_known_calls_and_usage(ids, known, recording):
     payload = {
         "id": "one",
         "usage": {"input_tokens": 7, "output_tokens": 1},
@@ -210,9 +210,15 @@ async def test_tool_limit_preserves_known_calls_and_usage(ids, known):
     assert response.calls["custom_tool_call"] == known
     assert response.usage == {"input_tokens": 7, "output_tokens": 1}
     assert response.partial
+    with ot.operation("attempt") as span:
+        obs.export(span, "worker")
+    (attempt,) = recording.matching("attempt")
+    assert attempt.attributes[names.PARTIAL]
+    assert attempt.attributes[names.INPUT] == 7
+    assert attempt.attributes[names.OUTPUT] == 1
 
 
-async def test_conflicting_final_keeps_first_measurement_and_reports_gap():
+async def test_conflicting_final_keeps_first_measurement_and_reports_gap(recording):
     wire = UPGRADE + compressed_frames(
         FINAL, FINAL.replace(b'"input_tokens":11', b'"input_tokens":19')
     )
@@ -221,6 +227,13 @@ async def test_conflicting_final_keeps_first_measurement_and_reports_gap():
     (response,) = obs.responses.values()
     assert response.usage["input_tokens"] == 11
     assert response.partial
+    with ot.operation("attempt") as span:
+        obs.export(span, "worker")
+    (attempt,) = recording.matching("attempt")
+    assert attempt.attributes == {names.PARTIAL: True, names.OUTPUT: 2, names.CACHED: 4}
+    assert {
+        p.attributes[names.DIRECTION]: p.value for p in recording.points(names.TOKENS)
+    } == {"input": 11, "output": 2, "cached": 4}
 
 
 async def test_missing_id_does_not_invent_a_tool_count():
@@ -448,3 +461,32 @@ def test_pending_compressed_frame_cannot_spend_another_streams_budget():
     other.close()
     assert obs.partial
     assert obs.remaining == 1
+
+
+@pytest.mark.parametrize(
+    ("replay", "partial"),
+    [(CLAUDE, False), (CLAUDE.replace(b'"type":"tool_use"', b'"type":"text"'), True)],
+    ids=["identical", "missing-tool"],
+)
+async def test_claude_replay_compares_distinct_requests(replay, partial):
+    wires = [chunked_events(CLAUDE), chunked_events(replay)]
+    async with observed_proxy(ANTHROPIC_HOST, *wires) as (obs, request):
+        for wire in wires:
+            assert await request() == wire
+    (response,) = obs.responses.values()
+    assert response.calls == {"tool_use": 1}
+    assert response.partial is partial
+
+
+@pytest.mark.parametrize(
+    ("comments", "accepted"), [(MAX_RECORDS - 1, True), (MAX_RECORDS, False)]
+)
+async def test_sse_comments_consume_one_record_each(comments, accepted):
+    body = b":ping\n\n" * comments + b"data: " + FINAL + b"\n\n"
+    wire = http_response(
+        gzip.compress(body), content_type="text/event-stream", encoding="gzip"
+    )
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request() == wire
+    assert bool(obs.responses) is accepted
+    assert obs.partial is not accepted

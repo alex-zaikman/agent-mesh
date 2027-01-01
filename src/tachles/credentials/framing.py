@@ -163,6 +163,7 @@ class Decoder:
         for end in _END.finditer(self.buffer, offset):
             if end.start() - start > MAX_MESSAGE:
                 raise ValueError("event limit")
+            self.record()
             block = self.buffer[start : end.start()]
             start = end.end()
             lines = [
@@ -180,8 +181,6 @@ class Decoder:
         self.events.owner.records -= 1
 
     def message(self, data: bytes) -> None:
-        if self.events.transport != WEBSOCKET:
-            self.record()
         if len(data) > MAX_MESSAGE:
             raise ValueError("message limit")
         if data != b"[DONE]":
@@ -191,6 +190,7 @@ class Decoder:
         if self.inflate and not self.inflate.eof:
             raise ValueError("truncated response")
         if self.events.transport == JSON:
+            self.record()
             self.message(bytes(self.buffer))
         elif self.pending or self.buffer.strip():
             raise ValueError("partial message")

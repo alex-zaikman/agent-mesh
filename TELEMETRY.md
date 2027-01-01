@@ -263,9 +263,14 @@ The `tachles.tokens` counter already includes observed MicroVM tokens.
 
 A missing measurement is unknown. An explicit zero is measured.
 `tachles.provider.partial` flags gaps such as interrupted streams, unknown
-formats or observation limits. Parsing is bounded per allocation (1 MiB per
+formats or observation limits. Missing tool evidence leaves known token
+totals intact. If a replay changes a count, the response event and counter
+keep the first measurement. The delivery span omits the disputed total.
+
+Parsing is bounded per allocation (1 MiB per
 message, 16 MiB decoded, 8,192 records, four simultaneous decoders, 64
-responses and 256 tool identifiers). Forwarding continues beyond these
+responses and 256 tool identifiers). Each JSON response, WebSocket frame
+or SSE block counts as a record, including keepalives. Forwarding continues beyond these
 limits. Sampling, host loss before export or a failed collector can hide an
 entire attempt. These signals cannot establish billing or authorize replay.
 

@@ -4,10 +4,11 @@ import json
 
 import pytest
 
-from tachles.contract.relay import RelayExit
+from tachles.contract.relay import OPENAI_HOST, RelayExit
 from tachles.runtimes.sandbox import UnresolvedAllocation
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.telemetry import names
+from tests.toolkit.clock import loop_clock
 from tests.toolkit.otlp import host_process, log_records, receiver, trace_spans
 from tests.toolkit.provider import (
     OpenStream,
@@ -176,18 +177,22 @@ def test_actual_otlp_has_correlated_redacted_events():
     assert len({a[names.TURN].string_value for a in attrs}) == 2
     assert len({a[names.MESSAGE].string_value for a in attrs}) == 1
     assert len({a[names.TASK].string_value for a in attrs}) == 1
-    (interrupted,) = [
-        s
-        for s in spans
-        if any(
-            a.key == names.TURN and a.value == first[names.TURN] for a in s.attributes
-        )
-    ]
-    complete, gap = [
-        {a.key: a.value for a in e.attributes}
-        for e in interrupted.events
-        if e.name == names.RESPONSE
-    ]
+    responses = {
+        a.value.string_value: [
+            {field.key: field.value for field in event.attributes}
+            for event in span.events
+            if event.name == names.RESPONSE
+        ]
+        for span in spans
+        for a in span.attributes
+        if a.key == names.TURN
+    }
+    complete, gap = responses[first[names.TURN].string_value]
+    (retry,) = responses[second[names.TURN].string_value]
+    assert [row[names.ORDINAL].int_value for row in (complete, gap, retry)] == [1, 2, 1]
+    for row in (complete, gap, retry):
+        assert row[names.PROVIDER].string_value == OPENAI_HOST
+        assert row[f"{names.TOOLS}.function_call"].int_value == 1
     assert complete[names.INPUT].int_value == 12
     assert gap[names.PARTIAL].bool_value
     assert gap[names.TOOLS].int_value == 1
@@ -210,17 +215,31 @@ def test_unsampled_turns_still_report_known_metrics():
     export.assert_turn_metrics(batches)
 
 
-@pytest.mark.parametrize(
-    ("stall", "outcome", "reason"),
-    [
-        (True, NoticeKind.TURN_INTERRUPTED, "timeout"),
-        (False, NoticeKind.TURN_FAILED, "unknown"),
-    ],
-)
-async def test_guest_exchange_ends_without_terminal(
-    tmp_path, monkeypatch, recording, stall, outcome, reason
-):
-    async with vm_team(tmp_path, monkeypatch, provider=False, turn_timeout=2) as (
+async def test_guest_exchange_times_out_after_handoff(tmp_path, monkeypatch, recording):
+    timeout = 10
+    async with vm_team(tmp_path, monkeypatch, provider=False, turn_timeout=timeout) as (
+        source,
+        _,
+        guest,
+        _peer,
+    ):
+        guest.paths.clear()
+        guest.finish.clear()
+        with loop_clock() as clock:
+            receipt = await source.send("worker", "job")
+            await guest.started.get()
+            clock.advance(timeout)
+            (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
+        assert span.attributes[names.PHASE] == "exchange"
+        assert span.attributes[names.GUEST_OUTCOME] == NoticeKind.TURN_INTERRUPTED
+        assert span.attributes[names.GUEST_REASON] == "timeout"
+        assert [
+            e.attributes[names.NOTICE] for e in span.events if e.name == names.NOTICES
+        ] == [NoticeKind.TURN_INTERRUPTED]
+
+
+async def test_guest_exchange_ends_without_terminal(tmp_path, monkeypatch, recording):
+    async with vm_team(tmp_path, monkeypatch, provider=False) as (
         source,
         _,
         guest,
@@ -229,16 +248,14 @@ async def test_guest_exchange_ends_without_terminal(
         guest.paths.clear()
         guest.exit = None
         guest.reply = False
-        if stall:
-            guest.finish.clear()
         receipt = await source.send("worker", "job")
         (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)
         assert span.attributes[names.PHASE] == "exchange"
-        assert span.attributes[names.GUEST_OUTCOME] == outcome
-        assert span.attributes[names.GUEST_REASON] == reason
+        assert span.attributes[names.GUEST_OUTCOME] == NoticeKind.TURN_FAILED
+        assert span.attributes[names.GUEST_REASON] == "unknown"
         assert [
             e.attributes[names.NOTICE] for e in span.events if e.name == names.NOTICES
-        ] == [outcome]
+        ] == [NoticeKind.TURN_FAILED]
 
 
 async def test_cleanup_uncertainty_preserves_child_failure(
