@@ -15,7 +15,6 @@ What to start with:
 | Host admission | `hub` for TLS and users, `admission` for the two physical host roles. |
 | Issued NATS permissions | `tests.broker.kit` on a real server. |
 | Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
-| Hold a real broker delivery or observe broker exit | `broker_relay` in `tests.toolkit.meshes`. |
 | Sidecar Unix protocol with broker grants | e2e `sidecars` and `WirePeer`. |
 | Bridge requests against a sidecar socket | bridge `peer`. |
 | Handshake or read faults a real server will not show | `tests.toolkit.peers`. |
@@ -23,7 +22,7 @@ What to start with:
 | Installing or finding the pinned broker | `managed_broker` in `tests.toolkit.managed`. |
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |
-| Provider keys injected through the trusted proxy | `provider_peer` in `tests.toolkit.provider`. |
+| Provider keys injected through the trusted proxy | `provider_peer`, recorded requests and guest socket helpers in `tests.toolkit.provider`. |
 | Live VM teardown and process exit | `tests.toolkit.vm.teardown` and `tests.toolkit.vm.check`. |
 | MicroVM member preparation with no image builder | `failing_docker` and `codex_settings` in `tests.toolkit.placements`. |
 | In-process telemetry | `pytest_plugins = ["tests.toolkit.telemetry"]` and `recording`. |

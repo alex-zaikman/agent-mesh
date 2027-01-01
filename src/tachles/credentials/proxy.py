@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -22,6 +23,17 @@ logger = logging.getLogger(__name__)
 
 HEADER_LIMIT = 64 * 1024
 BODY_LIMIT = 16 * 1024 * 1024
+
+# Exact HTTP/1.1 request lines and transport recorded for the pinned guests.
+_ALLOWED = frozenset(
+    {
+        (OPENAI_HOST, "GET /v1/responses HTTP/1.1", "websocket"),
+        (OPENAI_HOST, "POST /v1/responses HTTP/1.1", "http"),
+        (ANTHROPIC_HOST, "POST /v1/messages?beta=true HTTP/1.1", "http"),
+    }
+)
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_INVALID_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -139,31 +151,40 @@ class ProviderProxy:
         header = await reader.readuntil(b"\r\n\r\n")
         if len(header) > HEADER_LIMIT:
             raise ValueError("header too large")
-        request, headers = _parse(header)
-        host = headers.get("host", "").split(":")[0].lower()
-        token = _token(headers)
-        if (
-            not self._placeholder
-            or token != self._placeholder
-            or host not in self._upstreams
-        ):
+        try:
+            request, headers = _parse(header, request=True)
+            host, transport, size = self._authorize(request, headers)
+        except ValueError:
             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
-            logger.info("provider proxy denied host=%s", host or "-")
+            logger.info("provider proxy denied a request")
             return
         key = self._key_for(host)
         headers = _inject(headers, key)
-        body = await _body(reader, headers)
+        body = await _body(reader, size)
         upstream = self._upstreams[host]
         remote_reader, remote_writer = await _connect(upstream)
         self._upstream_writers.add(remote_writer)
         try:
             remote_writer.write(_render(request, headers) + body)
             await remote_writer.drain()
-            if headers.get("upgrade", "").lower() == "websocket":
+            head = await remote_reader.readuntil(b"\r\n\r\n")
+            status, fields = _parse(head)
+            version, code, *_ = status.split(" ")
+            if code == "101":
+                if (
+                    version != "HTTP/1.1"
+                    or transport != "websocket"
+                    or _transport(fields) != "websocket"
+                ):
+                    logger.info("provider proxy refused an unexpected protocol switch")
+                    return
+                writer.write(head)
+                await writer.drain()
                 await _tunnel(reader, writer, remote_reader, remote_writer)
                 return
-            await _copy_response(remote_reader, writer)
+            writer.write(head)
+            await _copy_response(remote_reader, writer, fields)
             logger.info("provider proxy allowed host=%s", host)
         finally:
             remote_writer.close()
@@ -171,6 +192,27 @@ class ProviderProxy:
                 await remote_writer.wait_closed()
             finally:
                 self._upstream_writers.discard(remote_writer)
+
+    def _authorize(
+        self, request: str, headers: Mapping[str, str]
+    ) -> tuple[str, str, int]:
+        host = headers.get("host", "").lower()
+        transport = _transport(headers)
+        if (
+            not self._placeholder
+            or _token(headers) != self._placeholder
+            or host not in self._upstreams
+            or (host, request, transport) not in _ALLOWED
+            or "transfer-encoding" in headers
+        ):
+            raise ValueError("unauthorized provider request")
+        length = headers.get("content-length", "0")
+        if not re.fullmatch("[0-9]+", length):
+            raise ValueError("invalid content length")
+        size = int(length)
+        if transport == "websocket" and size:
+            raise ValueError("unexpected upgrade body")
+        return host, transport, size
 
     def _key_for(self, host: str) -> str:
         names = ANTHROPIC_KEYS if host == ANTHROPIC_HOST else OPENAI_KEYS
@@ -180,16 +222,34 @@ class ProviderProxy:
         raise ValueError("provider key missing")
 
 
-def _parse(header: bytes) -> tuple[str, dict[str, str]]:
-    lines = header.decode("iso-8859-1").split("\r\n")
-    request = lines[0]
+def _parse(header: bytes, *, request: bool = False) -> tuple[str, dict[str, str]]:
+    first, *lines = header[:-4].decode("iso-8859-1").split("\r\n")
     headers: dict[str, str] = {}
-    for line in lines[1:]:
-        if not line:
-            continue
-        name, _, value = line.partition(":")
-        headers[name.strip().lower()] = value.strip()
-    return request, headers
+    for line in lines:
+        name, colon, value = line.partition(":")
+        if not colon or not _TOKEN.fullmatch(name) or _INVALID_VALUE.search(value):
+            raise ValueError("invalid provider field")
+        name = name.lower()
+        if name in headers and (request or name in {"connection", "upgrade"}):
+            raise ValueError("ambiguous provider field")
+        headers[name] = value.strip(" \t")
+    return first, headers
+
+
+def _transport(headers: Mapping[str, str]) -> str:
+    options = [
+        item.strip(" \t") for item in headers.get("connection", "").lower().split(",")
+    ]
+    if "connection" in headers and not all(_TOKEN.fullmatch(item) for item in options):
+        raise ValueError("invalid connection options")
+    if "upgrade" not in headers and "upgrade" not in options:
+        return "http"
+    if (
+        options.count("upgrade") == 1
+        and headers.get("upgrade", "").lower() == "websocket"
+    ):
+        return "websocket"
+    raise ValueError("invalid protocol upgrade")
 
 
 def _token(headers: Mapping[str, str]) -> str:
@@ -214,9 +274,8 @@ def _inject(headers: dict[str, str], key: str) -> dict[str, str]:
     return updated
 
 
-async def _body(reader: asyncio.StreamReader, headers: Mapping[str, str]) -> bytes:
-    length = int(headers.get("content-length", "0") or 0)
-    if length < 0 or length > BODY_LIMIT:
+async def _body(reader: asyncio.StreamReader, length: int) -> bytes:
+    if length > BODY_LIMIT:
         raise ValueError("body too large")
     return await reader.readexactly(length) if length else b""
 
@@ -240,11 +299,10 @@ async def _connect(
 
 
 async def _copy_response(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    headers: Mapping[str, str],
 ) -> None:
-    header = await reader.readuntil(b"\r\n\r\n")
-    _, headers = _parse(b"HTTP/1.1 200 OK\r\n" + header.split(b"\r\n", 1)[1])
-    writer.write(header)
     if headers.get("transfer-encoding", "").lower() == "chunked":
         while True:
             line = await reader.readuntil(b"\r\n")
@@ -266,10 +324,6 @@ async def _tunnel(
     right_reader: asyncio.StreamReader,
     right_writer: asyncio.StreamWriter,
 ) -> None:
-    header = await right_reader.readuntil(b"\r\n\r\n")
-    left_writer.write(header)
-    await left_writer.drain()
-
     async def copy(source: asyncio.StreamReader, dest: asyncio.StreamWriter) -> None:
         while data := await source.read(CHUNK_SIZE):
             dest.write(data)
