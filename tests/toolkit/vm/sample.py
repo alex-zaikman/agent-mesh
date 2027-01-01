@@ -45,8 +45,8 @@ with subprocess.Popen(
         0,
     )
     call("notifications/initialized", {})
-    [tool] = call("tools/list", {}, 1)["tools"]
-    assert tool["name"] == "send_message"
+    tools = {tool["name"] for tool in call("tools/list", {}, 1)["tools"]}
+    assert tools == {"send_message", "ask"}
     args = {
         "action": "result",
         "payload": payload,
@@ -56,7 +56,7 @@ with subprocess.Popen(
 
     def send(arguments, number):
         return call(
-            "tools/call", {"name": tool["name"], "arguments": arguments}, number
+            "tools/call", {"name": "send_message", "arguments": arguments}, number
         )
 
     stale = send(dict(args, in_reply_to=str(uuid4())), 2)
