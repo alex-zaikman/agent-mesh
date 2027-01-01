@@ -20,7 +20,8 @@ from tachles.runtimes.harness.api import Command, Launch, TurnResult
 from tachles.runtimes.harness.native import Gate, Report, app_server
 from tachles.runtimes.launch import Child
 from tachles.runtimes.lifecycle import join_shutdown
-from tachles.telemetry import instruments, names
+from tachles.telemetry import names
+from tachles.telemetry.usage import report
 
 logger = logging.getLogger(__name__)
 type Observer = Callable[[DeliveryContext, str], None]
@@ -76,22 +77,6 @@ async def invoke(child: Child, data: bytes) -> bytes:
             await asyncio.gather(drain(stdout), child.stop(process))
 
         await join_shutdown(asyncio.create_task(cleanup()))
-
-
-def record_usage(agent: str, result: TurnResult) -> None:
-    span = trace.get_current_span()
-    for direction, value, attribute in (
-        ("input", result.usage.get("input_tokens"), names.INPUT),
-        ("output", result.usage.get("output_tokens"), names.OUTPUT),
-        ("cached", result.usage.get("cached_input_tokens"), names.CACHED),
-    ):
-        if value is not None:
-            span.set_attribute(attribute, value)
-            instruments.counter(names.TOKENS).add(
-                value, {names.AGENT: agent, names.DIRECTION: direction}
-            )
-    if result.cost is not None:
-        span.set_attribute(names.COST, result.cost)
 
 
 class Runner:
@@ -151,7 +136,10 @@ class Runner:
                 raise HarnessResumeError("session restoration failed") from None
             raise RuntimeError("harness turn failed") from None
         if self.approval is None:
-            record_usage(self.launch.name, result)
+            span = trace.get_current_span()
+            report(span, self.launch.name, result.usage)
+            if result.cost is not None:
+                span.set_attribute(names.COST, result.cost)
         updated = self.sessions | {key: result.session}
         self._save(updated)
         self.sessions = updated
