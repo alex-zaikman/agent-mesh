@@ -64,29 +64,30 @@ class Response:
     writes: int | None = None
     calls: Counter[str] = field(default_factory=Counter)
     aliases: dict[str, tuple[str, int]] = field(default_factory=dict, repr=False)
-    partial: bool = False
+    usage_gap: bool = False
+    tool_gap: bool = False
 
     def finish(self, raw: dict[str, Any]) -> None:
         values = tokens(raw)
         details = raw.get("input_tokens_details", {})
         if not isinstance(details, dict):
-            self.partial = True
+            self.usage_gap = True
             details = {}
         cached = details.get("cached_tokens")
         if cached is not None:
             values.update(tokens({CACHED_INPUT: cached}))
         writes = raw.get(CACHE_CREATION)
         if CACHE_CREATION in raw and not measurement(writes):
-            self.partial = True
+            self.usage_gap = True
             writes = None
         if self.usage is not None:
             for key, _, _ in DIRECTIONS:
                 if self.usage.get(key) != values.get(key):
                     self.disputed.add(key)
-            self.partial |= bool(self.disputed) or self.writes != writes
+            self.usage_gap |= bool(self.disputed) or self.writes != writes
             return
         self.usage, self.writes = values, writes
-        self.partial |= (
+        self.usage_gap |= (
             INPUT_TOKENS not in values
             or OUTPUT_TOKENS not in values
             or (
@@ -95,17 +96,21 @@ class Response:
         )
 
     @property
-    def incomplete(self) -> bool:
-        return self.partial or self.usage is None
+    def tools_complete(self) -> bool:
+        return self.usage is not None and not self.tool_gap
+
+    @property
+    def partial(self) -> bool:
+        return self.usage_gap or not self.tools_complete
 
     def attributes(self, ordinal: int) -> dict[str, str | int | bool]:
         fields: dict[str, str | int | bool] = {
             names.PROVIDER: self.provider,
             names.TRANSPORT: self.transport,
             names.ORDINAL: ordinal,
-            names.PARTIAL: self.incomplete,
+            names.PARTIAL: self.partial,
         }
-        if self.calls or not fields[names.PARTIAL]:
+        if self.calls or self.tools_complete:
             fields[names.TOOLS] = self.calls.total()
         for kind, count in self.calls.items():
             fields[f"{names.TOOLS}.{kind}"] = count
@@ -142,7 +147,7 @@ class Observations:
 
     def tool(self, response: Response, item: dict[str, Any]) -> int | None:
         if not isinstance(item, dict) or not isinstance(kind := item.get("type"), str):
-            response.partial = True
+            response.tool_gap = True
             return None
         if kind not in CALLS:
             if kind not in {
@@ -154,7 +159,7 @@ class Observations:
                 "compaction",
                 "refusal",
             } and not kind.endswith(("_output", "_result")):
-                response.partial = True
+                response.tool_gap = True
             return None
         try:
             ids = {
@@ -163,27 +168,27 @@ class Observations:
                 if item.get(k) is not None
             }
         except ValueError:
-            response.partial = True
+            response.tool_gap = True
             return None
         known = {response.aliases[i] for i in ids if i in response.aliases}
         if not ids or len(known) > 1:
-            response.partial = True
+            response.tool_gap = True
             return None
         new_call = not known
         if known:
             previous, ordinal = known.pop()
             if previous != kind:
-                response.partial = True
+                response.tool_gap = True
                 return None
         elif response.usage is not None:
-            response.partial = True
+            response.tool_gap = True
             return None
         else:
             ordinal = response.calls.total() + 1
         if response.usage is None:
             added = len(ids - response.aliases.keys())
             if self.tools + added > MAX_TOOLS:
-                response.partial = True
+                response.tool_gap = True
                 return None
             self.tools += added
             if new_call:
@@ -205,7 +210,7 @@ class Observations:
                     totals[key] += value
                 else:
                     missing.add(key)
-            if response.incomplete:
+            if response.partial:
                 incomplete_hosts.add(response.provider)
         for host, flags in self.contacts.items():
             contact = {names.PROVIDER: host, **flags}
@@ -253,7 +258,7 @@ class Events:
 
     def finish(self, usage: dict[str, Any]) -> None:
         response = self.current()
-        response.partial |= len(self.observed_calls) != response.calls.total()
+        response.tool_gap |= len(self.observed_calls) != response.calls.total()
         response.finish(usage)
         self.active = None
 
@@ -297,7 +302,7 @@ class Events:
             for item in items:
                 self.observe_tool(item)
         else:
-            response.partial = True
+            response.tool_gap = True
         self.finish(payload.get("usage") or {})
 
 

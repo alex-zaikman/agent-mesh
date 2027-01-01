@@ -51,7 +51,7 @@ async def test_rejection_survives_success_and_guest_outcome(
     tmp_path, monkeypatch, recording, status, outcome, reason
 ):
     async with vm_team(tmp_path, monkeypatch) as (source, _, guest, peer):
-        guest.paths.insert(0, "/responses")
+        guest.paths *= 2
         peer.responses.extend([http_response(b"{}", status=404), RESPONSE])
         guest.exit = status
         guest.reply = False
@@ -199,7 +199,7 @@ def test_actual_otlp_has_correlated_redacted_events():
     assert names.INPUT not in gap
     export.assert_turn_metrics(batches)
     assert log_records(batches)
-    assert "provider proxy denied request" in result.stderr
+    assert "provider proxy denied a request" in result.stderr
     for marker in REDACTION_MARKERS:
         assert marker not in result.stderr
         assert all(

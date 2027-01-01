@@ -76,7 +76,7 @@ class Exchange:
         except Exception:  # noqa: BLE001 - observation must never interrupt forwarding
             self.owner.gap(self.host)
             if self.decoder.events.active is not None:
-                self.decoder.events.active.partial = True
+                self.decoder.events.active.tool_gap = True
             self.release(self.decoder)
 
     def release(self, decoder: Decoder) -> None:

@@ -17,7 +17,7 @@ from tachles.spawner import SpawnContract, open_mesh
 from tachles.spawner.microvm import MicroVM
 from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD
-from tests.toolkit.provider import http_response, provider_peer
+from tests.toolkit.provider import OK, ProviderPeer, http_response
 from tests.toolkit.servers import pinned
 
 SECRET = "provider-key-canary"
@@ -173,7 +173,10 @@ async def local_vm(tmp_path, monkeypatch, provider):
         disk.parent.mkdir()
         disk.touch()
 
-    async with provider_peer() as peer:
+    peer = ProviderPeer(OK)
+    async with await asyncio.start_server(peer.serve, "127.0.0.1", 0) as server:
+        peer.listener = server
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         with monkeypatch.context() as patch:
             patch.setattr(
                 import_module("tachles.spawner.microvm"), "host_id", lambda: "local"
@@ -184,7 +187,7 @@ async def local_vm(tmp_path, monkeypatch, provider):
             patch.setattr(
                 proxy,
                 "production_upstreams",
-                lambda: {OPENAI_HOST: proxy.loopback_upstream(peer.url)},
+                lambda: {OPENAI_HOST: proxy.loopback_upstream(url)},
             )
 
             def factory(name):

@@ -10,6 +10,7 @@ from websockets.frames import OP_PING, Frame
 from tachles.contract.relay import ANTHROPIC_HOST, OPENAI_HOST
 from tachles.credentials.framing import Exchange
 from tachles.credentials.observations import (
+    JSON,
     MAX_BYTES,
     MAX_ID,
     MAX_MESSAGE,
@@ -32,7 +33,7 @@ from tests.toolkit.provider import (
 
 pytest_plugins = ["tests.toolkit.telemetry"]
 
-UPGRADE = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+UPGRADE = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
 CREATED = b'{"type":"response.created","response":{"id":"one"}}'
 ITEM = b'{"type":"response.output_item.done","item":{"type":"function_call","id":"item","call_id":"call"}}'
 FINAL = b'{"type":"response.completed","response":{"id":"one","usage":{"input_tokens":11,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}},"output":[{"type":"function_call","call_id":"call"}]}}'
@@ -234,6 +235,47 @@ async def test_conflicting_final_keeps_first_measurement_and_reports_gap(recordi
     assert {
         p.attributes[names.DIRECTION]: p.value for p in recording.points(names.TOKENS)
     } == {"input": 11, "output": 2, "cached": 4}
+
+
+@pytest.mark.parametrize(
+    ("output", "usages", "expected"),
+    [
+        ([{"type": "message"}], [None], {names.TOOLS: 0}),
+        (
+            [],
+            [
+                {"input_tokens": 3, "output_tokens": 0},
+                {"input_tokens": 4, "output_tokens": 0},
+            ],
+            {names.TOOLS: 0, names.INPUT: 3, names.OUTPUT: 0},
+        ),
+        ([{"type": "future_call"}], [None], {}),
+    ],
+    ids=["missing-usage", "disputed-input", "unclassified-output"],
+)
+async def test_tool_coverage_is_independent_of_usage(
+    output, usages, expected, recording
+):
+    wires = [
+        http_response(
+            json.dumps({"id": "one", "output": output, "usage": usage}).encode()
+        )
+        for usage in usages
+    ]
+    async with observed_proxy(OPENAI_HOST, *wires) as (obs, request):
+        for wire in wires:
+            assert await request() == wire
+    with ot.operation("attempt") as span:
+        obs.export(span, "worker")
+    (attempt,) = recording.matching("attempt")
+    (response,) = [e for e in attempt.events if e.name == names.RESPONSE]
+    assert response.attributes == {
+        names.PROVIDER: OPENAI_HOST,
+        names.TRANSPORT: JSON,
+        names.ORDINAL: 1,
+        names.PARTIAL: True,
+        **expected,
+    }
 
 
 async def test_missing_id_does_not_invent_a_tool_count():
