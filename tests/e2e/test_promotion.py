@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from tests.toolkit.promotion import (
+    LINKED_EXAMPLES,
+    check_links,
     check_run,
     github_release,
     identity,
@@ -20,7 +22,9 @@ from tests.toolkit.promotion import (
 )
 from tests.toolkit.rehearsal import (
     COMMIT,
+    IMAGE,
     PROJECT,
+    REPOSITORY,
     RUN,
     SOURCE,
     WHEEL,
@@ -28,6 +32,7 @@ from tests.toolkit.rehearsal import (
     api_response,
     backup,
     inventory,
+    pinned_readme,
     prepare,
     qualify_sample,
 )
@@ -231,3 +236,24 @@ class TestPromotion:
         assert "Missing qualification evidence:" in result.stderr
         assert "sample.py::test_absent" in result.stderr
         assert "absent.py" in result.stderr
+
+    def test_readme_pinned_to_the_checkout_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        readme = pinned_readme(tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        check_links(readme, REPOSITORY)
+
+    @pytest.mark.parametrize(
+        "path", [LINKED_EXAMPLES[0], IMAGE], ids=["example", "image"]
+    )
+    def test_file_changed_after_its_pin_blocks_release(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        readme = pinned_readme(tmp_path)
+        (tmp_path / path).write_text("changed")
+        monkeypatch.chdir(tmp_path)
+
+        with pytest.raises(ValueError, match="Stale link"):
+            check_links(readme, REPOSITORY)

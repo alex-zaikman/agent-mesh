@@ -12,13 +12,15 @@ from zipfile import ZipFile
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tests.toolkit.promotion import digest, record
+from tests.toolkit.promotion import LINKED_EXAMPLES, digest, record
 
 PROJECT = {"name": "demo", "version": "1.0.0"}
 COMMIT = "a" * 40
 RUN = "101"
 WHEEL = "demo-1.0.0-py3-none-any.whl"
 SOURCE = "demo-1.0.0.tar.gz"
+REPOSITORY = "owner/demo"
+IMAGE = "assets/banner.png"
 
 
 def prepare(root: Path) -> dict:
@@ -26,6 +28,32 @@ def prepare(root: Path) -> dict:
     for name in (WHEEL, SOURCE):
         (root / name).write_bytes(name.encode())
     return record(root, PROJECT, COMMIT, RUN, build=True)
+
+
+def pinned_readme(root: Path) -> str:
+    """Commit the files a README links in `root` and return a README pinning them."""
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+            + ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=", *args],
+            cwd=root,
+            text=True,
+        )
+
+    for path in (*LINKED_EXAMPLES, IMAGE):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(path)
+    git("init", "--quiet")
+    git("add", ".")
+    git("commit", "--quiet", "--message", "pin")
+    commit = git("rev-parse", "HEAD").strip()
+    examples = "".join(
+        f"[example](https://github.com/{REPOSITORY}/blob/{commit}/{path})\n"
+        for path in LINKED_EXAMPLES
+    )
+    image = f"https://raw.githubusercontent.com/{REPOSITORY}/{commit}/{IMAGE}"
+    return f"![banner]({image})\n{examples}"
 
 
 def backup(root: Path) -> Path:

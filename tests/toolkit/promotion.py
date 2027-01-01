@@ -312,18 +312,24 @@ def public_install(project: dict) -> None:
                 require("HELLO" in output, "Missing reply")
 
 
+LINKED_EXAMPLES = (
+    "src/tachles/spawner/demo.py",
+    "examples/request_reply.py",
+    "examples/team.py",
+)
+
+
 def check_links(readme: str, repository: str) -> None:
-    """Only publish immutable examples already present in main history."""
-    base = re.escape(f"https://github.com/{repository}/blob/")
-    for path in (
-        "src/tachles/spawner/demo.py",
-        "examples/request_reply.py",
-        "examples/team.py",
-    ):
-        link = re.search(base + r"([0-9a-f]{40})/" + re.escape(path) + r"\)", readme)
+    """Only publish immutable examples and images already present in main history."""
+    blob = re.escape(f"https://github.com/{repository}/blob/")
+    raw = re.escape(f"https://raw.githubusercontent.com/{repository}/")
+    links = re.findall(raw + r"([0-9a-f]{40})/([^\s\")]+)", readme)
+    for path in LINKED_EXAMPLES:
+        link = re.search(blob + r"([0-9a-f]{40})/" + re.escape(path) + r"\)", readme)
         if not link:
             raise ValueError(f"Missing immutable link to {path}")
-        commit = link[1]
+        links.append((link[1], path))
+    for commit, path in links:
         subprocess.run(
             ["git", "merge-base", "--is-ancestor", commit, "HEAD"], check=True
         )
