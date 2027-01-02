@@ -96,14 +96,27 @@ def issue_identity(directory: Path) -> UUID:
         mesh = uuid4()
     _append(directory / ISSUED, mesh.bytes)
     _write(directory / IDENTITY, mesh.bytes)
+    # Replacement starts inactive even if a retired generation left its marker.
+    (directory / ACTIVE).unlink(missing_ok=True)
     return mesh
 
 
 def retire_identity(directory: Path) -> UUID:
     """Retire the current generation so it cannot become current again."""
-    mesh = mesh_identity(directory)
-    _append(directory / RETIRED, mesh.bytes)
-    (directory / IDENTITY).unlink()
+    issued = _uuids(directory / ISSUED)
+    if not issued:
+        raise ServerStartError("missing or invalid mesh identity")
+    mesh = issued[-1]
+    retired = _uuids(directory / RETIRED)
+    identity = directory / IDENTITY
+    if identity.exists():
+        if _read_uuid(identity) != mesh:
+            raise ServerStartError("retired mesh identity")
+    elif mesh not in retired:
+        raise ServerStartError("missing or invalid mesh identity")
+    if mesh not in retired:
+        _append(directory / RETIRED, mesh.bytes)
+    identity.unlink(missing_ok=True)
     (directory / ACTIVE).unlink(missing_ok=True)
     return mesh
 

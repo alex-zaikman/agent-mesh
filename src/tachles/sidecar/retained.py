@@ -12,11 +12,14 @@ from pydantic import Field, ValidationError
 
 from tachles.bus.errors import BusError, PayloadTooLarge, Rejected, StreamFull
 from tachles.bus.history import Message, PositionChanged, TaskStream
+from tachles.contract.subjects import TASK_HISTORY_EMPTY, TASK_HISTORY_MARKER
 from tachles.sidecar.entries import Record
 from tachles.sidecar.history import Event, advance
 from tachles.sidecar.state import Task
 
 logger = logging.getLogger(__name__)
+_INVALID_HISTORY = "invalid task history"
+_UNCONFIRMED_WRITE = "task write unconfirmed"
 
 
 class Unavailable(RuntimeError):
@@ -77,6 +80,10 @@ class History:
         if self._invalid:
             raise Unavailable("invalid or truncated task history")
 
+    def _unconfirmed(self) -> Unavailable:
+        logger.warning("%s", _UNCONFIRMED_WRITE)
+        return Unavailable(_UNCONFIRMED_WRITE)
+
     def _apply(self, message: Message) -> None:
         replay = _Replay(self._views, self._branches, self._observed)
         self._stage(replay, message)
@@ -93,15 +100,13 @@ class History:
             prior = replay.views.get(key)
             if prior and prior.sequence >= message.sequence:
                 return
-            if record.previous != (prior.sequence if prior else 0):
+            if record.previous != (prior.sequence if prior else TASK_HISTORY_EMPTY):
                 raise ValueError("broken task chain")
             task = advance(key, prior.task if prior else None, record.event)
             if any(replay.branches.get(b, key) != key for b in task.branches):
                 raise ValueError("ambiguous branch")
-        except ValidationError as error:
-            self._invalidate("invalid task history", error)
-        except (ValueError, KeyError) as error:
-            self._invalidate("invalid task history", error)
+        except (ValidationError, ValueError, KeyError) as error:
+            self._invalidate(_INVALID_HISTORY, error)
         replay.observed = max(replay.observed, message.sequence)
         replay.branches.update(dict.fromkeys(task.branches, key))
         replay.views[key] = View(message.sequence, task)
@@ -112,7 +117,7 @@ class History:
         try:
             end, created = await self.stream.snapshot()
         except Rejected as error:
-            self._invalidate("invalid task history", error)
+            self._invalidate(_INVALID_HISTORY, error)
         self._bind(created, end, minimum)
         self._observed = max(self._observed, end)
         return end, created
@@ -132,10 +137,12 @@ class History:
         end, _created = await self._snapshot()
         replay = _Replay(dict(self._views), dict(self._branches), self._observed)
         try:
-            async for message in self.stream.read(max(self._cursor, 1), end):
+            async for message in self.stream.read(
+                max(self._cursor, TASK_HISTORY_MARKER), end
+            ):
                 self._stage(replay, message)
         except Rejected as error:
-            self._invalidate("invalid task history", error)
+            self._invalidate(_INVALID_HISTORY, error)
         live_end, _live_created = await self._snapshot()
         # A concurrent refresh may already have published a longer prefix.
         if end < self._cursor:
@@ -189,10 +196,8 @@ class History:
                     raise ValueError("broken task chain")
                 self._require_valid()
                 return record.write_id == pending.write_id
-        except ValidationError as error:
-            self._invalidate("invalid task history", error)
-        except (Rejected, ValueError, KeyError) as error:
-            self._invalidate("invalid task history", error)
+        except (Rejected, ValidationError, ValueError, KeyError) as error:
+            self._invalidate(_INVALID_HISTORY, error)
         self._require_valid()
         return None
 
@@ -203,7 +208,7 @@ class History:
 
     async def submit(self, key: UUID, prior: View | None, event: Event) -> bool:
         """Return true only to the live submitter of this exact write."""
-        previous = prior.sequence if prior else 0
+        previous = prior.sequence if prior else TASK_HISTORY_EMPTY
         recovered = await self._recover(key, event)
         if isinstance(recovered, bool):
             return recovered
@@ -266,7 +271,7 @@ class History:
         except PositionChanged:
             outcome = await self._reconcile(pending)
             if outcome is None:
-                raise Unavailable("task write unconfirmed")
+                raise self._unconfirmed()
             await self.refresh()
             return self._settle(pending, outcome)
         except StreamFull, PayloadTooLarge:
@@ -276,9 +281,9 @@ class History:
             try:
                 outcome = await self._reconcile(pending)
             except (BusError, Unavailable) as recover:
-                raise Unavailable("task write unconfirmed") from recover
+                raise self._unconfirmed() from recover
             if outcome is None:
-                raise Unavailable("task write unconfirmed") from error
+                raise self._unconfirmed() from error
             await self.refresh()
             return self._settle(pending, outcome)
         await self.refresh()

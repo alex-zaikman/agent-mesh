@@ -168,6 +168,36 @@ class TestHistory:
             with pytest.raises(Rejected, match="incomplete"):
                 await stream.position()
 
+    async def test_marker_bytes_on_a_task_subject_block_reopen(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            js = _jetstream(conn, HUNG_TEST_GUARD)
+            await provision(stream, 4096)
+            name = stream.subjects.stream
+            original = await js.stream_info(name)
+            await js.delete_stream(name)
+            await js.add_stream(original.config)
+            await js.publish(stream.subjects.task(uuid7()), stream.subjects.mesh.bytes)
+            with pytest.raises(Rejected, match="identity"):
+                await stream.position()
+
+    async def test_unbounded_history_blocks_reopen(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            js = _jetstream(conn, HUNG_TEST_GUARD)
+            name = stream.subjects.stream
+            original = await js.stream_info(name)
+            await js.delete_stream(name)
+            await js.add_stream(original.config.evolve(max_bytes=-1))
+            await js.publish(stream.subjects.marker, stream.subjects.mesh.bytes)
+            with pytest.raises(Rejected, match="unbounded"):
+                await stream.position()
+
     async def test_wrong_identity_blocks_reopen(self, jetstream: OpenJetStream) -> None:
         async with jetstream() as conn:
             stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)

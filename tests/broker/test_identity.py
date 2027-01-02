@@ -8,7 +8,9 @@ import pytest
 
 from tachles.broker.errors import ServerStartError
 from tachles.broker.ownership import (
+    ACTIVE,
     IDENTITY,
+    RETIRED,
     activate_generation,
     active_identity,
     initialize_identity,
@@ -19,18 +21,33 @@ from tachles.broker.ownership import (
 
 
 class TestIdentity:
-    def test_missing_identity_never_infers_first_use(self, tmp_path: Path) -> None:
+    def test_missing_directory_never_infers_first_use(self, tmp_path: Path) -> None:
         store = tmp_path / "broker"
         with pytest.raises(ServerStartError):
             mesh_identity(store)
         assert not store.exists()
+
+    def test_initialize_records_the_mesh_identity(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
         mesh = initialize_identity(store)
         assert mesh_identity(store) == mesh
+
+    def test_duplicate_initialize_is_rejected(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        initialize_identity(store)
         with pytest.raises(FileExistsError):
             initialize_identity(store)
+
+    def test_removed_identity_file_never_infers_first_use(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        initialize_identity(store)
         (store / IDENTITY).unlink()
         with pytest.raises(ServerStartError):
             mesh_identity(store)
+
+    def test_removed_directory_never_infers_first_use(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        initialize_identity(store)
         for path in store.iterdir():
             path.unlink()
         store.rmdir()
@@ -76,3 +93,34 @@ class TestIdentity:
         (store / IDENTITY).unlink()
         assert issue_identity(store) == mesh
         assert mesh_identity(store) == mesh
+
+    def test_interrupted_retirement_finishes_after_the_retired_record(
+        self, tmp_path: Path
+    ) -> None:
+        store = tmp_path / "broker"
+        first = initialize_identity(store)
+        activate_generation(store)
+        (store / RETIRED).write_bytes(first.bytes)
+        with pytest.raises(ServerStartError):
+            mesh_identity(store)
+        with pytest.raises(ServerStartError):
+            issue_identity(store)
+        assert retire_identity(store) == first
+        second = issue_identity(store)
+        assert second != first
+        assert activate_generation(store) == second
+        assert active_identity(store) == second
+
+    def test_interrupted_retirement_does_not_block_the_next_activation(
+        self, tmp_path: Path
+    ) -> None:
+        store = tmp_path / "broker"
+        first = initialize_identity(store)
+        activate_generation(store)
+        (store / RETIRED).write_bytes(first.bytes)
+        (store / IDENTITY).unlink()
+        second = issue_identity(store)
+        assert second != first
+        assert not (store / ACTIVE).exists()
+        assert activate_generation(store) == second
+        assert active_identity(store) == second

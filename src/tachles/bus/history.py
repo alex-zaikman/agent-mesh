@@ -21,10 +21,15 @@ from nats.js.errors import APIError, NotFoundError
 from tachles.bus.client import Connection, _absent, _call, _jetstream
 from tachles.bus.errors import WRONG_SEQUENCE, PayloadTooLarge, Rejected
 from tachles.bus.streams import _require_compatible_stream, header_size
-from tachles.contract.subjects import TaskSubjects
+from tachles.contract.subjects import (
+    TASK_HISTORY_EMPTY,
+    TASK_HISTORY_MARKER,
+    TaskSubjects,
+)
 
 # JetStream JSNoMessageFoundErr.
 _NO_MESSAGE = 10037
+_UNSAFE_HISTORY = "unsafe or incomplete task history"
 
 
 class PositionChanged(Rejected):
@@ -68,14 +73,14 @@ class TaskStream:
         """Return the verified end of history and the stream creation time."""
         info = await self._verified_info()
         if info.created is None:
-            raise Rejected("unsafe or incomplete task history")
+            raise Rejected(_UNSAFE_HISTORY)
         return info.state.last_seq, info.created
 
     async def _verified_info(self) -> StreamInfo:
         js = _jetstream(self.connection, self.timeout)
         info = await _call(js.stream_info(self.subjects.stream))
         self._require_retained(info)
-        marker = await _call(js.get_msg(self.subjects.stream, seq=1))
+        marker = await _call(js.get_msg(self.subjects.stream, seq=TASK_HISTORY_MARKER))
         if (
             marker.subject != self.subjects.marker
             or marker.data != self.subjects.mesh.bytes
@@ -152,12 +157,12 @@ class TaskStream:
         self._require_history_config(info.config)
         state = info.state
         if (
-            state.first_seq != 1
+            state.first_seq != TASK_HISTORY_MARKER
             or not state.messages
             or state.messages != state.last_seq
             or state.lost
         ):
-            raise Rejected("unsafe or incomplete task history")
+            raise Rejected(_UNSAFE_HISTORY)
 
     def _require_history_config(self, config: StreamConfig) -> None:
         if config.max_bytes is None or config.max_bytes <= 0:
@@ -186,7 +191,7 @@ class TaskStream:
             or config.republish
             or config.persist_mode == PersistMode.ASYNC
         ):
-            raise Rejected("unsafe or incomplete task history")
+            raise Rejected(_UNSAFE_HISTORY)
 
     async def _empty(self) -> bool:
         """Return whether a compatible stream still lacks its identity marker."""
@@ -203,8 +208,10 @@ async def provision(stream: TaskStream, capacity: int) -> None:
         await _call(js.add_stream(stream._config(capacity)))
     elif not await stream._empty():
         raise Rejected("task history already exists")
-    seq = await stream._publish(stream.subjects.marker, 0, stream.subjects.mesh.bytes)
-    if seq != 1 or await stream.position() != 1:
+    seq = await stream._publish(
+        stream.subjects.marker, TASK_HISTORY_EMPTY, stream.subjects.mesh.bytes
+    )
+    if seq != TASK_HISTORY_MARKER or await stream.position() != TASK_HISTORY_MARKER:
         raise Rejected("unexpected initial history")
 
 

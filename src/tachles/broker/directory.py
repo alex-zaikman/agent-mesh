@@ -496,30 +496,34 @@ def task_authorization(
                 guard.user, guard.password, access, (), (f"{guard.inbox_prefix}.>",), ()
             )
         )
+    return _authorization_block(users)
+
+
+def _authorization_block(users: Iterator[str] | list[str]) -> tuple[str, ...]:
     return ("authorization {", "  users: [", *users, "  ]", "}")
 
 
 def _authorization(state: _State) -> Iterator[str]:
     if state.operator_password is None and not state.users:
         return
-    yield "authorization {"
-    yield "  users: ["
+    users: list[str] = []
     if state.operator_password is not None:
-        yield from _operator(state.operator_password, state.adapters)
+        users.extend(_operator(state.operator_password, state.adapters))
     for adapter in state.adapters:
         c = adapter.credential
-        yield from _user(
-            c.user,
-            c.password,
-            adapter.bucket.permissions(),
-            (),
-            (f"{c.inbox_prefix}.>",),
-            (),
+        users.extend(
+            _user(
+                c.user,
+                c.password,
+                adapter.bucket.permissions(),
+                (),
+                (f"{c.inbox_prefix}.>",),
+                (),
+            )
         )
     for user in state.users:
-        yield from _agent(user)
-    yield "  ]"
-    yield "}"
+        users.extend(_agent(user))
+    yield from _authorization_block(users)
 
 
 def _operator(password: str, adapters: tuple[Adapter, ...]) -> Iterator[str]:

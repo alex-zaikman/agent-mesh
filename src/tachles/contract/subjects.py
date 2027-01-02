@@ -22,6 +22,8 @@ ONE_TOKEN = "*"
 REST = ">"
 AGENT_PREFIX = "agent"
 MESH_STREAM = "TACHLES"
+TASK_HISTORY_MARKER = 1
+TASK_HISTORY_EMPTY = 0
 
 
 def stream_subjects(roots: Sequence[str]) -> list[str]:

@@ -26,7 +26,7 @@ from tachles.bus.errors import (
     Timeout,
 )
 from tachles.bus.history import TaskStream, provision, reopen
-from tachles.contract.subjects import TaskSubjects
+from tachles.contract.subjects import TaskSubjects, agent_subject
 from tachles.sidecar.entries import Admit
 from tachles.sidecar.retained import History, Unavailable, Write
 from tests.toolkit.broker_relay import BrokerRelay
@@ -881,6 +881,112 @@ class TestRetained:
             first, message = first_claim(opening())
             assert await History(stream).submit(message.task_id, None, first)
 
+    async def test_lost_marker_ack_leaves_reopenable_history(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as observer,
+        ):
+            stream = TaskStream(conn, subjects, ACK_TIMEOUT)
+            observe = TaskStream(observer, subjects, HUNG_TEST_GUARD)
+            relay.drop_publish = f"HPUB {subjects.marker} ".encode()
+            with pytest.raises(Timeout):
+                await provision(stream, HISTORY_BYTES)
+            assert relay.drop_publish is None
+            await reopen(observe)
+            assert await observe.position() == 1
+            with pytest.raises(Rejected, match="already exists"):
+                await provision(stream, HISTORY_BYTES)
+            first, message = first_claim(opening())
+            assert await History(observe).submit(message.task_id, None, first)
+
+    async def test_write_on_the_wrong_task_subject_invalidates_history(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            first, message = first_claim(opening())
+            other = uuid7()
+            raw = Write(
+                task_id=message.task_id,
+                previous=0,
+                write_id=uuid7(),
+                event=first,
+            )
+            await _jetstream(conn, HUNG_TEST_GUARD).publish(
+                stream.subjects.task(other), raw.model_dump_json().encode()
+            )
+            with pytest.raises(Unavailable):
+                await History(stream).lookup(message.task_id)
+
+    async def test_two_tasks_claiming_one_branch_invalidate_history(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            history = History(stream)
+            branch = uuid7()
+            first, message = first_claim(opening())
+            assert await history.submit(message.task_id, None, first)
+            current = await history.lookup(message.task_id)
+            assert current is not None
+            fact = published(message)
+            assert await history.submit(message.task_id, current, fact)
+            ready = await history.lookup(message.task_id)
+            assert ready is not None
+            admission = Admit.decide(
+                ready.task,
+                incoming(message),
+                ready.task.sends[fact.key],
+                WORKER.name,
+                branch,
+            )
+            assert await history.submit(message.task_id, ready, admission)
+            other, rival = first_claim(opening())
+            assert await history.submit(rival.task_id, None, other)
+            current = await history.lookup(rival.task_id)
+            assert current is not None
+            fact = published(rival)
+            assert await history.submit(rival.task_id, current, fact)
+            ready = await history.lookup(rival.task_id)
+            assert ready is not None
+            stolen = Admit.decide(
+                ready.task,
+                incoming(rival),
+                ready.task.sends[fact.key],
+                WORKER.name,
+                branch,
+            )
+            raw = Write(
+                task_id=rival.task_id,
+                previous=ready.sequence,
+                write_id=uuid7(),
+                event=stolen,
+            )
+            await stream.append(
+                rival.task_id, ready.sequence, raw.model_dump_json().encode()
+            )
+            with pytest.raises(Unavailable):
+                await History(stream).branch(branch)
+
+    async def test_unobserved_branch_is_unavailable(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            history = History(stream)
+            first, message = first_claim(opening())
+            assert await history.submit(message.task_id, None, first)
+            with pytest.raises(Unavailable, match="branch not yet observed"):
+                await history.branch(uuid7())
+
     async def test_authenticated_restart_rebuilds_from_broker_only(
         self, tmp_path: Path
     ) -> None:
@@ -955,6 +1061,7 @@ class TestRetained:
             "update",
             "marker",
             "create",
+            "agent",
         ],
     )
     async def test_guard_cannot_administer_task_history(
@@ -970,6 +1077,7 @@ class TestRetained:
             "update": f"$JS.API.STREAM.UPDATE.{subjects.stream}",
             "marker": subjects.marker,
             "create": f"$JS.API.STREAM.CREATE.{subjects.stream}",
+            "agent": agent_subject("worker"),
         }[subject]
         async with mesh_server(config, users, managed=True) as server:
             async with signed_in(server, operator) as conn:
