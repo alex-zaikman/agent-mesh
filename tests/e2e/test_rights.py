@@ -236,18 +236,29 @@ class TestRights:
             request.delegates[manager.name] = presets.request_reply()
             wake = await transfer(a, b, request, SOURCE, manager, [])
             denied = await b.reserve(
-                reply(wake, Delegation(delegate_to="absent")), manager, lambda: True
+                reply(wake, Delegation(delegate_to="absent")),
+                manager,
+                lambda: True,
+                attempt=wake.delivery_attempt,
             )
             assert_refused(denied.receipt, Reason.PERMISSION)
             mutation = creation(b, roster[manager.name], wake, "absent")
             with pytest.raises(ValueError, match="creation unavailable"):
                 await mutation.reserve(5)
             allowed = await b.reserve(
-                reply(wake, Delegation(delegate_to="peer")), manager, lambda: True
+                reply(wake, Delegation(delegate_to="peer")),
+                manager,
+                lambda: True,
+                attempt=wake.delivery_attempt,
             )
             assert isinstance(allowed, Reserved)
             roster[manager.name] = uuid7()
-            refused = await b.reserve(reply(wake, Kind.RESULT), manager, lambda: True)
+            refused = await b.reserve(
+                reply(wake, Kind.RESULT),
+                manager,
+                lambda: True,
+                attempt=wake.delivery_attempt,
+            )
             assert_refused(refused.receipt, Reason.PERMISSION)
 
     async def test_one_of_two_incompatible_replies_can_be_published(
@@ -256,8 +267,18 @@ class TestRights:
         async with guards(jetstream) as (a, b):
             root = await transfer(a, b, opening(), SOURCE, WORKER, [])
             replies = await asyncio.gather(
-                a.reserve(reply(root, Kind.RESULT), WORKER, lambda: True),
-                b.reserve(reply(root, Kind.UPDATE), WORKER, lambda: True),
+                a.reserve(
+                    reply(root, Kind.RESULT),
+                    WORKER,
+                    lambda: True,
+                    attempt=root.delivery_attempt,
+                ),
+                b.reserve(
+                    reply(root, Kind.UPDATE),
+                    WORKER,
+                    lambda: True,
+                    attempt=root.delivery_attempt,
+                ),
             )
             (winner,) = [r for r in replies if isinstance(r, Reserved)]
             (loser,) = [r for r in replies if isinstance(r, Sent)]
