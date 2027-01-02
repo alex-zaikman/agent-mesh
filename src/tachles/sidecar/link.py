@@ -333,11 +333,7 @@ class AgentLink:
 
     def owes_reply(self, wake: Received) -> bool:
         """Tell whether a finished turn left its offered reply actions unused."""
-        return (
-            self.reply_required
-            and bool(wake.actions)
-            and not self._tasks.answered(self._contract.name, wake)
-        )
+        return self.reply_required and self._tasks.owes_reply(self.name, wake)
 
     def abandon(self, wake: Received) -> None:
         self._tasks.abandon(wake)

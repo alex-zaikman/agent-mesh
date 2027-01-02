@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -10,6 +11,14 @@ from uuid import UUID
 from tachles.spawner import HarnessConfig, Launch
 from tachles.spawner.declare import RESULT_APPENDIX
 from tests.toolkit.mcpprocess import shim_parameters
+
+
+async def wait_for_ask_error(workspace: Path) -> str:
+    """Read the scripted CLI's completed ask error."""
+    marker = workspace / "ask-error"
+    while not marker.exists() or not (detail := marker.read_text()):
+        await asyncio.sleep(0)
+    return detail
 
 
 def cli_launch(root: Path) -> Launch:

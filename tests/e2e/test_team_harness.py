@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from time import time
 
 import pytest
 
 from tachles import AskError, Team, ask, claude, codex, cursor
+from tachles.contract.conversation import Budget
 from tachles.database.tasks import JOURNAL_DIRECTORY
 from tachles.runtimes.harness.claude import ClaudeCode
 from tachles.runtimes.harness.codex import Codex
 from tachles.runtimes.harness.cursor import Cursor
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.declare import HarnessMember
-from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.clock import EpochClock, loop_clock
+from tests.toolkit.handlers import Hold, wait_for_request
+from tests.toolkit.harnesses import Harnesses, wait_for_ask_error
 
 REVERSE = "drawer"
 REVERSED = "reward"
@@ -142,6 +147,57 @@ class TestTeamHarness:
             )
         finally:
             await team.close()
+
+    @pytest.mark.parametrize("request_text", ["silent", "error"])
+    async def test_unanswered_claim_releases_the_harness_wait(
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        request_text: str,
+    ) -> None:
+        scripted_clis(tmp_path, monkeypatch, Codex.command)
+        home = tmp_path / "team"
+        team = Team("factory", home=home, transcript=True, clock=EpochClock(time()))
+        team.add("lead", codex("dispatch:developer"), peers=["developer"])
+        team.entry("lead")
+        held = Hold[str]()
+        processed = asyncio.Event()
+
+        @team.agent(peers=["lead", "busy"])
+        async def developer(text: str) -> None:
+            if text == "park":
+                await ask("busy", text)
+                raise RuntimeError("parked turn failed")
+            processed.set()
+            if text == "error":
+                raise RuntimeError("claimed turn failed")
+
+        @team.agent(peers=["developer"])
+        async def busy(text: str) -> str:
+            await held(text)
+            return text
+
+        budget = Budget(timeout=5)
+
+        async def check_host() -> None:
+            with pytest.raises(AskError, match=f"developer {NoticeKind.TURN_FAILED}"):
+                await team.ask(f"ask:{request_text}", budget=budget)
+
+        async with team, asyncio.TaskGroup() as group:
+            await team.place("delegate:park")
+            await held.entered.wait()
+            with loop_clock() as clock:
+                group.create_task(check_host())
+                await wait_for_request(capsys, "developer", request_text)
+                held.release.set()
+                await processed.wait()
+                clock.advance(budget.timeout)
+                assert (
+                    await wait_for_ask_error(home / "lead" / "work")
+                    == NoticeKind.TURN_FAILED
+                )
 
     async def test_harness_entry_result_is_the_host_reply(
         self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

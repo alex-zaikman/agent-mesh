@@ -165,12 +165,14 @@ class TestTeamMicroVM:
                 transcript=True,
             )
             start = asyncio.Event()
+            handled: list[str] = []
             held = Hold[str]()
 
             @team.entry
             @team.agent(peers=["worker", "busy"])
             async def lead(target: str) -> str | None:
                 await start.wait()
+                handled.append(target)
                 if target == "failure":
                     raise RuntimeError("handler bug")
                 if target == "silent":
@@ -202,6 +204,8 @@ class TestTeamMicroVM:
                     await peer.started.get()
                     clock.advance(budget.timeout)
                     assert await peer.deleted.get() == await peer.created.get()
+
+            assert handled == [placed, *queued, requested]
 
     async def test_placed_handler_observes_guest_interruption_without_a_host_ask(
         self, managed_broker: Path, tmp_path: Path

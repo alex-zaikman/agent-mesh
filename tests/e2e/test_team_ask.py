@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from tachles.contract.conversation import Budget
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner import presets
 from tests.toolkit.clock import EpochClock
-from tests.toolkit.handlers import Hold
+from tests.toolkit.handlers import Hold, wait_for_request
 
 
 def team_ask_graph(*, transcript: bool = False) -> Team:
@@ -384,6 +385,55 @@ class TestTeamAsk:
                 asking.cancel()
                 await asyncio.gather(asking, return_exceptions=True)
             await team.close()
+
+    async def test_claims_during_a_claimed_wait_run_in_order_after_an_ask_error(
+        self,
+        managed_broker: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        team = Team("factory", transcript=True)
+        first, second = Hold[str](), Hold[str]()
+        handled: list[str] = []
+
+        @team.entry
+        @team.agent(peers=["busy"])
+        async def lead(task: str) -> str:
+            handled.append(task)
+            if task in ("first", "second"):
+                return await ask("busy", task)
+            if task == "failure":
+                raise AskError("private detail")
+            return task
+
+        @team.agent(peers=["lead"])
+        async def busy(task: str) -> str:
+            hold = first if task == "first" else second
+            await hold(task)
+            return task
+
+        async with team, asyncio.TaskGroup() as group:
+            await team.place("first")
+            await first.entered.wait()
+            await team.place("second")
+            await wait_for_request(capsys, "lead", "second")
+            await team.place("failure")
+            await wait_for_request(capsys, "lead", "failure")
+            first.release.set()
+            await second.entered.wait()
+            reply = group.create_task(team.ask("third"))
+            await wait_for_request(capsys, "lead", "third")
+            second.release.set()
+            assert await reply == "third"
+
+        assert handled == ["first", "second", "failure", "third"]
+        assert caplog.record_tuples == [
+            (
+                "tachles.spawner.declare",
+                logging.WARNING,
+                "Claimed handler failed (AskError)",
+            )
+        ]
 
     async def test_lone_agent_answers_without_an_entry(
         self, managed_broker: Path

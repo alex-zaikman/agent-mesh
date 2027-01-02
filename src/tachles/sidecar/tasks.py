@@ -821,6 +821,10 @@ class Tasks:
             except Exception:  # noqa: BLE001 - an observer cannot stop delivery
                 logger.warning("message observer failed")
 
+    def owes_reply(self, recipient: str, message: Received) -> bool:
+        """Check for unused reply actions. Delegating is not a reply."""
+        return bool(message.actions) and not self.answered(recipient, message)
+
     def answered(self, recipient: str, message: Received) -> bool:
         """Tell whether `recipient` replied to `message`. Delegating is not a reply."""
         task = self._tasks.get(message.task_id)

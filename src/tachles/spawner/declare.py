@@ -665,7 +665,8 @@ class Team:
                     pending = stashed.popleft()
                     with message_context(pending):
                         state = Turn(self, bridge, pending, stashed)
-                        await self._run_turn(member, state, pending.payload)
+                        failure = await self._run_turn(member, state, pending.payload)
+                        self._finish_claim(member, pending, failure)
                 if error is not None:
                     raise error
             finally:
@@ -684,9 +685,6 @@ class Team:
             try:
                 result = await handler(text)
                 if result is None:
-                    # Only the original wake gets the guard's reply check.
-                    if isinstance(delivery, Received) and delivery.actions:
-                        self._turn_failed(delivery.task_id, member.name, NO_REPLY)
                     return None
                 if not isinstance(result, str):
                     raise AskError(f"handler returned {type(result).__name__}")
@@ -698,12 +696,23 @@ class Team:
                 self._failed.set()
                 return error
             except Exception as error:  # noqa: BLE001 - finish other claims before re-raising the wake failure
-                if isinstance(delivery, Received):
-                    reason = type(error).__name__
-                    logger.warning("Claimed handler failed (%s)", reason)
-                    self._turn_failed(delivery.task_id, member.name, reason)
                 return error
         return None
+
+    def _finish_claim(
+        self, member: Member, delivery: Received, failure: Exception | None
+    ) -> None:
+        # The guard checks only its own wake. Release any waiting harness too.
+        mesh = self._mesh
+        if mesh is not None and mesh._tasks.owes_reply(member.name, delivery):
+            mesh._tasks.abandon(delivery)
+            if failure is None:
+                self._turn_failed(delivery.task_id, member.name, NO_REPLY)
+        if failure is not None:
+            reason = type(failure).__name__
+            logger.warning("Claimed handler failed (%s)", reason)
+            if not isinstance(failure, AskError):
+                self._turn_failed(delivery.task_id, member.name, reason)
 
     def _check_interruption(self, sent: SendReceipt, peer: str) -> None:
         event = self._interruptions.get(sent.operation_id)

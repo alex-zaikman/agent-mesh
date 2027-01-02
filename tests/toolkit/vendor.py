@@ -220,21 +220,25 @@ async def main(result_appendix: str) -> None:
                 action="result",
                 payload=reviewed,
             )
-        elif role.startswith("ask:"):
-            peer = role.removeprefix("ask:")
-            asked = await client.call_tool(
-                "ask", {"peer": peer, "payload": wake["payload"], **parent}
-            )
-            if asked.is_error:
-                detail = asked.content[0].text if asked.content else "ask failed"
-                Path("ask-error").write_text(detail)
-                raise RuntimeError(detail)
-            assert asked.structured_content is not None
+        elif role.startswith(("ask:", "dispatch:")):
+            action, peer = role.split(":", 1)
+            payload = wake["payload"]
+            if action == "dispatch":
+                action, payload = payload.split(":", 1)
+            if action == "delegate":
+                await call(
+                    "send_message",
+                    **parent,
+                    action={"delegate_to": peer},
+                    payload=payload,
+                )
+                result = payload
+            elif action == "ask":
+                result = await ask_peer(client, peer, payload, parent)
+            else:
+                raise ValueError("unexpected action")
             receipt = await call(
-                "send_message",
-                **parent,
-                action="result",
-                payload=asked.structured_content["payload"],
+                "send_message", **parent, action="result", payload=result
             )
         elif role in ("worker", "owner"):
             match delivery["kind"]:

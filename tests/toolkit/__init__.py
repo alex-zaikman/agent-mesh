@@ -15,7 +15,6 @@ What to start with:
 | Host admission | `hub` for TLS and users, `admission` for the two physical host roles. |
 | Issued NATS permissions | `tests.broker.kit` on a real server. |
 | Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
-| Hold a Python handler or observe a Team request | `Hold` and `wait_for_request` in `handlers`. |
 | Hold a real broker delivery or observe broker exit | `broker_relay` in `tests.toolkit.meshes`. |
 | Sidecar Unix protocol with broker grants | e2e `sidecars` and `WirePeer`. |
 | Bridge requests against a sidecar socket | bridge `peer`. |
@@ -23,6 +22,8 @@ What to start with:
 | Broker start or stop failures | `idle_executable`, `silent_executable`, `stubborn_executable`. |
 | Installing or finding the pinned broker | `managed_broker` in `tests.toolkit.managed`. |
 | Task journal or credentials store | `journal_url`. |
+| Hold a Python handler or observe a Team request | `Hold` and `wait_for_request` in `handlers`. |
+| Scripted harnesses and their MCP ask failures | `Harnesses` and `wait_for_ask_error` in `harnesses`. |
 | Credential grants against OpenShell | credentials `harness`. |
 | Provider keys injected through the trusted proxy | `provider_peer`, recorded requests and guest socket helpers in `tests.toolkit.provider`. |
 | Live VM teardown and process exit | `tests.toolkit.vm.teardown` and `tests.toolkit.vm.check`. |
