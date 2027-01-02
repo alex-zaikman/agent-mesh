@@ -83,3 +83,21 @@ class TestHistory:
             await js.publish(stream.subjects.marker, uuid7().bytes)
             with pytest.raises(Rejected, match="identity"):
                 await stream.position()
+
+    @pytest.mark.parametrize(("delete", "purge"), [(False, True), (True, False)])
+    async def test_valid_marker_cannot_make_erasable_history_safe(
+        self, jetstream: OpenJetStream, delete: bool, purge: bool
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            js = _jetstream(conn, HUNG_TEST_GUARD)
+            name = stream.subjects.stream
+            original = await js.stream_info(name)
+            await js.delete_stream(name)
+            await js.add_stream(
+                original.config.evolve(deny_delete=delete, deny_purge=purge)
+            )
+            await js.publish(stream.subjects.marker, stream.subjects.mesh.bytes)
+            with pytest.raises(Rejected, match="unsafe"):
+                await stream.position()
