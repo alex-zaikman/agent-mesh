@@ -664,3 +664,114 @@ class TestRights:
             assert WORKER.name not in task.bindings
             retry = await recipient.reserve(request, SOURCE, lambda: True)
             assert isinstance(retry, Reserved)
+
+    async def test_stale_attempt_cannot_consume_a_grant(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        launch = uuid7()
+        roster = {SOURCE.name: uuid7(), WORKER.name: launch}
+        async with guards(jetstream) as (a, b):
+            a.roster = b.roster = roster
+            wake = await transfer(a, b, opening(), SOURCE, WORKER, [])
+            stale = Assignment.for_wake(launch, wake).model_copy(update={"attempt": 2})
+            right = Consumed(member=WORKER.name, assignment=stale)
+            assert not await b.consume(right, lambda: True)
+
+    async def test_opening_outside_the_roster_is_refused(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        source = SpawnContract(SOURCE.name, can_talk_to=[WORKER.name, "absent"])
+        roster = {SOURCE.name: uuid7(), WORKER.name: uuid7()}
+        async with guards(jetstream) as (host, _reader):
+            host.roster = roster
+            request = opening()
+            request.target = "absent"
+            refused = await host.reserve(request, source, lambda: True)
+            assert_refused(refused.receipt, Reason.PERMISSION)
+            assert await host.history.lookup(request.operation_id) is None
+
+    async def test_stale_management_wake_cannot_reserve_creation(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (a, b):
+            launch = uuid7()
+            a.authorities[WORKER.name] = worker_authority(launch)
+            b.authorities[WORKER.name] = worker_authority(launch)
+            wake = await transfer(a, b, opening(), SOURCE, WORKER, [])
+            stale = wake.model_copy(update={"delivery_attempt": 2})
+            with pytest.raises(ValueError, match="inactive wake"):
+                await creation(b, launch, stale, "one").reserve(5)
+
+    async def test_denied_approval_does_not_consume_the_right(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, reader):
+            launch = uuid7()
+            authority = worker_authority(launch)
+            host.authorities[WORKER.name] = authority
+            wake = await transfer(host, host, opening(), SOURCE, WORKER, [])
+            chat = LocalChat()
+            approvals = Approvals(chat, "owner", host.approval_window, guard=host)
+            approvals.open(wake.task_id, "thread")
+            async with asyncio.TaskGroup() as group:
+                pending = group.create_task(
+                    approvals.request(
+                        WORKER.name,
+                        authority,
+                        Proposal(
+                            conversation_id=wake.conversation_id,
+                            in_reply_to=wake.id,
+                            delivery_attempt=wake.delivery_attempt,
+                            operation_id=uuid7(),
+                            action="run",
+                            target="tests",
+                            reason="verify",
+                        ),
+                        wake,
+                        lambda: True,
+                    )
+                )
+                thread, card, post = await chat.posts.get()
+                assert approvals.decide(
+                    Decision("owner", thread, post.id, card.token, False)
+                )
+            assert pending.result() == Verdict.DENIED
+            view = await reader.history.lookup(wake.task_id)
+            assert view.task.consumed == set()
+
+    async def test_delegation_closes_after_the_parent_branch_ends(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        manager = SpawnContract(WORKER.name, can_talk_to=[SOURCE.name, "reviewer"])
+        roster = {SOURCE.name: uuid7(), manager.name: uuid7(), "reviewer": uuid7()}
+        async with guards(jetstream) as (host, peer):
+            host.roster = peer.roster = roster
+            request = opening()
+            request.delegates[manager.name] = presets.collaboration()
+            wake = await transfer(host, peer, request, SOURCE, manager, [])
+            await transfer(peer, host, reply(wake, Kind.RESULT), manager, SOURCE, [])
+            refused = await peer.reserve(
+                reply(wake, Delegation(delegate_to="reviewer")),
+                manager,
+                lambda: True,
+                attempt=wake.delivery_attempt,
+            )
+            assert_refused(refused.receipt, Reason.CLOSED)
+
+    async def test_proxy_grant_records_the_right_and_returns_a_live_grant(
+        self, jetstream: OpenJetStream, tmp_path: Path
+    ) -> None:
+        launch = uuid7()
+        roster = {SOURCE.name: uuid7(), WORKER.name: launch}
+        async with guards(jetstream) as (a, b):
+            a.roster = b.roster = roster
+            wake = await transfer(a, b, opening(), SOURCE, WORKER, [])
+            grant = Grant(assignment=Assignment.for_wake(launch, wake))
+            async with remote_turn(tmp_path, b, launch, wake) as proxy:
+                result = await proxy.handle(grant)
+                assert result.ok
+                view = await b.history.lookup(wake.task_id)
+                right = Consumed(member=WORKER.name, assignment=grant.assignment)
+                assert view.task.consumed == {right.key}
+                proxy.cancel(wake.task_id)
+                await proxy.finished.wait()

@@ -13,6 +13,7 @@ from tachles.contract.conversation import Budget, Kind
 from tachles.contract.protocol import Delegation, Reason
 from tachles.contract.remote import Assignment
 from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.sidecar.entries import Admit, Finish, Reserve, Retired, Seal, Unsent
 from tachles.sidecar.rights import Consumed
@@ -229,3 +230,35 @@ class TestHistory:
         )
         with pytest.raises(ValueError, match="undeclared"):
             history.append(send)
+
+    def test_finish_rejects_a_spawn_result_for_another_child(self) -> None:
+        history = CheckedHistory(opening())
+        history.admit_opening(WORKER)
+        actor, operation, launch = uuid7(), uuid7(), uuid7()
+        key = operation_key(actor, operation)
+        history.append(
+            Reserve(
+                key=key,
+                record=MutationRecord(
+                    actor=actor,
+                    intent="create",
+                    action=Action.SPAWN,
+                    target=None,
+                    charged=True,
+                    child="reviewer",
+                ),
+            )
+        )
+        with pytest.raises(ValueError, match="launch result"):
+            history.append(
+                Finish(
+                    key=key,
+                    outcome=ManagementResult(
+                        result=ManagementStatus.OK,
+                        operation_id=operation,
+                        name="other",
+                        subject=agent_subject("other"),
+                        launch_id=launch,
+                    ),
+                )
+            )
