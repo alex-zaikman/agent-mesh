@@ -6,8 +6,17 @@ from uuid import UUID
 
 from pydantic import FiniteFloat
 
+from tachles.contract.team import Action
 from tachles.contract.trace import TraceId
-from tachles.sidecar.entries import Change, Fact, Record, SendEntry, Unsent
+from tachles.sidecar.entries import (
+    Admit,
+    Change,
+    Fact,
+    Record,
+    Reserve,
+    SendEntry,
+    Unsent,
+)
 from tachles.sidecar.state import Task
 
 
@@ -37,6 +46,11 @@ def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
         raise ValueError("missing opening")
     if isinstance(event, SendEntry) and event.start:
         raise ValueError("unexpected opening rules")
+    if prior.sealed and (
+        isinstance(event, (SendEntry, Admit))
+        or (isinstance(event, Reserve) and event.record.action != Action.STOP)
+    ):
+        raise ValueError("new claim on sealed task")
     task = prior.proposal()
     event.apply(task)
     return task

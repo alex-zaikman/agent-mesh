@@ -4,15 +4,58 @@ from __future__ import annotations
 
 from uuid import UUID, uuid7
 
+from pydantic import TypeAdapter
+
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
-from tachles.contract.protocol import Reason, Send
+from tachles.contract.protocol import Reason, Received, Send
 from tachles.contract.spawn import SpawnContract
-from tachles.sidecar.entries import SendEntry, Start
-from tachles.sidecar.history import Opened
+from tachles.sidecar.entries import Admit, Published, SendEntry, Start
+from tachles.sidecar.history import Event, Opened, advance
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
-from tachles.sidecar.state import Opening, Task
+from tachles.sidecar.state import Opening, Task, operation_key
 from tachles.telemetry.context import Parent
-from tests.toolkit.conversations import SOURCE
+from tests.toolkit.conversations import SOURCE, incoming
+
+EVENT = TypeAdapter(Event)
+
+
+class CheckedHistory:
+    """Compare every accepted decision with a fresh replay of the serialized prefix."""
+
+    def __init__(self, request: Opening) -> None:
+        self.request = request
+        self._prior: Task | None = None
+        self._records: list[str] = []
+
+    def append(self, event: Event) -> Task:
+        task = advance(self.request.operation_id, self._prior, event)
+        raw = event.model_dump_json()
+        assert self.request.payload not in raw
+        self._records.append(raw)
+        restored = None
+        for record in self._records:
+            restored = advance(task.id, restored, EVENT.validate_json(record))
+        assert restored == task
+        self._prior = task
+        return task
+
+    def admit_opening(self, worker: SpawnContract) -> tuple[Task, Received]:
+        first, message = first_claim(self.request)
+        self.append(first)
+        fact = published(message)
+        task = self.append(fact)
+        item = incoming(message)
+        claim = Admit.decide(task, item, task.sends[fact.key], worker.name, uuid7())
+        task = self.append(claim)
+        return task, task.received(item, worker, claim.delivery)
+
+
+def published(message: Envelope, *, refused: bool = False) -> Published:
+    return Published(
+        key=operation_key(message.sender, message.operation_id),
+        message=message.id,
+        refused=refused,
+    )
 
 
 def send_entry(

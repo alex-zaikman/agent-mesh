@@ -63,6 +63,9 @@ class SendEntry(Record):
                     "message_id": step.message_id,
                     "digest": step.digest,
                     "header_digest": step.header_digest,
+                    # A permitted progress update can advance the same parent.
+                    "previous": step.previous if prior.source else prior.previous,
+                    "hops": step.hops if prior.branch else prior.hops,
                 }
             )
             if (
@@ -71,7 +74,7 @@ class SendEntry(Record):
                 or step.message_id in task.unsent
                 or step.digest == prior.digest
                 or step != expected
-                or task.sealed
+                or not task.allows_depth(step.hops)
             ):
                 raise ValueError("invalid send retry")
         if step.published or step.storage_refused:
