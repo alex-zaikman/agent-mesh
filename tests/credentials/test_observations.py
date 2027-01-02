@@ -69,8 +69,67 @@ async def test_compressed_socket_reconnect_and_distinct_equal_responses():
     assert not obs.partial
 
 
-async def test_chunked_compressed_claude_replaces_cumulative_fields():
-    wire = chunked_events(CLAUDE)
+@pytest.mark.parametrize(
+    ("events", "prior"),
+    [
+        ([b'{"type":"response.completed","response":{"output":[]}}'], []),
+        ([b'{"type":"response.completed","response":null}'], []),
+        (
+            [CREATED, b'{"type":"response.created","response":{"id":""}}', ITEM],
+            [(None, {}, True)],
+        ),
+        (
+            [
+                b'{"type":"response.completed","response":{"id":"bad","usage":"invalid","output":[]}}'
+            ],
+            [({}, {}, True)],
+        ),
+    ],
+    ids=["missing-id", "null-response", "orphan-tool", "malformed-usage"],
+)
+async def test_invalid_response_keeps_later_socket_measurements(
+    events, prior, recording
+):
+    wire = UPGRADE + compressed_frames(*events, FINAL.replace(b'"one"', b'"next"'))
+    async with observed_proxy(OPENAI_HOST, wire) as (obs, request):
+        assert await request(upgrade=True) == wire
+    assert [(r.usage, r.calls, r.partial) for r in obs.responses.values()] == [
+        *prior,
+        (
+            {"input_tokens": 11, "output_tokens": 2, "cached_input_tokens": 4},
+            {"function_call": 1},
+            False,
+        ),
+    ]
+    with ot.operation("attempt") as span:
+        obs.export(span, "worker")
+    (attempt,) = recording.matching("attempt")
+    assert attempt.attributes == {names.PARTIAL: True}
+    assert {
+        p.attributes[names.DIRECTION]: p.value for p in recording.points(names.TOKENS)
+    } == {"input": 11, "output": 2, "cached": 4}
+
+
+async def test_null_start_usage_keeps_later_claude_measurements():
+    wire = chunked_events(
+        b'data: {"type":"message_start","message":{"id":"m","usage":null}}\n\n'
+        b'data: {"type":"message_delta","usage":{"output_tokens":3}}\n\n'
+        b'data: {"type":"message_stop"}\n\n'
+    )
+    async with observed_proxy(ANTHROPIC_HOST, wire) as (obs, request):
+        assert await request() == wire
+    (response,) = obs.responses.values()
+    assert response.partial
+    assert response.usage == {"output_tokens": 3}
+
+
+@pytest.mark.parametrize(
+    ("stream", "partial"),
+    [(CLAUDE, False), (CLAUDE.replace(b'{"output_tokens":4}', b"null"), True)],
+    ids=["complete", "recovered-after-missing-usage"],
+)
+async def test_chunked_compressed_claude_replaces_cumulative_fields(stream, partial):
+    wire = chunked_events(stream)
     async with observed_proxy(ANTHROPIC_HOST, wire) as (obs, request):
         assert await request() == wire
     (response,) = obs.responses.values()
@@ -81,6 +140,7 @@ async def test_chunked_compressed_claude_replaces_cumulative_fields():
     }
     assert response.calls == {"tool_use": 1}
     assert response.writes == 3
+    assert response.partial is partial
     assert not obs.partial
 
 
@@ -315,10 +375,9 @@ async def test_item_identity_counts_one_request_per_response(kind):
     assert response.calls == {kind: 1}
 
 
-async def test_invalid_last_delta_does_not_export_stale_output():
-    wire = chunked_events(
-        CLAUDE.replace(b'"output_tokens":6', b'"output_tokens":false')
-    )
+@pytest.mark.parametrize("invalid", [b'{"output_tokens":false}', b"null"])
+async def test_invalid_last_delta_does_not_export_stale_output(invalid):
+    wire = chunked_events(CLAUDE.replace(b'{"output_tokens":6}', invalid))
     async with observed_proxy(ANTHROPIC_HOST, wire) as (obs, request):
         assert await request() == wire
     (response,) = obs.responses.values()

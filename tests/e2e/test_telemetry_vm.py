@@ -261,14 +261,14 @@ async def test_guest_exchange_ends_without_terminal(tmp_path, monkeypatch, recor
 async def test_cleanup_uncertainty_preserves_child_failure(
     tmp_path, monkeypatch, recording
 ):
-    async with vm_team(tmp_path, monkeypatch, shutdown_timeout=0.5) as (
+    async with vm_team(tmp_path, monkeypatch) as (
         source,
         worker,
         guest,
         peer,
     ):
         peer.responses.append(RESPONSE)
-        guest.confirm_exit = False
+        guest.wrong_receipt = True
         guest.exit = RelayExit.CHILD
         receipt = await source.send("worker", "job")
         (span,) = await recording.ended(recording.PROCESS_WORKER, receipt.trace_id)

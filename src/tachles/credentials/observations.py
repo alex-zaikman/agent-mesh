@@ -49,6 +49,10 @@ CALLS = frozenset(
 )
 
 
+def fields(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def identifier(value: object) -> str:
     if not isinstance(value, str) or not value or len(value.encode()) > MAX_ID:
         raise ValueError("unusable provider identifier")
@@ -137,8 +141,12 @@ class Observations:
         self.partial = True
         self.contacts.setdefault(host, {})[names.PARTIAL] = True
 
-    def response(self, host: str, identity: object, transport: str) -> Response:
-        key = host, identifier(identity)
+    def response(self, host: str, identity: object, transport: str) -> Response | None:
+        try:
+            key = host, identifier(identity)
+        except ValueError:
+            self.gap(host)
+            return None
         if key not in self.responses:
             if len(self.responses) >= MAX_RESPONSES:
                 raise ValueError("response limit")
@@ -240,24 +248,22 @@ class Events:
     seen: bool = False
     observed_calls: set[int] = field(default_factory=set)
 
-    def start(self, payload: dict[str, Any]) -> Response:
+    def start(self, payload: dict[str, Any]) -> Response | None:
         self.observed_calls.clear()
+        self.cumulative.clear()
         self.seen = True
-        self.active = self.owner.response(self.host, payload["id"], self.transport)
-        return self.active
-
-    def current(self) -> Response:
-        if self.active is None:
-            raise ValueError("uncorrelated provider event")
+        self.active = self.owner.response(self.host, payload.get("id"), self.transport)
         return self.active
 
     def observe_tool(self, item: dict[str, Any]) -> None:
-        ordinal = self.owner.tool(self.current(), item)
+        if self.active is None:
+            self.owner.gap(self.host)
+            return
+        ordinal = self.owner.tool(self.active, item)
         if ordinal is not None:
             self.observed_calls.add(ordinal)
 
-    def finish(self, usage: dict[str, Any]) -> None:
-        response = self.current()
+    def finish(self, response: Response, usage: dict[str, Any]) -> None:
         response.tool_gap |= len(self.observed_calls) != response.calls.total()
         response.finish(usage)
         self.active = None
@@ -269,23 +275,23 @@ class Events:
         kind = event["type"]
         if self.host == OPENAI_HOST:
             if kind == "response.created":
-                self.start(event["response"])
+                self.start(fields(event.get("response")))
             elif kind == "response.output_item.done":
-                self.owner.tool(self.current(), event["item"])
+                self.observe_tool(event["item"])
             elif kind in {"response.completed", "response.incomplete"}:
-                self.complete(event["response"])
+                self.complete(fields(event.get("response")))
             elif kind in {"response.failed", "error"}:
                 self.reject()
         elif kind == "message_start":
-            message = event["message"]
+            message = fields(event.get("message"))
             self.start(message)
-            self.cumulative = usage_fields(message.get("usage", {}))
+            self.update_usage(message.get("usage", {}))
         elif kind == "content_block_start":
             self.observe_tool(event["content_block"])
         elif kind == "message_delta":
-            self.cumulative.update(usage_fields(event.get("usage", {})))
+            self.update_usage(event.get("usage", {}))
         elif kind == "message_stop" and self.active is not None:
-            self.finish(self.cumulative)
+            self.finish(self.active, self.cumulative)
         elif kind == "error":
             self.reject()
 
@@ -297,24 +303,25 @@ class Events:
     def complete(self, payload: dict[str, Any]) -> None:
         self.owner.contacts[self.host][names.SUCCESS] = True
         response = self.start(payload)
+        if response is None:
+            return
         items = payload.get("output" if self.host == OPENAI_HOST else "content")
         if isinstance(items, list):
             for item in items:
                 self.observe_tool(item)
         else:
             response.tool_gap = True
-        self.finish(payload.get("usage") or {})
+        self.finish(response, fields(payload.get("usage")))
 
-
-def usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value if measurement(value) else None
-        for key, value in raw.items()
-        if key
-        in {
-            INPUT_TOKENS,
-            OUTPUT_TOKENS,
-            CACHE_READ,
-            CACHE_CREATION,
-        }
-    }
+    def update_usage(self, raw: object) -> None:
+        if self.active is None:
+            return
+        if not isinstance(raw, dict):
+            self.active.usage_gap = True
+            # Earlier output counts are provisional until the last delta.
+            self.cumulative.pop(OUTPUT_TOKENS, None)
+            return
+        for key in (INPUT_TOKENS, OUTPUT_TOKENS, CACHE_READ, CACHE_CREATION):
+            if key in raw:
+                value = raw[key]
+                self.cumulative[key] = value if measurement(value) else None
