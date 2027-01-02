@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from pathlib import Path
+from time import time
 from typing import Literal
 from uuid import UUID, uuid7
 
@@ -178,20 +179,42 @@ async def seal_task(owner: Tasks, message: Envelope, _: Received) -> None:
     await owner.seal(message.task_id)
 
 
+async def assert_expired_delivery(
+    owner: Tasks, item: Incoming, worker: SpawnContract, *, elapsed: float, limit: float
+) -> None:
+    notices = []
+    decision = await owner.admit(
+        item, worker, lambda: True, wake=True, report=notices.append
+    )
+    assert decision == Reason.EXPIRED
+    (notice,) = notices
+    assert (notice.task_id, notice.reason, notice.used, notice.limit) == (
+        item.envelope.task_id,
+        Reason.EXPIRED,
+        elapsed,
+        limit,
+    )
+
+
+async def assert_replayed(
+    store: Path, owner: Tasks, *, clock: Callable[[], float] = time
+) -> None:
+    async with open_tasks(store, clock=clock) as reader:
+        assert reader._tasks == owner._tasks
+
+
 @asynccontextmanager
 async def checked_owner(store: Path) -> AsyncIterator[Tasks]:
     async with open_tasks(store) as owner:
         yield owner
-    async with open_tasks(store) as reopened:
-        assert reopened._tasks == owner._tasks
+    await assert_replayed(store, owner)
 
 
 @asynccontextmanager
 async def checked_prefix(store: Path, live: Tasks | None) -> AsyncIterator[Tasks]:
     async with nullcontext(live) if live else checked_owner(store) as owner:
         yield owner
-        async with open_tasks(store) as reader:
-            assert reader._tasks == owner._tasks
+        await assert_replayed(store, owner)
 
 
 async def play(store: Path, commands: list[str], live: Tasks | None = None) -> None:

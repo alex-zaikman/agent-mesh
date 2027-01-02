@@ -365,6 +365,7 @@ async def test_failed_promotion_and_rollback_leave_name_reusable(
 ) -> None:
     async with manager_wake(tmp_path) as manager:
         request = manager.request()
+        owner = manager.team.tasks
         with (
             broken_view(manager.view),
             reject_write(
@@ -374,10 +375,17 @@ async def test_failed_promotion_and_rollback_leave_name_reusable(
             assert (
                 await manager.client.manage(Action.SPAWN, request)
             ).result == "unconfirmed"
+            provisional = read_task(owner, manager.task_id)
+            launch = provisional.bindings[request.name]
+            assert not owner.bound(manager.task_id, request.name, launch)
         assert await manager.roster() == []
         assert (
             await manager.client.manage(Action.SPAWN, request)
         ).result == "unconfirmed"
+        recovered = read_task(owner, manager.task_id)
+        assert not recovered.bindings
+        (record,) = recovered.mutations.values()
+        assert record.phase == "reserved" and record.outcome is None
         assert (
             await manager.client.manage(Action.SPAWN, manager.request())
         ).result == "ok"

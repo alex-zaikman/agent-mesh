@@ -447,8 +447,10 @@ class Tasks:
             try:
                 await self._ledger.save(proposal)
             except JournalUnavailable, asyncio.CancelledError:
-                task.refusals = proposal.refusals
-                self._ledger.dirty.add(task.id)
+                # The ledger may have installed the count before propagating cancellation.
+                if task.refusals != proposal.refusals:
+                    task.refusals = proposal.refusals
+                    self._ledger.dirty.add(task.id)
                 raise
         with refusal(
             contract.name,

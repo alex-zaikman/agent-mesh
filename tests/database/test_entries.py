@@ -354,6 +354,22 @@ class TestEntries:
             assert (task.turn_usage, task.refusals) == ((1, 1), {Reason.TURNS: 1})
             assert owner._tasks[msg.task_id].refusals == task.refusals
 
+    async def test_cancelled_committed_send_refusal_keeps_replay_read_only(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            request = opening()
+            message = await reserve(owner, request)
+            parent = await owner.admit(
+                incoming(message), WORKER, lambda: True, wake=True
+            )
+            original = await owner.reserve(request, SOURCE, lambda: True)
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_at_commit(owner, refuse_revision(owner, message, parent))
+            assert read_task(owner, message.task_id).refusals == {Reason.KIND: 1}
+            with refuse_journal_updates(tmp_path):
+                assert await owner.reserve(request, SOURCE, lambda: True) == original
+
     async def test_absent_admission_has_no_refusal_charge(self, tmp_path: Path) -> None:
         async with open_tasks(tmp_path) as owner:
             msg = await reserve(owner, opening(Budget(turns=1)))
