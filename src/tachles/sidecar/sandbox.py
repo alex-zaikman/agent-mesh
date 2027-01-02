@@ -27,9 +27,10 @@ from tachles.runtimes.sandbox import (
 )
 from tachles.runtimes.vfkit import Job
 from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.diagnostics import Diagnostics
 from tachles.sidecar.grants import Grants
 from tachles.sidecar.link import AgentLink, Settlement
-from tachles.sidecar.notices import Notice, NoticeKind
+from tachles.sidecar.notices import NO_REPLY, Notice, NoticeKind
 from tachles.sidecar.processing import DeliveryScope
 from tachles.sidecar.session import Session
 from tachles.sidecar.state import Incoming
@@ -133,6 +134,7 @@ class DedicatedTurns:
         self.grants = grants
         self.grant: Grant | None = None
         self.placeholder = ""
+        self.diagnostics: Diagnostics | None = None
         self.proxy: ProviderProxy | None = None
         self.runtime = runtime
         self.link = link
@@ -205,6 +207,11 @@ class DedicatedTurns:
             AllocationMode.PROFILED if window.profile else AllocationMode.PROVIDER_FREE,
         )
         self.active = sandbox
+        if isinstance(self.runtime, MicroVMRuntime):
+            self.diagnostics = Diagnostics(
+                delivery.span, sandbox.allocation.attempt, self.link.name
+            )
+        unresolved = False
         self.work = asyncio.create_task(
             self._execute(sandbox, item.envelope.task_id, window.profile, delivery)
         )
@@ -218,6 +225,10 @@ class DedicatedTurns:
             if wake is not None and self.link.owes_reply(wake):
                 self.report(Notice.unanswered(wake))
                 self.link.abandon(wake)
+                if self.diagnostics:
+                    self.diagnostics.outcome(NO_REPLY)
+            elif self.diagnostics:
+                self.diagnostics.outcome("completed")
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the attempt
             while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
                 error = error.exceptions[0]
@@ -228,6 +239,8 @@ class DedicatedTurns:
                 if isinstance(error, (TimeoutError, asyncio.CancelledError))
                 else NoticeKind.TURN_FAILED
             )
+            if self.diagnostics:
+                self.diagnostics.outcome(kind, error)
             notice = Notice.from_failure(
                 kind,
                 error,
@@ -249,9 +262,13 @@ class DedicatedTurns:
             try:
                 await self._finish(sandbox, pending)
             except UnresolvedAllocation:
+                unresolved = True
                 self.link.settle(Settlement.LEAVE_PENDING)
                 raise
             finally:
+                if self.diagnostics:
+                    self.diagnostics.finish(unresolved)
+                    self.diagnostics = None
                 self.active = None
                 self.link.wake = None
                 self.proxy = None
@@ -306,6 +323,8 @@ class DedicatedTurns:
                 if not self.live():
                     raise TimeoutError
             await self._listen_provider(sandbox)
+            if self.diagnostics:
+                self.diagnostics.phase = "allocation"
             await sandbox.allocate(volume)
             if profile and self.grants:
                 self.grant = await self.grants.attach(
@@ -313,6 +332,8 @@ class DedicatedTurns:
                 )
                 if not self.live():
                     raise TimeoutError
+            if self.diagnostics:
+                self.diagnostics.phase = "bridge"
             await sandbox.prepare_bridge(self.deadline)
             if self.proxy is not None:
                 self.placeholder = token_urlsafe(32)
@@ -320,6 +341,8 @@ class DedicatedTurns:
             if self.grant and self.grants:
                 await self.grants.ready(sandbox, self.grant, expected)
             # A cancelled session can still be draining a task journal write.
+            if self.diagnostics:
+                self.diagnostics.phase = "handoff"
             session = asyncio.create_task(self._handoff(sandbox, delivery))
             try:
                 await asyncio.shield(session)
@@ -335,7 +358,10 @@ class DedicatedTurns:
             return
         job = Job(self.runtime.state, sandbox.allocation.attempt.hex)
         job.sockets.mkdir(mode=0o700, exist_ok=True)
-        self.proxy = ProviderProxy(self.runtime.keys)
+        self.proxy = ProviderProxy(
+            self.runtime.keys,
+            observations=self.diagnostics.observations if self.diagnostics else None,
+        )
         await self.proxy.listen_unix(job.provider)
 
     def _start(self, sandbox: Sandbox, wake: Received) -> bool:
@@ -390,5 +416,7 @@ class DedicatedTurns:
         self.link.observe_wake(wake)
         async with asyncio.TaskGroup() as group:
             group.create_task(session.run())
+            if self.diagnostics:
+                self.diagnostics.phase = "exchange"
             await sandbox.exchange(peer, output)
             output.write_eof()

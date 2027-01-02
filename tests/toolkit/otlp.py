@@ -72,13 +72,13 @@ class Receiver:
 
 
 @contextmanager
-def receiver() -> Generator[Receiver]:
+def receiver(*, status: int = 200) -> Generator[Receiver]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             peer.requests.append(
                 (self.path, self.rfile.read(int(self.headers["Content-Length"])))
             )
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/x-protobuf")
             self.end_headers()
 

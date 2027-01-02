@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import socket
 import struct
 from base64 import b64encode
@@ -11,6 +12,10 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 
+from websockets.extensions.permessage_deflate import PerMessageDeflate
+from websockets.frames import OP_CONT, OP_PING, OP_TEXT, Frame
+
+from tachles.credentials.observations import Observations
 from tachles.credentials.proxy import ProviderProxy, loopback_upstream
 from tests.toolkit.processes import HUNG_TEST_GUARD
 
@@ -99,8 +104,26 @@ async def reset_client(port: int) -> None:
 
 
 @dataclass
+class OpenStream:
+    payload: bytes
+    content_type: str = "text/event-stream"
+
+    @property
+    def prefix(self) -> bytes:
+        return (
+            f"HTTP/1.1 200 OK\r\nContent-Type: {self.content_type}\r\n".encode()
+            + b"Transfer-Encoding: chunked\r\n\r\n"
+            + f"{len(self.payload):x}\r\n".encode()
+            + self.payload
+            + b"\r\n"
+        )
+
+
+@dataclass
 class ProviderPeer:
     response: bytes | None
+    responses: list[bytes | OpenStream] = field(default_factory=list)
+    listener: asyncio.Server | None = None
     accepts: list[str] = field(default_factory=list)
     requests: list[tuple[str, dict[str, str], bytes]] = field(default_factory=list)
     received: asyncio.Event = field(default_factory=asyncio.Event)
@@ -119,6 +142,15 @@ class ProviderPeer:
             body = await reader.readexactly(int(headers.get("content-length", "0")))
             self.requests.append((line, headers, body))
             self.received.set()
+            if self.responses:
+                response = self.responses.pop(0)
+                writer.write(
+                    response.prefix if isinstance(response, OpenStream) else response
+                )
+                await writer.drain()
+                if isinstance(response, OpenStream):
+                    await reader.read()
+                return
             if self.response is not None:
                 writer.write(self.response)
                 await writer.drain()
@@ -141,6 +173,7 @@ async def provider_peer(
     response: bytes | None = OK,
     *,
     anthropic_key: str | None = ANTHROPIC_KEY,
+    observations: Observations | None = None,
 ) -> AsyncIterator[tuple[ProviderPeer, ProviderProxy, int]]:
     peer = ProviderPeer(response)
     async with (
@@ -166,10 +199,66 @@ async def provider_peer(
         keys = {"OPENAI_API_KEY": OPENAI_KEY}
         if anthropic_key is not None:
             keys["ANTHROPIC_API_KEY"] = anthropic_key
-        proxy = ProviderProxy(keys, upstreams)
+        proxy = ProviderProxy(keys, upstreams, observations=observations)
         port = await proxy.listen_tcp("127.0.0.1", 0)
         proxy.bind(PLACEHOLDER)
         try:
             yield peer, proxy, port
         finally:
             await proxy.close()
+
+
+def http_response(
+    payload: bytes,
+    *,
+    status: int = 200,
+    content_type: str = "application/json",
+    encoding: str = "identity",
+) -> bytes:
+    return (
+        f"HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\n"
+        f"Content-Encoding: {encoding}\r\nContent-Length: {len(payload)}\r\n\r\n"
+    ).encode() + payload
+
+
+def compressed_frames(*events: bytes) -> bytes:
+    extension = PerMessageDeflate(False, False, 15, 15)
+    frames = bytearray()
+    for data in events:
+        for frame in (
+            Frame(OP_TEXT, data[:4], False),
+            Frame(OP_PING, b"ping"),
+            Frame(OP_CONT, data[4:]),
+        ):
+            frames.extend(frame.serialize(mask=False, extensions=[extension]))
+    return bytes(frames)
+
+
+def chunked_events(payload: bytes) -> bytes:
+    compressed = gzip.compress(payload)
+    return (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+        b"Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + b"".join(b"1\r\n" + bytes([byte]) + b"\r\n" for byte in compressed)
+        + b"0\r\n\r\n"
+    )
+
+
+@asynccontextmanager
+async def observed_proxy(host, *responses):
+    evidence = Observations()
+    async with provider_peer(observations=evidence) as (peer, _, port):
+        peer.responses.extend(responses)
+
+        async def send(*, upgrade=False):
+            if upgrade:
+                fields = (*UPGRADE, "Sec-WebSocket-Extensions: permessage-deflate")
+                data = request(WS, host=host, fields=fields, body=b"")
+            else:
+                data = request(HTTP if host == OPENAI else MESSAGES, host=host)
+            async with guest(port, data) as (reader, writer):
+                writer.write_eof()
+                return await reader.read()
+
+        yield evidence, send
+        assert not peer.responses
