@@ -10,6 +10,7 @@ from tachles.bus.client import _jetstream
 from tachles.bus.errors import Rejected, StreamFull
 from tachles.bus.history import PositionChanged, TaskStream, grow, provision
 from tachles.contract.subjects import TaskSubjects
+from tests.toolkit.history import HISTORY_BYTES
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 
@@ -20,7 +21,7 @@ class TestHistory:
     ) -> None:
         async with jetstream() as conn:
             stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
-            await provision(stream, 65536)
+            await provision(stream, HISTORY_BYTES)
             a, b = uuid7(), uuid7()
             assert await stream.append(a, 0, b"one") == 2
             assert await stream.append(b, 0, b"other") == 3

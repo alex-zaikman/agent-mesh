@@ -23,6 +23,7 @@ from tachles.telemetry.context import Parent
 from tests.toolkit.conversations import SOURCE, incoming
 
 EVENT = TypeAdapter(Event)
+HISTORY_BYTES = 64 * 1024
 
 
 class CheckedHistory:
