@@ -170,7 +170,11 @@ def reserve_publication(
         return Reason.SELF
     if not task.allows_depth(route.hops):
         return Reason.HOPS
-    if task.turns_exhausted:
+    if task.turns_exhausted and not (
+        isinstance(request, Send)
+        and route.branch
+        and task.returning(route.branch, contract.name, request.in_reply_to, route.kind)
+    ):
         return Reason.TURNS
     source = request.conversation_id if isinstance(request, Send) else None
     message = Envelope(

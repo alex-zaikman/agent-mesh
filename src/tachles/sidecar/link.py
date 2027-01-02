@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from enum import Enum, auto
 from uuid import UUID
 
@@ -36,9 +36,11 @@ from tachles.credentials.grants import GrantDenied
 from tachles.database.tasks import JournalUnavailable
 from tachles.logs.events import ExportField
 from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.ledger import drain
 from tachles.sidecar.notices import Notice, NoticeKind
 from tachles.sidecar.publication import PublicationScope, sent
+from tachles.sidecar.retained import Unavailable
 from tachles.sidecar.state import (
     Duplicate,
     Incoming,
@@ -58,6 +60,7 @@ class Settlement(Enum):
     TERM = auto()
     RETRY = auto()
     LEAVE_PENDING = auto()
+    UNAVAILABLE = auto()
 
 
 class AgentLink:
@@ -69,7 +72,7 @@ class AgentLink:
         bus: Connection,
         unknown_fields: UnknownFields,
         *,
-        tasks: Tasks,
+        tasks: Tasks | Guard,
         capacity: int,
         can_dispatch: Callable[[], bool],
         io_timeout: float,
@@ -231,6 +234,17 @@ class AgentLink:
         self.notify()
         return True
 
+    @asynccontextmanager
+    async def awaiting_reply(self, parent: UUID) -> AsyncGenerator[None]:
+        """Hold the matching waiter while a live reply claim runs."""
+        if isinstance(self._tasks, Guard):
+            found = await self._tasks.reply_waiter(self._contract.name, parent)
+            if found is not None:
+                with self._tasks.waiting(self._contract.name, found[1], found[0]):
+                    yield
+                return
+        yield
+
     async def claim(
         self,
         eligible: Callable[[], bool],
@@ -294,18 +308,23 @@ class AgentLink:
                 return decision
             self._settle_rejection(item, decision, handoff)
             return None
-        except JournalUnavailable:
+        except (JournalUnavailable, Unavailable, BusError) as error:
+            keep_core = not item.consumer and isinstance(error, Unavailable)
             logger.warning(
-                "Delivery %s while task store unavailable",
-                "deferred" if item.consumer else "dropped",
+                "Delivery %s while task authority is unavailable",
+                "deferred" if item.consumer or keep_core else "dropped",
                 extra={
                     ExportField.TASK_ID.value: str(item.envelope.task_id),
                     "envelope_id": str(item.envelope.id),
                 },
             )
-            if self._holds(item):
+            if self._holds(item) and not keep_core:
                 self.withdraw(item)
-                self.settle(Settlement.LEAVE_PENDING)
+                self.settle(
+                    Settlement.LEAVE_PENDING
+                    if isinstance(error, JournalUnavailable)
+                    else Settlement.UNAVAILABLE
+                )
             return None
         except InterruptedError:
             return None
@@ -402,8 +421,11 @@ class AgentLink:
                 active or self._can_dispatch,
                 self._bus.max_payload,
                 publication,
+                None
+                if not isinstance(request, Send)
+                else (1 if self.wake is None else self.wake.delivery_attempt),
             )
-        except JournalUnavailable:
+        except JournalUnavailable, Unavailable, BusError:
             return Failure(
                 id=index, code=FailureCode.INTERNAL, detail="task store unavailable"
             )
@@ -456,7 +478,7 @@ class AgentLink:
         except asyncio.CancelledError:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, "interrupted")
             raise
-        except (BusError, TimeoutError, JournalUnavailable) as error:
+        except (BusError, TimeoutError, JournalUnavailable, Unavailable) as error:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, type(error).__name__)
             raise SendUnconfirmed(
                 BridgeClosed("broker confirmation lost"),

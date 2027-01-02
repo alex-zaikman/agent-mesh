@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import NoReturn
@@ -16,7 +17,7 @@ from tachles.bus.history import Message, PositionChanged, TaskStream
 from tachles.contract.subjects import TASK_HISTORY_EMPTY, TASK_HISTORY_MARKER
 from tachles.sidecar.entries import Record
 from tachles.sidecar.history import Event, advance
-from tachles.sidecar.state import Task
+from tachles.sidecar.state import Publication, Task
 
 logger = logging.getLogger(__name__)
 _INVALID_HISTORY = "invalid task history"
@@ -153,6 +154,27 @@ class History:
         self._branches = replay.branches
         self._observed = max(self._observed, replay.observed, live_end)
         self._cursor = max(self._cursor, end)
+
+    def cached(self, key: UUID) -> Task | None:
+        view = self._view(key)
+        return None if view is None else view.task
+
+    def send(self, message_id: UUID) -> tuple[UUID, str, Publication] | None:
+        for key, view in self._views.items():
+            for sender, step in view.task.sends.items():
+                if step.message_id == message_id:
+                    return key, sender, step
+        return None
+
+    async def revisions(self, key: UUID) -> AsyncIterator[View]:
+        """Recompute after every lost race. A stale read gives no authority."""
+        previous = TASK_HISTORY_EMPTY
+        while True:
+            view = await self.lookup(key)
+            if not view or view.sequence <= previous:
+                raise Unavailable("no fresh task revision")
+            yield view
+            previous = view.sequence
 
     async def lookup(self, key: UUID) -> View | None:
         await self.refresh()

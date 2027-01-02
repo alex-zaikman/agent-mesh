@@ -2,27 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
 from pydantic import TypeAdapter
 
 from tachles.broker.directory import Credential
-from tachles.broker.server import RunningServer
+from tachles.broker.server import HOST, RunningServer
 from tachles.bus.client import Connection, connect
-from tachles.bus.history import TaskStream
+from tachles.bus.history import TaskStream, provision
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import Reason, Received, Send
 from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import TaskSubjects
+from tachles.contract.wire import UnknownFields
 from tachles.sidecar.entries import Admit, Published, SendEntry, Start
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.history import Event, Opened, advance
+from tachles.sidecar.link import AgentLink
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
-from tachles.sidecar.retained import Write
+from tachles.sidecar.retained import History, Write
 from tachles.sidecar.state import Opening, Task, operation_key
+from tachles.sidecar.tasks import Handoff
 from tachles.telemetry.context import Parent
+from tests.toolkit.broker_relay import BrokerRelay
+from tests.toolkit.clock import EpochClock
 from tests.toolkit.conversations import SOURCE, incoming, opening
+from tests.toolkit.processes import HUNG_TEST_GUARD
+from tests.toolkit.streams import OpenJetStream
 
 EVENT = TypeAdapter(Event)
 HISTORY_BYTES = 64 * 1024
@@ -129,3 +139,90 @@ async def signed_in(
         reconnect=False,
     ) as connection:
         yield connection
+
+
+@asynccontextmanager
+async def guards(
+    jetstream: OpenJetStream, count: int = 2, *, capacity: int = HISTORY_BYTES
+) -> AsyncIterator[list[Guard]]:
+    subjects = TaskSubjects(uuid7())
+    async with AsyncExitStack() as stack:
+        connections = [
+            await stack.enter_async_context(jetstream()) for _ in range(count)
+        ]
+        streams = [TaskStream(conn, subjects, HUNG_TEST_GUARD) for conn in connections]
+        await provision(streams[0], capacity)
+        yield [Guard(History(stream), clock=EpochClock(1.0)) for stream in streams]
+
+
+def agent_link(guard: Guard, contract: SpawnContract) -> AgentLink:
+    link = AgentLink(
+        contract,
+        guard.history.stream.connection,
+        UnknownFields.REJECT,
+        tasks=guard,
+        capacity=1,
+        can_dispatch=lambda: True,
+        io_timeout=HUNG_TEST_GUARD,
+    )
+    link.notify()
+    link.changed.clear()
+    return link
+
+
+async def transfer(
+    sender: Guard,
+    recipient: Guard,
+    request: Opening | Send,
+    source: SpawnContract,
+    target: SpawnContract,
+    starts: list[Received] | None = None,
+    *,
+    wake: bool = True,
+) -> Received:
+    sending = agent_link(sender, source)
+    receiving = agent_link(recipient, target)
+    bus = recipient.history.stream.connection
+    messages = await bus.subscribe(target.subject)
+    await bus.flush()
+    receipt = await sending.send(request)
+    delivery = receiving.decode(await messages.next(HUNG_TEST_GUARD))
+    assert delivery and delivery.envelope.id == receipt.receipt.message_id
+    assert receiving.offer(delivery)
+    claimed = await receiving.claim(
+        lambda: True,
+        wake=wake,
+        handoff=Handoff(None, lambda item: starts.append(item) is None)
+        if starts is not None
+        else None,
+    )
+    assert claimed
+    return claimed
+
+
+class AppendGate:
+    """Stop each conditional publish at the wire until the scenario releases it."""
+
+    def __init__(self, subjects: TaskSubjects) -> None:
+        self.prefix = f"HPUB {subjects.prefix}.".encode()
+        self.attempts: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def before(self, data: bytes) -> None:
+        if self.prefix in data:
+            release = asyncio.Event()
+            self.attempts.put_nowait(release)
+            await release.wait()
+
+
+@asynccontextmanager
+async def gated_guard(
+    server: RunningServer, subjects: TaskSubjects
+) -> AsyncIterator[tuple[Guard, AppendGate]]:
+    relay = BrokerRelay()
+    gate = AppendGate(subjects)
+    relay.before_request = gate.before
+    async with (
+        relay.forward(server.port) as port,
+        connect(f"nats://{HOST}:{port}") as conn,
+    ):
+        yield Guard(History(TaskStream(conn, subjects, HUNG_TEST_GUARD))), gate

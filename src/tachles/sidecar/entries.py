@@ -11,7 +11,6 @@ from tachles.contract.protocol import Reason
 from tachles.contract.subjects import AgentName, agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.sidecar.state import (
-    OPERATION_SEPARATOR,
     Admission,
     Duplicate,
     Incoming,
@@ -20,6 +19,7 @@ from tachles.sidecar.state import (
     Publication,
     Task,
     delivery_key,
+    operation_id,
     operation_key,
 )
 from tachles.telemetry.context import Parent
@@ -269,7 +269,7 @@ class Reserve(Record):
     record: MutationRecord
 
     def apply(self, task: Task) -> None:
-        operation = UUID(self.key.partition(OPERATION_SEPARATOR)[2])
+        operation = operation_id(self.key)
         if (
             self.key in task.mutations
             or self.record.phase != MutationPhase.RESERVED

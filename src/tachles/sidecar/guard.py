@@ -1,0 +1,511 @@
+"""Authorize sends and handoffs against retained decisions."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from time import perf_counter, time
+from typing import NoReturn
+from uuid import UUID, uuid7
+
+from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
+from tachles.bus.errors import StreamFull
+from tachles.contract.conversation import Kind
+from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
+from tachles.contract.protocol import (
+    Reason,
+    Received,
+    Refused,
+    Send,
+    Sent,
+    StorageRefused,
+)
+from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import matches
+from tachles.contract.trace import new_trace_id
+from tachles.sidecar.entries import Admit, Published, SendEntry, Start, Unsent
+from tachles.sidecar.history import Opened
+from tachles.sidecar.management import Authority
+from tachles.sidecar.notices import Notice
+from tachles.sidecar.publication import PublicationScope
+from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
+from tachles.sidecar.retained import History, Unavailable, View
+from tachles.sidecar.state import (
+    Duplicate,
+    Incoming,
+    Opening,
+    Publication,
+    Reserved,
+    Task,
+    operation_id,
+    operation_key,
+)
+from tachles.sidecar.task_events import TaskEvents
+from tachles.sidecar.tasks import (
+    Handoff,
+    MessageObserver,
+    Observations,
+    Outcome,
+    Preparation,
+    request_id,
+)
+from tachles.sidecar.usage import BudgetUsage
+from tachles.telemetry import context as ot
+
+logger = logging.getLogger(__name__)
+
+
+class Guard(Observations):
+    def __init__(
+        self,
+        history: History,
+        *,
+        clock: Callable[[], float] = time,
+        on_message: MessageObserver | None = None,
+    ) -> None:
+        super().__init__(history.cached, on_message)
+        self.history = history
+        self.clock = clock
+        self.authorities: dict[str, Authority] = {}
+        self.waiters: set[tuple[UUID, str, UUID]] = set()
+        self.paused = False
+        self._unstarted: set[str] = set()
+        self._events = TaskEvents(logger, clock)
+
+    def observe_wake(self, recipient: str, message: Received) -> None:
+        self.observe_delivery(recipient, message)
+
+    @contextmanager
+    def waiting(self, recipient: str, operation: UUID, task: UUID) -> Generator[None]:
+        """Register a trusted owner callback or an outstanding peer request."""
+        key = (task, recipient, operation)
+        if key in self.waiters:
+            raise ValueError("already waiting")
+        self.waiters.add(key)
+        try:
+            yield
+        finally:
+            self.waiters.remove(key)
+
+    async def reply_waiter(
+        self, recipient: str, parent: UUID
+    ) -> tuple[UUID, UUID] | None:
+        """Return the task and operation of the send this reply answers."""
+        await self.history.refresh()
+        found = self.history.send(parent)
+        if found is None:
+            return None
+        task_id, sender, step = found
+        if step.sender != recipient:
+            return None
+        return task_id, operation_id(sender)
+
+    def remaining(self, key: UUID) -> float:
+        task = self.history.cached(key)
+        return max(0, task.deadline - self.clock()) if task else 0
+
+    async def resume(self) -> None:
+        await self.history.refresh()
+        self.paused = False
+
+    def _allows(self, task: Task, worker: str) -> bool:
+        authority = self.authorities.get(worker)
+        return (not authority or authority.allows(task.id)) and (
+            worker not in task.bindings
+            or bool(authority and authority.launch_id == task.bindings[worker])
+        )
+
+    def _live(self, task: Task, worker: str) -> bool:
+        return (
+            not task.sealed
+            and not task.expired(self.clock())
+            and self._allows(task, worker)
+        )
+
+    def _pause(self, error: StreamFull) -> NoReturn:
+        self.paused = True
+        raise error
+
+    async def _claim(
+        self, key: UUID, prior: View | None, change: Opened | SendEntry | Admit
+    ) -> bool:
+        if self.paused:
+            raise Unavailable("task intake paused")
+        try:
+            return await self.history.submit(key, prior, change)
+        except StreamFull as error:
+            self._pause(error)
+
+    async def _next(self, key: UUID, prior: View | None) -> View:
+        current = await self.history.lookup(key)
+        if not current or (prior and current.sequence <= prior.sequence):
+            raise Unavailable("no fresh task revision")
+        return current
+
+    async def reserve(
+        self,
+        request: Opening | Send,
+        contract: SpawnContract,
+        active: Callable[[], bool],
+        max_payload: int = MAX_ENVELOPE_BYTES,
+        publication: PublicationScope | None = None,
+        attempt: int | None = None,
+    ) -> Reserved | Outcome:
+        started = perf_counter()
+        operation = request.operation_id
+        name = contract.name
+        intent = send_intent(request)
+        sender = operation_key(name, operation)
+        message_id = uuid7()
+        start = None
+        if isinstance(request, Opening):
+            prior = await self.history.lookup(operation)
+            start = Start(
+                opening=ot.saved()
+                if ot.current().is_valid
+                and ot.current().trace_id == request.trace_id.int
+                else ot.Parent.unrecorded(),
+                budget=request.budget,
+                rules=request.conversation,
+                delegates=request.delegates,
+            )
+            task = (
+                prior.task
+                if prior
+                else start.create(operation, request.trace_id, self.clock())
+            )
+        else:
+            prior = await self.history.branch(request.conversation_id)
+            task = prior.task
+
+        def denied(reason: Reason) -> Sent:
+            hidden = reason in (Reason.PERMISSION, Reason.UNKNOWN)
+            used = limit = None
+            actions = ()
+            branch = request.conversation_id if isinstance(request, Send) else None
+            if (
+                isinstance(request, Send)
+                and branch
+                and task.branches.get(branch)
+                and task.branches[branch].role(name)
+                and reason != Reason.EXPIRED
+            ):
+                _, actions = task.snapshot(branch, contract, request.in_reply_to)
+            if isinstance(request, Send) and not hidden:
+                used, limit = BudgetUsage(self.clock).refusal(task, request, reason)
+            self._events.conversation(
+                task, branch, contract, request, reason, started, used=used, limit=limit
+            )
+            return Sent(
+                id=request_id(request),
+                receipt=Refused(
+                    code=reason,
+                    used=used,
+                    limit=limit,
+                    operation_id=operation,
+                    trace_id=new_trace_id() if hidden else task.trace_id,
+                    conversation_id=branch,
+                    task_id=None if hidden else task.id,
+                    actions=actions,
+                ),
+            )
+
+        original = None
+        while True:
+            if not active():
+                raise BridgeClosed("requester stopped")
+            if not self._allows(task, name):
+                return denied(Reason.PERMISSION)
+            if isinstance(request, Opening) and (
+                request.requester != name or request.credential_profile
+            ):
+                return denied(Reason.PERMISSION)
+            subject = send_subject(request, contract, task)
+            if isinstance(subject, Reason):
+                return denied(subject)
+            if task.expired(self.clock()):
+                return denied(Reason.EXPIRED)
+            existing = task.sends.get(sender)
+            if existing:
+                if existing.intent != intent or existing.subject != subject:
+                    return denied(Reason.CONFLICT)
+                if existing.message_id not in task.unsent:
+                    return self._receipt(task, request, contract, existing)
+            elif prior and isinstance(request, Opening):
+                return denied(Reason.CONFLICT)
+            if (
+                isinstance(request, Send)
+                and (delivery := task.parent(request, name))
+                and (attempt is None or delivery.attempt != attempt)
+            ):
+                return denied(Reason.CONFLICT)
+            if task.sealed:
+                return denied(Reason.CLOSED)
+            proposed = reserve_publication(
+                task, request, contract, subject, intent, max_payload, message_id
+            )
+            if isinstance(proposed, Reason):
+                return denied(proposed)
+            result, step = proposed
+            if original and original != result:
+                return denied(Reason.CONFLICT)
+            if publication:
+                digest = (
+                    publication.digest
+                    if original
+                    else publication.begin(task, request, result)
+                )
+                step = step.model_copy(update={"header_digest": digest})
+            original = result
+            send = SendEntry(
+                operation=operation, step=step, start=start if not prior else None
+            )
+            event = (
+                Opened(trace_id=task.trace_id, created=task.created, send=send)
+                if not prior
+                else send
+            )
+            if await self._claim(task.id, prior, event):
+                break
+            prior = await self._next(task.id, prior)
+            task = prior.task
+        current = (await self._next(task.id, prior)).task
+        self._events.conversation(
+            current,
+            request.conversation_id if isinstance(request, Send) else None,
+            contract,
+            request,
+            "reserved",
+            started,
+        )
+        if not active() or not self._live(current, name):
+            await self._evidence(
+                result.envelope, Unsent(key=sender, message=message_id)
+            )
+            if not active():
+                raise BridgeClosed("requester stopped")
+            return denied(
+                Reason.EXPIRED if current.expired(self.clock()) else Reason.PERMISSION
+            )
+        return result
+
+    def _receipt(
+        self,
+        task: Task,
+        request: Opening | Send,
+        contract: SpawnContract,
+        step: Publication,
+    ) -> Outcome:
+        index = request_id(request)
+        if step.storage_refused:
+            return StorageRefused(
+                id=index,
+                trace_id=task.trace_id,
+                operation_id=request.operation_id,
+                message_id=step.message_id,
+            )
+        if step.published:
+            return Sent(id=index, receipt=task.receipt(request, contract, self.clock()))
+        raise SendUnconfirmed(
+            BridgeClosed("confirmation pending"), task.trace_id, request.operation_id
+        )
+
+    async def _evidence(self, message: Envelope, event: Published | Unsent) -> Task:
+        key = message.task_id
+        try:
+            async for view in self.history.revisions(key):
+                task = view.task
+                step = task.sends.get(event.key)
+                if (
+                    not step
+                    or step.message_id != message.id
+                    or task.trace_id != message.trace_id
+                    or message.id in task.unsent
+                ):
+                    raise Unavailable("publication evidence does not match")
+                if isinstance(event, Published) and (
+                    step.storage_refused if event.refused else step.published
+                ):
+                    return task
+                if await self.history.submit(key, view, event):
+                    return (await self._next(key, view)).task
+        except StreamFull as error:
+            self._pause(error)
+        raise Unavailable("no publication evidence")
+
+    async def confirm(
+        self,
+        message: Envelope,
+        request: Opening | Send,
+        contract: SpawnContract,
+        refused: bool,
+    ) -> Outcome:
+        key = operation_key(contract.name, request.operation_id)
+        event = Published(key=key, message=message.id, refused=refused)
+        task = await self._evidence(message, event)
+        return self._receipt(task, request, contract, task.sends[key])
+
+    def _waiting(self, task: Task, step: Publication, worker: str) -> bool:
+        if step.kind != Kind.RESULT or not step.branch or not step.parent:
+            return False
+        branch = task.branches[step.branch]
+        return (
+            branch.requester == worker
+            and branch.latest == step.message_id
+            and any(
+                (task.id, worker, operation_id(key)) in self.waiters
+                for key, request in task.sends.items()
+                if request.message_id == step.parent and request.sender == worker
+            )
+        )
+
+    def _open_return(self, task: Task, step: Publication) -> bool:
+        """Allow one over-budget result for a parent that has no admitted result."""
+        return (
+            task.turns_exhausted
+            and step.kind == Kind.RESULT
+            and step.branch is not None
+            and not any(
+                prior.branch == step.branch
+                and prior.parent == step.parent
+                and prior.kind == Kind.RESULT
+                and prior.message_id != step.message_id
+                and prior.message_id not in task.unsent
+                and any(
+                    delivery.message_id == prior.message_id
+                    for delivery in task.deliveries.values()
+                )
+                for prior in task.sends.values()
+            )
+        )
+
+    async def admit(
+        self,
+        item: Incoming,
+        contract: SpawnContract,
+        eligible: Callable[[], bool],
+        *,
+        wake: bool,
+        prepare: bool = False,
+        handoff: Handoff | None = None,
+        report: Callable[[Notice], None] | None = None,
+    ) -> Received | Reason | Duplicate | Preparation:
+        message = item.envelope
+        key = message.task_id
+        worker = contract.name
+        branch = uuid7()
+        if not any(
+            matches(pattern, message.target) for pattern in contract.subscribe_subjects
+        ):
+            return Reason.PERMISSION
+        view = await self._next(key, None)
+        while True:
+            task = view.task
+            if task.expired(self.clock()):
+                return Reason.EXPIRED
+            if task.sealed:
+                return Reason.CLOSED
+            if not eligible():
+                raise InterruptedError
+            if not self._live(task, worker):
+                return Reason.PERMISSION
+            step = task.publication(item)
+            if not step or step.message_id != message.id or message.id in task.unsent:
+                raise Unavailable("send claim not observed")
+            if not step.published:
+                await self._evidence(
+                    message,
+                    Published(
+                        key=operation_key(message.sender, message.operation_id),
+                        message=message.id,
+                        refused=False,
+                    ),
+                )
+                view = await self._next(key, view)
+                continue
+            change = Admit.decide(task, item, step, worker, branch)
+            refusal = change.refusal(task, step)
+            returning = self._open_return(task, step)
+            over_budget_result = (
+                task.turns_exhausted
+                and step.kind == Kind.RESULT
+                and step.branch is not None
+            )
+            retry = (
+                refusal == Duplicate.COPY
+                and not item.consumer
+                and change.key in self._unstarted
+            )
+            if returning and (refusal is None or refusal == Reason.TURNS):
+                if wake or not self._waiting(task, step, worker):
+                    raise InterruptedError("result requires a matching waiter")
+            elif retry:
+                received = task.received(item, contract, task.deliveries[change.key])
+                if handoff and not handoff.start(received):
+                    raise InterruptedError("admitted start failed")
+                self._unstarted.discard(change.key)
+                self._events.delivery(
+                    task,
+                    item,
+                    received,
+                    perf_counter(),
+                    wake=wake,
+                    reason=None,
+                    used=None,
+                    limit=None,
+                )
+                return received
+            elif refusal:
+                self._events.delivery(
+                    task,
+                    item,
+                    refusal,
+                    perf_counter(),
+                    wake=wake,
+                    reason=refusal if isinstance(refusal, Reason) else None,
+                    used=None,
+                    limit=None,
+                )
+                return refusal
+            item._opening = task.opening
+            item._header_digest = step.header_digest
+            if prepare:
+                return Preparation(
+                    task.deadline - self.clock(), step.credential_profile
+                )
+            if await self._claim(key, view, change):
+                break
+            view = await self._next(key, view)
+        current = (await self._next(key, view)).task
+        if (
+            (
+                over_budget_result
+                and (
+                    not self._open_return(current, step)
+                    or not self._waiting(current, step, worker)
+                )
+            )
+            or not eligible()
+            or not self._live(current, worker)
+            or current.deliveries[change.key] != change.delivery
+        ):
+            if change.key in current.deliveries:
+                self._unstarted.add(change.key)
+            raise InterruptedError
+        received = current.received(item, contract, change.delivery)
+        if handoff and not handoff.start(received):
+            self._unstarted.add(change.key)
+            raise InterruptedError("admitted start failed")
+        self._unstarted.discard(change.key)
+        self._events.delivery(
+            current,
+            item,
+            received,
+            perf_counter(),
+            wake=wake,
+            reason=None,
+            used=None,
+            limit=None,
+        )
+        return received
