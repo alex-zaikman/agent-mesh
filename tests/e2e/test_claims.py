@@ -15,13 +15,14 @@ from tachles.bus.errors import StreamFull
 from tachles.bus.history import TaskStream, grow, provision
 from tachles.bus.streams import ensure_stream, publish
 from tachles.contract import presets
-from tachles.contract.conversation import Budget, Kind
+from tachles.contract.conversation import Budget, Conversation, Kind, Role
 from tachles.contract.protocol import Delegation, Reason, Received, StorageRefused
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import MESH_STREAM, TaskSubjects
 from tachles.settings.sidecar import SidecarSettings
 from tachles.sidecar.durable import _deliver
 from tachles.sidecar.guard import Guard
+from tachles.sidecar.management import Authority
 from tachles.sidecar.notices import NoticeKind
 from tachles.sidecar.retained import History, Unavailable
 from tachles.sidecar.state import Duplicate
@@ -75,6 +76,7 @@ class TestClaims:
                         reply(review, Kind.REVISION), manager, lambda: True
                     )
                     assert_refused(denied.receipt, Reason.TURNS)
+                    assert (denied.receipt.used, denied.receipt.limit) == (3, 2)
                 final = await transfer(
                     lead, host, reply(root, Kind.RESULT), manager, SOURCE
                 )
@@ -82,6 +84,56 @@ class TestClaims:
             assert final.in_reply_to == root.id
             view = await peer.history.lookup(request.operation_id)
             assert view.task.turn_usage == (4, 2)
+
+    async def test_one_return_per_parent_even_if_rules_allow_consecutive_results(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening(Budget(turns=1))
+            request.conversation = Conversation(
+                name="reports",
+                start=Kind.REQUEST,
+                rules={
+                    Kind.REQUEST: {Role.RESPONDER: (Kind.RESULT,)},
+                    Kind.RESULT: {Role.RESPONDER: (Kind.RESULT, Kind.UPDATE)},
+                },
+                end=(Kind.UPDATE,),
+                limits={Kind.RESULT: 2},
+            )
+            with host.waiting(SOURCE.name, request.operation_id):
+                parent = await transfer(host, worker, request, SOURCE, WORKER, [])
+                result = reply(parent, Kind.RESULT)
+                delivered = await transfer(worker, host, result, WORKER, SOURCE)
+                receipt = await worker.reserve(result, WORKER, lambda: True)
+                assert receipt.receipt.message_id == delivered.id
+                assert not receipt.receipt.actions
+                extra = await worker.reserve(
+                    reply(parent, Kind.RESULT), WORKER, lambda: True
+                )
+                assert_refused(extra.receipt, Reason.TURNS)
+            assert (
+                await host.history.lookup(request.operation_id)
+            ).task.turn_usage == (2, 1)
+
+    async def test_replay_requires_current_sender_authority(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            authority = Authority(
+                frozenset(),
+                lambda *_: pytest.fail("unexpected management request"),
+                ready=True,
+            )
+            host.authorities[SOURCE.name] = authority
+            request = opening()
+            assignment = await transfer(host, worker, request, SOURCE, WORKER, [])
+            authority.ready = False
+            denied = await host.reserve(request, SOURCE, lambda: True)
+            assert_refused(denied.receipt, Reason.PERMISSION)
+            assert denied.receipt.trace_id != request.trace_id
+            authority.ready = True
+            replay = await host.reserve(request, SOURCE, lambda: True)
+            assert replay.receipt.message_id == assignment.id
 
     @pytest.mark.parametrize("turns", [1, 3])
     async def test_competing_fanout_charges_only_distinct_winners(
@@ -271,6 +323,39 @@ class TestClaims:
             assert (
                 await host.history.lookup(request.operation_id)
             ).task.turn_usage == (3, request.budget.turns)
+
+    async def test_smaller_admission_can_fit_after_another_guard_pauses(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream, capacity=3072) as (a, b):
+            request = opening()
+            send = await a.reserve(request, SOURCE, lambda: True)
+            receipt = await a.confirm(send.envelope, request, SOURCE, False)
+            item = incoming(send.envelope)
+            with pytest.raises(StreamFull):
+                await a.reserve(opening(), SOURCE, lambda: True)
+            with pytest.raises(Unavailable):
+                await a.admit(item, WORKER, lambda: True, wake=True)
+            starts = []
+            delivered = await b.admit(
+                item,
+                WORKER,
+                lambda: True,
+                wake=True,
+                handoff=Handoff(None, lambda message: starts.append(message) is None),
+            )
+            assert isinstance(delivered, Received)
+            with pytest.raises(StreamFull):
+                await b.reserve(opening(), SOURCE, lambda: True)
+            assert a.paused and b.paused
+            await grow(a.history.stream, HISTORY_BYTES)
+            await a.resume()
+            await b.resume()
+            assert await b.reserve(request, SOURCE, lambda: True) == receipt
+            assert (
+                await a.admit(item, WORKER, lambda: True, wake=True) == Duplicate.STALE
+            )
+            assert starts == [delivered]
 
     async def test_full_history_pauses_intake_but_preserves_a_known_outcome(
         self, jetstream: OpenJetStream

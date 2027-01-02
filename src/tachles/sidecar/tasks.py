@@ -519,10 +519,9 @@ class Tasks(Observations):
             and branch
             and task.branches[branch].role(contract.name)
         ):
-            current = task.branches[branch]
             task_id = task.id
             if code != Reason.EXPIRED:
-                _, actions = task.snapshot(current, contract, request.in_reply_to)
+                _, actions = task.snapshot(branch, contract, request.in_reply_to)
             used, limit = self._usage.refusal(task, request, code)
         self._events.conversation(
             task, branch, contract, request, code, started, used=used, limit=limit

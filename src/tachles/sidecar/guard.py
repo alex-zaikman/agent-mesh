@@ -21,6 +21,7 @@ from tachles.contract.protocol import (
 )
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import matches
+from tachles.contract.trace import new_trace_id
 from tachles.sidecar.entries import Admit, Published, SendEntry, Start, Unsent
 from tachles.sidecar.history import Opened
 from tachles.sidecar.management import Authority
@@ -46,6 +47,7 @@ from tachles.sidecar.tasks import (
     Preparation,
     request_id,
 )
+from tachles.sidecar.usage import BudgetUsage
 from tachles.telemetry import context as ot
 
 
@@ -87,16 +89,18 @@ class Guard(Observations):
         await self.history.refresh()
         self.paused = False
 
-    def _live(self, task: Task, worker: str) -> bool:
+    def _allows(self, task: Task, worker: str) -> bool:
         authority = self.authorities.get(worker)
+        return (not authority or authority.allows(task.id)) and (
+            worker not in task.bindings
+            or bool(authority and authority.launch_id == task.bindings[worker])
+        )
+
+    def _live(self, task: Task, worker: str) -> bool:
         return (
             not task.sealed
             and not task.expired(self.clock())
-            and (not authority or authority.allows(task.id))
-            and (
-                worker not in task.bindings
-                or bool(authority and authority.launch_id == task.bindings[worker])
-            )
+            and self._allows(task, worker)
         )
 
     async def _claim(
@@ -151,16 +155,22 @@ class Guard(Observations):
             task = prior.task
 
         def denied(reason: Reason) -> Sent:
+            hidden = reason in (Reason.PERMISSION, Reason.UNKNOWN)
+            used = limit = None
+            if isinstance(request, Send) and not hidden:
+                used, limit = BudgetUsage(self.clock).refusal(task, request, reason)
             return Sent(
                 id=request_id(request),
                 receipt=Refused(
                     code=reason,
+                    used=used,
+                    limit=limit,
                     operation_id=operation,
-                    trace_id=task.trace_id,
+                    trace_id=new_trace_id() if hidden else task.trace_id,
                     conversation_id=request.conversation_id
                     if isinstance(request, Send)
                     else None,
-                    task_id=task.id,
+                    task_id=None if hidden else task.id,
                 ),
             )
 
@@ -168,6 +178,8 @@ class Guard(Observations):
         while True:
             if not active():
                 raise BridgeClosed("requester stopped")
+            if not self._allows(task, name):
+                return denied(Reason.PERMISSION)
             if isinstance(request, Opening) and (
                 request.requester != name or request.credential_profile
             ):
@@ -187,8 +199,6 @@ class Guard(Observations):
                 return denied(Reason.CONFLICT)
             if task.sealed:
                 return denied(Reason.CLOSED)
-            if not self._live(task, name):
-                return denied(Reason.PERMISSION)
             proposed = reserve_publication(
                 task, request, contract, subject, intent, max_payload, message_id
             )

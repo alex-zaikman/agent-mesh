@@ -304,8 +304,9 @@ class Task(BaseModel):
         )
 
     def returning(
-        self, branch: Branch, sender: str, parent: UUID | None, kind: MessageKind
+        self, branch_id: UUID, sender: str, parent: UUID | None, kind: MessageKind
     ) -> bool:
+        branch = self.branches[branch_id]
         return (
             self.allow_returns
             and kind == Kind.RESULT
@@ -314,11 +315,19 @@ class Task(BaseModel):
             and branch.parents.get(Role.RESPONDER) == parent
             and not branch.pending
             and not self.sealed
+            and not any(
+                step.branch == branch_id
+                and step.parent == parent
+                and step.kind == Kind.RESULT
+                and step.message_id not in self.unsent
+                for step in self.sends.values()
+            )
         )
 
     def snapshot(
-        self, branch: Branch, contract: SpawnContract, parent: UUID | None
+        self, branch_id: UUID, contract: SpawnContract, parent: UUID | None
     ) -> tuple[Status, tuple[Action, ...]]:
+        branch = self.branches[branch_id]
         role = branch.role(contract.name)
         if role is None:
             return Status.WAITING, ()
@@ -328,7 +337,7 @@ class Task(BaseModel):
         kinds = decision.kinds
         if self.turns_exhausted:
             kinds = tuple(
-                k for k in kinds if self.returning(branch, contract.name, parent, k)
+                k for k in kinds if self.returning(branch_id, contract.name, parent, k)
             )
             if not kinds:
                 return Status.EXHAUSTED, ()
@@ -396,9 +405,7 @@ class Task(BaseModel):
     ) -> SendReceipt:
         step = self.sends[operation_key(contract.name, request.operation_id)]
         if step.branch:
-            status, actions = self.snapshot(
-                self.branches[step.branch], contract, step.parent
-            )
+            status, actions = self.snapshot(step.branch, contract, step.parent)
         else:
             status = (
                 Status.CLOSED
@@ -474,10 +481,9 @@ class Task(BaseModel):
     ) -> Received:
         item._admission = admission
         branch_id = admission.branch
-        branch = self.branches[branch_id]
         message = item.envelope
         worker = contract.name
-        status, actions = self.snapshot(branch, contract, message.id)
+        status, actions = self.snapshot(branch_id, contract, message.id)
         fields = message.model_dump()
         fields["conversation_id"] = branch_id
         return Received(
