@@ -50,17 +50,20 @@ class Consumed(Record):
             and delivery.attempt == a.attempt
             and not task.sealed
             and task.bindings.get(self.member) == a.proxy
-            and task.branches[a.branch].responder == self.member
         )
 
     def current(self, task: Task, *, consent: bool = False) -> bool:
         if not self.assigned(task):
             return False
         branch = task.branches[self.assignment.branch]
-        if branch.pending or self.assignment.message not in branch.parents.values():
+        if branch.pending or not task.holding(
+            self.assignment.branch, self.member, self.assignment.message
+        ):
             return False
-        if self.operation is not None or consent:
-            return not task.turns_exhausted and branch.current not in branch.rules.end
+        if self.operation is not None:
+            return task.approval_open()
+        if consent:
+            return task.approval_open() and branch.current not in branch.rules.end
         return branch.rules.one_way or branch.current not in branch.rules.end
 
     def apply(self, task: Task) -> None:

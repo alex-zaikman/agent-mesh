@@ -117,6 +117,10 @@ class Guard(Observations):
         task = self.history.cached(key)
         return max(0, task.deadline - self.clock()) if task else 0
 
+    def approval_window(self, key: UUID) -> float:
+        task = self.history.cached(key)
+        return task.approval_remaining(self.clock()) if task else 0
+
     async def resume(self) -> None:
         await self.history.refresh()
         self.paused = False
@@ -283,14 +287,19 @@ class Guard(Observations):
                 return denied(Reason.CONFLICT)
             if task.sealed:
                 return denied(Reason.CLOSED)
-            binding = self._route(task, subject, name)
+            bound = task
+            if not prior and self.roster is not None:
+                bound = task.proposal()
+                bound.declared = True
+                bound.bindings = dict(self.roster)
+            binding = self._route(bound, subject, name)
             if binding is False:
                 return denied(Reason.PERMISSION)
             if destination and (owner := self.authorities.get(destination)):
                 if (
                     not owner.allows(task.id)
                     or not owner.launch_id
-                    or not task.accepts_binding(destination, owner.launch_id)
+                    or not bound.accepts_binding(destination, owner.launch_id)
                 ):
                     return denied(Reason.PERMISSION)
                 binding = destination, owner.launch_id
@@ -490,7 +499,15 @@ class Guard(Observations):
                 )
                 view = await self._next(key, view)
                 continue
-            change = Admit.decide(task, item, step, worker, branch)
+            authority = self.authorities.get(worker)
+            change = Admit.decide(
+                task,
+                item,
+                step,
+                worker,
+                branch,
+                authority.launch_id if authority else None,
+            )
             refusal = change.refusal(task, step)
             returning = self._open_return(task, step)
             over_budget_result = (
@@ -596,6 +613,7 @@ class Guard(Observations):
                         and right.current(current)
                     )
         except BusError, Unavailable:
+            logger.warning("right consumption unavailable during task recovery")
             return False
         return False
 
@@ -616,6 +634,7 @@ class Guard(Observations):
         try:
             await self.history.refresh(wake.task_id)
         except BusError, Unavailable:
+            logger.warning("remote approval unavailable during task recovery")
             return False
         return self.live_remote(name, wake, consent=True)
 

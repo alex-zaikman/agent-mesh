@@ -271,6 +271,19 @@ class Task(BaseModel):
     def expired(self, now: float) -> bool:
         return now >= self.deadline
 
+    def approval_open(self) -> bool:
+        return (
+            not self.sealed
+            and not self.turns_exhausted
+            and not any(
+                branch.rules == self.rules and branch.current in branch.rules.end
+                for branch in self.branches.values()
+            )
+        )
+
+    def approval_remaining(self, now: float) -> float:
+        return max(0, self.deadline - now) if self.approval_open() else 0
+
     @property
     def turns_exhausted(self) -> bool:
         return len(self.deliveries) >= self.budget.turns
@@ -376,7 +389,7 @@ class Task(BaseModel):
         if self.allow_returns and (
             branch.current in branch.rules.end
             or branch.pending
-            or parent not in branch.parents.values()
+            or not self.holding(source, sender, parent)
         ):
             return Reason.CLOSED
         grant = self.delegates.get(sender)
@@ -409,6 +422,14 @@ class Task(BaseModel):
             ),
             None,
         )
+
+    def holding(self, source: UUID, sender: str, message: UUID) -> bool:
+        """Tell whether `message` is still the latest delivery to `sender`."""
+        latest = None
+        for delivery in self.deliveries.values():
+            if delivery.branch == source and delivery.worker == sender:
+                latest = delivery
+        return latest is not None and latest.message_id == message
 
     def confirm(self, key: str) -> None:
         step = self.sends[key]

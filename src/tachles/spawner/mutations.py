@@ -72,7 +72,7 @@ class Reservation:
                 if (
                     not current
                     or current.attempt != self.wake.delivery_attempt
-                    or task.bindings.get(self.name, self.actor) != self.actor
+                    or task.bindings.get(self.name) != self.actor
                     or not self.current()
                 ):
                     raise ValueError("inactive wake")

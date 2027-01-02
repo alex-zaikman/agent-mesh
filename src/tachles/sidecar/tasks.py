@@ -294,12 +294,7 @@ class Tasks(Observations):
 
     def approval_window(self, key: UUID) -> float:
         task = self._tasks.get(key)
-        if not task or task.sealed or task.turns_exhausted:
-            return 0
-        for branch in task.branches.values():
-            if branch.rules == task.rules and branch.current in branch.rules.end:
-                return 0
-        return self.remaining(key)
+        return task.approval_remaining(self._clock()) if task else 0
 
     def bound(self, key: UUID, name: str, launch: UUID) -> bool:
         task = self._tasks.get(key)

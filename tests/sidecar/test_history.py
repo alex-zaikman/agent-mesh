@@ -11,9 +11,11 @@ from hypothesis import strategies as st
 from tachles.contract import presets
 from tachles.contract.conversation import Budget, Kind
 from tachles.contract.protocol import Delegation, Reason
+from tachles.contract.remote import Assignment
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.sidecar.entries import Admit, Finish, Reserve, Retired, Seal, Unsent
+from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import MutationPhase, MutationRecord, operation_key
 from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening, reply
 from tests.toolkit.history import CheckedHistory, first_claim, published, send_entry
@@ -63,8 +65,11 @@ class TestHistory:
             history.append(different)
         with pytest.raises(ValueError, match="publication identity"):
             history.append(published(message))
-        retried = history.append(retry)
+        retried = history.append(
+            retry.model_copy(update={"binding": (WORKER.name, launch)})
+        )
         assert task.unsent == set()
+        assert released.bindings == {}
         assert retried.deadline == task.deadline
         assert retried.bindings == {WORKER.name: launch}
         assert retried.trace_id == message.trace_id == second.trace_id
@@ -178,3 +183,49 @@ class TestHistory:
         settled = history.append(Finish(key=key, outcome=outcome))
         assert settled.sealed
         assert settled.mutations[key].outcome == outcome
+
+    def test_declared_history_consumes_a_right_once(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        launch = uuid7()
+        first, message = first_claim(root, launch)
+        first = first.model_copy(
+            update={"roster": {SOURCE.name: uuid7(), WORKER.name: launch}}
+        )
+        history.append(first)
+        task = history.append(published(message))
+        item = incoming(message)
+        claim = Admit.decide(
+            task, item, task.sends[published(message).key], WORKER.name, uuid7()
+        )
+        admitted = history.append(claim)
+        wake = admitted.received(item, WORKER, claim.delivery)
+        right = Consumed(
+            member=WORKER.name, assignment=Assignment.for_wake(launch, wake)
+        )
+        consumed = history.append(right)
+        assert consumed.consumed == {right.key}
+        with pytest.raises(ValueError, match="consumed"):
+            history.append(right)
+
+    def test_declared_history_rejects_an_undeclared_peer(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        first, message = first_claim(root)
+        first = first.model_copy(
+            update={"roster": {SOURCE.name: uuid7(), WORKER.name: uuid7()}}
+        )
+        history.append(first)
+        task = history.append(published(message))
+        item = incoming(message)
+        claim = Admit.decide(
+            task, item, task.sends[published(message).key], WORKER.name, uuid7()
+        )
+        admitted = history.append(claim)
+        parent = admitted.received(item, WORKER, claim.delivery)
+        send, _ = send_entry(admitted, reply(parent, Kind.UPDATE), WORKER)
+        send = send.model_copy(
+            update={"step": send.step.model_copy(update={"sender": "outsider"})}
+        )
+        with pytest.raises(ValueError, match="undeclared"):
+            history.append(send)

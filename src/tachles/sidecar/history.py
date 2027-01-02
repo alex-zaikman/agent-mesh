@@ -22,6 +22,11 @@ from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import Task
 
 
+def rostered(bindings: dict[AgentName, UUID], sender: str, subject: str) -> bool:
+    recipient = agent_recipient(subject)
+    return sender in bindings and recipient in bindings
+
+
 class Opened(Record):
     trace_id: TraceId
     created: FiniteFloat = Field(strict=True)
@@ -34,10 +39,7 @@ class Opened(Record):
         task = self.send.start.create(task_id, self.trace_id, self.created)
         task.allow_returns = True
         if self.roster is not None:
-            if (
-                self.send.step.sender not in self.roster
-                or agent_recipient(self.send.step.subject) not in self.roster
-            ):
+            if not rostered(self.roster, self.send.step.sender, self.send.step.subject):
                 raise ValueError("opening outside roster")
             task.declared = True
             task.bindings = self.roster.copy()
@@ -64,9 +66,8 @@ def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
     ):
         raise ValueError("new claim on sealed task")
     if prior.declared:
-        if isinstance(event, SendEntry) and (
-            event.step.sender not in prior.bindings
-            or agent_recipient(event.step.subject) not in prior.bindings
+        if isinstance(event, SendEntry) and not rostered(
+            prior.bindings, event.step.sender, event.step.subject
         ):
             raise ValueError("undeclared peer")
         if isinstance(event, Reserve) and event.record.action != Action.STOP:
