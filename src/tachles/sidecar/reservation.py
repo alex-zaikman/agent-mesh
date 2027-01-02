@@ -90,7 +90,11 @@ def _route(
             return Route(task.rules, task.rules.start, contract.subject)
         case Send(action=Delegation()):
             grant = task.authorize_delegation(
-                request.conversation_id, contract.name, request.in_reply_to, subject
+                request.conversation_id,
+                contract.name,
+                request.in_reply_to,
+                subject,
+                request.operation_id,
             )
             if isinstance(grant, Reason):
                 return grant

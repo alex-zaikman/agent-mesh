@@ -245,6 +245,7 @@ class Task(BaseModel):
     delegates: dict[AgentName, Conversation]
     branches: dict[UUID, Branch] = Field(default_factory=dict)
     sends: dict[str, Publication] = Field(default_factory=dict)
+    unsent: set[UUID] = Field(default_factory=set)
     deliveries: dict[str, Admission] = Field(default_factory=dict)
     refusals: dict[Reason, int] = Field(default_factory=dict)
     retries: int = 0
@@ -291,6 +292,7 @@ class Task(BaseModel):
                 "mutations": self.mutations.copy(),
                 "bindings": self.bindings.copy(),
                 "sends": self.sends.copy(),
+                "unsent": self.unsent.copy(),
                 "deliveries": self.deliveries.copy(),
                 "refusals": self.refusals.copy(),
                 "branches": {
@@ -326,7 +328,7 @@ class Task(BaseModel):
         return self.delivered(request.conversation_id, sender, request.in_reply_to)
 
     def authorize_delegation(
-        self, source: UUID, sender: str, parent: UUID, subject: str
+        self, source: UUID, sender: str, parent: UUID, subject: str, operation: UUID
     ) -> tuple[Conversation, int] | Reason:
         delivery = self.delivered(source, sender, parent)
         if delivery is None:
@@ -339,7 +341,11 @@ class Task(BaseModel):
             and step.parent == parent
             and step.subject == subject
             and step.branch is None
-            for step in self.sends.values()
+            and not (
+                key == operation_key(sender, operation)
+                and step.message_id in self.unsent
+            )
+            for key, step in self.sends.items()
         ):
             return Reason.CONFLICT
         return grant, delivery.hops + 1

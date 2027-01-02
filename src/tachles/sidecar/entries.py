@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -12,7 +10,6 @@ from tachles.contract.conversation import Budget, Conversation
 from tachles.contract.protocol import Reason
 from tachles.contract.subjects import AgentName, agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
-from tachles.database.tasks import Entry, Head, Kind
 from tachles.sidecar.state import (
     OPERATION_SEPARATOR,
     Admission,
@@ -38,13 +35,11 @@ class Start(Record):
     budget: Budget
     delegates: dict[AgentName, Conversation]
 
-    def create(self, head: Head) -> Task:
-        if self.budget.timeout != head.timeout:
-            raise ValueError("opening deadline mismatch")
+    def create(self, task_id: UUID, trace_id: UUID, created: float) -> Task:
         return Task(
-            id=head.id,
-            trace_id=head.trace_id,
-            created=head.created,
+            id=task_id,
+            trace_id=trace_id,
+            created=created,
             opening=self.opening,
             budget=self.budget,
             rules=self.rules,
@@ -58,14 +53,31 @@ class SendEntry(Record):
     start: Start | None = None
     binding: tuple[str, UUID] | None = None
 
-    @property
-    def kind(self) -> Kind:
-        return Kind.OPEN if self.start else Kind.SEND
-
     def apply(self, task: Task) -> None:
         step = self.step
         key = operation_key(step.sender, self.operation)
-        if key in task.sends or step.published or step.storage_refused:
+        prior = task.sends.get(key)
+        if prior:
+            expected = prior.model_copy(
+                update={
+                    "message_id": step.message_id,
+                    "digest": step.digest,
+                    "header_digest": step.header_digest,
+                    # A permitted progress update can advance the same parent.
+                    "previous": step.previous if prior.source else prior.previous,
+                    "hops": step.hops if prior.branch else prior.hops,
+                }
+            )
+            if (
+                self.start
+                or prior.message_id not in task.unsent
+                or step.message_id in task.unsent
+                or step.digest == prior.digest
+                or step != expected
+                or not task.allows_depth(step.hops)
+            ):
+                raise ValueError("invalid send retry")
+        if step.published or step.storage_refused:
             raise ValueError("invalid send reservation")
         if self.start:
             if (
@@ -78,6 +90,10 @@ class SendEntry(Record):
                 or step.kind != task.rules.start
             ):
                 raise ValueError("invalid opening")
+        elif prior and not prior.source:
+            # A new attempt keeps the original opening and deadline.
+            if task.id != self.operation:
+                raise ValueError("wrong opening operation")
         elif not step.source or not step.parent:
             raise ValueError("missing source branch")
         elif step.branch:
@@ -92,7 +108,7 @@ class SendEntry(Record):
             branch.pending = self.operation
         else:
             grant = task.authorize_delegation(
-                step.source, step.sender, step.parent, step.subject
+                step.source, step.sender, step.parent, step.subject, self.operation
             )
             if isinstance(grant, Reason):
                 raise ValueError("unauthorized delegation")
@@ -109,6 +125,26 @@ class SendEntry(Record):
         task.sends[key] = step
 
 
+class Unsent(Record):
+    """Release this attempt only after the publisher proves it did not run."""
+
+    key: str
+    message: UUID
+
+    def apply(self, task: Task) -> None:
+        step = task.sends[self.key]
+        if (
+            step.message_id != self.message
+            or step.published
+            or step.storage_refused
+            or self.message in task.unsent
+        ):
+            raise ValueError("invalid non-execution evidence")
+        task.unsent.add(self.message)
+        if step.branch:
+            task.branches[step.branch].pending = None
+
+
 class Published(Record):
     key: str
     message: UUID
@@ -116,7 +152,7 @@ class Published(Record):
 
     def apply(self, task: Task) -> None:
         step = task.sends[self.key]
-        if step.message_id != self.message:
+        if step.message_id != self.message or self.message in task.unsent:
             raise ValueError("publication identity mismatch")
         if self.refused:
             task.sends[self.key] = step.model_copy(update={"storage_refused": True})
@@ -151,10 +187,6 @@ class Admit(Record):
     delivery: Admission
     group: str | None
 
-    @property
-    def kind(self) -> Kind:
-        return Kind.ADMIT
-
     @classmethod
     def decide(
         cls, task: Task, item: Incoming, step: Publication, worker: str, branch: UUID
@@ -178,6 +210,16 @@ class Admit(Record):
         )
 
     def refusal(self, task: Task, step: Publication) -> Reason | Duplicate | None:
+        if reason := self.invalid(task, step):
+            return reason
+        if self.exceeds_budget(task):
+            return Reason.TURNS
+        return None
+
+    def exceeds_budget(self, task: Task) -> bool:
+        return self.key not in task.deliveries and task.turns_exhausted
+
+    def invalid(self, task: Task, step: Publication) -> Reason | Duplicate | None:
         worker = self.delivery.worker
         previous = task.deliveries.get(self.key)
         if previous and (duplicate := previous.duplicate(self.delivery)):
@@ -199,8 +241,6 @@ class Admit(Record):
             and not rules.one_way
         ):
             return Reason.SELF
-        if not previous and task.turns_exhausted:
-            return Reason.TURNS
         return None
 
     def apply(self, task: Task) -> None:
@@ -215,7 +255,7 @@ class Admit(Record):
             != delivery_key(step.message_id, delivery.worker, self.group, step.subject)
         ):
             raise ValueError("delivery identity mismatch")
-        if self.refusal(task, step):
+        if self.invalid(task, step):
             raise ValueError("invalid admission")
         if prior and delivery.branch != prior.branch:
             raise ValueError("invalid redelivery")
@@ -227,10 +267,6 @@ class Admit(Record):
 class Reserve(Record):
     key: str
     record: MutationRecord
-
-    @property
-    def kind(self) -> Kind:
-        return Kind.RESERVE
 
     def apply(self, task: Task) -> None:
         operation = UUID(self.key.partition(OPERATION_SEPARATOR)[2])
@@ -248,10 +284,6 @@ class Finish(Record):
     key: str
     outcome: ManagementResult
     inherit: str | None = None
-
-    @property
-    def kind(self) -> Kind:
-        return Kind.FINISH
 
     def apply(self, task: Task) -> None:
         record = task.mutations[self.key]
@@ -297,71 +329,3 @@ class Finish(Record):
 
 
 type Change = SendEntry | Admit | Reserve | Finish
-
-
-class Batch(Record):
-    facts: tuple[Fact, ...] = ()
-    change: Change | None = None
-    reverse: bool = False
-
-    @property
-    def kind(self) -> Kind:
-        if self.reverse:
-            if self.change:
-                raise ValueError("reversal with change")
-            return Kind.REVERSE
-        if self.change:
-            return self.change.kind
-        if not self.facts:
-            raise ValueError("empty batch")
-        return (
-            Kind.RETIRE
-            if any(isinstance(f, Retired) for f in self.facts)
-            else Kind.FACTS
-        )
-
-
-@dataclass(frozen=True)
-class Restored:
-    head: Head
-    opening: UUID
-    task: Task
-
-
-def replay(head: Head, counts: dict[str, int], rows: Iterator[Entry]) -> Restored:
-    """Delay a change by one entry so a reversal never has to undo it."""
-    task = None
-    opening = None
-    pending: Change | None = None
-    revision = 0
-    for row in rows:
-        revision += 1
-        batch = Batch.model_validate_json(row.data)
-        if row.version.revision != revision or batch.kind != row.kind:
-            raise ValueError("invalid entry sequence")
-        if task is None:
-            if (
-                not isinstance(batch.change, SendEntry)
-                or not batch.change.start
-                or batch.facts
-            ):
-                raise ValueError("missing opening")
-            opening = row.version.write_id
-            task = batch.change.start.create(head)
-        elif batch.kind == Kind.OPEN:
-            raise ValueError("duplicate opening")
-        if batch.reverse:
-            if pending is None or pending.kind == Kind.OPEN:
-                raise ValueError("invalid reversal")
-        elif pending:
-            pending.apply(task)
-        for fact in batch.facts:
-            fact.apply(task)
-        pending = batch.change
-    if task is None or opening is None or revision != head.version.revision:
-        raise ValueError("incomplete task history")
-    if pending:
-        pending.apply(task)
-    task.wakes = head.wakes
-    task.refusals = {Reason(k): v for k, v in counts.items()}
-    return Restored(head, opening, task)

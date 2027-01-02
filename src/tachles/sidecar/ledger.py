@@ -23,14 +23,12 @@ from tachles.database.tasks import (
 )
 from tachles.proc.tasks import join_shutdown
 from tachles.sidecar.entries import (
-    Batch,
     Change,
     Fact,
     Published,
-    Restored,
     Seal,
-    replay,
 )
+from tachles.sidecar.journal import Batch, Restored, replay
 from tachles.sidecar.state import Task
 from tachles.sidecar.task_events import TaskEvents
 from tachles.telemetry import instruments, names
