@@ -596,9 +596,7 @@ class Guard(Observations):
                 over_budget_result
                 and (
                     not self._open_return(current, step)
-                    or not self._waiting(
-                        current, step, worker, item._waiting_for
-                    )
+                    or not self._waiting(current, step, worker, item._waiting_for)
                 )
             )
             or not eligible()
