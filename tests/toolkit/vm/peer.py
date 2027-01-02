@@ -59,7 +59,7 @@ class Guest:
         self.exit = 0
         self.reply = True
         self.bad_probe = False
-        self.confirm_exit = True
+        self.wrong_receipt = False
         self.paths = ["/v1/responses"]
 
     async def run(self, job):
@@ -124,8 +124,8 @@ class Guest:
                 writer.close()
                 await writer.wait_closed()
         finally:
-            if self.confirm_exit:
-                job.receipt.write_text(Outcome.EXITED.receipt(job.attempt))
+            attempt = "wrong" if self.wrong_receipt else job.attempt
+            job.receipt.write_text(Outcome.EXITED.receipt(attempt))
             owner.close()
             await owner.wait_closed()
 
