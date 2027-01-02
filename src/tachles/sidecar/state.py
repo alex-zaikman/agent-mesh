@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -120,6 +121,10 @@ class Branch(BaseModel):
         if role == Role.RESPONDER:
             return agent_subject(self.requester)
         return self.subject if self.group else agent_subject(self.responder)
+
+    @property
+    def ended(self) -> bool:
+        return self.current in self.rules.end
 
     def exhausted_usage(self, attempted: MessageKind | None = None) -> tuple[int, int]:
         """Report the attempted cap or the first blocked choice in rule order."""
@@ -276,7 +281,7 @@ class Task(BaseModel):
             not self.sealed
             and not self.turns_exhausted
             and not any(
-                branch.rules == self.rules and branch.current in branch.rules.end
+                branch.rules == self.rules and branch.ended
                 for branch in self.branches.values()
             )
         )
@@ -307,6 +312,15 @@ class Task(BaseModel):
 
     def accepts_binding(self, name: str, target: UUID | None) -> bool:
         return not self.sealed and self.bindings.get(name, target) == target
+
+    def declare(self, roster: Mapping[str, UUID]) -> None:
+        self.declared = True
+        self.bindings = dict(roster)
+
+    def bind(self, name: str, launch: UUID) -> None:
+        if not self.accepts_binding(name, launch):
+            raise ValueError("stale route binding")
+        self.bindings[name] = launch
 
     def proposal(self) -> Task:
         """Isolate reservation and admission changes from the rollback snapshot."""
@@ -387,9 +401,7 @@ class Task(BaseModel):
             return Reason.PERMISSION
         branch = self.branches[source]
         if self.allow_returns and (
-            branch.current in branch.rules.end
-            or branch.pending
-            or not self.holding(source, sender, parent)
+            branch.ended or branch.pending or not self.holding(source, sender, parent)
         ):
             return Reason.CLOSED
         grant = self.delegates.get(sender)
@@ -506,7 +518,7 @@ class Task(BaseModel):
         if group and (
             branch.latest == message_id
             or branch.parents.get(Role.RESPONDER) == message_id
-            or branch.current in branch.rules.end
+            or branch.ended
         ):
             branch.responder = worker
         self.deliveries[key] = admission

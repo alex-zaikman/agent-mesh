@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from uuid import UUID
 
 from pydantic import Field, FiniteFloat
@@ -22,7 +23,7 @@ from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import Task
 
 
-def rostered(bindings: dict[AgentName, UUID], sender: str, subject: str) -> bool:
+def rostered(bindings: Mapping[AgentName, UUID], sender: str, subject: str) -> bool:
     recipient = agent_recipient(subject)
     return sender in bindings and recipient in bindings
 
@@ -41,8 +42,7 @@ class Opened(Record):
         if self.roster is not None:
             if not rostered(self.roster, self.send.step.sender, self.send.step.subject):
                 raise ValueError("opening outside roster")
-            task.declared = True
-            task.bindings = self.roster.copy()
+            task.declare(self.roster)
         self.send.apply(task)
         return task
 

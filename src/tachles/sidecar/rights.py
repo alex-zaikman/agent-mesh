@@ -60,11 +60,12 @@ class Consumed(Record):
             self.assignment.branch, self.member, self.assignment.message
         ):
             return False
+        live_branch = branch.rules.one_way or not branch.ended
         if self.operation is not None:
-            return task.approval_open()
+            return task.approval_open() and live_branch
         if consent:
-            return task.approval_open() and branch.current not in branch.rules.end
-        return branch.rules.one_way or branch.current not in branch.rules.end
+            return task.approval_open() and not branch.ended
+        return live_branch
 
     def apply(self, task: Task) -> None:
         if (

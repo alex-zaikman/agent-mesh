@@ -36,7 +36,7 @@ from tachles.sidecar.entries import (
     Start,
     Unsent,
 )
-from tachles.sidecar.history import Opened
+from tachles.sidecar.history import Opened, rostered
 from tachles.sidecar.notices import Notice
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
@@ -150,9 +150,7 @@ class Guard(Observations):
 
     def _allows(self, task: Task, worker: str) -> bool:
         authority = self.authorities.get(worker)
-        if worker in self.remotes and (
-            not authority or not authority.connected or worker not in task.bindings
-        ):
+        if worker in self.remotes and (not authority or not authority.connected):
             return False
         if not authority:
             return task.declared or worker not in task.bindings
@@ -265,9 +263,7 @@ class Guard(Observations):
             if prior:
                 if not self._member(task, name) or not self._member(task, destination):
                     return denied(Reason.PERMISSION)
-            elif self.roster is not None and (
-                name not in self.roster or destination not in self.roster
-            ):
+            elif self.roster is not None and not rostered(self.roster, name, subject):
                 return denied(Reason.PERMISSION)
             if task.expired(self.clock()):
                 return denied(Reason.EXPIRED)
@@ -290,8 +286,7 @@ class Guard(Observations):
             bound = task
             if not prior and self.roster is not None:
                 bound = task.proposal()
-                bound.declared = True
-                bound.bindings = dict(self.roster)
+                bound.declare(self.roster)
             binding = self._route(bound, subject, name)
             if binding is False:
                 return denied(Reason.PERMISSION)
@@ -612,6 +607,8 @@ class Guard(Observations):
                         and self._live(current, right.member)
                         and right.current(current)
                     )
+        except StreamFull:
+            raise
         except BusError, Unavailable:
             logger.warning("right consumption unavailable during task recovery")
             return False

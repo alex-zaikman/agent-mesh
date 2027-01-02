@@ -107,7 +107,7 @@ class OwnerConsent:
         ):
             return refused
         if request.confirm is not None:
-            prior = self.decisions.pop(operation, None)
+            prior = self.decisions.get(operation)
             if (
                 not prior
                 or prior.request != request.model_copy(update={"confirm": None})
@@ -133,6 +133,7 @@ class OwnerConsent:
                     ),
                 ):
                     return refused
+            self.decisions.pop(operation, None)
             return Result(
                 ok=True, decision=prior.verdict, seconds=prior.deadline - now()
             )

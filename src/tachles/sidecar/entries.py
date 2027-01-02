@@ -117,11 +117,9 @@ class SendEntry(Record):
                 raise ValueError("invalid delegation")
         if self.binding:
             name, launch = self.binding
-            if step.subject != agent_subject(name) or not task.accepts_binding(
-                name, launch
-            ):
+            if step.subject != agent_subject(name):
                 raise ValueError("stale route binding")
-            task.bindings[name] = launch
+            task.bind(name, launch)
         task.sends[key] = step
 
 
@@ -144,17 +142,18 @@ class Unsent(Record):
         if step.branch:
             task.branches[step.branch].pending = None
         destination = agent_recipient(step.subject)
-        if (
-            destination
-            and not task.declared
-            and not step.source
-            and destination in task.bindings
-            and not any(
+        if destination and not task.declared and destination in task.bindings:
+            spawned = any(
+                record.outcome
+                and record.outcome.name == destination
+                and record.outcome.launch_id == task.bindings[destination]
+                for record in task.mutations.values()
+            )
+            if not spawned and not any(
                 other.subject == step.subject and other.message_id not in task.unsent
                 for other in task.sends.values()
-            )
-        ):
-            del task.bindings[destination]
+            ):
+                del task.bindings[destination]
 
 
 class Published(Record):
