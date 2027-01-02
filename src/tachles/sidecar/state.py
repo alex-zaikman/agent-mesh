@@ -233,6 +233,9 @@ class MutationRecord(BaseModel, frozen=True):
     action: ManagementAction
     target: UUID | None
     charged: bool
+    child: AgentName | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     phase: MutationPhase = MutationPhase.RESERVED
     outcome: ManagementResult | None = None
 
@@ -243,6 +246,8 @@ class Task(BaseModel):
     bindings: dict[str, UUID] = Field(default_factory=dict)
     sealed: bool = False
     allow_returns: bool = False
+    declared: bool = False
+    consumed: set[tuple[UUID, UUID, UUID | None]] = Field(default_factory=set)
     id: UUID
     trace_id: TraceId
     created: float
@@ -299,6 +304,7 @@ class Task(BaseModel):
                 "bindings": self.bindings.copy(),
                 "sends": self.sends.copy(),
                 "unsent": self.unsent.copy(),
+                "consumed": self.consumed.copy(),
                 "deliveries": self.deliveries.copy(),
                 "refusals": self.refusals.copy(),
                 "branches": {
@@ -366,6 +372,13 @@ class Task(BaseModel):
         delivery = self.delivered(source, sender, parent)
         if delivery is None:
             return Reason.PERMISSION
+        branch = self.branches[source]
+        if self.allow_returns and (
+            branch.current in branch.rules.end
+            or branch.pending
+            or parent not in branch.parents.values()
+        ):
+            return Reason.CLOSED
         grant = self.delegates.get(sender)
         if grant is None:
             return Reason.GRANT

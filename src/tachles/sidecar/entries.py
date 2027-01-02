@@ -305,6 +305,7 @@ class Finish(Record):
         else:
             if (
                 not result.name
+                or (record.child and record.child != result.name)
                 or result.subject != agent_subject(result.name)
                 or not result.launch_id
                 or result.previous_launch_id != record.target

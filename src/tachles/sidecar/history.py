@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import Field, FiniteFloat
 
+from tachles.contract.subjects import AgentName, agent_recipient
 from tachles.contract.team import Action
 from tachles.contract.trace import TraceId
 from tachles.sidecar.entries import (
@@ -17,6 +18,7 @@ from tachles.sidecar.entries import (
     SendEntry,
     Unsent,
 )
+from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import Task
 
 
@@ -24,17 +26,26 @@ class Opened(Record):
     trace_id: TraceId
     created: FiniteFloat = Field(strict=True)
     send: SendEntry
+    roster: dict[AgentName, UUID] | None = None
 
     def create(self, task_id: UUID) -> Task:
         if self.send.start is None:
             raise ValueError("missing opening rules")
         task = self.send.start.create(task_id, self.trace_id, self.created)
         task.allow_returns = True
+        if self.roster is not None:
+            if (
+                self.send.step.sender not in self.roster
+                or agent_recipient(self.send.step.subject) not in self.roster
+            ):
+                raise ValueError("opening outside roster")
+            task.declared = True
+            task.bindings = self.roster.copy()
         self.send.apply(task)
         return task
 
 
-type Event = Opened | Change | Fact | Unsent
+type Event = Opened | Change | Fact | Unsent | Consumed
 
 
 def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
@@ -52,6 +63,14 @@ def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
         or (isinstance(event, Reserve) and event.record.action != Action.STOP)
     ):
         raise ValueError("new claim on sealed task")
+    if prior.declared:
+        if isinstance(event, SendEntry) and (
+            event.step.sender not in prior.bindings
+            or agent_recipient(event.step.subject) not in prior.bindings
+        ):
+            raise ValueError("undeclared peer")
+        if isinstance(event, Reserve) and event.record.action != Action.STOP:
+            raise ValueError("fixed roster")
     task = prior.proposal()
     event.apply(task)
     return task

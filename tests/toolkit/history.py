@@ -15,9 +15,10 @@ from tachles.broker.server import HOST, RunningServer
 from tachles.bus.client import Connection, connect
 from tachles.bus.history import TaskStream, provision
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
-from tachles.contract.protocol import Reason, Received, Send
+from tachles.contract.protocol import Manage, Reason, Received, Send
 from tachles.contract.spawn import SpawnContract
-from tachles.contract.subjects import TaskSubjects
+from tachles.contract.subjects import TaskSubjects, agent_recipient
+from tachles.contract.team import Action, SpawnAgent
 from tachles.contract.wire import UnknownFields
 from tachles.sidecar.entries import Admit, Published, SendEntry, Start
 from tachles.sidecar.guard import Guard
@@ -27,6 +28,7 @@ from tachles.sidecar.reservation import reserve_publication, send_intent, send_s
 from tachles.sidecar.retained import History, Write
 from tachles.sidecar.state import Opening, Task, operation_key
 from tachles.sidecar.tasks import Handoff
+from tachles.spawner.mutations import Reservation
 from tachles.telemetry.context import Parent
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock
@@ -216,13 +218,39 @@ class AppendGate:
 
 @asynccontextmanager
 async def gated_guard(
-    server: RunningServer, subjects: TaskSubjects
+    server: RunningServer, subjects: TaskSubjects, *, lose_ack: bool = False
 ) -> AsyncIterator[tuple[Guard, AppendGate]]:
     relay = BrokerRelay()
     gate = AppendGate(subjects)
     relay.before_request = gate.before
+    if lose_ack:
+        relay.drop_publish = gate.prefix
     async with (
         relay.forward(server.port) as port,
         connect(f"nats://{HOST}:{port}") as conn,
     ):
-        yield Guard(History(TaskStream(conn, subjects, HUNG_TEST_GUARD))), gate
+        yield (
+            Guard(
+                History(
+                    TaskStream(conn, subjects, 0.3 if lose_ack else HUNG_TEST_GUARD)
+                )
+            ),
+            gate,
+        )
+
+
+def creation(guard: Guard, actor: UUID, wake: Received, name: str) -> Reservation:
+    args = SpawnAgent(
+        conversation_id=wake.conversation_id,
+        in_reply_to=wake.id,
+        delivery_attempt=wake.delivery_attempt,
+        operation_id=uuid7(),
+        name=name,
+        purpose="review",
+        role="check",
+        harness="python",
+    )
+    request = Manage(id=1, action=Action.SPAWN, arguments=args)
+    member = agent_recipient(wake.target)
+    assert member
+    return Reservation(guard, actor, wake, request, lambda: True, member)

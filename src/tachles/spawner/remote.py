@@ -28,7 +28,9 @@ from tachles.contract.subjects import name_token
 from tachles.logs.context import bind_trace
 from tachles.runtimes.lifecycle import Lifecycle
 from tachles.sidecar.generation import StartedRuntime
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.management import Authority
+from tachles.sidecar.rights import Consumed
 from tachles.sidecar.tasks import Tasks
 from tachles.spawner.approvals import Approvals
 from tachles.spawner.consent import OwnerConsent
@@ -66,7 +68,7 @@ class Proxy:
         self,
         link: RemoteLink,
         route: Binding,
-        tasks: Tasks,
+        tasks: Tasks | Guard,
         auth: Authority,
         approvals: Approvals | None,
     ) -> None:
@@ -118,6 +120,17 @@ class Proxy:
             return Result(ok=False)
         match request:
             case Grant() if not self.granted:
+                if isinstance(self.tasks, Guard):
+                    right = Consumed(
+                        member=self.route.name, assignment=request.assignment
+                    )
+                    if not await self.tasks.consume(
+                        right, lambda: bool(self.remaining(wake)) and not self.granted
+                    ):
+                        return Result(ok=False)
+                    remaining = self.remaining(wake)
+                    if not remaining:
+                        return Result(ok=False)
                 return self._grant(wake, remaining)
             case ReplyReceipt(operation=operation):
                 return self._confirm(operation)
