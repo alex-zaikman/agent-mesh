@@ -22,6 +22,9 @@ class BrokerRelay:
         self.hold_request: bytes | None = None
         self.hold_outbound: bytes | None = None
         self.held_outbound: list[bytes] = []
+        self.hold_inbound: bytes | None = None
+        self.held_inbound: list[bytes] = []
+        self.hold_inbound_skip: int = 0
         self.hold_publish_ack = False
         self.drop_publish: bytes | None = None
         self.drop_outbound: bytes | None = None
@@ -69,6 +72,14 @@ class BrokerRelay:
         return False
 
     async def _inbound(self, data: bytes) -> bool:
+        if self.hold_inbound and self.hold_inbound in data:
+            if self.hold_inbound_skip:
+                self.hold_inbound_skip -= 1
+            else:
+                self.hold_inbound = None
+                self.held_inbound.append(data)
+                self.held.set()
+                return True
         if self.hold_delivery and self.hold_delivery in data:
             self.hold_delivery = None
             self.held.set()
@@ -125,6 +136,19 @@ class BrokerRelay:
                 continue
             remote.write(frame)
             await remote.drain()
+
+    async def release_held_inbound(self) -> None:
+        """Forward held broker frames to the client."""
+        frames = list(self.held_inbound)
+        self.held_inbound.clear()
+        self.hold_inbound = None
+        self.hold_inbound_skip = 0
+        client = self._client
+        if client is None:
+            return
+        for frame in frames:
+            client.write(frame)
+            await client.drain()
 
     @asynccontextmanager
     async def open(

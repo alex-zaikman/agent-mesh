@@ -376,6 +376,39 @@ class TestRetained:
             assert cold is not None
             assert cold.task == other.create(replacement.task_id)
 
+    async def test_stale_snapshot_does_not_invalidate_a_concurrent_refresh(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            history = History(TaskStream(left, subjects, HUNG_TEST_GUARD))
+            observer = TaskStream(right, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            assert await history.submit(message.task_id, None, first)
+            # Snapshot returns the second STREAM.INFO; hold that stale reply.
+            relay.hold_inbound = b"stream_info_response"
+            relay.hold_inbound_skip = 1
+            stale = asyncio.create_task(history.lookup(message.task_id))
+            await relay.held.wait()
+            other, claim = first_claim(opening())
+            assert await History(observer).submit(claim.task_id, None, other)
+            concurrent = await history.lookup(claim.task_id)
+            await relay.release_held_inbound()
+            delayed = await stale
+            later = await history.lookup(claim.task_id)
+            assert concurrent is not None
+            assert delayed is not None
+            assert later is not None
+            assert concurrent.task == other.create(claim.task_id)
+            assert delayed.task == first.create(message.task_id)
+            assert later.task == other.create(claim.task_id)
+
     async def test_concurrent_submits_on_one_history_award_one_write(
         self, jetstream: OpenJetStream
     ) -> None:

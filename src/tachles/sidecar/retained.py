@@ -107,33 +107,36 @@ class History:
         replay.views[key] = View(message.sequence, task)
 
     async def _snapshot(self) -> tuple[int, datetime]:
+        # A concurrent refresh can advance the cache while this read is in flight.
+        minimum = self._observed
         try:
-            return await self.stream.snapshot()
+            end, created = await self.stream.snapshot()
         except Rejected as error:
             self._invalidate("invalid task history", error)
+        self._bind(created, end, minimum)
+        self._observed = max(self._observed, end)
+        return end, created
 
-    def _bind(self, created: datetime, end: int) -> None:
+    def _bind(self, created: datetime, end: int, minimum: int) -> None:
         if self._created is None:
             self._created = created
         elif created != self._created:
             self._invalidate("replaced task history")
-        if end < self._observed:
+        if end < minimum:
             self._invalidate("invalid or truncated task history")
         self._require_valid()
 
     async def refresh(self, key: UUID | None = None) -> None:
         """Replay every unseen record into a staged view of one generation."""
         self._require_valid()
-        end, created = await self._snapshot()
-        self._bind(created, end)
+        end, _created = await self._snapshot()
         replay = _Replay(dict(self._views), dict(self._branches), self._observed)
         try:
             async for message in self.stream.read(max(self._cursor, 1), end):
                 self._stage(replay, message)
         except Rejected as error:
             self._invalidate("invalid task history", error)
-        live_end, live_created = await self._snapshot()
-        self._bind(live_created, live_end)
+        live_end, _live_created = await self._snapshot()
         # A concurrent refresh may already have published a longer prefix.
         if end < self._cursor:
             return
