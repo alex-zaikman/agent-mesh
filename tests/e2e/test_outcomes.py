@@ -98,7 +98,7 @@ class TestOutcomes:
         async with guards(jetstream, 3) as (host, peer, fast):
             root = await transfer(host, peer, opening(), SOURCE, WORKER)
             result = await transfer(
-                peer, host, reply(root, Kind.RESULT), WORKER, SOURCE
+                peer, host, reply(root, Kind.RESULT), WORKER, SOURCE, wake=False
             )
             key = root.task_id
             fast.clock.advance(host.remaining(key))
@@ -170,7 +170,10 @@ class TestOutcomes:
                         await host.seal(wake.task_id)
                     assert not ack.done() and not notices
                     local = await host.reserve(
-                        reply(wake, Kind.RESULT), WORKER, lambda: True
+                        reply(wake, Kind.RESULT),
+                        WORKER,
+                        lambda: True,
+                        attempt=second.delivery_attempt,
                     )
                     assert_refused(local.receipt, Reason.PERMISSION)
                     assert not (await worker.history.lookup(wake.task_id)).task.sealed
@@ -210,7 +213,12 @@ class TestOutcomes:
             ):
                 late.clock = host.clock
                 sending = group.create_task(
-                    late.reserve(reply(wake, Kind.RESULT), WORKER, lambda: True)
+                    late.reserve(
+                        reply(wake, Kind.RESULT),
+                        WORKER,
+                        lambda: True,
+                        attempt=wake.delivery_attempt,
+                    )
                 )
                 release = await gate.attempts.get()
                 assert await worker.unanswered(WORKER.name, wake)
@@ -226,7 +234,9 @@ class TestOutcomes:
                 host, worker, opening(Budget(turns=1)), SOURCE, WORKER, []
             )
             request = reply(root, Kind.RESULT)
-            reserved = await worker.reserve(request, WORKER, lambda: True)
+            reserved = await worker.reserve(
+                request, WORKER, lambda: True, attempt=root.delivery_attempt
+            )
             assert isinstance(reserved, Reserved)
             with pytest.raises(Unavailable):
                 await host.unanswered(WORKER.name, root)
@@ -259,7 +269,10 @@ class TestOutcomes:
             host.clock.advance(host.remaining(wake.task_id))
             assert not await host.finish(wake.task_id, Terminal.EXPIRED)
             rejected = await slow.reserve(
-                reply(wake, Kind.RESULT), WORKER, lambda: True
+                reply(wake, Kind.RESULT),
+                WORKER,
+                lambda: True,
+                attempt=wake.delivery_attempt,
             )
             assert_refused(rejected.receipt, Reason.CLOSED)
 
@@ -490,21 +503,38 @@ class TestOutcomes:
                         ) as assignment:
                             review = reply(assignment, Kind.RESULT)
                             reviewed = await transfer(
-                                peer, lead, review, reviewer, manager
+                                peer,
+                                lead,
+                                review,
+                                reviewer,
+                                manager,
+                                wake=False,
                             )
                             assert (
-                                await peer.reserve(review, reviewer, lambda: True)
+                                await peer.reserve(
+                                    review,
+                                    reviewer,
+                                    lambda: True,
+                                    attempt=assignment.delivery_attempt,
+                                )
                             ).receipt.message_id == reviewed.id
                             assert not await lead.finish(
                                 root.task_id, Terminal.COMPLETED, reviewed.id
                             )
                     report = reply(root, Kind.RESULT)
-                    result = await transfer(lead, host, report, manager, SOURCE)
+                    result = await transfer(
+                        lead, host, report, manager, SOURCE, wake=False
+                    )
                     assert await host.finish(
                         root.task_id, Terminal.COMPLETED, result.id
                     )
                     assert (
-                        await lead.reserve(report, manager, lambda: True)
+                        await lead.reserve(
+                            report,
+                            manager,
+                            lambda: True,
+                            attempt=root.delivery_attempt,
+                        )
                     ).receipt.message_id == result.id
             assert starts == [root, assignment]
             assert (await peer.history.lookup(root.task_id)).task.turn_usage == (4, 2)

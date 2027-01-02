@@ -201,11 +201,15 @@ async def transfer(
     receipt = await sending.send(request)
     delivery = receiving.decode(await messages.next(HUNG_TEST_GUARD))
     assert delivery and delivery.envelope.id == receipt.receipt.message_id
-    return await _receive(receiving, delivery, starts)
+    return await _receive(receiving, delivery, starts, wake=wake)
 
 
 async def _receive(
-    receiving: AgentLink, delivery: Incoming, starts: list[Received] | None
+    receiving: AgentLink,
+    delivery: Incoming,
+    starts: list[Received] | None,
+    *,
+    wake: bool = True,
 ) -> Received:
     assert receiving.offer(delivery)
     claimed = await receiving.claim(
