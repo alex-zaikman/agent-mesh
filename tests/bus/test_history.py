@@ -1,0 +1,75 @@
+"""Exercise bounded history, subject contention and loss of the broker store."""
+
+from __future__ import annotations
+
+from uuid import uuid7
+
+import pytest
+
+from tachles.bus.client import _jetstream
+from tachles.bus.errors import Rejected, StreamFull
+from tachles.bus.history import PositionChanged, TaskStream, grow, provision
+from tachles.contract.subjects import TaskSubjects
+from tests.toolkit.processes import HUNG_TEST_GUARD
+from tests.toolkit.streams import OpenJetStream
+
+
+class TestHistory:
+    async def test_task_suffix_skips_interleaved_subjects_and_stops_at_observed_end(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, 65536)
+            a, b = uuid7(), uuid7()
+            assert await stream.append(a, 0, b"one") == 2
+            assert await stream.append(b, 0, b"other") == 3
+            with pytest.raises(PositionChanged):
+                await stream.append(a, 3, b"wrong predecessor")
+            assert await stream.append(a, 2, b"two") == 4
+            assert [m.data async for m in stream.read(1, 3, a)] == [b"one"]
+            assert [m.data async for m in stream.read(2, 4, a)] == [b"two"]
+            assert [m.data async for m in stream.read(3, 4, b)] == []
+            assert [m.data async for m in stream.read(1, 4)] == [
+                b"one",
+                b"other",
+                b"two",
+            ]
+
+    async def test_refusal_keeps_the_prefix_and_leaves_space_for_smaller_writes(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, 4096)
+            task = uuid7()
+            with pytest.raises(StreamFull):
+                await stream.append(task, 0, bytes(4096))
+            assert await stream.append(task, 0, b"small") == 2
+            with pytest.raises(Rejected):
+                await grow(stream, 1024)
+            assert await stream.position() == 2
+            await grow(stream, 16384)
+            assert await stream.append(task, 2, bytes(4096)) == 3
+            assert [m.data async for m in stream.read(1, 3)] == [b"small", bytes(4096)]
+
+    async def test_missing_empty_and_wrong_identity_block_reopen(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            js = _jetstream(conn, HUNG_TEST_GUARD)
+            with pytest.raises(Rejected):
+                await stream.position()
+            await provision(stream, 4096)
+            with pytest.raises(Rejected):
+                await provision(stream, 4096)
+            name = stream.subjects.stream
+            original = await js.stream_info(name)
+            await js.delete_stream(name)
+            await js.add_stream(original.config)
+            with pytest.raises(Rejected):
+                await stream.position()
+            await js.publish(stream.subjects.marker, uuid7().bytes)
+            with pytest.raises(Rejected, match="identity"):
+                await stream.position()

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
+from uuid import UUID, uuid4
 
 from tachles.broker.errors import ServerStartError
 
@@ -65,3 +66,25 @@ def _check_marker(marker: Path, *, mesh: bool, managed: bool) -> None:
             out.write(b"1")
             out.flush()
             os.fsync(out.fileno())
+
+
+IDENTITY = ".mesh.identity"
+
+
+def initialize_identity(directory: Path) -> UUID:
+    """Only trusted setup may create a fresh broker directory."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    mesh = uuid4()
+    with (directory / IDENTITY).open("xb") as out:
+        out.write(mesh.bytes)
+        out.flush()
+        os.fsync(out.fileno())
+    return mesh
+
+
+def mesh_identity(directory: Path) -> UUID:
+    """Read before starting a broker, even when the directory is missing."""
+    try:
+        return UUID(bytes=(directory / IDENTITY).read_bytes())
+    except (OSError, ValueError) as error:
+        raise ServerStartError("missing or invalid mesh identity") from error

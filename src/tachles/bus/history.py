@@ -1,0 +1,180 @@
+"""Store retained task decisions separately from deliverable work."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from uuid import UUID
+
+from nats.js.api import (
+    DiscardPolicy,
+    Header,
+    RetentionPolicy,
+    StorageType,
+    StreamConfig,
+)
+from nats.js.errors import APIError, NotFoundError
+
+from tachles.bus.client import Connection, _absent, _call, _jetstream
+from tachles.bus.errors import PayloadTooLarge, Rejected
+from tachles.bus.streams import _require_compatible_stream, header_size
+from tachles.contract.subjects import TaskSubjects
+
+# JetStream JSNoMessageFoundErr and both forms of JSStreamWrongLastSequence.
+_NO_MESSAGE = 10037
+_WRONG_SEQUENCE = (10071, 10164)
+
+
+class PositionChanged(Rejected):
+    """Another writer advanced the subject."""
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    sequence: int
+    subject: str
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStream:
+    connection: Connection
+    subjects: TaskSubjects
+    timeout: float
+    replicas: int = 1
+
+    def _config(self, capacity: int) -> StreamConfig:
+        if capacity <= 0:
+            raise ValueError("task history requires a finite byte limit")
+        return StreamConfig(
+            name=self.subjects.stream,
+            subjects=[self.subjects.marker, self.subjects.pattern],
+            storage=StorageType.FILE,
+            retention=RetentionPolicy.LIMITS,
+            discard=DiscardPolicy.NEW,
+            max_bytes=capacity,
+            deny_delete=True,
+            deny_purge=True,
+            num_replicas=self.replicas,
+        )
+
+    async def position(self) -> int:
+        js = _jetstream(self.connection, self.timeout)
+        info = await _call(js.stream_info(self.subjects.stream))
+        config, state = info.config, info.state
+        if config.max_bytes is None or config.max_bytes <= 0:
+            raise Rejected("unbounded task history")
+        expected = self._config(config.max_bytes)
+        _require_compatible_stream(config, expected)
+        if (
+            config.num_replicas != self.replicas
+            or not config.deny_delete
+            or not config.deny_purge
+            or config.allow_rollup_hdrs
+            or config.allow_msg_ttl
+            or config.allow_msg_schedules
+            or config.allow_msg_counter
+            or config.no_ack
+            or config.sealed
+            or config.sources
+            or config.mirror
+            or config.subject_transform
+            or config.republish
+            or state.first_seq != 1
+            or not state.messages
+            or state.messages != state.last_seq
+            or state.lost
+        ):
+            raise Rejected("unsafe or incomplete task history")
+        marker = await _call(js.get_msg(self.subjects.stream, seq=1))
+        if (
+            marker.subject != self.subjects.marker
+            or marker.data != self.subjects.mesh.bytes
+        ):
+            raise Rejected("task history identity mismatch")
+        return state.last_seq
+
+    async def read(
+        self, after: int, through: int, task: UUID | None = None
+    ) -> AsyncIterator[Message]:
+        """Read a bounded prefix or one task's suffix in stream order."""
+        js = _jetstream(self.connection, self.timeout)
+        subject = self.subjects.task(task) if task else None
+        cursor = after + 1
+        while cursor <= through:
+            try:
+                raw = await _call(
+                    js.get_msg(
+                        self.subjects.stream,
+                        seq=cursor,
+                        subject=subject,
+                        next=bool(subject),
+                    )
+                )
+            except Rejected as error:
+                if (
+                    subject
+                    and isinstance(error.__cause__, NotFoundError)
+                    and error.__cause__.err_code == _NO_MESSAGE
+                ):
+                    return
+                raise
+            if not raw.seq or raw.seq < cursor or not raw.subject or not raw.data:
+                raise Rejected("invalid task history record")
+            if subject:
+                if raw.subject != subject:
+                    raise Rejected("unexpected task subject")
+                if raw.seq > through:
+                    return
+            elif raw.seq != cursor:
+                raise Rejected("task history gap")
+            yield Message(raw.seq, raw.subject, raw.data)
+            cursor = raw.seq + 1
+
+    async def append(self, task: UUID, previous: int, data: bytes) -> int:
+        return await self._publish(self.subjects.task(task), previous, data)
+
+    async def _publish(self, subject: str, previous: int, data: bytes) -> int:
+        headers = {
+            Header.EXPECTED_STREAM.value: self.subjects.stream,
+            Header.EXPECTED_LAST_SUBJECT_SEQUENCE.value: str(previous),
+        }
+        if len(data) + header_size(headers) > self.connection.max_payload:
+            raise PayloadTooLarge
+        js = _jetstream(self.connection, self.timeout)
+        try:
+            ack = await _call(
+                js.publish(subject, data, timeout=self.timeout, headers=headers)
+            )
+        except Rejected as error:
+            cause = error.__cause__
+            if isinstance(cause, APIError) and cause.err_code in _WRONG_SEQUENCE:
+                raise PositionChanged from error
+            raise
+        if ack.duplicate or ack.stream != self.subjects.stream or ack.seq <= previous:
+            raise Rejected("unconfirmed task write")
+        return ack.seq
+
+
+async def provision(stream: TaskStream, capacity: int) -> None:
+    """Initialize a fresh mesh exactly once with an operator connection."""
+    js = _jetstream(stream.connection, stream.timeout)
+    if not await _absent(js.stream_info(stream.subjects.stream)):
+        raise Rejected("task history already exists")
+    await _call(js.add_stream(stream._config(capacity)))
+    seq = await stream._publish(stream.subjects.marker, 0, stream.subjects.mesh.bytes)
+    if seq != 1 or await stream.position() != 1:
+        raise Rejected("unexpected initial history")
+
+
+async def grow(stream: TaskStream, capacity: int) -> None:
+    """Allow an operator to increase space only on the verified history."""
+    before = await stream.position()
+    js = _jetstream(stream.connection, stream.timeout)
+    config = (await _call(js.stream_info(stream.subjects.stream))).config
+    if not config.max_bytes or capacity <= config.max_bytes:
+        raise Rejected("task capacity must increase")
+    await _call(js.update_stream(config.evolve(max_bytes=capacity)))
+    live = await _call(js.stream_info(stream.subjects.stream))
+    if live.config.max_bytes != capacity or await stream.position() < before:
+        raise Rejected("task history growth unconfirmed")

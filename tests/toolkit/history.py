@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
 from pydantic import TypeAdapter
 
+from tachles.broker.directory import Credential
+from tachles.broker.server import RunningServer
+from tachles.bus.client import Connection, connect
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import Reason, Received, Send
 from tachles.contract.spawn import SpawnContract
@@ -94,3 +100,21 @@ def first_claim(
         created=task.created,
         send=send.model_copy(update={"start": start, "binding": binding}),
     ), message
+
+
+def credential(user: str) -> Credential:
+    return Credential(user, token_urlsafe(32), f"_INBOX.{user}", 0)
+
+
+@asynccontextmanager
+async def signed_in(
+    server: RunningServer, user: Credential
+) -> AsyncIterator[Connection]:
+    async with connect(
+        server.url,
+        user=user.user,
+        password=user.password,
+        inbox_prefix=user.inbox_prefix,
+        reconnect=False,
+    ) as connection:
+        yield connection

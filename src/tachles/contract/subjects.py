@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import AfterValidator, StrictStr
 
@@ -155,3 +157,29 @@ class ConsumerEvent(StrEnum):
 CONSUMER_ADVISORIES = tuple(
     f"$JS.EVENT.ADVISORY.CONSUMER.{event}.*.*" for event in ConsumerEvent
 )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSubjects:
+    """Keep authority outside agent patterns and the work stream."""
+
+    mesh: UUID
+
+    @property
+    def stream(self) -> str:
+        return f"TACHLES_TASKS_{self.mesh.hex}"
+
+    @property
+    def prefix(self) -> str:
+        return f"_TACHLES.{self.mesh.hex}.tasks"
+
+    @property
+    def marker(self) -> str:
+        return f"_TACHLES.{self.mesh.hex}.init"
+
+    @property
+    def pattern(self) -> str:
+        return f"{self.prefix}.{ONE_TOKEN}"
+
+    def task(self, task_id: UUID) -> str:
+        return f"{self.prefix}.{task_id.hex}"

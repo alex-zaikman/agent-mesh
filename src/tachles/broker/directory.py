@@ -27,7 +27,7 @@ from tachles.broker.errors import (
 from tachles.broker.server import RunningServer, quoted, write_config
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.storage import Bucket
-from tachles.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM
+from tachles.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM, TaskSubjects
 from tachles.proc.tasks import retrieve_failure
 
 logger = logging.getLogger(__name__)
@@ -463,6 +463,40 @@ def initial_users(buckets: tuple[Bucket, ...]) -> _State:
 
 def authorization(state: _State) -> tuple[str, ...]:
     return tuple(_authorization(state))
+
+
+def task_authorization(
+    subjects: TaskSubjects, operator: Credential, guards: tuple[Credential, ...]
+) -> tuple[str, ...]:
+    """Limit trusted guards to inspecting and appending on this mesh."""
+    access = (
+        subjects.pattern,
+        f"$JS.API.STREAM.INFO.{subjects.stream}",
+        f"$JS.API.STREAM.MSG.GET.{subjects.stream}",
+    )
+    admin = (
+        *access,
+        subjects.marker,
+        f"$JS.API.STREAM.CREATE.{subjects.stream}",
+        f"$JS.API.STREAM.UPDATE.{subjects.stream}",
+    )
+    users = list(
+        _user(
+            operator.user,
+            operator.password,
+            admin,
+            (),
+            (f"{operator.inbox_prefix}.>",),
+            (),
+        )
+    )
+    for guard in guards:
+        users.extend(
+            _user(
+                guard.user, guard.password, access, (), (f"{guard.inbox_prefix}.>",), ()
+            )
+        )
+    return ("authorization {", "  users: [", *users, "  ]", "}")
 
 
 def _authorization(state: _State) -> Iterator[str]:
