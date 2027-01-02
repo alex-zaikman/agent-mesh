@@ -44,7 +44,13 @@ class History:
         self._views: dict[UUID, View] = {}
         self._branches: dict[UUID, UUID] = {}
 
+    def _require_valid(self) -> None:
+        if self._invalid:
+            raise Unavailable("invalid or truncated task history")
+
     def _apply(self, message: Message) -> None:
+        # A different reader may have invalidated this guard during broker I/O.
+        self._require_valid()
         try:
             record = Write.model_validate_json(message.data)
             key = record.task_id
@@ -69,9 +75,9 @@ class History:
         # A concurrent write can advance the cache while this read is in flight.
         minimum = self._observed
         end = await self.stream.position()
-        if self._invalid or end < minimum:
+        if end < minimum:
             self._invalid = True
-            raise Unavailable("invalid or truncated task history")
+        self._require_valid()
         self._observed = max(self._observed, end)
         return end
 
@@ -81,6 +87,7 @@ class History:
         end = await self._position()
         async for message in self.stream.read(cursor, end, key if prior else None):
             self._apply(message)
+        self._require_valid()
         if not prior:
             self._cursor = max(self._cursor, end)
 

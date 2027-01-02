@@ -17,11 +17,12 @@ from tachles.bus.errors import ConnectionFailed, PayloadTooLarge
 from tachles.bus.history import TaskStream, provision
 from tachles.contract.subjects import TaskSubjects
 from tachles.sidecar.entries import Admit
-from tachles.sidecar.retained import History, Unavailable, Write
+from tachles.sidecar.retained import History, Unavailable
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.conversations import WORKER, incoming, opening
 from tests.toolkit.history import (
     HISTORY_BYTES,
+    append_broken_opening,
     credential,
     first_claim,
     published,
@@ -30,6 +31,8 @@ from tests.toolkit.history import (
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.streams import OpenJetStream
+
+ACK_TIMEOUT = 0.3
 
 
 class TestRetained:
@@ -90,7 +93,7 @@ class TestRetained:
             relay.forward(jetstream_server.port) as port,
             connect(f"nats://{HOST}:{port}") as conn,
         ):
-            history = History(TaskStream(conn, subjects, 0.3))
+            history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
             await provision(history.stream, capacity)
             relay.drop_publish = f"HPUB {subjects.task(message.task_id)} ".encode()
             with outcome:
@@ -98,6 +101,32 @@ class TestRetained:
                 assert not await history.submit(message.task_id, None, first)
             assert relay.drop_publish is None
             assert await history.stream.position() == position
+
+    async def test_lost_conflict_after_successor_never_transfers_ownership(
+        self, jetstream_server: RunningServer, jetstream: OpenJetStream
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        key = message.task_id
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+            jetstream() as direct,
+        ):
+            loser = History(TaskStream(conn, subjects, ACK_TIMEOUT))
+            winner = History(TaskStream(direct, subjects, HUNG_TEST_GUARD))
+            await provision(winner.stream, HISTORY_BYTES)
+            assert await loser.lookup(key) is None
+            assert await winner.submit(key, None, first)
+            assert await winner.submit(
+                key, await winner.lookup(key), published(message)
+            )
+            relay.drop_publish = f"HPUB {subjects.task(key)} ".encode()
+            assert not await loser.submit(key, None, first)
+            assert relay.drop_publish is None
+            assert await loser.lookup(key) == await winner.lookup(key)
+            assert await winner.stream.position() == 3
 
     async def test_rollback_after_append_blocks_unrelated_claims(
         self, jetstream: OpenJetStream
@@ -141,15 +170,11 @@ class TestRetained:
             assert await History(stream).submit(original.task_id, None, valid)
             warm = History(stream)
             assert await warm.lookup(original.task_id)
-            first, message = first_claim(opening())
-            broken = Write(
-                task_id=message.task_id, previous=1, write_id=uuid7(), event=first
-            )
-            await stream.append(message.task_id, 0, broken.model_dump_json().encode())
+            broken = await append_broken_opening(stream)
             fresh, another = first_claim(opening())
             for reader in (warm, History(stream)):
                 with pytest.raises(Unavailable):
-                    await reader.lookup(message.task_id)
+                    await reader.lookup(broken)
                 with pytest.raises(Unavailable):
                     await reader.lookup(original.task_id)
                 with pytest.raises(Unavailable):
@@ -157,6 +182,25 @@ class TestRetained:
             with pytest.raises(Unavailable):
                 await History(stream).submit(another.task_id, None, fresh)
             assert await stream.position() == 3
+
+    async def test_inflight_claim_cannot_win_after_invalid_replay(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            guard = History(stream)
+            await guard.refresh()
+            broken = await append_broken_opening(stream)
+            fresh, another = first_claim(opening())
+            lookup = asyncio.create_task(guard.lookup(broken))
+            claim = asyncio.create_task(guard.submit(another.task_id, None, fresh))
+            order = [job async for job in asyncio.as_completed((lookup, claim))]
+            assert isinstance(lookup.exception(), Unavailable)
+            # The broker can accept a claim before the guard detects corruption.
+            assert isinstance(claim.exception(), Unavailable) or (
+                order == [claim, lookup] and claim.result()
+            )
 
     async def test_authenticated_restart_rebuilds_from_broker_only(
         self, tmp_path: Path
