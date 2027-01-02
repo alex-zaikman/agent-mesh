@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from uuid import uuid7
 
 import pytest
@@ -42,17 +43,25 @@ class TestHistory:
     ) -> None:
         async with jetstream() as conn:
             stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
-            await provision(stream, 4096)
+            capacity = 4096
+            await provision(stream, capacity)
+            large = bytes(capacity)
             task = uuid7()
             with pytest.raises(StreamFull):
-                await stream.append(task, 0, bytes(4096))
+                await stream.append(task, 0, large)
             assert await stream.append(task, 0, b"small") == 2
             with pytest.raises(Rejected):
                 await grow(stream, 1024)
+            with pytest.raises(Rejected, match="insufficient storage"):
+                await grow(stream, sys.maxsize)
+            js = _jetstream(conn, HUNG_TEST_GUARD)
+            info = await js.stream_info(stream.subjects.stream)
+            assert info.config.max_bytes == capacity
             assert await stream.position() == 2
-            await grow(stream, 16384)
-            assert await stream.append(task, 2, bytes(4096)) == 3
-            assert [m.data async for m in stream.read(1, 3)] == [b"small", bytes(4096)]
+            assert [m.data async for m in stream.read(1, 2)] == [b"small"]
+            await grow(stream, HISTORY_BYTES)
+            assert await stream.append(task, 2, large) == 3
+            assert [m.data async for m in stream.read(1, 3)] == [b"small", large]
 
     async def test_missing_empty_and_wrong_identity_block_reopen(
         self, jetstream: OpenJetStream

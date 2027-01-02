@@ -36,7 +36,8 @@ class History:
 
     def __init__(self, stream: TaskStream) -> None:
         self.stream = stream
-        self._cursor = 1
+        # Zero until the entire startup prefix has passed validation.
+        self._cursor = 0
         self._views: dict[UUID, View] = {}
         self._branches: dict[UUID, UUID] = {}
 
@@ -61,8 +62,8 @@ class History:
 
     async def refresh(self, key: UUID | None = None) -> None:
         end = await self.stream.position()
-        prior = self._views.get(key) if key else None
-        cursor = prior.sequence if prior else self._cursor
+        prior = self._views.get(key) if key and self._cursor else None
+        cursor = prior.sequence if prior else max(self._cursor, 1)
         if end < max(cursor, self._cursor):
             raise Unavailable("history moved backwards")
         async for message in self.stream.read(cursor, end, key if prior else None):
@@ -87,6 +88,8 @@ class History:
 
     async def submit(self, key: UUID, prior: View | None, event: Event) -> bool:
         """Return true only to the live submitter of this exact write."""
+        if not self._cursor:
+            await self.refresh()
         if prior != self._views.get(key):
             return False
         advance(key, prior.task if prior else None, event)

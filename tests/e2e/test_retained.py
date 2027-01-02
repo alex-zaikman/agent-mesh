@@ -86,7 +86,7 @@ class TestRetained:
             assert await history.stream.position() == 2
             assert not await history.submit(message.task_id, None, first)
 
-    async def test_corrupt_predecessor_and_oversized_opening_cannot_grant_work(
+    async def test_oversized_opening_leaves_the_subject_empty(
         self, jetstream: OpenJetStream
     ) -> None:
         async with jetstream() as conn:
@@ -96,12 +96,30 @@ class TestRetained:
             with pytest.raises(PayloadTooLarge):
                 await stream.append(message.task_id, 0, bytes(conn.max_payload))
             assert await stream.position() == 1
+            assert await History(stream).submit(message.task_id, None, first)
+
+    async def test_broken_startup_replay_blocks_cached_reads_and_fresh_claims(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            valid, original = first_claim(opening())
+            assert await History(stream).submit(original.task_id, None, valid)
+            first, message = first_claim(opening())
             broken = Write(
                 task_id=message.task_id, previous=1, write_id=uuid7(), event=first
             )
             await stream.append(message.task_id, 0, broken.model_dump_json().encode())
+            reader = History(stream)
             with pytest.raises(Unavailable):
-                await History(stream).lookup(message.task_id)
+                await reader.lookup(message.task_id)
+            with pytest.raises(Unavailable):
+                await reader.lookup(original.task_id)
+            fresh, another = first_claim(opening())
+            with pytest.raises(Unavailable):
+                await History(stream).submit(another.task_id, None, fresh)
+            assert await stream.position() == 3
 
     async def test_authenticated_restart_rebuilds_from_broker_only(
         self, tmp_path: Path
