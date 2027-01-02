@@ -13,6 +13,9 @@ from nats.errors import (
 )
 from nats.js.errors import APIError, NoStreamResponseError
 
+# JetStream reports two forms of a wrong last sequence.
+WRONG_SEQUENCE = (10071, 10164)
+
 
 class BusError(Exception):
     """A failure talking to the bus."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from pydantic import FiniteFloat
+from pydantic import Field, FiniteFloat
 
 from tachles.contract.team import Action
 from tachles.contract.trace import TraceId
@@ -22,7 +22,7 @@ from tachles.sidecar.state import Task
 
 class Opened(Record):
     trace_id: TraceId
-    created: FiniteFloat
+    created: FiniteFloat = Field(strict=True)
     send: SendEntry
 
     def create(self, task_id: UUID) -> Task:

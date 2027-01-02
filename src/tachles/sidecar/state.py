@@ -73,7 +73,7 @@ class Publication(BaseModel, frozen=True):
     digest: str
     intent: str
     kind: MessageKind
-    hops: int
+    hops: int = Field(strict=True)
     parent: UUID | None
     branch: UUID | None
     source: UUID | None

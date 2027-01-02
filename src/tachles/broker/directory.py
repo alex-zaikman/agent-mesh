@@ -27,7 +27,7 @@ from tachles.broker.errors import (
 from tachles.broker.server import RunningServer, quoted, write_config
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.storage import Bucket
-from tachles.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM
+from tachles.contract.subjects import CONSUMER_ADVISORIES, MESH_STREAM, TaskSubjects
 from tachles.proc.tasks import retrieve_failure
 
 logger = logging.getLogger(__name__)
@@ -465,27 +465,65 @@ def authorization(state: _State) -> tuple[str, ...]:
     return tuple(_authorization(state))
 
 
+def task_authorization(
+    subjects: TaskSubjects, operator: Credential, guards: tuple[Credential, ...]
+) -> tuple[str, ...]:
+    """Limit trusted guards to inspecting and appending on this generation."""
+    access = (
+        subjects.pattern,
+        f"$JS.API.STREAM.INFO.{subjects.stream}",
+        f"$JS.API.STREAM.MSG.GET.{subjects.stream}",
+    )
+    admin = (
+        *access,
+        subjects.marker,
+        f"$JS.API.STREAM.CREATE.{subjects.stream}",
+        f"$JS.API.STREAM.UPDATE.{subjects.stream}",
+    )
+    users = list(
+        _user(
+            operator.user,
+            operator.password,
+            admin,
+            (),
+            (f"{operator.inbox_prefix}.>",),
+            (),
+        )
+    )
+    for guard in guards:
+        users.extend(
+            _user(
+                guard.user, guard.password, access, (), (f"{guard.inbox_prefix}.>",), ()
+            )
+        )
+    return _authorization_block(users)
+
+
+def _authorization_block(users: Iterator[str] | list[str]) -> tuple[str, ...]:
+    return ("authorization {", "  users: [", *users, "  ]", "}")
+
+
 def _authorization(state: _State) -> Iterator[str]:
     if state.operator_password is None and not state.users:
         return
-    yield "authorization {"
-    yield "  users: ["
+    users: list[str] = []
     if state.operator_password is not None:
-        yield from _operator(state.operator_password, state.adapters)
+        users.extend(_operator(state.operator_password, state.adapters))
     for adapter in state.adapters:
         c = adapter.credential
-        yield from _user(
-            c.user,
-            c.password,
-            adapter.bucket.permissions(),
-            (),
-            (f"{c.inbox_prefix}.>",),
-            (),
+        users.extend(
+            _user(
+                c.user,
+                c.password,
+                adapter.bucket.permissions(),
+                (),
+                (f"{c.inbox_prefix}.>",),
+                (),
+            )
         )
     for user in state.users:
-        yield from _agent(user)
-    yield "  ]"
-    yield "}"
+        users.extend(_agent(user))
+    yield from _authorization_block(users)
 
 
 def _operator(password: str, adapters: tuple[Adapter, ...]) -> Iterator[str]:
