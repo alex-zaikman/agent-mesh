@@ -8,6 +8,7 @@ What to start with:
 
 | The test is about | Start with |
 | --- | --- |
+| MicroVM telemetry | `vm.peer` for control/guest sockets, `provider` for scripted wire responses and open streams, `otlp` for collector failures, `vm.host_loss` for host loss and `vm.live` for opt-in wire comparison using `vm.tap` and `vm.reference`. |
 | A pure contract, schema, or settings rule | No broker. `tests.toolkit.messages` and `tests.toolkit.checks` when the wire is involved. |
 | Bus publish, subscribe, or request | `nats_server` and `connections`. |
 | JetStream streams, consumers, or KV | `jetstream_server` and `jetstream`. |

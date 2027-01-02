@@ -28,6 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 otel = [
+    "websockets==16.0",
     "opentelemetry-sdk==1.46.2",
     "opentelemetry-exporter-otlp-proto-http==1.46.2",
     "opentelemetry-instrumentation-logging==0.67b2",
@@ -60,6 +61,7 @@ tachles-mcp = "tachles.bridge.cli:main"
 
 [dependency-groups]
 dev = [
+    "h11>=0.16.0",
     "tachles[mcp,openshell,otel,slack]",
     "hypothesis>=6.173.0",
     "import-linter>=2.17",
