@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from tachles.broker.errors import ServerStartError
-from tachles.broker.ownership import IDENTITY, initialize_identity, mesh_identity
+from tachles.broker.ownership import (
+    IDENTITY,
+    activate_generation,
+    active_identity,
+    initialize_identity,
+    issue_identity,
+    mesh_identity,
+    retire_identity,
+)
 
 
 class TestIdentity:
@@ -23,6 +31,8 @@ class TestIdentity:
         (store / IDENTITY).unlink()
         with pytest.raises(ServerStartError):
             mesh_identity(store)
+        for path in store.iterdir():
+            path.unlink()
         store.rmdir()
         with pytest.raises(ServerStartError):
             mesh_identity(store)
@@ -34,3 +44,35 @@ class TestIdentity:
         (store / IDENTITY).write_bytes(b"not-a-uuid")
         with pytest.raises(ServerStartError):
             mesh_identity(store)
+
+    def test_reopening_requires_an_activated_generation(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        mesh = initialize_identity(store)
+        with pytest.raises(ServerStartError):
+            active_identity(store)
+        assert activate_generation(store) == mesh
+        assert active_identity(store) == mesh
+
+    def test_retired_identity_cannot_become_current_again(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        first = initialize_identity(store)
+        activate_generation(store)
+        assert retire_identity(store) == first
+        with pytest.raises(ServerStartError):
+            mesh_identity(store)
+        second = issue_identity(store)
+        assert second != first
+        (store / IDENTITY).write_bytes(first.bytes)
+        with pytest.raises(ServerStartError):
+            mesh_identity(store)
+        (store / IDENTITY).write_bytes(second.bytes)
+        assert mesh_identity(store) == second
+        with pytest.raises(ServerStartError):
+            issue_identity(store)
+
+    def test_interrupted_issue_recovers_the_same_identity(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        mesh = initialize_identity(store)
+        (store / IDENTITY).unlink()
+        assert issue_identity(store) == mesh
+        assert mesh_identity(store) == mesh

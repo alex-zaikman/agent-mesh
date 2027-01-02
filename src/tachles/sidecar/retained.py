@@ -25,7 +25,7 @@ class Unavailable(RuntimeError):
 
 class Write(Record):
     task_id: UUID
-    previous: int = Field(ge=0)
+    previous: int = Field(ge=0, strict=True)
     write_id: UUID
     event: Event
 
@@ -44,6 +44,13 @@ class PendingWrite:
     event: Event
     data: bytes
     inflight: bool = False
+
+
+@dataclass(slots=True)
+class _Replay:
+    views: dict[UUID, View]
+    branches: dict[UUID, UUID]
+    observed: int
 
 
 class History:
@@ -70,7 +77,7 @@ class History:
         if self._invalid:
             raise Unavailable("invalid or truncated task history")
 
-    def _apply(self, message: Message) -> None:
+    def _apply(self, replay: _Replay, message: Message) -> None:
         # A different reader may have invalidated this guard during broker I/O.
         self._require_valid()
         try:
@@ -78,49 +85,56 @@ class History:
             key = record.task_id
             if message.subject != self.stream.subjects.task(key):
                 raise ValueError("wrong task subject")
-            prior = self._views.get(key)
+            prior = replay.views.get(key)
             if prior and prior.sequence >= message.sequence:
                 return
             if record.previous != (prior.sequence if prior else 0):
                 raise ValueError("broken task chain")
             task = advance(key, prior.task if prior else None, record.event)
-            if any(self._branches.get(b, key) != key for b in task.branches):
+            if any(replay.branches.get(b, key) != key for b in task.branches):
                 raise ValueError("ambiguous branch")
         except ValidationError as error:
             self._invalidate("invalid task history", error)
         except (ValueError, KeyError) as error:
             self._invalidate("invalid task history", error)
-        self._observed = max(self._observed, message.sequence)
-        self._branches.update(dict.fromkeys(task.branches, key))
-        self._views[key] = View(message.sequence, task)
+        replay.observed = max(replay.observed, message.sequence)
+        replay.branches.update(dict.fromkeys(task.branches, key))
+        replay.views[key] = View(message.sequence, task)
 
-    async def _position(self) -> int:
-        # A concurrent write can advance the cache while this read is in flight.
-        minimum = self._observed
+    async def _snapshot(self) -> tuple[int, datetime]:
         try:
-            end, created = await self.stream.snapshot()
+            return await self.stream.snapshot()
         except Rejected as error:
             self._invalidate("invalid task history", error)
+
+    def _bind(self, created: datetime, end: int) -> None:
         if self._created is None:
             self._created = created
         elif created != self._created:
             self._invalidate("replaced task history")
-        if end < minimum:
+        if end < self._observed:
             self._invalidate("invalid or truncated task history")
         self._require_valid()
-        self._observed = max(self._observed, end)
-        return end
 
     async def refresh(self, key: UUID | None = None) -> None:
-        """Replay every unseen record."""
+        """Replay every unseen record into a staged view of one generation."""
         self._require_valid()
-        end = await self._position()
+        end, created = await self._snapshot()
+        self._bind(created, end)
+        replay = _Replay(dict(self._views), dict(self._branches), self._observed)
         try:
             async for message in self.stream.read(max(self._cursor, 1), end):
-                self._apply(message)
+                self._apply(replay, message)
         except Rejected as error:
             self._invalidate("invalid task history", error)
-        self._require_valid()
+        live_end, live_created = await self._snapshot()
+        self._bind(live_created, live_end)
+        # A concurrent refresh may already have published a longer prefix.
+        if end < self._cursor:
+            return
+        self._views = replay.views
+        self._branches = replay.branches
+        self._observed = max(self._observed, replay.observed, live_end)
         self._cursor = max(self._cursor, end)
 
     async def lookup(self, key: UUID) -> View | None:
@@ -143,15 +157,14 @@ class History:
             return None
         return View(view.sequence, view.task.proposal())
 
-    def _resume(self, key: UUID, event: Event) -> PendingWrite | None:
-        for pending in self._pending.values():
-            if (
-                pending.task_id == key
-                and pending.event == event
-                and not pending.inflight
-            ):
-                return pending
-        return None
+    def _pending_matches(self, key: UUID, event: Event) -> list[PendingWrite]:
+        return [
+            pending
+            for pending in self._pending.values()
+            if pending.task_id == key
+            and pending.event == event
+            and not pending.inflight
+        ]
 
     async def _reconcile(self, pending: PendingWrite) -> bool | None:
         """Return True if this write occupies its predecessor, False if another does."""
@@ -183,8 +196,10 @@ class History:
     async def submit(self, key: UUID, prior: View | None, event: Event) -> bool:
         """Return true only to the live submitter of this exact write."""
         previous = prior.sequence if prior else 0
-        pending = self._resume(key, event)
-        if pending is None:
+        recovered = await self._recover(key, event)
+        if isinstance(recovered, bool):
+            return recovered
+        if recovered is None:
             await self.refresh()
             if prior != self._view(key):
                 return False
@@ -198,11 +213,38 @@ class History:
                 data=write.model_dump_json().encode(),
             )
             self._pending[pending.write_id] = pending
+        else:
+            pending = recovered
         pending.inflight = True
         try:
             return await self._commit(pending)
         finally:
             pending.inflight = False
+
+    async def _recover(self, key: UUID, event: Event) -> PendingWrite | bool | None:
+        matches = self._pending_matches(key, event)
+        if not matches:
+            return None
+        outcomes: list[tuple[PendingWrite, bool | None]] = []
+        for pending in matches:
+            pending.inflight = True
+            try:
+                outcomes.append((pending, await self._reconcile(pending)))
+            finally:
+                pending.inflight = False
+        if any(outcome is True for _pending, outcome in outcomes):
+            for pending, outcome in outcomes:
+                if outcome is not None:
+                    self._settle(pending, outcome)
+            return True
+        unknown = next(
+            (pending for pending, outcome in outcomes if outcome is None), None
+        )
+        if unknown is not None:
+            return unknown
+        for pending, _outcome in outcomes:
+            self._settle(pending, False)
+        return False
 
     async def _commit(self, pending: PendingWrite) -> bool:
         outcome = await self._reconcile(pending)

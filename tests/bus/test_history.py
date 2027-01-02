@@ -9,7 +9,7 @@ import pytest
 
 from tachles.bus.client import _jetstream
 from tachles.bus.errors import Rejected, StreamFull
-from tachles.bus.history import PositionChanged, TaskStream, grow, provision
+from tachles.bus.history import PositionChanged, TaskStream, grow, provision, reopen
 from tachles.contract.subjects import TaskSubjects
 from tests.toolkit.history import HISTORY_BYTES
 from tests.toolkit.processes import HUNG_TEST_GUARD
@@ -117,6 +117,31 @@ class TestHistory:
     async def test_missing_stream_blocks_reopen(self, jetstream: OpenJetStream) -> None:
         async with jetstream() as conn:
             stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            with pytest.raises(Rejected):
+                await reopen(stream)
+            with pytest.raises(Rejected):
+                await stream.position()
+
+    async def test_reopen_accepts_provisioned_history(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            await reopen(stream)
+            assert await stream.position() == 1
+
+    async def test_reopen_does_not_recreate_deleted_history(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            await _jetstream(conn, HUNG_TEST_GUARD).delete_stream(
+                stream.subjects.stream
+            )
+            with pytest.raises(Rejected):
+                await reopen(stream)
             with pytest.raises(Rejected):
                 await stream.position()
 

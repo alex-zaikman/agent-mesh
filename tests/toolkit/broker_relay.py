@@ -20,6 +20,8 @@ class BrokerRelay:
         self.broker: RunningServer
         self.hold_delivery: bytes | None = None
         self.hold_request: bytes | None = None
+        self.hold_outbound: bytes | None = None
+        self.held_outbound: list[bytes] = []
         self.hold_publish_ack = False
         self.drop_publish: bytes | None = None
         self.drop_outbound: bytes | None = None
@@ -35,6 +37,7 @@ class BrokerRelay:
         self._connections: asyncio.Queue[asyncio.StreamWriter] = asyncio.Queue()
         self._held_ack: bytes | None = None
         self._client: asyncio.StreamWriter | None = None
+        self._remote: asyncio.StreamWriter | None = None
         self._ack_release: asyncio.Task[None] | None = None
 
     def lose_next_response(self) -> asyncio.Event:
@@ -47,6 +50,10 @@ class BrokerRelay:
             self.hold_request = None
             self.held.set()
             await self.release.wait()
+        if self.hold_outbound and self.hold_outbound in data:
+            self.held_outbound.append(data)
+            self.held.set()
+            return True
         if self.drop_outbound and self.drop_outbound in data:
             self.drop_outbound = None
             return True
@@ -103,6 +110,22 @@ class BrokerRelay:
         writer = await self._connections.get()
         writer.transport.abort()
 
+    async def release_held_outbound(
+        self, *, drop: frozenset[int] = frozenset()
+    ) -> None:
+        """Forward held client frames, omitting the indexes in `drop`."""
+        frames = list(self.held_outbound)
+        self.held_outbound.clear()
+        self.hold_outbound = None
+        remote = self._remote
+        if remote is None:
+            return
+        for index, frame in enumerate(frames):
+            if index in drop:
+                continue
+            remote.write(frame)
+            await remote.drain()
+
     @asynccontextmanager
     async def open(
         self,
@@ -155,6 +178,7 @@ async def _relay(
 ) -> None:
     try:
         upstream, remote = await asyncio.open_connection(HOST, port)
+        relay._remote = remote
         try:
             async with asyncio.TaskGroup() as pipes:
                 pipes.create_task(_forward(reader, remote, relay._outbound))

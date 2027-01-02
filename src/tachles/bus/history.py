@@ -197,7 +197,7 @@ class TaskStream:
 
 
 async def provision(stream: TaskStream, capacity: int) -> None:
-    """Initialize a fresh mesh, finishing an interrupted empty stream."""
+    """Create a fresh generation, finishing an interrupted empty stream."""
     js = _jetstream(stream.connection, stream.timeout)
     if await _absent(js.stream_info(stream.subjects.stream)):
         await _call(js.add_stream(stream._config(capacity)))
@@ -206,6 +206,11 @@ async def provision(stream: TaskStream, capacity: int) -> None:
     seq = await stream._publish(stream.subjects.marker, 0, stream.subjects.mesh.bytes)
     if seq != 1 or await stream.position() != 1:
         raise Rejected("unexpected initial history")
+
+
+async def reopen(stream: TaskStream) -> None:
+    """Verify an existing generation. Missing history is never recreated."""
+    await stream.snapshot()
 
 
 async def grow(stream: TaskStream, capacity: int) -> None:

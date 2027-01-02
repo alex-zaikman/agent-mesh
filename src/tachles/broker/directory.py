@@ -468,7 +468,7 @@ def authorization(state: _State) -> tuple[str, ...]:
 def task_authorization(
     subjects: TaskSubjects, operator: Credential, guards: tuple[Credential, ...]
 ) -> tuple[str, ...]:
-    """Limit trusted guards to inspecting and appending on this mesh."""
+    """Limit trusted guards to inspecting and appending on this generation."""
     access = (
         subjects.pattern,
         f"$JS.API.STREAM.INFO.{subjects.stream}",
