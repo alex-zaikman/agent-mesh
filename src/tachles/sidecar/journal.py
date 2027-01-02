@@ -58,11 +58,7 @@ class Restored:
 
 
 def _apply(task: Task, change: Change) -> None:
-    if (
-        isinstance(change, Admit)
-        and change.key not in task.deliveries
-        and task.turns_exhausted
-    ):
+    if isinstance(change, Admit) and change.exceeds_budget(task):
         raise ValueError("over-budget journal admission")
     change.apply(task)
 

@@ -110,6 +110,26 @@ class TestEntries:
             async with open_tasks(tmp_path):
                 pytest.fail("corrupt journal accepted")
 
+    async def test_restore_rejects_distinct_deliveries_over_budget(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, opening(Budget(turns=2)))
+            for worker in (WORKER, SpawnContract("second")):
+                received = await owner.admit(
+                    incoming(message), worker, lambda: True, wake=True
+                )
+                assert isinstance(received, Received)
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,'$.change.start.budget.turns',1) WHERE kind=?",
+                (EntryKind.OPEN,),
+            )
+            assert changed.rowcount == 1
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored an over-budget journal")
+
     async def test_opening_cannot_start_with_a_spent_hop(self, tmp_path: Path) -> None:
         async with open_tasks(tmp_path) as owner:
             await reserve(owner, opening())

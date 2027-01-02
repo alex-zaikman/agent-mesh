@@ -212,9 +212,12 @@ class Admit(Record):
     def refusal(self, task: Task, step: Publication) -> Reason | Duplicate | None:
         if reason := self.invalid(task, step):
             return reason
-        if self.key not in task.deliveries and task.turns_exhausted:
+        if self.exceeds_budget(task):
             return Reason.TURNS
         return None
+
+    def exceeds_budget(self, task: Task) -> bool:
+        return self.key not in task.deliveries and task.turns_exhausted
 
     def invalid(self, task: Task, step: Publication) -> Reason | Duplicate | None:
         worker = self.delivery.worker
