@@ -63,23 +63,44 @@ class TestHistory:
             assert await stream.append(task, 2, large) == 3
             assert [m.data async for m in stream.read(1, 3)] == [b"small", large]
 
-    async def test_missing_empty_and_wrong_identity_block_reopen(
+    async def test_missing_stream_blocks_reopen(self, jetstream: OpenJetStream) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            with pytest.raises(Rejected):
+                await stream.position()
+
+    async def test_duplicate_provision_is_rejected(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, 4096)
+            with pytest.raises(Rejected, match="already exists"):
+                await provision(stream, 4096)
+
+    async def test_empty_replacement_blocks_reopen(
         self, jetstream: OpenJetStream
     ) -> None:
         async with jetstream() as conn:
             stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
             js = _jetstream(conn, HUNG_TEST_GUARD)
-            with pytest.raises(Rejected):
-                await stream.position()
             await provision(stream, 4096)
-            with pytest.raises(Rejected):
-                await provision(stream, 4096)
             name = stream.subjects.stream
             original = await js.stream_info(name)
             await js.delete_stream(name)
             await js.add_stream(original.config)
-            with pytest.raises(Rejected):
+            with pytest.raises(Rejected, match="incomplete"):
                 await stream.position()
+
+    async def test_wrong_identity_blocks_reopen(self, jetstream: OpenJetStream) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            js = _jetstream(conn, HUNG_TEST_GUARD)
+            await provision(stream, 4096)
+            name = stream.subjects.stream
+            original = await js.stream_info(name)
+            await js.delete_stream(name)
+            await js.add_stream(original.config)
             await js.publish(stream.subjects.marker, uuid7().bytes)
             with pytest.raises(Rejected, match="identity"):
                 await stream.position()

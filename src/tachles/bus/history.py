@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 from nats.js.api import (
@@ -12,6 +13,7 @@ from nats.js.api import (
     RetentionPolicy,
     StorageType,
     StreamConfig,
+    StreamInfo,
 )
 from nats.js.errors import APIError, NotFoundError
 
@@ -58,6 +60,17 @@ class TaskStream:
         )
 
     async def position(self) -> int:
+        last_seq, _created = await self.snapshot()
+        return last_seq
+
+    async def snapshot(self) -> tuple[int, datetime]:
+        """Return the verified end of history and the stream creation time."""
+        info = await self._verified_info()
+        if info.created is None:
+            raise Rejected("unsafe or incomplete task history")
+        return info.state.last_seq, info.created
+
+    async def _verified_info(self) -> StreamInfo:
         js = _jetstream(self.connection, self.timeout)
         info = await _call(js.stream_info(self.subjects.stream))
         config, state = info.config, info.state
@@ -75,7 +88,7 @@ class TaskStream:
             or marker.data != self.subjects.mesh.bytes
         ):
             raise Rejected("task history identity mismatch")
-        return state.last_seq
+        return info
 
     async def read(
         self, after: int, through: int, task: UUID | None = None

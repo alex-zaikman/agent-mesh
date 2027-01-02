@@ -20,6 +20,7 @@ class BrokerRelay:
         self.broker: RunningServer
         self.hold_delivery: bytes | None = None
         self.hold_request: bytes | None = None
+        self.hold_publish_ack = False
         self.drop_publish: bytes | None = None
         self.drop_outbound: bytes | None = None
         self.on_accept: Callable[[], None] | None = None
@@ -32,6 +33,8 @@ class BrokerRelay:
         self.release.set()
         self._lost: asyncio.Event | None = None
         self._connections: asyncio.Queue[asyncio.StreamWriter] = asyncio.Queue()
+        self._held_ack: bytes | None = None
+        self._client: asyncio.StreamWriter | None = None
 
     def lose_next_response(self) -> asyncio.Event:
         """Arm while a single idle connection awaits a single broker response."""
@@ -62,6 +65,17 @@ class BrokerRelay:
             self.hold_delivery = None
             self.held.set()
             await self.release.wait()
+        if (
+            self.hold_publish_ack
+            and b'"stream":' in data
+            and b'"seq":' in data
+            and b'"type":' not in data
+        ):
+            self.hold_publish_ack = False
+            self._held_ack = data
+            self.held.set()
+            asyncio.create_task(self._release_held_ack())
+            return True
         if not self.release.is_set() and b"$JS.ACK." in data:
             self.held.set()
             await self.release.wait()
@@ -70,6 +84,15 @@ class BrokerRelay:
         self._lost.set()
         self._lost = None
         return True
+
+    async def _release_held_ack(self) -> None:
+        await self.release.wait()
+        writer, data = self._client, self._held_ack
+        self._held_ack = None
+        if writer is None or data is None:
+            return
+        writer.write(data)
+        await writer.drain()
 
     async def drop_next(self) -> None:
         """Disconnect the first connection the test has yet to claim."""
@@ -103,6 +126,7 @@ class BrokerRelay:
                     self.on_accept()
                 self.accepted.put_nowait(asyncio.get_running_loop().time())
                 self._connections.put_nowait(writer)
+                self._client = writer
                 sessions.create_task(_relay(reader, writer, target, self))
 
             listener = await asyncio.start_server(accept, HOST, ANY_FREE_PORT)

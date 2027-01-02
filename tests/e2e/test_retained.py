@@ -125,10 +125,105 @@ class TestRetained:
         ):
             history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
             await provision(history.stream, HISTORY_BYTES)
+            relay.hold_publish_ack = True
             relay.release.clear()
-            assert await history.submit(message.task_id, None, first)
+            submit = asyncio.create_task(history.submit(message.task_id, None, first))
+            await relay.held.wait()
+            assert await submit
             relay.release.set()
             assert not await history.submit(message.task_id, None, first)
+            assert await history.stream.position() == 2
+
+    async def test_lost_ack_still_wins_after_a_successor(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        key = message.task_id
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            winner = History(TaskStream(left, subjects, ACK_TIMEOUT))
+            successor = History(TaskStream(right, subjects, HUNG_TEST_GUARD))
+            await provision(winner.stream, HISTORY_BYTES)
+            relay.drop_publish = f"HPUB {subjects.task(key)} ".encode()
+            claim = asyncio.create_task(winner.submit(key, None, first))
+            while await successor.lookup(key) is None:
+                await asyncio.sleep(0)
+            current = await successor.lookup(key)
+            assert current is not None
+            assert await successor.submit(key, current, published(message))
+            assert await claim
+            assert relay.drop_publish is None
+            assert await successor.stream.position() == 3
+
+    async def test_concurrent_submits_on_one_history_award_one_write(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with jetstream() as conn:
+            history = History(TaskStream(conn, subjects, HUNG_TEST_GUARD))
+            await provision(history.stream, HISTORY_BYTES)
+            winners = await asyncio.gather(
+                history.submit(message.task_id, None, first),
+                history.submit(message.task_id, None, first),
+            )
+            assert sorted(winners) == [False, True]
+            assert await history.stream.position() == 2
+
+    async def test_retry_after_an_unconfirmed_write_keeps_the_same_claim(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as observer,
+        ):
+            history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
+            observe = TaskStream(observer, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_request = f"HPUB {subjects.task(message.task_id)} ".encode()
+            relay.release.clear()
+            with pytest.raises(Unavailable, match="unconfirmed"):
+                await history.submit(message.task_id, None, first)
+            relay.release.set()
+            while await observe.position() < 2:
+                await asyncio.sleep(0)
+            assert await history.submit(message.task_id, None, first)
+            assert await observe.position() == 2
+
+    async def test_later_submit_with_a_different_event_does_not_take_the_pending_win(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        other = first.model_copy(update={"created": first.created + 1.0})
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+        ):
+            history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_request = f"HPUB {subjects.task(message.task_id)} ".encode()
+            relay.release.clear()
+            with pytest.raises(Unavailable, match="unconfirmed"):
+                await history.submit(message.task_id, None, first)
+            relay.release.set()
+            while await history.stream.position() < 2:
+                await asyncio.sleep(0)
+            assert not await history.submit(message.task_id, None, other)
+            assert await history.submit(message.task_id, None, first)
+            view = await history.lookup(message.task_id)
+            assert view is not None
+            assert view.task == first.create(message.task_id)
             assert await history.stream.position() == 2
 
     async def test_conflict_after_successor_never_transfers_ownership(
@@ -169,6 +264,31 @@ class TestRetained:
             with pytest.raises(Unavailable):
                 await guard.lookup(message.task_id)
             assert await stream.position() == 1
+
+    async def test_replaced_history_that_regrows_invalidates_a_warm_guard(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            first, message = first_claim(opening())
+            warm = History(stream)
+            assert await warm.submit(message.task_id, None, first)
+            await _jetstream(conn, HUNG_TEST_GUARD).delete_stream(
+                stream.subjects.stream
+            )
+            await provision(stream, HISTORY_BYTES)
+            other, replacement = first_claim(opening())
+            assert await History(stream).submit(replacement.task_id, None, other)
+            fresh, another = first_claim(opening())
+            with pytest.raises(Unavailable):
+                await warm.lookup(message.task_id)
+            with pytest.raises(Unavailable):
+                await warm.submit(another.task_id, None, fresh)
+            cold = await History(stream).lookup(replacement.task_id)
+            assert cold is not None
+            assert cold.task == other.create(replacement.task_id)
+            assert await stream.position() == 2
 
     async def test_oversized_opening_leaves_the_subject_empty(
         self, jetstream: OpenJetStream
