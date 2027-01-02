@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from tachles.contract.conversation import Budget, Conversation
 from tachles.contract.protocol import Reason
-from tachles.contract.subjects import AgentName, agent_subject
+from tachles.contract.subjects import AgentName, agent_recipient, agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.sidecar.state import (
     Admission,
@@ -117,11 +117,9 @@ class SendEntry(Record):
                 raise ValueError("invalid delegation")
         if self.binding:
             name, launch = self.binding
-            if step.subject != agent_subject(name) or not task.accepts_binding(
-                name, launch
-            ):
+            if step.subject != agent_subject(name):
                 raise ValueError("stale route binding")
-            task.bindings[name] = launch
+            task.bind(name, launch)
         task.sends[key] = step
 
 
@@ -143,6 +141,27 @@ class Unsent(Record):
         task.unsent.add(self.message)
         if step.branch:
             task.branches[step.branch].pending = None
+        destination = agent_recipient(step.subject)
+        if destination and not task.declared and destination in task.bindings:
+            spawned = any(
+                record.outcome
+                and record.outcome.name == destination
+                and record.outcome.launch_id == task.bindings[destination]
+                for record in task.mutations.values()
+            )
+            admitted = any(
+                delivery.worker == destination for delivery in task.deliveries.values()
+            )
+            if (
+                not spawned
+                and not admitted
+                and not any(
+                    other.subject == step.subject
+                    and other.message_id not in task.unsent
+                    for other in task.sends.values()
+                )
+            ):
+                del task.bindings[destination]
 
 
 class Published(Record):
@@ -186,10 +205,17 @@ class Admit(Record):
     key: str
     delivery: Admission
     group: str | None
+    launch: UUID | None = None
 
     @classmethod
     def decide(
-        cls, task: Task, item: Incoming, step: Publication, worker: str, branch: UUID
+        cls,
+        task: Task,
+        item: Incoming,
+        step: Publication,
+        worker: str,
+        branch: UUID,
+        launch: UUID | None = None,
     ) -> Admit:
         message = item.envelope
         key = delivery_key(message.id, worker, item.group, message.target)
@@ -198,6 +224,7 @@ class Admit(Record):
             source=operation_key(message.sender, message.operation_id),
             key=key,
             group=item.group,
+            launch=launch,
             delivery=Admission(
                 branch=prior.branch if prior else step.branch or branch,
                 consumer=item.consumer,
@@ -261,6 +288,8 @@ class Admit(Record):
             raise ValueError("invalid redelivery")
         if step.branch and delivery.branch != step.branch:
             raise ValueError("wrong delivery branch")
+        if self.launch:
+            task.bind(delivery.worker, self.launch)
         task.accept(self.key, step, delivery, self.group)
 
 
@@ -305,6 +334,7 @@ class Finish(Record):
         else:
             if (
                 not result.name
+                or (record.child and record.child != result.name)
                 or result.subject != agent_subject(result.name)
                 or not result.launch_id
                 or result.previous_launch_id != record.target

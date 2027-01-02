@@ -132,10 +132,34 @@ class Observations:
     def __init__(
         self, view: Callable[[UUID], Task | None], on_message: MessageObserver | None
     ) -> None:
+        self.remotes: dict[str, tuple[str, str, str, str]] = {}
+        self.authorities: dict[str, Authority] = {}
         self._view = view
         self._on_message = on_message
         self._waiters: dict[str, Callable[[], None]] = {}
         self._unanswered: dict[UUID, set[UUID]] = {}
+
+    def _route(
+        self, task: Task, subject: str, sender: str
+    ) -> tuple[str, UUID] | Literal[False] | None:
+        destination = next(
+            (name for name in self.remotes if agent_subject(name) == subject), None
+        )
+        if not destination:
+            return None
+        auth = self.authorities.get(destination)
+        if (
+            not auth
+            or not auth.launch_id
+            or not auth.connected
+            or not auth.allows(task.id)
+            or self.remotes[destination][0] != sender
+            or not task.accepts_binding(destination, auth.launch_id)
+        ):
+            return False
+        if destination in task.bindings:
+            return None
+        return destination, auth.launch_id
 
     def observe_delivery(self, recipient: str, message: Received) -> None:
         """Notify the host observer of a claimed delivery without counting a wake."""
@@ -178,8 +202,6 @@ class Tasks(Observations):
         ceiling: Budget,
         on_message: MessageObserver | None = None,
     ) -> None:
-        self.remotes: dict[str, tuple[str, str, str, str]] = {}
-        self.authorities: dict[str, Authority] = {}
         self._journal = journal
         self._clock = clock
         self._events = TaskEvents(logger, clock)
@@ -272,12 +294,7 @@ class Tasks(Observations):
 
     def approval_window(self, key: UUID) -> float:
         task = self._tasks.get(key)
-        if not task or task.sealed or task.turns_exhausted:
-            return 0
-        for branch in task.branches.values():
-            if branch.rules == task.rules and branch.current in branch.rules.end:
-                return 0
-        return self.remaining(key)
+        return task.approval_remaining(self._clock()) if task else 0
 
     def bound(self, key: UUID, name: str, launch: UUID) -> bool:
         task = self._tasks.get(key)
@@ -299,7 +316,7 @@ class Tasks(Observations):
             and (
                 not consent
                 or (
-                    branch.current not in branch.rules.end
+                    not branch.ended
                     and not branch.pending
                     and self.approval_window(task.id) > 0
                 )
@@ -314,28 +331,6 @@ class Tasks(Observations):
                 logger.warning("remote approval unavailable during task recovery")
                 return False
             return self.live_remote(name, wake, consent=True)
-
-    def _route(
-        self, task: Task, subject: str, sender: str
-    ) -> tuple[str, UUID] | Literal[False] | None:
-        destination = next(
-            (name for name in self.remotes if agent_subject(name) == subject), None
-        )
-        if not destination:
-            return None
-        auth = self.authorities.get(destination)
-        if (
-            not auth
-            or not auth.launch_id
-            or not auth.connected
-            or not auth.allows(task.id)
-            or self.remotes[destination][0] != sender
-            or not task.accepts_binding(destination, auth.launch_id)
-        ):
-            return False
-        if destination in task.bindings:
-            return None
-        return destination, auth.launch_id
 
     def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
         authority = self.authorities.get(name)

@@ -32,6 +32,7 @@ from tachles.sidecar.retained import History, Unavailable, Write
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.conversations import WORKER, incoming, opening
 from tests.toolkit.history import (
+    ACK_TIMEOUT,
     HISTORY_BYTES,
     append_broken_opening,
     credential,
@@ -42,8 +43,6 @@ from tests.toolkit.history import (
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.streams import OpenJetStream
-
-ACK_TIMEOUT = 0.3
 
 
 class TestRetained:

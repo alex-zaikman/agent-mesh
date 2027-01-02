@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -30,6 +31,8 @@ from tachles.logs.context import trace_or_new
 from tachles.telemetry.context import Parent
 
 OPERATION_SEPARATOR = ":"
+# Branch, message, and optional approval operation. Attempt is checked live.
+type RightKey = tuple[UUID, UUID, UUID | None]
 
 
 class Duplicate(StrEnum):
@@ -120,6 +123,10 @@ class Branch(BaseModel):
         if role == Role.RESPONDER:
             return agent_subject(self.requester)
         return self.subject if self.group else agent_subject(self.responder)
+
+    @property
+    def ended(self) -> bool:
+        return self.current in self.rules.end
 
     def exhausted_usage(self, attempted: MessageKind | None = None) -> tuple[int, int]:
         """Report the attempted cap or the first blocked choice in rule order."""
@@ -233,6 +240,9 @@ class MutationRecord(BaseModel, frozen=True):
     action: ManagementAction
     target: UUID | None
     charged: bool
+    child: AgentName | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     phase: MutationPhase = MutationPhase.RESERVED
     outcome: ManagementResult | None = None
 
@@ -243,6 +253,9 @@ class Task(BaseModel):
     bindings: dict[str, UUID] = Field(default_factory=dict)
     sealed: bool = False
     allow_returns: bool = False
+    declared: bool = False
+    consumed: set[RightKey] = Field(default_factory=set)
+    issued: set[RightKey] = Field(default_factory=set)
     id: UUID
     trace_id: TraceId
     created: float
@@ -265,6 +278,23 @@ class Task(BaseModel):
 
     def expired(self, now: float) -> bool:
         return now >= self.deadline
+
+    def approval_open(self) -> bool:
+        return (
+            not self.sealed
+            and not self.turns_exhausted
+            and not any(
+                branch.rules == self.rules and branch.ended
+                for branch in self.branches.values()
+            )
+        )
+
+    def approval_permits(self, branch_id: UUID) -> bool:
+        branch = self.branches.get(branch_id)
+        return bool(branch and self.approval_open() and not branch.ended)
+
+    def approval_remaining(self, now: float) -> float:
+        return max(0, self.deadline - now) if self.approval_open() else 0
 
     @property
     def turns_exhausted(self) -> bool:
@@ -290,6 +320,15 @@ class Task(BaseModel):
     def accepts_binding(self, name: str, target: UUID | None) -> bool:
         return not self.sealed and self.bindings.get(name, target) == target
 
+    def declare(self, roster: Mapping[str, UUID]) -> None:
+        self.declared = True
+        self.bindings = dict(roster)
+
+    def bind(self, name: str, launch: UUID) -> None:
+        if not self.accepts_binding(name, launch):
+            raise ValueError("stale route binding")
+        self.bindings[name] = launch
+
     def proposal(self) -> Task:
         """Isolate reservation and admission changes from the rollback snapshot."""
         return self.model_copy(
@@ -299,6 +338,8 @@ class Task(BaseModel):
                 "bindings": self.bindings.copy(),
                 "sends": self.sends.copy(),
                 "unsent": self.unsent.copy(),
+                "consumed": self.consumed.copy(),
+                "issued": self.issued.copy(),
                 "deliveries": self.deliveries.copy(),
                 "refusals": self.refusals.copy(),
                 "branches": {
@@ -366,6 +407,11 @@ class Task(BaseModel):
         delivery = self.delivered(source, sender, parent)
         if delivery is None:
             return Reason.PERMISSION
+        branch = self.branches[source]
+        if self.allow_returns and (
+            branch.ended or branch.pending or not self.holding(source, sender, parent)
+        ):
+            return Reason.CLOSED
         grant = self.delegates.get(sender)
         if grant is None:
             return Reason.GRANT
@@ -396,6 +442,14 @@ class Task(BaseModel):
             ),
             None,
         )
+
+    def holding(self, source: UUID, sender: str, message: UUID) -> bool:
+        """Tell whether `message` is still the latest delivery to `sender`."""
+        latest = None
+        for delivery in self.deliveries.values():
+            if delivery.branch == source and delivery.worker == sender:
+                latest = delivery
+        return latest is not None and latest.message_id == message
 
     def confirm(self, key: str) -> None:
         step = self.sends[key]
@@ -472,7 +526,7 @@ class Task(BaseModel):
         if group and (
             branch.latest == message_id
             or branch.parents.get(Role.RESPONDER) == message_id
-            or branch.current in branch.rules.end
+            or branch.ended
         ):
             branch.responder = worker
         self.deliveries[key] = admission

@@ -25,6 +25,7 @@ What to start with:
 | Pause a task at a SQLite commit | `tests.toolkit.journal.during_commit` releases the gate and joins the task. |
 | Lost acknowledgements, guard misses and journal readback | `tests.toolkit.journal`. |
 | Retained task decisions | `history.CheckedHistory` verifies every prefix. Build proposals with `first_claim` and `send_entry`, `history.guards` for independent clients and `history.transfer` for a real handoff. Pass `wake=` when the claim is a wait rather than a start. |
+| Retained grants and child reservations | `history.remote_turn` for a live proxy, `history.gated_guard` to pause an append or lose its acknowledgement, and `history.creation` for a child reservation. |
 | Check task replay and expiry | `assert_replayed` and `assert_expired_delivery` in `tests.toolkit.conversations`. |
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |

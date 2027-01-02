@@ -11,6 +11,7 @@ from pydantic import Field, TypeAdapter
 from tachles.contract.approval import Proposal, Verdict
 from tachles.contract.protocol import MAX_FRAME_BYTES, Received, Send, Sent
 from tachles.contract.subjects import AgentName
+from tachles.contract.trace import DeliveryContext
 from tachles.contract.wire import (
     Count,
     DeliveryAttempt,
@@ -45,12 +46,12 @@ class Assignment(WireModel):
     attempt: DeliveryAttempt
 
     @classmethod
-    def for_wake(cls, proxy: UUID, wake: Received) -> Assignment:
+    def for_wake(cls, proxy: UUID, wake: Received | DeliveryContext) -> Assignment:
         return cls(
             proxy=proxy,
             task=wake.task_id,
             branch=wake.conversation_id,
-            message=wake.id,
+            message=wake.message_id,
             attempt=wake.delivery_attempt,
         )
 

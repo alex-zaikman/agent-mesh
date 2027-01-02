@@ -13,9 +13,11 @@ from uuid import UUID
 
 from tachles.contract.approval import APPROVAL_TIMEOUT, MAX_PENDING, Proposal, Verdict
 from tachles.contract.protocol import Received
-from tachles.contract.remote import Effect
+from tachles.contract.remote import Assignment, Effect
 from tachles.contract.trace import DeliveryContext
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.management import Authority
+from tachles.sidecar.rights import Consumed
 from tachles.steering.chat import Approval, Chat, Decision, Update
 
 logger = logging.getLogger(__name__)
@@ -36,10 +38,16 @@ class Pending:
 
 class Approvals:
     def __init__(
-        self, chat: Chat, owner: str, remaining: Callable[[UUID], float]
+        self,
+        chat: Chat,
+        owner: str,
+        remaining: Callable[[UUID], float],
+        *,
+        guard: Guard | None = None,
     ) -> None:
         self.chat = chat
         self.owner = owner
+        self.guard = guard
         self.remaining = remaining
         self.task: UUID | None = None
         self.thread = ""
@@ -93,7 +101,9 @@ class Approvals:
         # A remote decision belongs to a single durable claimant.
         if key in self.operations:
             return None
-        verdict = await self.request(name, auth, proposal, wake, current, native=native)
+        verdict = await self.request(
+            name, auth, proposal, wake, current, native=native, remote=True
+        )
         pending = self.operations.get(key)
         if pending and verdict in (Verdict.APPROVED, Verdict.DENIED):
             return verdict, pending
@@ -108,6 +118,7 @@ class Approvals:
         current: Callable[[], bool],
         *,
         native: bool = False,
+        remote: bool = False,
     ) -> Verdict:
         launch = auth.launch_id
         task = wake.task_id
@@ -130,9 +141,15 @@ class Approvals:
 
         if not launch or not live():
             return Verdict.UNAVAILABLE
+        if self.guard:
+            view = await self.guard.history.lookup(task)
+            if not view or not view.task.approval_permits(wake.conversation_id):
+                return Verdict.UNAVAILABLE
         key = launch, wake.message_id, wake.delivery_attempt, proposal.operation_id
         if prior := self.operations.get(key):
             if prior.proposal != proposal or prior.future.done() or not prior.live():
+                return Verdict.UNAVAILABLE
+            if self.guard:
                 return Verdict.UNAVAILABLE
             result = await asyncio.shield(prior.future)
             return result if live() else Verdict.UNAVAILABLE
@@ -168,6 +185,12 @@ class Approvals:
                 result = await asyncio.shield(request.future)
                 if not live():
                     return Verdict.UNAVAILABLE
+                if self.guard and not remote and result == Verdict.APPROVED:
+                    right = Consumed.approval(
+                        name, Assignment.for_wake(launch, wake), proposal, self.owner
+                    )
+                    if not await self.guard.consume(right, live):
+                        return Verdict.UNAVAILABLE
                 logger.info(
                     "owner decision launch=%s task=%s operation=%s result=%s",
                     launch,

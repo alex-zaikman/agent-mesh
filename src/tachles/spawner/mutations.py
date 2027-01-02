@@ -19,6 +19,7 @@ from tachles.contract.team import (
 )
 from tachles.contract.trace import TRACE_ID_FIELD
 from tachles.sidecar.entries import Finish, Reserve, Retired
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.state import MutationRecord, Task, operation_key
 from tachles.sidecar.tasks import Tasks
 
@@ -26,7 +27,7 @@ from tachles.sidecar.tasks import Tasks
 class Reservation:
     def __init__(
         self,
-        tasks: Tasks,
+        tasks: Tasks | Guard,
         actor: UUID,
         wake: Received,
         request: Manage,
@@ -64,6 +65,20 @@ class Reservation:
         intent = sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
         def decide(task: Task) -> ManagementResult | Reserve:
+            if isinstance(self.tasks, Guard):
+                current = task.delivered(
+                    self.wake.conversation_id, self.name, self.wake.id
+                )
+                if (
+                    not current
+                    or current.attempt != self.wake.delivery_attempt
+                    or task.bindings.get(self.name) != self.actor
+                    or not task.holding(
+                        self.wake.conversation_id, self.name, self.wake.id
+                    )
+                    or not self.current()
+                ):
+                    raise ValueError("inactive wake")
             if prior := task.mutations.get(self.key):
                 if prior.intent != intent:
                     return ManagementResult(
@@ -78,6 +93,16 @@ class Reservation:
                 task.sealed or sum(r.charged for r in task.mutations.values()) >= limit
             ):
                 raise ValueError("creation limit reached")
+            child = (
+                args.name
+                if isinstance(args, SpawnAgent) and isinstance(self.tasks, Guard)
+                else None
+            )
+            if child and any(
+                record.child == child and not record.outcome
+                for record in task.mutations.values()
+            ):
+                raise ValueError("pending child")
             if isinstance(args, SpawnAgent) and (
                 task.turns_exhausted
                 or not task.allows_depth(self.wake.hops + 1)
@@ -92,6 +117,7 @@ class Reservation:
                     action=self.request.action,
                     target=args.launch_id if isinstance(args, StopAgent) else None,
                     charged=charged,
+                    child=child,
                 ),
             )
 
