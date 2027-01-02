@@ -137,9 +137,9 @@ class Manager:
                 "configure a private owner, distinct routes and worker profiles"
             )
         self.mesh, self.chat, self.owner = mesh, chat, owner
-        guard = mesh._tasks if isinstance(mesh._tasks, Guard) else None
+        self.guard = mesh._tasks if isinstance(mesh._tasks, Guard) else None
         self.approvals = Approvals(
-            chat, owner, mesh._tasks.approval_window, guard=guard
+            chat, owner, mesh._tasks.approval_window, guard=self.guard
         )
         self.team = Team(
             mesh,
