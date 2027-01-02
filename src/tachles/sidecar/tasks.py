@@ -158,7 +158,6 @@ class Observations:
         self.clock = clock
         self._on_message = on_message
         self._waiters: dict[str, Callable[[], None]] = {}
-        self._unanswered: dict[UUID, set[UUID]] = {}
 
     def opening_context(self, wake: Received) -> trace.SpanContext:
         task = self._view(wake.task_id)
