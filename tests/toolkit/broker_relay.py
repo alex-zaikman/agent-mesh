@@ -28,6 +28,8 @@ class BrokerRelay:
         self.hold_publish_ack = False
         self.drop_publish: bytes | None = None
         self.drop_outbound: bytes | None = None
+        self.lose_info_after: bytes | None = None
+        self._info_after_seen = False
         self.on_accept: Callable[[], None] | None = None
         self.accepted: asyncio.Queue[float] = asyncio.Queue()
         self.terminated = asyncio.Event()
@@ -62,6 +64,12 @@ class BrokerRelay:
             return True
         if self.drop_publish and self.drop_publish in data:
             self.drop_publish = None
+            self.lose_next_response()
+        if self.lose_info_after and self.lose_info_after in data:
+            self._info_after_seen = True
+        elif self._info_after_seen and b"$JS.API.STREAM.INFO." in data:
+            self._info_after_seen = False
+            self.lose_info_after = None
             self.lose_next_response()
         if b"+TERM" in data:
             self.terminated.set()

@@ -458,6 +458,78 @@ class TestRetained:
             assert view.task == first.create(key)
             assert await observe.position() == 2
 
+    async def test_concurrent_retries_award_one_recovered_opening(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        key = message.task_id
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as observer,
+        ):
+            history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
+            observe = TaskStream(observer, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_outbound = f"HPUB {subjects.task(key)} ".encode()
+            first_submit = asyncio.create_task(history.submit(key, None, first))
+            await relay.held.wait()
+            second_submit = asyncio.create_task(history.submit(key, None, first))
+            while len(relay.held_outbound) < 2:
+                await asyncio.sleep(0)
+            outcomes = await asyncio.gather(
+                first_submit, second_submit, return_exceptions=True
+            )
+            assert all(isinstance(outcome, Unavailable) for outcome in outcomes)
+            await relay.release_held_outbound(drop=frozenset({0}))
+            while await observe.position() < 2:
+                await asyncio.sleep(0)
+            relay.hold_request = b"next_by_subj"
+            relay.release.clear()
+            retry_a = asyncio.create_task(history.submit(key, None, first))
+            await relay.held.wait()
+            retry_b = asyncio.create_task(history.submit(key, None, first))
+            relay.release.set()
+            recovered = await asyncio.gather(retry_a, retry_b)
+            assert sorted(recovered) == [False, True]
+            view = await history.lookup(key)
+            assert view is not None
+            assert view.task == first.create(key)
+            assert await observe.position() == 2
+
+    async def test_recovery_keeps_the_pending_win_when_refresh_fails(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        key = message.task_id
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as observer,
+        ):
+            history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
+            observe = TaskStream(observer, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_request = f"HPUB {subjects.task(key)} ".encode()
+            relay.release.clear()
+            with pytest.raises(Unavailable, match="unconfirmed"):
+                await history.submit(key, None, first)
+            relay.release.set()
+            while await observe.position() < 2:
+                await asyncio.sleep(0)
+            relay.lose_info_after = b"next_by_subj"
+            with pytest.raises(Timeout):
+                await history.submit(key, None, first)
+            assert await history.submit(key, None, first)
+            view = await history.lookup(key)
+            assert view is not None
+            assert view.task == first.create(key)
+            assert await observe.position() == 2
+
     async def test_retry_after_an_unconfirmed_write_keeps_the_same_claim(
         self, jetstream_server: RunningServer
     ) -> None:

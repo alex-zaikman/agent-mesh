@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -70,6 +71,7 @@ class History:
         self._branches: dict[UUID, UUID] = {}
         # Unconfirmed writes stay keyed by write_id so a successor cannot hide them.
         self._pending: dict[UUID, PendingWrite] = {}
+        self._recover_lock = asyncio.Lock()
 
     def _invalidate(self, reason: str, error: BaseException | None = None) -> NoReturn:
         self._invalid = True
@@ -235,31 +237,35 @@ class History:
             pending.inflight = False
 
     async def _recover(self, key: UUID, event: Event) -> PendingWrite | bool | None:
-        matches = self._pending_matches(key, event)
-        if not matches:
-            return None
-        outcomes: list[tuple[PendingWrite, bool | None]] = []
-        for pending in matches:
-            pending.inflight = True
+        async with self._recover_lock:
+            matches = self._pending_matches(key, event)
+            if not matches:
+                return None
+            for pending in matches:
+                pending.inflight = True
             try:
-                outcomes.append((pending, await self._reconcile(pending)))
+                outcomes: list[tuple[PendingWrite, bool | None]] = []
+                for pending in matches:
+                    outcomes.append((pending, await self._reconcile(pending)))
+                if any(outcome is True for _pending, outcome in outcomes):
+                    await self.refresh()
+                    for pending, outcome in outcomes:
+                        if outcome is not None:
+                            self._settle(pending, outcome)
+                    return True
+                unknown = next(
+                    (pending for pending, outcome in outcomes if outcome is None),
+                    None,
+                )
+                if unknown is not None:
+                    return unknown
+                await self.refresh()
+                for pending, _outcome in outcomes:
+                    self._settle(pending, False)
+                return False
             finally:
-                pending.inflight = False
-        if any(outcome is True for _pending, outcome in outcomes):
-            for pending, outcome in outcomes:
-                if outcome is not None:
-                    self._settle(pending, outcome)
-            await self.refresh()
-            return True
-        unknown = next(
-            (pending for pending, outcome in outcomes if outcome is None), None
-        )
-        if unknown is not None:
-            return unknown
-        for pending, _outcome in outcomes:
-            self._settle(pending, False)
-        await self.refresh()
-        return False
+                for pending in matches:
+                    pending.inflight = False
 
     async def _commit(self, pending: PendingWrite) -> bool:
         outcome = await self._reconcile(pending)
