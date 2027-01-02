@@ -31,7 +31,7 @@ from tachles.sidecar.guard import Guard
 from tachles.sidecar.management import Authority
 from tachles.sidecar.notices import NoticeKind
 from tachles.sidecar.retained import History, Unavailable
-from tachles.sidecar.state import Duplicate
+from tachles.sidecar.state import Duplicate, Reserved
 from tachles.sidecar.tasks import Handoff
 from tests.toolkit.conversations import (
     SOURCE,
@@ -137,6 +137,47 @@ class TestClaims:
             assert (
                 await host.history.lookup(request.operation_id)
             ).task.turn_usage == (2, 1)
+
+    async def test_a_later_result_cannot_charge_after_the_parent_is_answered(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening(Budget(turns=2))
+            request.conversation = Conversation(
+                name="reports",
+                start=Kind.REQUEST,
+                rules={
+                    Kind.REQUEST: {Role.RESPONDER: (Kind.RESULT,)},
+                    Kind.RESULT: {Role.RESPONDER: (Kind.RESULT, Kind.UPDATE)},
+                },
+                end=(Kind.UPDATE,),
+                limits={Kind.RESULT: 2},
+            )
+            parent = await transfer(host, worker, request, SOURCE, WORKER, [])
+            first = reply(parent, Kind.RESULT)
+            reserved = await worker.reserve(
+                first, WORKER, lambda: True, attempt=parent.delivery_attempt
+            )
+            assert isinstance(reserved, Reserved)
+            await worker.confirm(reserved.envelope, first, WORKER, False)
+            second = reply(parent, Kind.RESULT)
+            extra = await worker.reserve(
+                second, WORKER, lambda: True, attempt=parent.delivery_attempt
+            )
+            assert isinstance(extra, Reserved)
+            await worker.confirm(extra.envelope, second, WORKER, False)
+            admitted = await host.admit(
+                incoming(reserved.envelope), SOURCE, lambda: True, wake=False
+            )
+            with host.waiting(SOURCE.name, request.operation_id, request.operation_id):
+                denied = await host.admit(
+                    incoming(extra.envelope), SOURCE, lambda: True, wake=False
+                )
+            assert isinstance(admitted, Received)
+            assert denied == Reason.TURNS
+            assert (
+                await host.history.lookup(request.operation_id)
+            ).task.turn_usage == (2, 2)
 
     async def test_replay_requires_current_sender_authority(
         self, jetstream: OpenJetStream

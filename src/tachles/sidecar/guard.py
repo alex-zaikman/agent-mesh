@@ -360,6 +360,26 @@ class Guard(Observations):
             )
         )
 
+    def _open_return(self, task: Task, step: Publication) -> bool:
+        """Allow one over-budget result for a parent that has no admitted result."""
+        return (
+            task.turns_exhausted
+            and step.kind == Kind.RESULT
+            and step.branch is not None
+            and not any(
+                prior.branch == step.branch
+                and prior.parent == step.parent
+                and prior.kind == Kind.RESULT
+                and prior.message_id != step.message_id
+                and prior.message_id not in task.unsent
+                and any(
+                    delivery.message_id == prior.message_id
+                    for delivery in task.deliveries.values()
+                )
+                for prior in task.sends.values()
+            )
+        )
+
     async def admit(
         self,
         item: Incoming,
@@ -406,7 +426,8 @@ class Guard(Observations):
                 continue
             change = Admit.decide(task, item, step, worker, branch)
             refusal = change.refusal(task, step)
-            returning = (
+            returning = self._open_return(task, step)
+            over_budget_result = (
                 task.turns_exhausted
                 and step.kind == Kind.RESULT
                 and step.branch is not None
@@ -458,7 +479,13 @@ class Guard(Observations):
             view = await self._next(key, view)
         current = (await self._next(key, view)).task
         if (
-            (returning and not self._waiting(current, step, worker))
+            (
+                over_budget_result
+                and (
+                    not self._open_return(current, step)
+                    or not self._waiting(current, step, worker)
+                )
+            )
             or not eligible()
             or not self._live(current, worker)
             or current.deliveries[change.key] != change.delivery
