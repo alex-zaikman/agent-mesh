@@ -10,6 +10,7 @@ from uuid import UUID
 from nats.js.api import (
     DiscardPolicy,
     Header,
+    PersistMode,
     RetentionPolicy,
     StorageType,
     StreamConfig,
@@ -73,22 +74,18 @@ class TaskStream:
     async def _verified_info(self) -> StreamInfo:
         js = _jetstream(self.connection, self.timeout)
         info = await _call(js.stream_info(self.subjects.stream))
-        config, state = info.config, info.state
-        self._require_history_config(config)
-        if (
-            state.first_seq != 1
-            or not state.messages
-            or state.messages != state.last_seq
-            or state.lost
-        ):
-            raise Rejected("unsafe or incomplete task history")
+        self._require_retained(info)
         marker = await _call(js.get_msg(self.subjects.stream, seq=1))
         if (
             marker.subject != self.subjects.marker
             or marker.data != self.subjects.mesh.bytes
         ):
             raise Rejected("task history identity mismatch")
-        return info
+        live = await _call(js.stream_info(self.subjects.stream))
+        if live.created != info.created:
+            raise Rejected("replaced task history")
+        self._require_retained(live)
+        return live
 
     async def read(
         self, after: int, through: int, task: UUID | None = None
@@ -151,6 +148,17 @@ class TaskStream:
             raise Rejected("unconfirmed task write")
         return ack.seq
 
+    def _require_retained(self, info: StreamInfo) -> None:
+        self._require_history_config(info.config)
+        state = info.state
+        if (
+            state.first_seq != 1
+            or not state.messages
+            or state.messages != state.last_seq
+            or state.lost
+        ):
+            raise Rejected("unsafe or incomplete task history")
+
     def _require_history_config(self, config: StreamConfig) -> None:
         if config.max_bytes is None or config.max_bytes <= 0:
             raise Rejected("unbounded task history")
@@ -176,6 +184,7 @@ class TaskStream:
             or config.mirror
             or config.subject_transform
             or config.republish
+            or config.persist_mode == PersistMode.ASYNC
         ):
             raise Rejected("unsafe or incomplete task history")
 
@@ -204,8 +213,10 @@ async def grow(stream: TaskStream, capacity: int) -> None:
     before = await stream.position()
     js = _jetstream(stream.connection, stream.timeout)
     config = (await _call(js.stream_info(stream.subjects.stream))).config
-    if not config.max_bytes or capacity <= config.max_bytes:
+    if not config.max_bytes or capacity < config.max_bytes:
         raise Rejected("task capacity must increase")
+    if capacity == config.max_bytes:
+        return
     await _call(js.update_stream(config.evolve(max_bytes=capacity)))
     live = await _call(js.stream_info(stream.subjects.stream))
     if live.config.max_bytes != capacity or await stream.position() < before:

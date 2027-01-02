@@ -170,12 +170,16 @@ class TaskSubjects:
         return f"TACHLES_TASKS_{self.mesh.hex}"
 
     @property
+    def root(self) -> str:
+        return f"_TACHLES.{self.mesh.hex}"
+
+    @property
     def prefix(self) -> str:
-        return f"_TACHLES.{self.mesh.hex}.tasks"
+        return f"{self.root}.tasks"
 
     @property
     def marker(self) -> str:
-        return f"_TACHLES.{self.mesh.hex}.init"
+        return f"{self.root}.init"
 
     @property
     def pattern(self) -> str:

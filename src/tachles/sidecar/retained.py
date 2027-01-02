@@ -97,7 +97,10 @@ class History:
     async def _position(self) -> int:
         # A concurrent write can advance the cache while this read is in flight.
         minimum = self._observed
-        end, created = await self.stream.snapshot()
+        try:
+            end, created = await self.stream.snapshot()
+        except Rejected as error:
+            self._invalidate("invalid task history", error)
         if self._created is None:
             self._created = created
         elif created != self._created:
@@ -122,23 +125,28 @@ class History:
 
     async def lookup(self, key: UUID) -> View | None:
         await self.refresh()
-        return self._views.get(key)
+        return self._view(key)
 
     async def branch(self, branch: UUID) -> View:
         await self.refresh()
         key = self._branches.get(branch)
         if key is None:
             raise Unavailable("branch not yet observed")
-        current = self._views.get(key)
+        current = self._view(key)
         if current is None:
             raise Unavailable("missing branch owner")
         return current
 
-    def _resume(self, key: UUID, previous: int, event: Event) -> PendingWrite | None:
+    def _view(self, key: UUID) -> View | None:
+        view = self._views.get(key)
+        if view is None:
+            return None
+        return View(view.sequence, view.task.proposal())
+
+    def _resume(self, key: UUID, event: Event) -> PendingWrite | None:
         for pending in self._pending.values():
             if (
                 pending.task_id == key
-                and pending.previous == previous
                 and pending.event == event
                 and not pending.inflight
             ):
@@ -175,10 +183,10 @@ class History:
     async def submit(self, key: UUID, prior: View | None, event: Event) -> bool:
         """Return true only to the live submitter of this exact write."""
         previous = prior.sequence if prior else 0
-        pending = self._resume(key, previous, event)
+        pending = self._resume(key, event)
         if pending is None:
             await self.refresh()
-            if prior != self._views.get(key):
+            if prior != self._view(key):
                 return False
             advance(key, prior.task if prior else None, event)
             write = Write(task_id=key, previous=previous, write_id=uuid7(), event=event)
@@ -201,9 +209,7 @@ class History:
         if outcome is not None:
             return self._settle(pending, outcome)
         try:
-            seq = await self.stream.append(
-                pending.task_id, pending.previous, pending.data
-            )
+            await self.stream.append(pending.task_id, pending.previous, pending.data)
         except PositionChanged:
             outcome = await self._reconcile(pending)
             if outcome is None:
@@ -220,7 +226,5 @@ class History:
             if outcome is None:
                 raise Unavailable("task write unconfirmed") from error
             return self._settle(pending, outcome)
-        self._apply(
-            Message(seq, self.stream.subjects.task(pending.task_id), pending.data)
-        )
+        await self.refresh()
         return self._settle(pending, True)

@@ -35,6 +35,7 @@ class BrokerRelay:
         self._connections: asyncio.Queue[asyncio.StreamWriter] = asyncio.Queue()
         self._held_ack: bytes | None = None
         self._client: asyncio.StreamWriter | None = None
+        self._ack_release: asyncio.Task[None] | None = None
 
     def lose_next_response(self) -> asyncio.Event:
         """Arm while a single idle connection awaits a single broker response."""
@@ -74,7 +75,7 @@ class BrokerRelay:
             self.hold_publish_ack = False
             self._held_ack = data
             self.held.set()
-            asyncio.create_task(self._release_held_ack())
+            self._ack_release = asyncio.create_task(self._release_held_ack())
             return True
         if not self.release.is_set() and b"$JS.ACK." in data:
             self.held.set()
@@ -91,8 +92,11 @@ class BrokerRelay:
         self._held_ack = None
         if writer is None or data is None:
             return
-        writer.write(data)
-        await writer.drain()
+        try:
+            writer.write(data)
+            await writer.drain()
+        except OSError:
+            return
 
     async def drop_next(self) -> None:
         """Disconnect the first connection the test has yet to claim."""
@@ -136,6 +140,9 @@ class BrokerRelay:
                     yield port
                 finally:
                     self.release.set()
+                    if self._ack_release is not None:
+                        await self._ack_release
+                        self._ack_release = None
                     listener.close()
                     listener.abort_clients()
 

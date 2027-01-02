@@ -160,6 +160,216 @@ class TestRetained:
             assert relay.drop_publish is None
             assert await successor.stream.position() == 3
 
+    async def test_lost_ack_retry_after_lookup_keeps_the_pending_win(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as conn,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as observer,
+        ):
+            history = History(TaskStream(conn, subjects, ACK_TIMEOUT))
+            observe = TaskStream(observer, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_request = f"HPUB {subjects.task(message.task_id)} ".encode()
+            relay.release.clear()
+            with pytest.raises(Unavailable, match="unconfirmed"):
+                await history.submit(message.task_id, None, first)
+            relay.release.set()
+            while await observe.position() < 2:
+                await asyncio.sleep(0)
+            view = await history.lookup(message.task_id)
+            assert view is not None
+            assert await history.submit(message.task_id, view, first)
+            assert await observe.position() == 2
+
+    async def test_unconfirmed_write_loses_when_another_writer_occupies_the_predecessor(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        other = first.model_copy(update={"created": first.created + 1.0})
+        key = message.task_id
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            loser = History(TaskStream(left, subjects, ACK_TIMEOUT))
+            winner = History(TaskStream(right, subjects, HUNG_TEST_GUARD))
+            await provision(loser.stream, HISTORY_BYTES)
+            relay.drop_outbound = f"HPUB {subjects.task(key)} ".encode()
+            with pytest.raises(Unavailable, match="unconfirmed"):
+                await loser.submit(key, None, first)
+            assert relay.drop_outbound is None
+            assert await winner.submit(key, None, other)
+            assert not await loser.submit(key, None, first)
+            stored = await winner.lookup(key)
+            assert stored is not None
+            assert stored.task == other.create(key)
+            assert await winner.stream.position() == 2
+
+    async def test_submit_does_not_win_across_an_invalid_suffix(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            history = History(TaskStream(left, subjects, HUNG_TEST_GUARD))
+            other = TaskStream(right, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_publish_ack = True
+            relay.release.clear()
+            submit = asyncio.create_task(history.submit(message.task_id, None, first))
+            await relay.held.wait()
+            await append_broken_opening(other)
+            relay.release.set()
+            with pytest.raises(Unavailable):
+                await submit
+            with pytest.raises(Unavailable):
+                await history.lookup(message.task_id)
+
+    async def test_submit_does_not_win_across_replaced_history(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            history = History(TaskStream(left, subjects, HUNG_TEST_GUARD))
+            observer = TaskStream(right, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_publish_ack = True
+            relay.release.clear()
+            submit = asyncio.create_task(history.submit(message.task_id, None, first))
+            await relay.held.wait()
+            await _jetstream(right, HUNG_TEST_GUARD).delete_stream(subjects.stream)
+            await provision(observer, HISTORY_BYTES)
+            relay.release.set()
+            with pytest.raises(Unavailable):
+                await submit
+            with pytest.raises(Unavailable):
+                await history.lookup(message.task_id)
+            assert await History(observer).lookup(message.task_id) is None
+
+    async def test_missing_history_fails_closed_on_lookup(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            history = History(stream)
+            _, message = first_claim(opening())
+            with pytest.raises(Unavailable):
+                await history.lookup(message.task_id)
+            await provision(stream, HISTORY_BYTES)
+            with pytest.raises(Unavailable):
+                await history.lookup(message.task_id)
+
+    async def test_missing_history_fails_closed_on_submit(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            history = History(stream)
+            first, message = first_claim(opening())
+            with pytest.raises(Unavailable):
+                await history.submit(message.task_id, None, first)
+            await provision(stream, HISTORY_BYTES)
+            with pytest.raises(Unavailable):
+                await history.submit(message.task_id, None, first)
+
+    async def test_lookup_returns_an_isolated_task_copy(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            history = History(stream)
+            first, message = first_claim(opening())
+            assert await history.submit(message.task_id, None, first)
+            view = await history.lookup(message.task_id)
+            assert view is not None
+            view.task.sealed = True
+            again = await history.lookup(message.task_id)
+            cold = await History(stream).lookup(message.task_id)
+            assert again is not None and cold is not None
+            assert again.task.sealed is False
+            assert cold.task.sealed is False
+
+    async def test_branch_returns_an_isolated_task_copy(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            history = History(stream)
+            first, message = first_claim(opening())
+            key = message.task_id
+            assert await history.submit(key, None, first)
+            current = await history.lookup(key)
+            assert current is not None
+            fact = published(message)
+            assert await history.submit(key, current, fact)
+            ready = await history.lookup(key)
+            assert ready is not None
+            admission = Admit.decide(
+                ready.task,
+                incoming(message),
+                ready.task.sends[fact.key],
+                WORKER.name,
+                uuid7(),
+            )
+            assert await history.submit(key, ready, admission)
+            branched = await history.branch(admission.delivery.branch)
+            branched.task.sealed = True
+            again = await history.branch(admission.delivery.branch)
+            cold = await History(stream).branch(admission.delivery.branch)
+            assert again.task.sealed is False
+            assert cold.task.sealed is False
+
+    async def test_warm_lookup_fails_when_history_is_replaced_during_marker_read(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            history = History(TaskStream(left, subjects, HUNG_TEST_GUARD))
+            observer = TaskStream(right, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            assert await history.submit(message.task_id, None, first)
+            relay.hold_request = f"$JS.API.STREAM.MSG.GET.{subjects.stream}".encode()
+            relay.release.clear()
+            lookup = asyncio.create_task(history.lookup(message.task_id))
+            await relay.held.wait()
+            await _jetstream(right, HUNG_TEST_GUARD).delete_stream(subjects.stream)
+            await provision(observer, HISTORY_BYTES)
+            other, replacement = first_claim(opening())
+            assert await History(observer).submit(replacement.task_id, None, other)
+            relay.release.set()
+            with pytest.raises(Unavailable):
+                await lookup
+            cold = await History(observer).lookup(replacement.task_id)
+            assert cold is not None
+            assert cold.task == other.create(replacement.task_id)
+
     async def test_concurrent_submits_on_one_history_award_one_write(
         self, jetstream: OpenJetStream
     ) -> None:
@@ -440,36 +650,58 @@ class TestRetained:
             async with signed_in(server, guard) as conn:
                 history = History(TaskStream(conn, subjects, HUNG_TEST_GUARD))
                 assert await history.submit(message.task_id, None, first)
-                mark = server.log.mark()
-                await conn.publish(f"$JS.API.STREAM.DELETE.{subjects.stream}")
-                await conn.flush()
-                assert await server.log.until(
-                    mark, ("Publish Violation",), timeout=HUNG_TEST_GUARD
-                )
-                mark = server.log.mark()
-                await conn.publish(f"$JS.API.STREAM.UPDATE.{subjects.stream}")
-                await conn.flush()
-                assert await server.log.until(
-                    mark, ("Publish Violation",), timeout=HUNG_TEST_GUARD
-                )
-                mark = server.log.mark()
-                await conn.publish(subjects.marker)
-                await conn.flush()
-                assert await server.log.until(
-                    mark, ("Publish Violation",), timeout=HUNG_TEST_GUARD
-                )
         restored = TaskSubjects(mesh_identity(store))
+        async with (
+            mesh_server(config, users, managed=True) as server,
+            signed_in(server, guard) as conn,
+        ):
+            fresh = History(TaskStream(conn, restored, HUNG_TEST_GUARD))
+            result = await fresh.lookup(message.task_id)
+            assert result and result.task == first.create(message.task_id)
+
+    @pytest.mark.parametrize(
+        "subject",
+        [
+            "delete",
+            "update",
+            "marker",
+            "create",
+        ],
+    )
+    async def test_guard_cannot_administer_task_history(
+        self, tmp_path: Path, subject: str
+    ) -> None:
+        store = tmp_path / "broker"
+        subjects = TaskSubjects(initialize_identity(store))
+        config = pinned(jetstream=True, store_dir=store)
+        operator, guard = credential("operator"), credential("guard")
+        users = task_authorization(subjects, operator, (guard,))
+        forbidden = {
+            "delete": f"$JS.API.STREAM.DELETE.{subjects.stream}",
+            "update": f"$JS.API.STREAM.UPDATE.{subjects.stream}",
+            "marker": subjects.marker,
+            "create": f"$JS.API.STREAM.CREATE.{subjects.stream}",
+        }[subject]
+        async with mesh_server(config, users, managed=True) as server:
+            async with signed_in(server, operator) as conn:
+                await provision(
+                    TaskStream(conn, subjects, HUNG_TEST_GUARD), HISTORY_BYTES
+                )
+            async with signed_in(server, guard) as conn:
+                mark = server.log.mark()
+                await conn.publish(forbidden)
+                await conn.flush()
+                assert await server.log.until(
+                    mark, ("Publish Violation",), timeout=HUNG_TEST_GUARD
+                )
+
+    async def test_wrong_guard_credential_is_rejected(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        subjects = TaskSubjects(initialize_identity(store))
+        config = pinned(jetstream=True, store_dir=store)
+        operator, guard = credential("operator"), credential("guard")
+        users = task_authorization(subjects, operator, (guard,))
         async with mesh_server(config, users, managed=True) as server:
             with pytest.raises(ConnectionFailed):
                 async with signed_in(server, credential("guard")):
                     pytest.fail("wrong credential accepted")
-            async with signed_in(server, guard) as conn:
-                fresh = History(TaskStream(conn, restored, HUNG_TEST_GUARD))
-                result = await fresh.lookup(message.task_id)
-                assert result and result.task == first.create(message.task_id)
-                mark = server.log.mark()
-                await conn.publish(f"$JS.API.STREAM.CREATE.{subjects.stream}")
-                await conn.flush()
-                assert await server.log.until(
-                    mark, ("Publish Violation",), timeout=HUNG_TEST_GUARD
-                )
