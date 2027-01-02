@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+)
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +60,7 @@ from tachles.sidecar.entries import (
 )
 from tachles.sidecar.ledger import Ledger, drain
 from tachles.sidecar.management import Authority
-from tachles.sidecar.notices import Notice, NoticeKind
+from tachles.sidecar.notices import NO_REPLY, Notice, NoticeKind
 from tachles.sidecar.publication import PublicationScope, refusal
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.state import (
@@ -130,14 +137,55 @@ type MessageObserver = Callable[[str, Received], None]
 
 class Observations:
     def __init__(
-        self, view: Callable[[UUID], Task | None], on_message: MessageObserver | None
+        self,
+        view: Callable[[UUID], Task | None],
+        all_tasks: Callable[[], Iterable[Task]],
+        clock: Callable[[], float],
+        on_message: MessageObserver | None,
+        default: Conversation,
+        budget: Budget,
+        ceiling: Budget,
     ) -> None:
+        self._default = default
+        self._budget = Budget().resolve(budget, ceiling)
+        self._ceiling = ceiling
+        self._publishers: dict[str, tuple[Publisher, frozenset[str]]] = {}
+
         self.remotes: dict[str, tuple[str, str, str, str]] = {}
         self.authorities: dict[str, Authority] = {}
         self._view = view
+        self._all_tasks = all_tasks
+        self.clock = clock
         self._on_message = on_message
         self._waiters: dict[str, Callable[[], None]] = {}
         self._unanswered: dict[UUID, set[UUID]] = {}
+
+    def opening_context(self, wake: Received) -> trace.SpanContext:
+        task = self._view(wake.task_id)
+        if task and task.trace_id == wake.trace_id:
+            return task.opening.restore(task.trace_id)
+        return ot.Parent.unrecorded().restore(wake.trace_id)
+
+    def remaining(self, key: UUID) -> float:
+        task = self._view(key)
+        return max(0, task.deadline - self.clock()) if task else 0
+
+    def unfinished(self, requester: str) -> bool:
+        """Detect surviving, unsealed openings before a new host takes over."""
+        return any(
+            not task.sealed
+            and not task.expired(self.clock())
+            and operation_key(requester, task.id) in task.sends
+            for task in self._all_tasks()
+        )
+
+    def approval_window(self, key: UUID) -> float:
+        task = self._view(key)
+        return task.approval_remaining(self.clock()) if task else 0
+
+    def bound(self, key: UUID, name: str, launch: UUID) -> bool:
+        task = self._view(key)
+        return bool(task and task.bindings.get(name) == launch)
 
     def _route(
         self, task: Task, subject: str, sender: str
@@ -172,181 +220,40 @@ class Observations:
     def answered(self, recipient: str, message: Received) -> bool:
         """Tell whether `recipient` replied to `message`. Delegating is not a reply."""
         task = self._view(message.task_id)
-        return task is None or any(
-            step.sender == recipient
-            and step.message_id not in task.unsent
-            and step.parent == message.id
-            and step.branch == message.conversation_id
-            for step in task.sends.values()
+        return (
+            task is None
+            or task.response(message.conversation_id, message.id, recipient) is not None
         )
 
     def abandon(self, message: Received) -> None:
         """Record that `message` gets no reply, and let its sender stop waiting."""
-        if self._view(message.task_id) is None:
+        task = self._view(message.task_id)
+        if task is None:
             return
-        self._unanswered.setdefault(message.task_id, set()).add(message.id)
+        if not task.allow_returns:
+            task._unanswered.add(message.id)
         if recheck_waits := self._waiters.get(message.sender):
             recheck_waits()
 
-    def abandoned(self, task: UUID, message: UUID) -> bool:
-        return message in self._unanswered.get(task, ())
-
-
-class Tasks(Observations):
-    def __init__(
-        self,
-        journal: Journal,
-        clock: Callable[[], float],
-        default: Conversation,
-        budget: Budget,
-        ceiling: Budget,
-        on_message: MessageObserver | None = None,
-    ) -> None:
-        self._journal = journal
-        self._clock = clock
-        self._events = TaskEvents(logger, clock)
-        self._usage = BudgetUsage(clock)
-        self._default = default
-        self._budget = Budget().resolve(budget, ceiling)
-        self._ceiling = ceiling
-        self._publishers: dict[str, tuple[Publisher, frozenset[str]]] = {}
-        self._ledger = Ledger(journal, self._events)
-        self._tasks = self._ledger.tasks
-        super().__init__(self._tasks.get, on_message)
-        self._lock = asyncio.Lock()
+    def abandoned(self, task: UUID, message: UUID) -> str | None:
+        found = self._view(task)
+        if not found:
+            return None
+        if message in found._unanswered:
+            return NO_REPLY
+        return next(
+            (
+                reason
+                for (_, parent), reason in found.unanswered.items()
+                if parent == message
+            ),
+            None,
+        )
 
     @property
     def budget(self) -> Budget:
         """Return the mesh budget new tasks inherit."""
         return self._budget
-
-    async def seal(self, key: UUID) -> None:
-        async with self._lock:
-            task = self._tasks.get(key)
-            if task and not task.expired(self._clock()):
-                if not task.sealed:
-                    self._ledger.observe(task, Seal())
-                await self._flush(key)
-
-    async def _flush(self, key: UUID) -> None:
-        async def save() -> None:
-            if task := self._tasks.get(key):
-                await self._ledger.save(task)
-
-        await self._ledger.decide(key, save)
-
-    async def retired(self, key: UUID, fact: Retired, *, defer: bool) -> None:
-        async with self._lock:
-            if task := self._tasks.get(key):
-                self._ledger.observe(task, fact)
-                if not defer:
-                    await self._flush(key)
-
-    async def mutation(
-        self,
-        key: UUID,
-        decide: Callable[[Task], Reserve | Finish | ManagementResult | None],
-        *,
-        publish: Callable[[], None] | None = None,
-    ) -> ManagementResult | None:
-        """Only a typed decision changes authority. Promotion is never retried."""
-
-        async def attempt() -> ManagementResult | None:
-            prior = self._tasks.get(key)
-            if prior is None or prior.expired(self._clock()):
-                raise ValueError("task expired")
-            entry = decide(prior)
-            if entry is None or isinstance(entry, ManagementResult):
-                return entry
-            task = prior.proposal()
-            entry.apply(task)
-
-            def expose() -> None:
-                if task.expired(self._clock()):
-                    raise ValueError("task expired")
-                if publish:
-                    publish()
-
-            await self._ledger.save(task, entry, expose)
-            return entry.outcome if isinstance(entry, Finish) else None
-
-        async with self._lock:
-            return await self._ledger.decide(key, attempt)
-
-    def opening_context(self, wake: Received) -> trace.SpanContext:
-        task = self._tasks.get(wake.task_id)
-        if task and task.trace_id == wake.trace_id:
-            return task.opening.restore(task.trace_id)
-        return ot.Parent.unrecorded().restore(wake.trace_id)
-
-    def remaining(self, key: UUID) -> float:
-        task = self._tasks.get(key)
-        return max(0, task.deadline - self._clock()) if task else 0
-
-    def unfinished(self, requester: str) -> bool:
-        """Detect surviving, unsealed openings before a new host takes over."""
-        return any(
-            not task.sealed
-            and not task.expired(self._clock())
-            and operation_key(requester, task.id) in task.sends
-            for task in self._tasks.values()
-        )
-
-    def approval_window(self, key: UUID) -> float:
-        task = self._tasks.get(key)
-        return task.approval_remaining(self._clock()) if task else 0
-
-    def bound(self, key: UUID, name: str, launch: UUID) -> bool:
-        task = self._tasks.get(key)
-        return bool(task and task.bindings.get(name) == launch)
-
-    def live_remote(self, name: str, wake: Received, *, consent: bool = False) -> bool:
-        task = self._tasks.get(wake.task_id)
-        if (
-            not task
-            or not self._allows(name, task.id, task)
-            or not self.remaining(task.id)
-        ):
-            return False
-        branch = task.branches.get(wake.conversation_id)
-        return bool(
-            branch
-            and branch.responder == name
-            and branch.requester == wake.sender
-            and (
-                not consent
-                or (
-                    branch.current not in branch.rules.end
-                    and not branch.pending
-                    and self.approval_window(task.id) > 0
-                )
-            )
-        )
-
-    async def confirm_remote(self, name: str, wake: Received) -> bool:
-        async with self._lock:
-            try:
-                await self._ledger.resolve(wake.task_id)
-            except JournalUnavailable:
-                logger.warning("remote approval unavailable during task recovery")
-                return False
-            return self.live_remote(name, wake, consent=True)
-
-    def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
-        authority = self.authorities.get(name)
-        if name in self.remotes and (
-            not task
-            or task.sealed
-            or name not in task.bindings
-            or not authority
-            or not authority.connected
-        ):
-            return False
-        if authority and not authority.allows(key):
-            return False
-        if task and name in task.bindings:
-            return bool(authority and authority.launch_id == task.bindings[name])
-        return True
 
     @contextmanager
     def register(
@@ -419,12 +326,140 @@ class Tasks(Observations):
                 )
             return result.receipt
 
+
+class Tasks(Observations):
+    def __init__(
+        self,
+        journal: Journal,
+        clock: Callable[[], float],
+        default: Conversation,
+        budget: Budget,
+        ceiling: Budget,
+        on_message: MessageObserver | None = None,
+    ) -> None:
+        self._journal = journal
+        self._events = TaskEvents(logger, clock)
+        self._usage = BudgetUsage(clock)
+        self._ledger = Ledger(journal, self._events)
+        self._tasks = self._ledger.tasks
+        super().__init__(
+            self._tasks.get,
+            self._tasks.values,
+            clock,
+            on_message,
+            default,
+            budget,
+            ceiling,
+        )
+        self._lock = asyncio.Lock()
+
+    async def seal(self, key: UUID) -> None:
+        async with self._lock:
+            task = self._tasks.get(key)
+            if task and not task.expired(self.clock()):
+                if not task.sealed:
+                    self._ledger.observe(task, Seal())
+                await self._flush(key)
+
+    async def _flush(self, key: UUID) -> None:
+        async def save() -> None:
+            if task := self._tasks.get(key):
+                await self._ledger.save(task)
+
+        await self._ledger.decide(key, save)
+
+    async def retired(self, key: UUID, fact: Retired, *, defer: bool) -> None:
+        async with self._lock:
+            if task := self._tasks.get(key):
+                self._ledger.observe(task, fact)
+                if not defer:
+                    await self._flush(key)
+
+    async def mutation(
+        self,
+        key: UUID,
+        decide: Callable[[Task], Reserve | Finish | ManagementResult | None],
+        *,
+        publish: Callable[[], None] | None = None,
+    ) -> ManagementResult | None:
+        """Only a typed decision changes authority. Promotion is never retried."""
+
+        async def attempt() -> ManagementResult | None:
+            prior = self._tasks.get(key)
+            if prior is None or prior.expired(self.clock()):
+                raise ValueError("task expired")
+            entry = decide(prior)
+            if entry is None or isinstance(entry, ManagementResult):
+                return entry
+            task = prior.proposal()
+            entry.apply(task)
+
+            def expose() -> None:
+                if task.expired(self.clock()):
+                    raise ValueError("task expired")
+                if publish:
+                    publish()
+
+            await self._ledger.save(task, entry, expose)
+            return entry.outcome if isinstance(entry, Finish) else None
+
+        async with self._lock:
+            return await self._ledger.decide(key, attempt)
+
+    def live_remote(self, name: str, wake: Received, *, consent: bool = False) -> bool:
+        task = self._tasks.get(wake.task_id)
+        if (
+            not task
+            or not self._allows(name, task.id, task)
+            or not self.remaining(task.id)
+        ):
+            return False
+        branch = task.branches.get(wake.conversation_id)
+        return bool(
+            branch
+            and branch.responder == name
+            and branch.requester == wake.sender
+            and (
+                not consent
+                or (
+                    branch.current not in branch.rules.end
+                    and not branch.pending
+                    and self.approval_window(task.id) > 0
+                )
+            )
+        )
+
+    async def confirm_remote(self, name: str, wake: Received) -> bool:
+        async with self._lock:
+            try:
+                await self._ledger.resolve(wake.task_id)
+            except JournalUnavailable:
+                logger.warning("remote approval unavailable during task recovery")
+                return False
+            return self.live_remote(name, wake, consent=True)
+
+    def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
+        authority = self.authorities.get(name)
+        if name in self.remotes and (
+            not task
+            or task.sealed
+            or name not in task.bindings
+            or not authority
+            or not authority.connected
+        ):
+            return False
+        if authority and not authority.allows(key):
+            return False
+        if task and name in task.bindings:
+            return bool(authority and authority.launch_id == task.bindings[name])
+        return True
+
     async def restore(self) -> None:
         await self._ledger.restore()
         await self.prune()
 
     async def prune(self) -> None:
-        await self._ledger.maintain(self._clock())
+        await self._ledger.maintain(self.clock())
 
     async def _replay(
         self, task: Task, request: Opening | Send, contract: SpawnContract, intent: str
@@ -449,9 +484,7 @@ class Tasks(Observations):
                 message_id=existing.message_id,
             )
         if existing.published:
-            return Sent(
-                id=index, receipt=task.receipt(request, contract, self._clock())
-            )
+            return Sent(id=index, receipt=task.receipt(request, contract, self.clock()))
         raise _pending(request, task)
 
     async def _refuse(
@@ -558,7 +591,7 @@ class Tasks(Observations):
             else ot.Parent.unrecorded(),
             id=operation,
             trace_id=request.trace_id,
-            created=self._clock(),
+            created=self.clock(),
             budget=request.budget,
             rules=request.conversation,
             delegates=request.delegates,
@@ -576,7 +609,7 @@ class Tasks(Observations):
             if isinstance(request, Opening):
                 return await self._new_task(request, contract, started)
             return Reason.UNKNOWN
-        if prior.expired(self._clock()):
+        if prior.expired(self.clock()):
             return Reason.EXPIRED
         with task_scope(prior):
             replay = await self._replay(prior, request, contract, intent)
@@ -677,7 +710,7 @@ class Tasks(Observations):
                     raise _Withdraw(Reason.PERMISSION)
                 if not active():
                     raise BridgeClosed("requester stopped")
-                if task.expired(self._clock()):
+                if task.expired(self.clock()):
                     raise _Withdraw(Reason.EXPIRED)
 
             try:
@@ -749,9 +782,7 @@ class Tasks(Observations):
                     message_id=message.id,
                     operation_id=message.operation_id,
                 )
-            return Sent(
-                id=index, receipt=task.receipt(request, contract, self._clock())
-            )
+            return Sent(id=index, receipt=task.receipt(request, contract, self.clock()))
 
     async def admit(
         self,
@@ -772,7 +803,7 @@ class Tasks(Observations):
             task = self._tasks.get(item.envelope.task_id)
             if task and not self._allows(contract.name, task.id, task):
                 return Reason.PERMISSION
-            if task and not task.expired(self._clock()):
+            if task and not task.expired(self.clock()):
                 decision = await self._admit(
                     task, item, contract, eligible, prepare, handoff, branch
                 )
@@ -826,7 +857,7 @@ class Tasks(Observations):
             task = self._tasks.get(key)
             if (
                 task
-                and not task.expired(self._clock())
+                and not task.expired(self.clock())
                 and self._allows(contract.name, key, task)
             ):
                 step = task.publication(item)
@@ -875,7 +906,7 @@ class Tasks(Observations):
             # Keep matching ingress evidence even when provisioning later fails.
             if prior.id in self._ledger.dirty:
                 await self._ledger.save(prior)
-            return Preparation(prior.deadline - self._clock(), profile)
+            return Preparation(prior.deadline - self.clock(), profile)
         with (
             ot.resume(prior.opening.restore(prior.trace_id))
             if ot.current().trace_id != prior.trace_id.int
@@ -894,7 +925,7 @@ class Tasks(Observations):
                 if (
                     not self._allows(contract.name, task.id, task)
                     or not eligible()
-                    or task.expired(self._clock())
+                    or task.expired(self.clock())
                     or (handoff is not None and not handoff.start(decision))
                 ):
                     raise _Withdraw
@@ -902,7 +933,7 @@ class Tasks(Observations):
             try:
                 await self._ledger.save(task, change, expose)
             except _Withdraw:
-                if task.expired(self._clock()):
+                if task.expired(self.clock()):
                     return Reason.EXPIRED
                 raise InterruptedError("handoff withdrawn") from None
             return decision
@@ -918,7 +949,7 @@ class Tasks(Observations):
         maintenance.cancel()
         await asyncio.gather(maintenance, return_exceptions=True)
         async with self._lock:
-            await self._ledger.maintain(self._clock(), close=True)
+            await self._ledger.maintain(self.clock(), close=True)
 
     async def maintain(self) -> None:
         while True:

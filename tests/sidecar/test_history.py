@@ -9,13 +9,14 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from tachles.contract import presets
-from tachles.contract.conversation import Budget, Kind
+from tachles.contract.conversation import Budget, Kind, Terminal
 from tachles.contract.protocol import Delegation, Reason
 from tachles.contract.remote import Assignment
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
-from tachles.sidecar.entries import Admit, Finish, Reserve, Retired, Seal, Unsent
+from tachles.sidecar.entries import Admit, Finish, Reserve, Retired, Unsent
+from tachles.sidecar.outcomes import Ended
 from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import MutationPhase, MutationRecord, operation_key
 from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening, reply
@@ -80,7 +81,9 @@ class TestHistory:
         with pytest.raises(ValueError, match="publication identity"):
             history.append(published(message))
         history.append(published(second, refused=True))
-        closed = history.append(Seal())
+        closed = history.append(
+            Ended(outcome=Terminal.CANCELLED, observed=task.created)
+        )
         assert closed.sends[key].storage_refused and closed.sealed
         with pytest.raises(ValueError, match="non-execution"):
             history.append(Unsent(key=key, message=second.id))
@@ -148,7 +151,7 @@ class TestHistory:
         request = reply(parent, Kind.UPDATE)
         update, progress = send_entry(task, request, WORKER)
         history.append(update)
-        history.append(Seal())
+        history.append(Ended(outcome=Terminal.CANCELLED, observed=task.created))
         closed = history.append(published(progress))
         assert closed.sealed
         assert closed.receipt(request, WORKER, closed.created).message_id == progress.id
@@ -163,8 +166,8 @@ class TestHistory:
 
     def test_seal_allows_retirement_but_blocks_creation(self) -> None:
         history = CheckedHistory(opening())
-        history.admit_opening(WORKER)
-        history.append(Seal())
+        task, _ = history.admit_opening(WORKER)
+        history.append(Ended(outcome=Terminal.CANCELLED, observed=task.created))
         actor, operation, target = uuid7(), uuid7(), uuid7()
         key = operation_key(actor, operation)
         creation = MutationRecord(

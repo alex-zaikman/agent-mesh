@@ -219,16 +219,6 @@ class DedicatedTurns:
         pending: Notice | None = None
         try:
             await self.work
-            outcome = Settlement.ACK
-            self.link.settle(Settlement.ACK)
-            wake = self.link.wake
-            if wake is not None and self.link.owes_reply(wake):
-                self.report(Notice.unanswered(wake))
-                self.link.abandon(wake)
-                if self.diagnostics:
-                    self.diagnostics.outcome(NO_REPLY)
-            elif self.diagnostics:
-                self.diagnostics.outcome("completed")
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - settle the attempt
             while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
                 error = error.exceptions[0]
@@ -253,9 +243,22 @@ class DedicatedTurns:
                 and self.link.reply_required
                 and self.link.wake is not None
             ):
+                await self.link.interrupted(self.link.wake)
                 pending = notice
             else:
                 self.report(notice)
+        else:
+            # A cancellation during settlement cannot prove the turn was interrupted.
+            outcome = Settlement.UNAVAILABLE
+            wake = self.link.wake
+            outcome = await self.link.complete(wake, self.report)
+            if self.diagnostics:
+                if outcome != Settlement.ACK:
+                    self.diagnostics.outcome("unconfirmed")
+                elif wake and self.link.owes_reply(wake):
+                    self.diagnostics.outcome(NO_REPLY)
+                else:
+                    self.diagnostics.outcome("completed")
         finally:
             self.work = None
             self.link.withdraw(item)

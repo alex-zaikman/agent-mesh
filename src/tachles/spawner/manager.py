@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -21,6 +21,7 @@ from tachles.contract.conversation import (
     Kind,
     Role,
     Status,
+    Terminal,
 )
 from tachles.contract.presets import collaboration
 from tachles.contract.protocol import Reason, Refused, SendReceipt
@@ -175,6 +176,7 @@ Check the team's work and return a result or blockers to the owner.
         self.requester: Agent | None = None
         self.client: BridgeClient
         self.job: Job | None = None
+        self.waits = ExitStack()
         self.busy: str | None = None
         self.events: asyncio.Queue[
             Request | Delivery | AgentNotice | Notice | Retired | None
@@ -220,13 +222,13 @@ Check the team's work and return a result or blockers to the owner.
                             else None
                         )
                         if timeout == 0:
-                            await self._finish("The task deadline expired.")
+                            await self._expire()
                             continue
                         try:
                             async with asyncio.timeout(timeout):
                                 event = await self.events.get()
                         except TimeoutError:
-                            await self._finish("The task deadline expired.")
+                            await self._expire()
                             continue
                         if event is None:
                             break
@@ -386,6 +388,12 @@ Check the team's work and return a result or blockers to the owner.
                 Update("Could not start the manager. Check team configuration."),
             )
             return
+        if self.guard:
+            self.waits.enter_context(
+                self.guard.waiting(
+                    OWNER, operation(event), operation(event), owner=True
+                )
+            )
         try:
             sent = await self.mesh.start_task(
                 requester,
@@ -397,12 +405,14 @@ Check the team's work and return a result or blockers to the owner.
                 delegates={agent.name: collaboration()},
             )
         except BridgeError:
+            self.waits.close()
             await self._post(
                 event.thread,
                 Update("Task start unconfirmed. Check the host before retrying."),
             )
             raise
         if isinstance(sent, Refused):
+            self.waits.close()
             self.busy = None
             await self._post(event.thread, Update(f"Task refused ({sent.code})."))
             return
@@ -421,10 +431,20 @@ Check the team's work and return a result or blockers to the owner.
         ):
             return
         if context.kind == Kind.RESULT:
+            if self.guard and not await self.guard.finish(
+                context.task_id, Terminal.COMPLETED, context.message_id
+            ):
+                if not self.guard.remaining(context.task_id):
+                    await self._expire()
+                else:
+                    await self._finish()
+                return
             confirmed = await self.team._finish_replies(context.task_id)
             await self._finish(delivery.text if confirmed else REMOTE_UNCONFIRMED)
             return
-        if context.status == Status.EXHAUSTED:
+        if context.status == Status.EXHAUSTED and not await self._awaiting_result(
+            context.task_id
+        ):
             await self._finish("Task budget exhausted.")
             return
         message = (
@@ -484,6 +504,13 @@ Check the team's work and return a result or blockers to the owner.
             await self._finish("Direction unconfirmed. Check the work before retrying.")
             return
         if isinstance(sent, Refused):
+            if sent.code == Reason.TURNS and await self._awaiting_result(
+                job.opening.task_id
+            ):
+                await self._post(
+                    event.thread, Update(f"Direction not applied ({sent.code}).")
+                )
+                return
             if sent.code in {
                 Reason.TURNS,
                 Reason.EXPIRED,
@@ -502,6 +529,24 @@ Check the team's work and return a result or blockers to the owner.
         job.actions = sent.actions
         await self._post(event.thread, Update("Sent to the manager."))
 
+    async def _expire(self) -> None:
+        if (
+            self.guard
+            and self.job
+            and not await self.guard.finish(self.job.opening.task_id, Terminal.EXPIRED)
+        ):
+            await self._finish()
+            return
+        await self._finish("The task deadline expired.")
+
+    async def _awaiting_result(self, key: UUID) -> bool:
+        if not self.guard:
+            return False
+        task = self.guard.history.cached(key)
+        if not task or not task.turns_exhausted:
+            return False
+        return not await self.guard.finish(key, Terminal.EXHAUSTED)
+
     async def _failure(self, event: AgentNotice) -> None:
         notice = event.notice
         if not self.job or not self.agent:
@@ -511,6 +556,13 @@ Check the team's work and return a result or blockers to the owner.
             and notice.kind == NoticeKind.BUDGET_EXHAUSTED
             and notice.reason in {Reason.TURNS, Reason.EXPIRED}
         ):
+            if notice.reason == Reason.EXPIRED and self.guard:
+                await self._expire()
+                return
+            if notice.reason == Reason.TURNS and await self._awaiting_result(
+                self.job.opening.task_id
+            ):
+                return
             if notice.reason == Reason.TURNS and not await self.team._finish_replies(
                 self.job.opening.task_id
             ):
@@ -562,6 +614,7 @@ Check the team's work and return a result or blockers to the owner.
                 await self._finish(f"Work stopped ({notice.reason or notice.kind}).")
 
     async def _finish(self, text: str | None = None) -> None:
+        self.waits.close()
         if not self.job:
             return
         job = self.job

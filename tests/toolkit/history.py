@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 
 from tachles.broker.directory import Credential
 from tachles.broker.server import HOST, RunningServer
-from tachles.bus.client import Connection, connect
+from tachles.bus.client import Connection, _jetstream, connect
 from tachles.bus.history import TaskStream, provision
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import Manage, Reason, Received, Send
@@ -30,8 +30,9 @@ from tachles.sidecar.link import AgentLink
 from tachles.sidecar.management import Authority
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.retained import History, Write
-from tachles.sidecar.state import Opening, Task, operation_key
+from tachles.sidecar.state import Incoming, Opening, Task, operation_key
 from tachles.sidecar.tasks import Handoff
+from tachles.spawner.declare import Team
 from tachles.spawner.mutations import Reservation
 from tachles.spawner.remote import Proxy, binding
 from tachles.spawner.transport import Session, now
@@ -40,6 +41,7 @@ from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock
 from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening
 from tests.toolkit.hub import hub
+from tests.toolkit.meshes import retained_mesh
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 
@@ -164,10 +166,12 @@ async def guards(
         yield [Guard(History(stream), clock=EpochClock(1.0)) for stream in streams]
 
 
-def agent_link(guard: Guard, contract: SpawnContract) -> AgentLink:
+def agent_link(
+    guard: Guard, contract: SpawnContract, *, bus: Connection | None = None
+) -> AgentLink:
     link = AgentLink(
         contract,
-        guard.history.stream.connection,
+        bus or guard.history.stream.connection,
         UnknownFields.REJECT,
         tasks=guard,
         capacity=1,
@@ -197,6 +201,12 @@ async def transfer(
     receipt = await sending.send(request)
     delivery = receiving.decode(await messages.next(HUNG_TEST_GUARD))
     assert delivery and delivery.envelope.id == receipt.receipt.message_id
+    return await _receive(receiving, delivery, starts)
+
+
+async def _receive(
+    receiving: AgentLink, delivery: Incoming, starts: list[Received] | None
+) -> Received:
     assert receiving.offer(delivery)
     claimed = await receiving.claim(
         lambda: True,
@@ -207,6 +217,43 @@ async def transfer(
     )
     assert claimed
     return claimed
+
+
+@asynccontextmanager
+async def before_receipt(
+    server: RunningServer,
+    sender: Guard,
+    recipient: Guard,
+    request: Opening | Send,
+    source: SpawnContract,
+    target: SpawnContract,
+    starts: list[Received],
+) -> AsyncIterator[Received]:
+    """Hold only the sender's work connection, leaving both guards free to reply."""
+    relay = BrokerRelay()
+    async with (
+        relay.forward(server.port) as port,
+        connect(f"nats://{HOST}:{port}") as conn,
+    ):
+        sending = agent_link(sender, source, bus=conn)
+        receiving = agent_link(recipient, target)
+        bus = recipient.history.stream.connection
+        messages = await bus.subscribe(target.subject)
+        await bus.flush()
+        await conn.flush()
+        relay.hold_delivery = b"PONG"
+        relay.release.clear()
+        async with asyncio.TaskGroup() as group:
+            sent = group.create_task(sending.send(request))
+            try:
+                await relay.held.wait()
+                delivery = receiving.decode(await messages.next(HUNG_TEST_GUARD))
+                assert delivery
+                yield await _receive(receiving, delivery, starts)
+                assert not sent.done()
+            finally:
+                relay.release.set()
+        assert sent.result().receipt.message_id == delivery.envelope.id
 
 
 class AppendGate:
@@ -302,3 +349,65 @@ def creation(guard: Guard, actor: UUID, wake: Received, name: str) -> Reservatio
     member = agent_recipient(wake.target)
     assert member
     return Reservation(guard, actor, wake, request, lambda: True, member)
+
+
+@asynccontextmanager
+async def retained_team(team: Team, guard: Guard, store: Path) -> AsyncIterator[Team]:
+    """Exercise real Team turns while the public startup still uses the journal."""
+    team._validate()
+    guard.clock = team._clock
+    async with retained_mesh(guard, reply_required=True) as mesh:
+        try:
+            team._owner = await team._spawn_members(mesh, store)
+            team._mesh = mesh
+            yield team
+        finally:
+            team._mesh = None
+            team._owner = None
+
+
+@asynccontextmanager
+async def team_mode(
+    team: Team, store: Path, jetstream: OpenJetStream, *, retained: bool
+) -> AsyncIterator[Team]:
+    if retained:
+        async with guards(jetstream, 1) as (guard,), retained_team(team, guard, store):
+            yield team
+    else:
+        async with team:
+            yield team
+
+
+async def fill_history(stream: TaskStream) -> None:
+    """Set the fixture limit at current usage so the next append must fail."""
+    js = _jetstream(stream.connection, stream.timeout)
+    info = await js.stream_info(stream.subjects.stream)
+    await js.update_stream(info.config.evolve(max_bytes=info.state.bytes))
+
+
+@asynccontextmanager
+async def delayed_lookup(
+    server: RunningServer, source: TaskStream, key: UUID
+) -> AsyncIterator[History]:
+    """Hold an in-flight read while a later confirmed write reaches the cache."""
+    relay = BrokerRelay()
+    async with (
+        relay.forward(server.port) as port,
+        connect(f"nats://{HOST}:{port}") as conn,
+    ):
+        history = History(TaskStream(conn, source.subjects, HUNG_TEST_GUARD))
+        prior = await history.lookup(key)
+        relay.hold_delivery = b"stream_info_response"
+        relay.release.clear()
+        async with asyncio.TaskGroup() as tasks:
+            reading = tasks.create_task(history.lookup(key))
+            try:
+                await relay.held.wait()
+                yield history
+                async for message in source.read(
+                    prior.sequence, await source.position(), key
+                ):
+                    history._apply(message)
+            finally:
+                relay.release.set()
+        assert reading.result().task == history.cached(key)

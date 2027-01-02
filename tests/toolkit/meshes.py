@@ -19,6 +19,8 @@ from tachles.contract.protocol import Refused, SendReceipt
 from tachles.contract.trace import DeliveryContext, MessageRef
 from tachles.logs.context import current_delivery
 from tachles.runtimes.handler import InProcessRuntime
+from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.guard import Guard
 from tachles.spawner import (
     Agent,
     AgentNotice,
@@ -30,6 +32,8 @@ from tachles.spawner import (
     presets,
 )
 from tachles.spawner import storage as storage_module
+from tachles.spawner.mesh import RuntimeBuilder, local_builder
+from tachles.spawner.operations import Operation
 from tachles.spawner.revocation import confirm_revoked
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.journal import hold_commit
@@ -61,6 +65,34 @@ def broker_relay(monkeypatch: pytest.MonkeyPatch) -> BrokerRelay:
     relay = BrokerRelay()
     monkeypatch.setattr(storage_module, "mesh_server", relay.open)
     return relay
+
+
+@asynccontextmanager
+async def retained_mesh(
+    guard: Guard,
+    *,
+    reply_required: bool = False,
+    runtime_builder: RuntimeBuilder = local_builder,
+) -> AsyncGenerator[Mesh]:
+    settings = SidecarSettings(reply_required=reply_required)
+    async with storage_module.provision(pinned(), (), settings) as (
+        server,
+        directory,
+        backends,
+    ):
+        mesh = Mesh(
+            server,
+            Operation.start(),
+            guard,
+            settings,
+            directory,
+            backends,
+            runtime_builder,
+        )
+        try:
+            yield mesh
+        finally:
+            await mesh._close()
 
 
 @pytest.fixture

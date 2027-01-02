@@ -18,8 +18,10 @@ from tachles.spawner.manager import OWNER
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock, loop_clock
 from tests.toolkit.handlers import Hold
+from tests.toolkit.history import team_mode
 from tests.toolkit.processes import kill
 from tests.toolkit.sandboxes import PeerPlacement, compute
+from tests.toolkit.streams import OpenJetStream
 
 PROVIDER_ENV = {"CODEX_API_KEY": "scripted", "ANTHROPIC_API_KEY": "scripted"}
 
@@ -63,8 +65,13 @@ class TestTeamMicroVM:
                 peer.finish.set()
                 assert await team.ask("again") == "again"
 
+    @pytest.mark.parametrize("retained", [False, True])
     async def test_nested_guest_interruption_reaches_host_while_another_turn_runs(
-        self, managed_broker: Path, tmp_path: Path
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        jetstream: OpenJetStream,
+        retained: bool,
     ) -> None:
         async with compute(tmp_path / "compute") as (peer, backend):
             peer.finish.clear()
@@ -109,8 +116,13 @@ class TestTeamMicroVM:
                 peer.finish.set()
                 assert await team.ask("worker") == "worker"
 
+    @pytest.mark.parametrize("retained", [False, True])
     async def test_placed_handler_observes_guest_interruption_without_a_host_ask(
-        self, managed_broker: Path, tmp_path: Path
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        jetstream: OpenJetStream,
+        retained: bool,
     ) -> None:
         task_clock = EpochClock(time())
         remaining = 5
@@ -145,8 +157,14 @@ class TestTeamMicroVM:
                         await outcomes.get() == "worker turn_interrupted (TimeoutError)"
                     )
 
+    @pytest.mark.parametrize("retained", [False, True])
     async def test_committed_reply_in_transit_survives_guest_expiry(
-        self, managed_broker: Path, tmp_path: Path, broker_relay: BrokerRelay
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        jetstream: OpenJetStream,
+        retained: bool,
+        broker_relay: BrokerRelay,
     ) -> None:
         async with compute(tmp_path / "compute") as (peer, backend):
             peer.after_reply.clear()
@@ -157,7 +175,7 @@ class TestTeamMicroVM:
                 clock=EpochClock(time()),
             )
             team.add("worker", codex("sample"))
-            async with team:
+            async with team_mode(team, tmp_path, jetstream, retained=retained):
                 budget = Budget(timeout=5)
                 broker_relay.hold_delivery = agent_subject(OWNER).encode()
                 broker_relay.release.clear()
@@ -191,8 +209,13 @@ class TestTeamMicroVM:
                 await team.close()
             assert error.value.returncode == -signal.SIGKILL
 
+    @pytest.mark.parametrize("retained", [False, True])
     async def test_interrupted_sender_cannot_fail_the_next_delegation(
-        self, managed_broker: Path, tmp_path: Path
+        self,
+        managed_broker: Path,
+        tmp_path: Path,
+        jetstream: OpenJetStream,
+        retained: bool,
     ) -> None:
         async with compute(tmp_path / "compute") as (peer, backend):
             peer.after_reply.clear()

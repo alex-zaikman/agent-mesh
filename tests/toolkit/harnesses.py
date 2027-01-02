@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from uuid import UUID
 from tachles.spawner import HarnessConfig, Launch
 from tachles.spawner.declare import RESULT_APPENDIX
 from tests.toolkit.mcpprocess import shim_parameters
+from tests.toolkit.vendor import ASK_ERROR_FILE
 
 
 def cli_launch(root: Path) -> Launch:
@@ -47,3 +49,10 @@ class Harnesses:
             workspace=root / "work",
             state_dir=root / "state",
         )
+
+
+async def wait_for_ask_error(workspace: Path) -> str:
+    marker = workspace / ASK_ERROR_FILE
+    while not marker.exists() or not (detail := marker.read_text()):
+        await asyncio.sleep(0.01)
+    return detail

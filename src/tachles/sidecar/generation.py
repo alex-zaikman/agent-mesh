@@ -282,13 +282,13 @@ class Generation:
                 with message_context(envelope):
                     link.observe_wake(envelope)
                     success = await self._wake_scoped(
-                        runtime, envelope, settings.turn_timeout
+                        runtime, envelope, settings.turn_timeout, link
                     )
-                    delivery.success = success
-                    link.settle(Settlement.ACK if success else Settlement.RETRY)
-                    if success and link.owes_reply(envelope):
-                        self._report(Notice.unanswered(envelope))
-                        link.abandon(envelope)
+                    if success:
+                        decision = await link.complete(envelope, self._report)
+                        delivery.success = decision == Settlement.ACK
+                    else:
+                        link.settle(Settlement.RETRY)
             finally:
                 if link.authority:
                     if link.authority.after_wake:
@@ -302,7 +302,7 @@ class Generation:
                 stall.cancel()
 
     async def _wake_scoped(
-        self, runtime: Runtime, envelope: Received, timeout: float
+        self, runtime: Runtime, envelope: Received, timeout: float, link: AgentLink
     ) -> bool:
         if not self.can_dispatch():
             if not self._stopped.is_set():
@@ -337,6 +337,10 @@ class Generation:
                 if isinstance(error, (DaemonInterrupted, TimeoutError))
                 else NoticeKind.TURN_FAILED
             )
+            if kind == NoticeKind.TURN_INTERRUPTED:
+                await link.interrupted(envelope)
+            elif daemon is None and not isinstance(error, asyncio.CancelledError):
+                await link.failed(envelope)
             self._report(
                 Notice.from_failure(
                     kind,

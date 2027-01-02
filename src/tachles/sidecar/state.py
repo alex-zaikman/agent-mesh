@@ -18,6 +18,7 @@ from tachles.contract.conversation import (
     MessageKind,
     Role,
     Status,
+    Terminal,
 )
 from tachles.contract.envelope import Envelope
 from tachles.contract.errors import SendRefused
@@ -205,6 +206,8 @@ class Admission(BaseModel):
 
 class Incoming(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
+    _waiting_for: UUID | None = PrivateAttr(default=None)
+    _reply_required: bool = PrivateAttr(default=False)
     _admission: Admission | None = PrivateAttr(default=None)
     _opening: Parent | None = PrivateAttr(default=None)
     _header_digest: str | None = PrivateAttr(default=None)
@@ -250,6 +253,10 @@ class Task(BaseModel):
     mutations: dict[str, MutationRecord] = Field(default_factory=dict)
     bindings: dict[str, UUID] = Field(default_factory=dict)
     sealed: bool = False
+    outcome: Terminal | None = None
+    result: UUID | None = None
+    active_turns: set[str] = Field(default_factory=set)
+    unanswered: dict[tuple[UUID, UUID], str] = Field(default_factory=dict)
     allow_returns: bool = False
     declared: bool = False
     consumed: set[tuple[UUID, UUID, UUID | None]] = Field(default_factory=set)
@@ -332,12 +339,30 @@ class Task(BaseModel):
                 "sends": self.sends.copy(),
                 "unsent": self.unsent.copy(),
                 "consumed": self.consumed.copy(),
+                "active_turns": self.active_turns.copy(),
+                "unanswered": self.unanswered.copy(),
                 "deliveries": self.deliveries.copy(),
                 "refusals": self.refusals.copy(),
                 "branches": {
                     key: branch.proposal() for key, branch in self.branches.items()
                 },
             }
+        )
+
+    def response(
+        self, branch: UUID, message: UUID, recipient: str
+    ) -> Publication | None:
+        """A delegation has no destination branch and never answers its parent."""
+        return next(
+            (
+                step
+                for step in self.sends.values()
+                if step.branch == branch
+                and step.parent == message
+                and step.sender == recipient
+                and step.message_id not in self.unsent
+            ),
+            None,
         )
 
     def returning(

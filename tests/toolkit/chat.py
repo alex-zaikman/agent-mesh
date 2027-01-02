@@ -17,16 +17,20 @@ from tachles.contract.team import WAKE_OPTION, Action, ManagementStatus, SpawnAg
 from tachles.contract.trace import DeliveryContext
 from tachles.logs.context import current_delivery, current_trace_id
 from tachles.runtimes.lifecycle import Lifecycle
+from tachles.sidecar.guard import Guard
 from tachles.spawner import (
     Budget,
     HarnessProfile,
     HarnessSpec,
     Kind,
+    ManagementPolicy,
     Manager,
     RuntimeFactory,
     SpawnContract,
     StartedRuntime,
+    Team,
     open_mesh,
+    presets,
 )
 from tachles.steering.chat import (
     Approval,
@@ -42,6 +46,8 @@ from tachles.steering.chat import (
 )
 from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.mcpprocess import shim_parameters
+from tests.toolkit.meshes import Participant as Owner
+from tests.toolkit.meshes import retained_mesh
 from tests.toolkit.servers import pinned
 
 
@@ -122,7 +128,10 @@ class Participant:
 
 
 class Workforce:
-    def __init__(self, root: Path, turns: int = 32) -> None:
+    def __init__(
+        self, root: Path, turns: int = 32, *, guard: Guard | None = None
+    ) -> None:
+        self.guard = guard
         self.chat = LocalChat()
         self.host: Manager
         self.turns = turns
@@ -140,11 +149,59 @@ class Workforce:
         self.launches.append(spec)
         return self.staff[spec.contract.name].start
 
+    def profiles(self) -> dict[str, HarnessProfile]:
+        return {
+            "test": HarnessProfile(
+                harness="codex",
+                configure=self.configs.config,
+                accepts=lambda _: True,
+            )
+        }
+
+    @asynccontextmanager
+    async def competing_managers(
+        self, guard: Guard
+    ) -> AsyncGenerator[list[tuple[Participant, DeliveryContext]]]:
+        owner = Owner()
+        managers = ["manager", "peer"]
+        policy = ManagementPolicy(
+            actions=frozenset({Action.SPAWN}), profiles=frozenset(self.profiles())
+        )
+        async with retained_mesh(guard, runtime_builder=self.build) as mesh:
+            team = Team(mesh, profiles=self.profiles(), capacity=len(managers) + 1)
+            await owner.spawn(mesh, "owner", durable=False, can_talk_to=managers)
+            wakes = []
+            try:
+                for name in managers:
+                    member = self.staff[name]
+                    member.release.clear()
+                    await team.spawn(
+                        SpawnContract(name, ["worker", "other", "owner"]),
+                        display_name=name,
+                        purpose="manage",
+                        config=self.configs.config(name),
+                        harness="codex",
+                        can_manage_agents=policy,
+                    )
+                    await owner.send(
+                        name, "start", delegates={name: presets.request_reply()}
+                    )
+                    wakes.append((member, await member.messages.get()))
+                yield wakes
+            finally:
+                for name in managers:
+                    self.staff[name].release.set()
+
     @asynccontextmanager
     async def configured(
         self, chat: Chat, owner: str, *, local: bool = True
     ) -> AsyncGenerator[Manager]:
-        async with open_mesh(pinned(), runtime_builder=self.build) as mesh:
+        runtime = (
+            retained_mesh(self.guard, runtime_builder=self.build)
+            if self.guard
+            else open_mesh(pinned(), runtime_builder=self.build)
+        )
+        async with runtime as mesh:
             self.host = Manager(
                 mesh,
                 chat,
@@ -153,13 +210,7 @@ class Workforce:
                 peers=frozenset({"peer"}),
                 workers=frozenset({"worker", "other"}),
                 budget=Budget(turns=self.turns),
-                profiles={
-                    "test": HarnessProfile(
-                        harness="codex",
-                        configure=self.configs.config,
-                        accepts=lambda _: True,
-                    )
-                },
+                profiles=self.profiles(),
             )
             if local:
                 await self.host.team.spawn(

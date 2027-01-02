@@ -11,7 +11,8 @@ from uuid import UUID, uuid7
 
 from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
 from tachles.bus.errors import BusError, StreamFull
-from tachles.contract.conversation import Kind
+from tachles.contract import presets
+from tachles.contract.conversation import DEFAULT_CEILING, Budget, Kind, Terminal
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import (
     Reason,
@@ -37,7 +38,14 @@ from tachles.sidecar.entries import (
     Unsent,
 )
 from tachles.sidecar.history import Opened, rostered
-from tachles.sidecar.notices import Notice
+from tachles.sidecar.notices import Notice, NoticeKind
+from tachles.sidecar.outcomes import (
+    Ended,
+    Interrupted,
+    Started,
+    Unanswered,
+    root_branch,
+)
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.retained import History, Unavailable, View
@@ -76,10 +84,19 @@ class Guard(Observations):
         on_message: MessageObserver | None = None,
         roster: Mapping[str, UUID] | None = None,
     ) -> None:
-        super().__init__(history.cached, on_message)
+        super().__init__(
+            history.cached,
+            history.tasks,
+            clock,
+            on_message,
+            presets.request_reply(),
+            Budget(),
+            DEFAULT_CEILING,
+        )
+        self.owners: set[tuple[str, UUID]] = set()
+        self.stopped: set[UUID] = set()
         self.history = history
         self.roster = roster
-        self.clock = clock
         self.waiters: set[tuple[UUID, str, UUID]] = set()
         self.paused = False
         self._unstarted: set[str] = set()
@@ -89,16 +106,21 @@ class Guard(Observations):
         self.observe_delivery(recipient, message)
 
     @contextmanager
-    def waiting(self, recipient: str, operation: UUID, task: UUID) -> Generator[None]:
+    def waiting(
+        self, recipient: str, operation: UUID, task: UUID, *, owner: bool = False
+    ) -> Generator[None]:
         """Register a trusted owner callback or an outstanding peer request."""
         key = (task, recipient, operation)
         if key in self.waiters:
             raise ValueError("already waiting")
         self.waiters.add(key)
+        if owner:
+            self.owners.add((recipient, task))
         try:
             yield
         finally:
             self.waiters.remove(key)
+            self.owners.discard((recipient, task))
 
     async def reply_waiter(
         self, recipient: str, parent: UUID
@@ -112,14 +134,6 @@ class Guard(Observations):
         if step.sender != recipient:
             return None
         return task_id, operation_id(sender)
-
-    def remaining(self, key: UUID) -> float:
-        task = self.history.cached(key)
-        return max(0, task.deadline - self.clock()) if task else 0
-
-    def approval_window(self, key: UUID) -> float:
-        task = self.history.cached(key)
-        return task.approval_remaining(self.clock()) if task else 0
 
     async def resume(self) -> None:
         await self.history.refresh()
@@ -138,7 +152,8 @@ class Guard(Observations):
 
     def _live(self, task: Task, worker: str) -> bool:
         return (
-            self._member(task, worker)
+            task.id not in self.stopped
+            and self._member(task, worker)
             and not task.sealed
             and not task.expired(self.clock())
             and self._allows(task, worker)
@@ -163,7 +178,7 @@ class Guard(Observations):
         self,
         key: UUID,
         prior: View | None,
-        change: Opened | SendEntry | Admit | Consumed | Reserve,
+        change: Opened | SendEntry | Admit | Consumed | Reserve | Started,
     ) -> bool:
         if self.paused:
             raise Unavailable("task intake paused")
@@ -283,6 +298,8 @@ class Guard(Observations):
                 return denied(Reason.CONFLICT)
             if task.sealed:
                 return denied(Reason.CLOSED)
+            if task.id in self.stopped:
+                return denied(Reason.PERMISSION)
             bound = task
             if not prior and self.roster is not None:
                 bound = task.proposal()
@@ -416,17 +433,23 @@ class Guard(Observations):
         task = await self._evidence(message, event)
         return self._receipt(task, request, contract, task.sends[key])
 
-    def _waiting(self, task: Task, step: Publication, worker: str) -> bool:
+    def _waiting(
+        self, task: Task, step: Publication, worker: str, waiting_for: UUID | None
+    ) -> bool:
         if step.kind != Kind.RESULT or not step.branch or not step.parent:
             return False
         branch = task.branches[step.branch]
         return (
             branch.requester == worker
             and branch.latest == step.message_id
-            and any(
-                (task.id, worker, operation_id(key)) in self.waiters
-                for key, request in task.sends.items()
-                if request.message_id == step.parent and request.sender == worker
+            and (
+                step.parent == waiting_for
+                or ((worker, task.id) in self.owners and root_branch(task, step.branch))
+                or any(
+                    (task.id, worker, operation_id(key)) in self.waiters
+                    for key, request in task.sends.items()
+                    if request.message_id == step.parent and request.sender == worker
+                )
             )
         )
 
@@ -503,6 +526,13 @@ class Guard(Observations):
                 branch,
                 authority.launch_id if authority else None,
             )
+            if (change.delivery.branch, message.id) in task.unanswered:
+                return Duplicate.COPY
+            if change.key in task.active_turns:
+                answer = task.response(change.delivery.branch, message.id, worker)
+                if answer and answer.published:
+                    return Duplicate.COPY
+                raise Unavailable("prior turn unconfirmed")
             refusal = change.refusal(task, step)
             returning = self._open_return(task, step)
             over_budget_result = (
@@ -516,7 +546,9 @@ class Guard(Observations):
                 and change.key in self._unstarted
             )
             if returning and (refusal is None or refusal == Reason.TURNS):
-                if wake or not self._waiting(task, step, worker):
+                if (wake and (worker, task.id) not in self.owners) or not self._waiting(
+                    task, step, worker, item._waiting_for
+                ):
                     raise InterruptedError("result requires a matching waiter")
             elif retry:
                 received = task.received(item, contract, task.deliveries[change.key])
@@ -552,7 +584,10 @@ class Guard(Observations):
                 return Preparation(
                     task.deadline - self.clock(), step.credential_profile
                 )
-            if await self._claim(key, view, change):
+            proposal = (
+                Started(admission=change) if wake and item._reply_required else change
+            )
+            if await self._claim(key, view, proposal):
                 break
             view = await self._next(key, view)
         current = (await self._next(key, view)).task
@@ -561,7 +596,9 @@ class Guard(Observations):
                 over_budget_result
                 and (
                     not self._open_return(current, step)
-                    or not self._waiting(current, step, worker)
+                    or not self._waiting(
+                        current, step, worker, item._waiting_for
+                    )
                 )
             )
             or not eligible()
@@ -586,6 +623,23 @@ class Guard(Observations):
             used=None,
             limit=None,
         )
+        if report and current.turns_exhausted and change.key not in task.deliveries:
+            used, limit = current.turn_usage
+            notice = Notice(
+                NoticeKind.BUDGET_EXHAUSTED,
+                message.id,
+                reason=Reason.TURNS,
+                used=used,
+                limit=limit,
+                task_id=key,
+                conversation_id=received.conversation_id,
+                operation_id=message.operation_id,
+            )
+            authority = self.authorities.get(worker)
+            if wake and authority:
+                authority.after_wake = notice
+            else:
+                report(notice)
         return received
 
     async def consume(self, right: Consumed, active: Callable[[], bool]) -> bool:
@@ -651,7 +705,10 @@ class Guard(Observations):
                 return event
             if isinstance(event, Reserve):
                 if event.record.action != Action.STOP and (
-                    task.turns_exhausted or task.sealed or task.declared
+                    task.id in self.stopped
+                    or task.turns_exhausted
+                    or task.sealed
+                    or task.declared
                 ):
                     raise ValueError("creation unavailable")
                 if not await self._claim(key, view, event):
@@ -676,3 +733,65 @@ class Guard(Observations):
         async for view in self.history.revisions(key):
             if await self.history.submit(key, view, fact):
                 return
+
+    async def finish(
+        self, key: UUID, outcome: Terminal, result: UUID | None = None
+    ) -> bool:
+        """Only the winning writer may report a terminal decision."""
+        if outcome == Terminal.CANCELLED:
+            self.stopped.add(key)
+        async for view in self.history.revisions(key):
+            end = Ended(outcome=outcome, observed=self.clock(), result=result)
+            if not end.applies(view.task):
+                return False
+            if await self.history.submit(key, view, end):
+                return True
+        return False
+
+    async def seal(self, key: UUID) -> None:
+        await self.finish(key, Terminal.CANCELLED)
+
+    async def interrupt(self, recipient: str, wake: Received) -> None:
+        async for view in self.history.revisions(wake.task_id):
+            task = view.task
+            for key in task.active_turns:
+                d = task.deliveries[key]
+                if (d.branch, d.message_id, d.attempt, d.worker) == (
+                    wake.conversation_id,
+                    wake.id,
+                    wake.delivery_attempt,
+                    recipient,
+                ):
+                    if task.response(d.branch, d.message_id, recipient):
+                        return
+                    if await self.history.submit(
+                        task.id, view, Interrupted(key=key, attempt=d.attempt)
+                    ):
+                        return
+                    break
+            else:
+                return
+
+    async def unanswered(
+        self, recipient: str, wake: Received, *, failed: bool = False
+    ) -> bool:
+        """Return true only when a reply is ruled out and the evidence is retained."""
+        fact = Unanswered(
+            failed=failed,
+            branch=wake.conversation_id,
+            message=wake.id,
+            recipient=recipient,
+            attempt=wake.delivery_attempt,
+        )
+        async for view in self.history.revisions(wake.task_id):
+            if (wake.conversation_id, wake.id) in view.task.unanswered:
+                return True
+            if view.task.expired(self.clock()):
+                raise Unavailable("turn expired before settlement")
+            if not fact.applies(view.task):
+                if view.task.branches[wake.conversation_id].pending:
+                    raise Unavailable("reply pending")
+                return False
+            if await self.history.submit(wake.task_id, view, fact):
+                return True
+        raise Unavailable("turn outcome unconfirmed")

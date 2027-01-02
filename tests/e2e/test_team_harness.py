@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
 from tachles import AskError, Team, ask, claude, codex, cursor
+from tachles.contract.conversation import Budget
 from tachles.database.tasks import JOURNAL_DIRECTORY
 from tachles.runtimes.harness.claude import ClaudeCode
 from tachles.runtimes.harness.codex import Codex
 from tachles.runtimes.harness.cursor import Cursor
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.declare import HarnessMember
-from tests.toolkit.harnesses import Harnesses
+from tests.toolkit.harnesses import Harnesses, wait_for_ask_error
+from tests.toolkit.history import guards, retained_team
+from tests.toolkit.processes import HUNG_TEST_GUARD
+from tests.toolkit.streams import OpenJetStream
 
 REVERSE = "drawer"
 REVERSED = "reward"
@@ -30,6 +35,43 @@ def scripted_clis(
 
 
 class TestTeamHarness:
+    @pytest.mark.parametrize("outcome", ["result", "silent", "failure"])
+    async def test_retained_harness_wait_settles_at_target(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        jetstream: OpenJetStream,
+        outcome: str,
+    ) -> None:
+        scripted_clis(tmp_path, monkeypatch, Codex.command)
+        team = Team("factory")
+        team.add("lead", codex("ask:developer"), peers=["developer"])
+        team.entry("lead")
+        home = tmp_path / "team"
+
+        @team.agent(peers=["lead"])
+        async def developer(text: str) -> str | None:
+            if outcome == "failure":
+                raise RuntimeError("private detail")
+            return None if outcome == "silent" else text
+
+        async with (
+            guards(jetstream, 1) as (host,),
+            retained_team(team, host, home),
+            asyncio.timeout(HUNG_TEST_GUARD),
+        ):
+            budget = Budget(turns=2, timeout=5)
+            if outcome == "result":
+                assert await team.ask("check", budget=budget) == "check"
+            else:
+                with pytest.raises(AskError, match="turn_failed") as error:
+                    await team.ask("check", budget=budget)
+                assert "private detail" not in str(error.value)
+                assert (
+                    await wait_for_ask_error(home / "lead" / "work")
+                    == NoticeKind.TURN_FAILED
+                )
+
     async def test_python_lead_asks_a_scripted_codex_developer(
         self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
