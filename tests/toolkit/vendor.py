@@ -76,6 +76,9 @@ def configuration() -> tuple[str, dict[str, Any]]:
     ]
 
 
+ASK_ERROR_FILE = "ask-error"
+
+
 def wait_for_worker() -> None:
     with Path("answer.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -87,7 +90,7 @@ async def ask_peer(
     asked = await client.call_tool("ask", {"peer": peer, "payload": payload, **parent})
     if asked.is_error:
         detail = asked.content[0].text if asked.content else "ask failed"
-        Path("ask-error").write_text(detail)
+        Path(ASK_ERROR_FILE).write_text(detail)
         raise RuntimeError(detail)
     assert asked.structured_content is not None
     return str(asked.structured_content["payload"])
@@ -222,19 +225,12 @@ async def main(result_appendix: str) -> None:
             )
         elif role.startswith("ask:"):
             peer = role.removeprefix("ask:")
-            asked = await client.call_tool(
-                "ask", {"peer": peer, "payload": wake["payload"], **parent}
-            )
-            if asked.is_error:
-                detail = asked.content[0].text if asked.content else "ask failed"
-                Path("ask-error").write_text(detail)
-                raise RuntimeError(detail)
-            assert asked.structured_content is not None
+            answer = await ask_peer(client, peer, wake["payload"], parent)
             receipt = await call(
                 "send_message",
                 **parent,
                 action="result",
-                payload=asked.structured_content["payload"],
+                payload=answer,
             )
         elif role in ("worker", "owner"):
             match delivery["kind"]:

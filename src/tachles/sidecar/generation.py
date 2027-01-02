@@ -282,13 +282,13 @@ class Generation:
                 with message_context(envelope):
                     link.observe_wake(envelope)
                     success = await self._wake_scoped(
-                        runtime, envelope, settings.turn_timeout
+                        runtime, envelope, settings.turn_timeout, link
                     )
-                    delivery.success = success
-                    link.settle(Settlement.ACK if success else Settlement.RETRY)
-                    if success and link.owes_reply(envelope):
-                        self._report(Notice.unanswered(envelope))
-                        link.abandon(envelope)
+                    if success:
+                        decision = await link.complete(envelope, self._report)
+                        delivery.success = decision == Settlement.ACK
+                    else:
+                        link.settle(Settlement.RETRY)
             finally:
                 if link.authority:
                     if link.authority.after_wake:
@@ -302,8 +302,9 @@ class Generation:
                 stall.cancel()
 
     async def _wake_scoped(
-        self, runtime: Runtime, envelope: Received, timeout: float
+        self, runtime: Runtime, envelope: Received, timeout: float, link: AgentLink
     ) -> bool:
+        operation = envelope.operation_id if link.reply_required else None
         if not self.can_dispatch():
             if not self._stopped.is_set():
                 self._report(
@@ -313,6 +314,7 @@ class Generation:
                         False,
                         "daemon closed before wake",
                         task_id=envelope.task_id,
+                        operation_id=operation,
                     )
                 )
             return False
@@ -337,12 +339,18 @@ class Generation:
                 if isinstance(error, (DaemonInterrupted, TimeoutError))
                 else NoticeKind.TURN_FAILED
             )
+            turn = asyncio.current_task()
+            if kind == NoticeKind.TURN_INTERRUPTED:
+                await link.interrupted(envelope)
+            elif daemon is None and turn and not turn.cancelling():
+                await link.failed(envelope)
             self._report(
                 Notice.from_failure(
                     kind,
                     error,
                     envelope_id=envelope.id,
                     task_id=envelope.task_id,
+                    operation_id=operation,
                     accepted=receipt.is_set() if receipt is not None else None,
                 )
             )

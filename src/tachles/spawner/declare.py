@@ -8,7 +8,7 @@ import logging
 import shutil
 import sys
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -21,11 +21,17 @@ from uuid import UUID, uuid7
 from weakref import WeakSet
 
 from tachles.bridge.client import BridgeClient
-from tachles.bridge.errors import BridgeClosed
+from tachles.bridge.errors import BridgeClosed, RemoteFailure
 from tachles.broker.installer import ready_server
 from tachles.broker.server import ServerConfig
 from tachles.contract import presets
-from tachles.contract.conversation import DEFAULT_CEILING, Budget, Conversation, Kind
+from tachles.contract.conversation import (
+    DEFAULT_CEILING,
+    Budget,
+    Conversation,
+    Kind,
+    Terminal,
+)
 from tachles.contract.errors import ContractError
 from tachles.contract.protocol import Received, Refused, SendReceipt
 from tachles.contract.spawn import SpawnContract
@@ -36,7 +42,8 @@ from tachles.logs.context import current_delivery, message_context
 from tachles.proc.tasks import join_shutdown
 from tachles.runtimes.handler import require_async_handler
 from tachles.settings.sidecar import SidecarSettings
-from tachles.sidecar.notices import NoticeKind
+from tachles.sidecar.guard import Guard
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.agent import Agent, AgentNotice
 from tachles.spawner.errors import ServerExited
 from tachles.spawner.harness import installed_config
@@ -231,6 +238,7 @@ class Team:
             raise AskError("an ask is already running")
         self._asking = True
         operation = uuid7()
+        waits = ExitStack()
         try:
             entry = self._resolved_entry()
             if to is not None and to != entry:
@@ -242,8 +250,15 @@ class Team:
                 raise AskError("team is not running")
             self._reply = asyncio.get_running_loop().create_future()
             self._failed = asyncio.Event()
-            self._failures.clear()
-            self._causes.clear()
+            guard = self._guard()
+            if guard:
+                self._host_task = operation
+                waits.enter_context(
+                    guard.waiting(OWNER, operation, operation, owner=True)
+                )
+            else:
+                self._failures.clear()
+                self._causes.clear()
             self._interruptions[operation] = None
             try:
                 opened = await mesh.start_task(
@@ -268,15 +283,22 @@ class Team:
                 raise
             except AskError:
                 leftover = self._turns > 0 and self._remaining(opened.task_id) <= 0
-                if not leftover and (
-                    opened.task_id in self._failures or opened.task_id in self._causes
+                if (
+                    not guard
+                    and not leftover
+                    and (
+                        opened.task_id in self._failures
+                        or opened.task_id in self._causes
+                    )
                 ):
                     await self._idle.wait()
                 raise
-            await self._idle.wait()
+            if not guard:
+                await self._idle.wait()
             return reply
         finally:
-            self._interruptions.pop(operation, None)
+            waits.close()
+            self._forget_wait(operation)
             self._reply = None
             self._host_task = None
             self._asking = False
@@ -434,60 +456,7 @@ class Team:
                     store=store,
                 )
             )
-            entry = self._resolved_entry()
-            owner = await mesh.spawn(
-                SpawnContract(OWNER, [entry]),
-                on_text(self._owner_turn),
-                on_notice=self._notice,
-            )
-            for member in self._members.values():
-                peers = set(member.peers)
-                if member.name == entry:
-                    peers.add(OWNER)
-                contract = SpawnContract(member.name, sorted(peers))
-                if member.spec is None:
-                    await mesh.spawn(
-                        contract,
-                        on_text(self._member_turn(member)),
-                        on_notice=self._notice,
-                    )
-                    continue
-                if isinstance(self._placement, MicroVMPlacement):
-                    keys = _provider_env(self._env, member.spec.env)
-                    try:
-                        guest = await self._placement.prepare(
-                            member.name,
-                            member.spec.harness,
-                            store,
-                            _role(member),
-                            member.spec.skills,
-                            keys,
-                        )
-                    except (RuntimeError, OSError) as error:
-                        raise AskError(str(error)) from error
-                    await mesh.spawn(
-                        contract,
-                        guest,
-                        on_notice=self._notice,
-                    )
-                    continue
-                try:
-                    config = installed_config(
-                        member.spec.harness,
-                        store / member.name,
-                        role=_role(member),
-                        env=_provider_env(self._env, member.spec.env),
-                        trust_workspace=member.spec.harness == "cursor",
-                        skills=member.spec.skills,
-                    )
-                except FileNotFoundError as error:
-                    raise AskError(str(error)) from error
-                await mesh.spawn_harness(
-                    contract,
-                    harness=member.spec.harness,
-                    config=config,
-                    on_notice=self._notice,
-                )
+            owner = await self._spawn_members(mesh, store)
         except BaseException:
             await stack.aclose()
             if owned:
@@ -501,6 +470,67 @@ class Team:
         self._shutdown = asyncio.create_task(self._close_on_loop_shutdown())
         atexit.unregister(_close_running)
         atexit.register(_close_running)
+
+    def _guard(self) -> Guard | None:
+        tasks = self._mesh._tasks if self._mesh else None
+        return tasks if isinstance(tasks, Guard) else None
+
+    async def _spawn_members(self, mesh: Mesh, store: Path) -> Agent:
+        entry = self._resolved_entry()
+        owner = await mesh.spawn(
+            SpawnContract(OWNER, [entry]),
+            on_text(self._owner_turn),
+            on_notice=self._notice,
+        )
+        for member in self._members.values():
+            peers = set(member.peers)
+            if member.name == entry:
+                peers.add(OWNER)
+            contract = SpawnContract(member.name, sorted(peers))
+            if member.spec is None:
+                await mesh.spawn(
+                    contract,
+                    on_text(self._member_turn(member)),
+                    on_notice=self._notice,
+                )
+                continue
+            if isinstance(self._placement, MicroVMPlacement):
+                keys = _provider_env(self._env, member.spec.env)
+                try:
+                    guest = await self._placement.prepare(
+                        member.name,
+                        member.spec.harness,
+                        store,
+                        _role(member),
+                        member.spec.skills,
+                        keys,
+                    )
+                except (RuntimeError, OSError) as error:
+                    raise AskError(str(error)) from error
+                await mesh.spawn(
+                    contract,
+                    guest,
+                    on_notice=self._notice,
+                )
+                continue
+            try:
+                config = installed_config(
+                    member.spec.harness,
+                    store / member.name,
+                    role=_role(member),
+                    env=_provider_env(self._env, member.spec.env),
+                    trust_workspace=member.spec.harness == "cursor",
+                    skills=member.spec.skills,
+                )
+            except FileNotFoundError as error:
+                raise AskError(str(error)) from error
+            await mesh.spawn_harness(
+                contract,
+                harness=member.spec.harness,
+                config=config,
+                on_notice=self._notice,
+            )
+        return owner
 
     async def _close_on_loop_shutdown(self) -> None:
         try:
@@ -607,19 +637,37 @@ class Team:
             return
         if notice.kind != NoticeKind.TURN_FAILED:
             return
+        key = self._failure_key(notice.task_id, notice.operation_id)
+        if key is None:
+            return
         reason = notice.reason or str(notice.kind)
-        self._failures[notice.task_id] = (event.name, reason)
+        self._failures[key] = (event.name, reason)
         self._failed.set()
         reply = self._reply
-        if reply is not None and not reply.done() and notice.task_id == self._host_task:
-            reply.set_exception(self._task_error(notice.task_id))
+        if reply is not None and not reply.done() and key == self._host_task:
+            reply.set_exception(self._task_error(key))
 
-    def _task_error(self, task_id: UUID) -> AskError:
-        cause = self._causes.get(task_id)
+    def _failure_key(self, task: UUID, operation: UUID | None) -> UUID | None:
+        if not self._guard():
+            return task
+        # Each delegation has its own caller, even within the same task.
+        return operation if operation and operation in self._interruptions else None
+
+    def _forget_wait(self, operation: UUID) -> None:
+        self._failures.pop(operation, None)
+        self._causes.pop(operation, None)
+        self._interruptions.pop(operation, None)
+
+    def _task_error(self, key: UUID) -> AskError:
+        cause = self._causes.get(key)
         if cause is not None:
             return cause
-        name, reason = self._failures[task_id]
+        name, reason = self._failures[key]
         return AskError(f"{name} {NoticeKind.TURN_FAILED} ({reason})")
+
+    def _check_failure(self, key: UUID) -> None:
+        if key in self._failures or key in self._causes:
+            raise self._task_error(key)
 
     def _enter_turn(self) -> None:
         self._turns += 1
@@ -641,7 +689,15 @@ class Team:
                 and reply is not None
                 and not reply.done()
             ):
-                reply.set_result(text)
+                guard = self._guard()
+                if guard and not await guard.finish(
+                    delivery.task_id, Terminal.COMPLETED, delivery.message_id
+                ):
+                    if not reply.done():
+                        reply.set_exception(AskError("task closed"))
+                    return
+                if not reply.done():
+                    reply.set_result(text)
         finally:
             self._leave_turn()
 
@@ -659,7 +715,8 @@ class Team:
                     with message_context(pending):
                         await self._run_turn(member, bridge, pending, pending.payload)
             except AskError as error:
-                self._causes[delivery.task_id] = error
+                if key := self._failure_key(delivery.task_id, delivery.operation_id):
+                    self._causes[key] = error
                 raise
             finally:
                 self._leave_turn()
@@ -707,10 +764,11 @@ class Team:
             if reply.done():
                 return reply.result()
             self._check_interruption(opened, entry)
-            if opened.task_id in self._failures or opened.task_id in self._causes:
-                raise self._task_error(opened.task_id)
+            self._check_failure(opened.task_id)
             remaining = self._remaining(opened.task_id)
             if remaining <= 0:
+                if guard := self._guard():
+                    await guard.finish(opened.task_id, Terminal.EXPIRED)
                 raise AskError("timeout waiting for entry")
             timeout = min(remaining, _WAIT_SLICE)
             self._failed = asyncio.Event()
@@ -816,18 +874,33 @@ async def ask(peer: str, text: str) -> str:
             raise AskError(str(sent.code))
         return await _await_peer(state, sent, peer)
     finally:
-        del state.team._interruptions[operation]
+        state.team._forget_wait(operation)
 
 
 async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
+    guard = state.team._guard()
+    key = sent.operation_id if guard else sent.task_id
     while True:
         state.team._check_interruption(sent, peer)
-        if sent.task_id in state.team._failures or sent.task_id in state.team._causes:
-            raise state.team._task_error(sent.task_id)
+        state.team._check_failure(key)
         remaining = state.team._remaining(sent.task_id)
         if remaining <= 0:
             raise AskError(f"timeout waiting for {peer}")
-        message = await state.bridge.wait(min(remaining, _WAIT_SLICE))
+        timeout = min(remaining, _WAIT_SLICE)
+        if guard:
+            try:
+                message = await state.bridge.wait_reply(timeout, sent.message_id)
+            except RemoteFailure as error:
+                state.team._check_failure(key)
+                if error.detail == NoticeKind.TURN_FAILED:
+                    raise AskError(f"{peer} {NoticeKind.TURN_FAILED}") from error
+                if error.detail != NO_REPLY:
+                    raise
+                raise AskError(
+                    f"{peer} {NoticeKind.TURN_FAILED} ({NO_REPLY})"
+                ) from error
+        else:
+            message = await state.bridge.wait(timeout)
         if message is None:
             continue
         if message.in_reply_to == sent.message_id:

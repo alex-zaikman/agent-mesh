@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import NoReturn
@@ -154,6 +154,9 @@ class History:
         self._branches = replay.branches
         self._observed = max(self._observed, replay.observed, live_end)
         self._cursor = max(self._cursor, end)
+
+    def tasks(self) -> Iterator[Task]:
+        return (view.task for view in self._views.values())
 
     def cached(self, key: UUID) -> Task | None:
         view = self._view(key)

@@ -53,6 +53,7 @@ from tachles.sidecar.tasks import Handoff, Outcome, Preparation, Tasks, request_
 from tachles.telemetry import context as ot
 
 logger = logging.getLogger(__name__)
+_SETTLEMENT_RETRY = 0.05
 
 
 class Settlement(Enum):
@@ -290,6 +291,7 @@ class AgentLink:
             return self._holds(item) and self._can_dispatch() and eligible()
 
         try:
+            item._reply_required = self.reply_required
             decision = await self._tasks.admit(
                 item,
                 self._contract,
@@ -359,14 +361,67 @@ class AgentLink:
             and not self._tasks.answered(self._contract.name, wake)
         )
 
+    async def interrupted(self, wake: Received) -> None:
+        if self.reply_required and isinstance(self._tasks, Guard):
+            try:
+                await self._tasks.interrupt(self.name, wake)
+            except BusError, Unavailable:
+                self.settle(Settlement.UNAVAILABLE)
+
+    async def failed(self, wake: Received) -> None:
+        if (
+            self._can_dispatch()
+            and self.owes_reply(wake)
+            and isinstance(self._tasks, Guard)
+        ):
+            try:
+                if await self._record_turn(self._tasks, wake, failed=True):
+                    self.abandon(wake)
+            except BusError, Unavailable, TimeoutError:
+                self.settle(Settlement.UNAVAILABLE)
+
+    async def _record_turn(
+        self, guard: Guard, wake: Received, *, failed: bool = False
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + guard.remaining(wake.task_id)
+        if self.delivery_deadline is not None:
+            deadline = min(deadline, self.delivery_deadline)
+        async with asyncio.timeout_at(deadline):
+            while True:
+                try:
+                    return await guard.unanswered(self.name, wake, failed=failed)
+                except BusError, Unavailable:
+                    if not self._can_dispatch() or not guard.remaining(wake.task_id):
+                        raise
+                    await asyncio.sleep(_SETTLEMENT_RETRY)
+
+    async def complete(
+        self, wake: Received | None, report: Callable[[Notice], None]
+    ) -> Settlement:
+        """Settle a successful turn only after its reply or silence is known."""
+        silent = False
+        if wake and self.reply_required and wake.actions:
+            if isinstance(self._tasks, Guard):
+                try:
+                    silent = await self._record_turn(self._tasks, wake)
+                except BusError, Unavailable, TimeoutError:
+                    logger.warning("turn completion unconfirmed")
+                    self.settle(Settlement.UNAVAILABLE)
+                    return Settlement.UNAVAILABLE
+            else:
+                silent = self.owes_reply(wake)
+        self.settle(Settlement.ACK)
+        if silent and wake:
+            report(Notice.unanswered(wake))
+            self.abandon(wake)
+        return Settlement.ACK
+
     def abandon(self, wake: Received) -> None:
         self._tasks.abandon(wake)
 
-    def abandoned(self, message: UUID) -> bool:
-        """Tell whether the reply this turn waits for will never come."""
-        return self.wake is not None and self._tasks.abandoned(
-            self.wake.task_id, message
-        )
+    def abandoned(self, message: UUID) -> str | None:
+        return self._tasks.abandoned(self.wake.task_id, message) if self.wake else None
 
     def observe_delivery(self, message: Received) -> None:
         self._tasks.observe_delivery(self._contract.name, message)

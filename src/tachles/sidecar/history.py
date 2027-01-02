@@ -13,12 +13,14 @@ from tachles.contract.trace import TraceId
 from tachles.sidecar.entries import (
     Admit,
     Change,
-    Fact,
+    Published,
     Record,
     Reserve,
+    Retired,
     SendEntry,
     Unsent,
 )
+from tachles.sidecar.outcomes import Ended, Interrupted, Started, Unanswered
 from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import Task
 
@@ -47,7 +49,18 @@ class Opened(Record):
         return task
 
 
-type Event = Opened | Change | Fact | Unsent | Consumed
+type Event = (
+    Started
+    | Interrupted
+    | Opened
+    | Change
+    | Published
+    | Retired
+    | Ended
+    | Unanswered
+    | Unsent
+    | Consumed
+)
 
 
 def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
@@ -60,11 +73,17 @@ def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
         raise ValueError("missing opening")
     if isinstance(event, SendEntry) and event.start:
         raise ValueError("unexpected opening rules")
+    claim = event.admission if isinstance(event, Started) else event
     if prior.sealed and (
-        isinstance(event, (SendEntry, Admit))
-        or (isinstance(event, Reserve) and event.record.action != Action.STOP)
+        isinstance(claim, (SendEntry, Admit))
+        or (isinstance(claim, Reserve) and claim.record.action != Action.STOP)
     ):
         raise ValueError("new claim on sealed task")
+    if isinstance(claim, Admit) and (
+        claim.key in prior.active_turns
+        or (claim.delivery.branch, claim.delivery.message_id) in prior.unanswered
+    ):
+        raise ValueError("already claimed turn")
     if prior.declared:
         if isinstance(event, SendEntry) and not rostered(
             prior.bindings, event.step.sender, event.step.subject

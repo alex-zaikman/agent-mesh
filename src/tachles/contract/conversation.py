@@ -247,3 +247,10 @@ def _reachable(
             seen.add(node)
             pending.append(node)
     return seen
+
+
+class Terminal(StrEnum):
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    EXHAUSTED = "exhausted"

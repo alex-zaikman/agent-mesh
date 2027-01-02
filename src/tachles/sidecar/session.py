@@ -38,7 +38,6 @@ from tachles.contract.trace import new_trace_id
 from tachles.logs.context import bind_trace
 from tachles.sidecar.link import AgentLink, Settlement
 from tachles.sidecar.management import ask, manage
-from tachles.sidecar.notices import NO_REPLY
 from tachles.sidecar.processing import DeliveryScope
 from tachles.sidecar.storage import Authority as StateAuthority
 from tachles.sidecar.storage import StateSession, reply
@@ -359,10 +358,12 @@ class Session:
             self._clear_wait()
             self._reject_request(request, WAIT_REPLY_REQUIRES_LIVE)
             return False
-        if isinstance(request, WaitReply) and self._link.abandoned(request.in_reply_to):
+        if isinstance(request, WaitReply) and (
+            detail := self._link.abandoned(request.in_reply_to)
+        ):
             self._clear_wait()
             self._reply(
-                Failure(id=request.id, code=FailureCode.INTERNAL, detail=NO_REPLY)
+                Failure(id=request.id, code=FailureCode.INTERNAL, detail=detail)
             )
             return False
         if not matching and not self._link.wait_allowed:
@@ -376,13 +377,21 @@ class Session:
             else self._link.inbox
         )
         if self._eligible() and item is not None:
-            if isinstance(request, WaitReply):
-                async with self._link.awaiting_reply(request.in_reply_to):
+            item._waiting_for = (
+                request.in_reply_to if isinstance(request, WaitReply) else None
+            )
+            try:
+                if isinstance(request, WaitReply):
+                    async with self._link.awaiting_reply(request.in_reply_to):
+                        message = await self._link.claim(
+                            self._eligible, wake=False, item=item
+                        )
+                else:
                     message = await self._link.claim(
                         self._eligible, wake=False, item=item
                     )
-            else:
-                message = await self._link.claim(self._eligible, wake=False, item=item)
+            finally:
+                item._waiting_for = None
             if message is None:
                 return False
             scope.begin(item)

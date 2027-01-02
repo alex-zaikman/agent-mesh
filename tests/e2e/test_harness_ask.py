@@ -31,6 +31,7 @@ from tests.toolkit.harnesses import Harnesses
 from tests.toolkit.meshes import Participant, require_receipt
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
+from tests.toolkit.vendor import ASK_ERROR_FILE
 
 TURN = SidecarSettings(turn_timeout=DEFAULT_CEILING.timeout)
 
@@ -109,7 +110,7 @@ class TestHarnessAsk:
             async with asyncio.timeout(20):
                 notice = (await notices.get()).notice
             assert notice.kind == NoticeKind.TURN_FAILED
-            assert "permission" in (config.workspace / "ask-error").read_text()
+            assert "permission" in (config.workspace / ASK_ERROR_FILE).read_text()
 
     async def test_ask_without_a_grant_names_grant(self, tmp_path: Path) -> None:
         notices: asyncio.Queue[AgentNotice] = asyncio.Queue()
@@ -140,7 +141,7 @@ class TestHarnessAsk:
             async with asyncio.timeout(20):
                 notice = (await notices.get()).notice
             assert notice.kind == NoticeKind.TURN_FAILED
-            assert "grant" in (config.workspace / "ask-error").read_text()
+            assert "grant" in (config.workspace / ASK_ERROR_FILE).read_text()
 
     async def test_silent_peer_ask_times_out_within_the_remaining_budget(
         self, tmp_path: Path
@@ -182,7 +183,7 @@ class TestHarnessAsk:
                         loop.advance(1)
                         notice = (await notices.get()).notice
                 assert notice.kind == NoticeKind.TURN_FAILED
-                assert "timeout" in (config.workspace / "ask-error").read_text()
+                assert "timeout" in (config.workspace / ASK_ERROR_FILE).read_text()
             finally:
                 hold.release.set()
 
@@ -224,7 +225,7 @@ class TestHarnessAsk:
             notice = (await notices.get()).notice
             assert notice.kind == NoticeKind.TURN_FAILED
             assert (
-                config.workspace / "ask-error"
+                config.workspace / ASK_ERROR_FILE
             ).read_text() == NoticeKind.TURN_FAILED
 
     async def test_wait_for_a_reply_fails_when_the_peer_turn_already_ended(
