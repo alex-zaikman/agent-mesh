@@ -34,6 +34,7 @@ from tests.toolkit.journal import (
     lost_ack,
     publishing_link,
 )
+from tests.toolkit.meshes import Participant
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.servers import pinned
 from tests.toolkit.streams import OpenJetStream
@@ -57,6 +58,31 @@ class TestPublicationRecovery:
             for request, message in zip(requests, messages, strict=True):
                 replay = await reader.reserve(request, SOURCE, lambda: True)
                 assert replay.receipt.message_id == message.id
+
+    async def test_mesh_cancellation_survives_a_failed_final_flush(
+        self, tmp_path: Path
+    ) -> None:
+        pending = asyncio.Event()
+
+        async def own_mesh() -> None:
+            async with (
+                AsyncExitStack() as faults,
+                open_mesh(pinned(jetstream=True, store_dir=tmp_path)) as mesh,
+            ):
+                sender = Participant()
+                await sender.spawn(mesh, "sender", can_talk_to=["worker"])
+                faults.enter_context(refuse_journal_updates(tmp_path))
+                with pytest.raises(SendUnconfirmed):
+                    await sender.send("worker", "payload")
+                pending.set()
+                await asyncio.Event().wait()
+
+        async with asyncio.timeout(HUNG_TEST_GUARD), asyncio.TaskGroup() as group:
+            caller = group.create_task(own_mesh())
+            await pending.wait()
+            caller.cancel("caller stopped")
+            with pytest.raises(asyncio.CancelledError, match="caller stopped"):
+                await caller
 
     async def test_failed_expiry_refusal_reports_storage_failure(
         self, tmp_path: Path, jetstream: OpenJetStream
