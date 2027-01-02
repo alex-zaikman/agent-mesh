@@ -123,8 +123,13 @@ async def test_null_start_usage_keeps_later_claude_measurements():
     assert response.usage == {"output_tokens": 3}
 
 
-async def test_chunked_compressed_claude_replaces_cumulative_fields():
-    wire = chunked_events(CLAUDE)
+@pytest.mark.parametrize(
+    ("stream", "partial"),
+    [(CLAUDE, False), (CLAUDE.replace(b'{"output_tokens":4}', b"null"), True)],
+    ids=["complete", "recovered-after-missing-usage"],
+)
+async def test_chunked_compressed_claude_replaces_cumulative_fields(stream, partial):
+    wire = chunked_events(stream)
     async with observed_proxy(ANTHROPIC_HOST, wire) as (obs, request):
         assert await request() == wire
     (response,) = obs.responses.values()
@@ -135,6 +140,7 @@ async def test_chunked_compressed_claude_replaces_cumulative_fields():
     }
     assert response.calls == {"tool_use": 1}
     assert response.writes == 3
+    assert response.partial is partial
     assert not obs.partial
 
 
