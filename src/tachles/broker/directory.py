@@ -33,8 +33,8 @@ from tachles.proc.tasks import retrieve_failure
 logger = logging.getLogger(__name__)
 
 _OPERATOR = "_operator"
-_CONFIRMED = "Reloaded server configuration"
-_REJECTED = "Failed to reload server configuration"
+RELOAD_CONFIRMED = "Reloaded server configuration"
+RELOAD_REJECTED = "Failed to reload server configuration"
 _INBOX = "_INBOX."
 _PULL = "$JS.API.CONSUMER.MSG.NEXT."
 _ACK = "$JS.ACK."
@@ -337,7 +337,9 @@ class Directory:
         while True:
             try:
                 line = await self._server.log.until(
-                    start, (_CONFIRMED, _REJECTED), self._server.ready_timeout
+                    start,
+                    (RELOAD_CONFIRMED, RELOAD_REJECTED),
+                    self._server.ready_timeout,
                 )
             except TimeoutError:
                 continue
@@ -346,7 +348,7 @@ class Directory:
                     "Broker credential reload could not settle before server exit"
                 )
                 raise ServerStopped("server closed its output")
-            if _REJECTED in line:
+            if RELOAD_REJECTED in line:
                 logger.warning("Broker credential reload rejected")
                 raise ReloadRejected(line)
             logger.info("Broker credential reload confirmed")

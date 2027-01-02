@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import signal
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -10,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
 from secrets import token_hex
+from tempfile import NamedTemporaryFile
 from time import time
 from uuid import UUID, uuid4
 
@@ -17,8 +21,15 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from tachles.broker.directory import RELOAD_CONFIRMED, RELOAD_REJECTED
 from tachles.broker.leaf import principal
-from tachles.broker.server import HOST, configured_server, quoted
+from tachles.broker.server import (
+    HOST,
+    RunningServer,
+    configured_server,
+    quoted,
+    write_config,
+)
 from tachles.contract.approval import Verdict
 from tachles.contract.remote import (
     Assignment,
@@ -42,6 +53,71 @@ from tests.toolkit.chat import Workforce
 from tests.toolkit.messages import a_sent, received
 from tests.toolkit.ports import available_port
 from tests.toolkit.servers import pinned
+
+HOSTS = ("alpha", "beta")
+BOTH = "both.conf"
+SURVIVOR = "survivor.conf"
+_ACTIVE = "active.conf"
+
+# NATS treats an unrecognized hash as a literal password.
+_BCRYPT = re.compile(
+    r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{21}[.Oeu][./A-Za-z0-9]{30}[.CGKOSWaeimquy26]"
+)
+
+
+def _users(*entries: str) -> str:
+    return f"authorization {{ users:[{','.join(entries)}] }}"
+
+
+def render(root: Path) -> None:
+    """Stage private server includes without changing live access."""
+    a, b = HOSTS
+    first, second = ((root / f"{host}.bcrypt").read_text().strip() for host in HOSTS)
+    if first == second or not all(
+        _BCRYPT.fullmatch(value) for value in (first, second)
+    ):
+        raise ValueError("expected two distinct bcrypt verifiers")
+    survivor = principal(b, a, second)
+    for name, content in (
+        (BOTH, _users(principal(a, b, first), survivor)),
+        (SURVIVOR, _users(survivor)),
+    ):
+        with NamedTemporaryFile(mode="w", dir=root, delete_on_close=False) as staged:
+            staged.write(content + "\n")
+            staged.close()
+            Path(staged.name).replace(root / name)
+
+
+def _tls(ca: Path, key: Path) -> str:
+    return f"tls {{cert_file:{quoted(str(ca))}, key_file:{quoted(str(key))}}}"
+
+
+@asynccontextmanager
+async def reloadable(root: Path) -> AsyncGenerator[RunningServer]:
+    """Use the exact include the operator installs, on the pinned loopback server."""
+    cert, key = certificate(root)
+    render(root)
+    tls = "debug: true\n" + _tls(cert, key)
+    active = root / _ACTIVE
+    (root / BOTH).replace(active)
+    async with configured_server(pinned(), extra=(tls, active.read_text())) as server:
+        # NATS resolves includes relative to the server config, even for absolute paths.
+        relative = os.path.relpath(active, server.config_path.parent)
+        write_config(
+            server.config_path, server.port, None, (tls, f"include {quoted(relative)}")
+        )
+        yield server
+
+
+async def reload_users(server: RunningServer, include: Path) -> bool:
+    include.replace(include.with_name(_ACTIVE))
+    mark = server.log.mark()
+    os.kill(server.pid, signal.SIGHUP)
+    line = await server.log.until(
+        mark, (RELOAD_CONFIRMED, RELOAD_REJECTED), server.ready_timeout
+    )
+    assert line is not None
+    return RELOAD_CONFIRMED in line
 
 
 def certificate(root: Path) -> tuple[Path, Path]:
@@ -79,17 +155,16 @@ async def hub(
     root: Path, modes: tuple[bool, bool] = (False, False)
 ) -> AsyncGenerator[tuple[RemoteLink, RemoteLink]]:
     ca, key = certificate(root)
-    tls = f"tls {{cert_file:{quoted(str(ca))}, key_file:{quoted(str(key))}}}"
+    tls = _tls(ca, key)
     port = available_port()
     users = []
-    hosts = ("alpha", "beta")
-    for host, peer in (hosts, hosts[::-1]):
+    for host, peer in (HOSTS, HOSTS[::-1]):
         secret = token_hex(24)
         (root / host).write_text(secret)
         users.append(principal(host, peer, secret))
     extra = (
         tls,
-        f"authorization {{ users:[{','.join(users)}] }}",
+        _users(*users),
         f'leafnodes {{no_advertise:true, listen:"{HOST}:{port}", {tls}}}',
     )
     async with configured_server(pinned(), extra=extra) as server:
@@ -105,7 +180,7 @@ async def hub(
                 state_dir=root / (host + "-state"),
             )
 
-        yield link(*hosts, modes[0]), link(*hosts[::-1], modes[1])
+        yield link(*HOSTS, modes[0]), link(*HOSTS[::-1], modes[1])
 
 
 PEER = Participant(name="peer", display_name="Peer", purpose="Review")

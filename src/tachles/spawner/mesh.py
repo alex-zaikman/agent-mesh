@@ -418,7 +418,7 @@ class Mesh:
         operation = Operation.start()
         launches = list(self._launches.values())
         for launch in launches:
-            launch.request_stop(operation)
+            launch.request_stop(operation, deadline)
         if launches:
             _, pending = await asyncio.wait(
                 [launch.task for launch in launches],

@@ -458,6 +458,40 @@ class TestDedicatedTurns:
             await peer.deleted.get()
             await worker.stop()
 
+    async def test_expiry_stops_compute_before_a_held_send_drains(
+        self, tmp_path: Path
+    ) -> None:
+        settings = SidecarSettings(turn_timeout=5, reply_required=True)
+        async with (
+            compute(tmp_path) as (peer, factory),
+            open_mesh(pinned(), settings=settings) as mesh,
+        ):
+            source = Participant()
+            await source.spawn(mesh, "source", durable=False, can_talk_to=["worker"])
+            notices = asyncio.Queue()
+            worker = await mesh.spawn(WORKER, factory, on_notice=notices.put_nowait)
+            peer.finish.clear()
+            with loop_clock() as clock:
+                sent = require_receipt(await source.send("worker", "hung"))
+                await peer.started.get()
+                attempt = worker.active_turn_id
+                async with hold_task_commit(mesh) as writing:
+                    peer.finish.set()
+                    await writing.wait()
+                    clock.advance(settings.turn_timeout)
+                    assert await peer.stopped.get() == await peer.created.get()
+                    assert not await worker.cancel_turn(attempt)
+                    assert notices.empty()
+                event = await notices.get()
+                assert_delivery_notice(event, NoticeKind.TURN_INTERRUPTED, sent)
+                assert event.notice.reply_owed is True
+                await peer.deleted.get()
+            await source.send("worker", "next")
+            await peer.started.get()
+            assert not await worker.cancel_turn(attempt)
+            assert await source.next() == "next"
+            await worker.stop()
+
     async def test_duplicate_cancel_joins_cleanup_before_next_turn(
         self, mesh: Mesh, tmp_path: Path
     ) -> None:

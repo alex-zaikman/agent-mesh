@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -62,11 +63,13 @@ with subprocess.Popen(
     stale = send(dict(args, in_reply_to=str(uuid4())), 2)
     assert stale["isError"]
     step, target = sys.argv[2:]
-    if step == "ask":
+    if step in {"ask", "hang"}:
         answer = call(
             "tools/call", {"name": "ask", "arguments": dict(message, peer=target)}, 3
         )
         assert answer["structuredContent"]["payload"] == payload
+        if step == "hang" and payload in ("hang", json.dumps("hang")):
+            signal.pause()
     else:
         denied = send(dict(args, action={"delegate_to": target}), 3)
         assert denied["structuredContent"]["code"] == "permission"

@@ -8,12 +8,15 @@ What to start with:
 
 | The test is about | Start with |
 | --- | --- |
+| MicroVM telemetry | `vm.peer` for control/guest sockets, `provider` for scripted wire responses and open streams, `otlp` for collector failures, `vm.host_loss` for host loss and `vm.live` for opt-in wire comparison using `vm.tap` and `vm.reference`. |
 | A pure contract, schema, or settings rule | No broker. `tests.toolkit.messages` and `tests.toolkit.checks` when the wire is involved. |
 | Bus publish, subscribe, or request | `nats_server` and `connections`. |
 | JetStream streams, consumers, or KV | `jetstream_server` and `jetstream`. |
 | Replicated JetStream | `cluster` for node lifecycle, `decisions` for CAS, `latency` for delivery and `jetstream` for the qualification runner. |
+| Host admission | `hub` for TLS and users, `admission` for the two physical host roles. |
 | Issued NATS permissions | `tests.broker.kit` on a real server. |
 | Public spawn, send, wait, or durable delivery | `mesh`, and `Participant` for an in-process agent. |
+| Hold a real broker delivery or observe broker exit | `broker_relay` in `tests.toolkit.meshes`. |
 | Sidecar Unix protocol with broker grants | e2e `sidecars` and `WirePeer`. |
 | Bridge requests against a sidecar socket | bridge `peer`. |
 | Handshake or read faults a real server will not show | `tests.toolkit.peers`. |
@@ -23,7 +26,8 @@ What to start with:
 | Lost acknowledgements, guard misses and journal readback | `tests.toolkit.journal`. |
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |
-| Provider keys injected through the trusted proxy | `provider_peer` in `tests.toolkit.provider`. |
+| Provider keys injected through the trusted proxy | `provider_peer`, recorded requests and guest socket helpers in `tests.toolkit.provider`. |
+| Live VM teardown and process exit | `tests.toolkit.vm.teardown` and `tests.toolkit.vm.check`. |
 | MicroVM member preparation with no image builder | `failing_docker` and `codex_settings` in `tests.toolkit.placements`. |
 | In-process telemetry | `pytest_plugins = ["tests.toolkit.telemetry"]` and `recording`. |
 | OTLP export from a host process | `tests.toolkit.otlp.receiver` and `host_process`. |

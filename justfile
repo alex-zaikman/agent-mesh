@@ -157,6 +157,11 @@ qualify-microvm:
     done
     uv run --locked python -m tests.toolkit.vm.qualification
 
+# Qualify independent host admission. Use render, survive or initiate.
+[positional-arguments]
+qualify-admission action path:
+    @uv run --locked python -m tests.toolkit.admission "$1" "$2"
+
 # Exercise a provisioned TLS hub. Start worker and owner on their respective hosts.
 [positional-arguments]
 qualify-remote role config:
