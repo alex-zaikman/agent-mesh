@@ -15,8 +15,9 @@ from tachles.runtimes.harness.codex import Codex
 from tachles.runtimes.harness.cursor import Cursor
 from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.spawner.declare import HarnessMember
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.harnesses import Harnesses, wait_for_ask_error
-from tests.toolkit.history import guards, retained_team
+from tests.toolkit.history import guards, hold_receipt, retained_team, wait_for_history
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 
@@ -71,6 +72,39 @@ class TestTeamHarness:
                     await wait_for_ask_error(home / "lead" / "work")
                     == NoticeKind.TURN_FAILED
                 )
+
+    async def test_new_host_ask_preserves_a_placed_harness_failure(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        jetstream: OpenJetStream,
+        broker_relay: BrokerRelay,
+    ) -> None:
+        scripted_clis(tmp_path, monkeypatch, Codex.command)
+        team = Team("queue")
+        team.add("lead", codex("ask:worker"), peers=["worker"])
+        team.entry("lead")
+
+        @team.agent(peers=["lead"])
+        async def worker(text: str) -> str | None:
+            return None if text == "placed" else text
+
+        async with (
+            guards(jetstream) as (host, reader),
+            retained_team(team, host, tmp_path),
+            asyncio.TaskGroup() as group,
+        ):
+            with hold_receipt(broker_relay, "worker"):
+                await team.place("placed")
+                await broker_relay.held.wait()
+                await wait_for_history(reader, lambda tasks: bool(tasks[0].unanswered))
+                result = group.create_task(team.ask("next"))
+                await wait_for_history(reader, lambda tasks: len(tasks) == 2)
+            assert (
+                await wait_for_ask_error(tmp_path / "lead" / "work")
+                == NoticeKind.TURN_FAILED
+            )
+            assert await result == "next"
 
     async def test_python_lead_asks_a_scripted_codex_developer(
         self, managed_broker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
@@ -20,7 +20,7 @@ from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import Manage, Reason, Received, Send
 from tachles.contract.remote import Request, Result, Wake
 from tachles.contract.spawn import SpawnContract
-from tachles.contract.subjects import TaskSubjects, agent_recipient
+from tachles.contract.subjects import TaskSubjects, agent_recipient, agent_subject
 from tachles.contract.team import Action, SpawnAgent
 from tachles.contract.wire import UnknownFields
 from tachles.sidecar.entries import Admit, Published, SendEntry, Start
@@ -376,6 +376,34 @@ async def team_mode(
     else:
         async with team:
             yield team
+
+
+@contextmanager
+def hold_receipt(relay: BrokerRelay, target: str) -> Iterator[None]:
+    """Let the peer finish before the caller receives the delegation receipt."""
+    publish = f"PUB {agent_subject(target)} ".encode()
+
+    async def before(data: bytes) -> None:
+        if publish in data:
+            relay.before_request = None
+            relay.hold_delivery = b"PONG"
+            relay.release.clear()
+
+    relay.before_request = before
+    try:
+        yield
+    finally:
+        relay.before_request = None
+        relay.release.set()
+
+
+async def wait_for_history(
+    reader: Guard, ready: Callable[[tuple[Task, ...]], bool]
+) -> None:
+    while True:
+        await reader.history.refresh()
+        if ready(tuple(reader.history.tasks())):
+            return
 
 
 async def fill_history(stream: TaskStream) -> None:

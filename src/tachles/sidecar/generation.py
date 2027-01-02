@@ -304,6 +304,7 @@ class Generation:
     async def _wake_scoped(
         self, runtime: Runtime, envelope: Received, timeout: float, link: AgentLink
     ) -> bool:
+        operation = envelope.operation_id if link.reply_required else None
         if not self.can_dispatch():
             if not self._stopped.is_set():
                 self._report(
@@ -313,6 +314,7 @@ class Generation:
                         False,
                         "daemon closed before wake",
                         task_id=envelope.task_id,
+                        operation_id=operation,
                     )
                 )
             return False
@@ -337,9 +339,10 @@ class Generation:
                 if isinstance(error, (DaemonInterrupted, TimeoutError))
                 else NoticeKind.TURN_FAILED
             )
+            turn = asyncio.current_task()
             if kind == NoticeKind.TURN_INTERRUPTED:
                 await link.interrupted(envelope)
-            elif daemon is None and not isinstance(error, asyncio.CancelledError):
+            elif daemon is None and turn and not turn.cancelling():
                 await link.failed(envelope)
             self._report(
                 Notice.from_failure(
@@ -347,6 +350,7 @@ class Generation:
                     error,
                     envelope_id=envelope.id,
                     task_id=envelope.task_id,
+                    operation_id=operation,
                     accepted=receipt.is_set() if receipt is not None else None,
                 )
             )

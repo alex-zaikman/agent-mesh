@@ -298,9 +298,7 @@ class Team:
             return reply
         finally:
             waits.close()
-            self._failures.pop(operation, None)
-            self._causes.pop(operation, None)
-            self._interruptions.pop(operation, None)
+            self._forget_wait(operation)
             self._reply = None
             self._host_task = None
             self._asking = False
@@ -639,26 +637,37 @@ class Team:
             return
         if notice.kind != NoticeKind.TURN_FAILED:
             return
-        if (
-            self._guard()
-            and notice.reason == NO_REPLY
-            and notice.operation_id != self._host_task
-        ):
-            # The matching peer wait observes this through the retained branch.
+        key = self._failure_key(notice.task_id, notice.operation_id)
+        if key is None:
             return
         reason = notice.reason or str(notice.kind)
-        self._failures[notice.task_id] = (event.name, reason)
+        self._failures[key] = (event.name, reason)
         self._failed.set()
         reply = self._reply
-        if reply is not None and not reply.done() and notice.task_id == self._host_task:
-            reply.set_exception(self._task_error(notice.task_id))
+        if reply is not None and not reply.done() and key == self._host_task:
+            reply.set_exception(self._task_error(key))
 
-    def _task_error(self, task_id: UUID) -> AskError:
-        cause = self._causes.get(task_id)
+    def _failure_key(self, task: UUID, operation: UUID | None) -> UUID | None:
+        if not self._guard():
+            return task
+        # Each delegation has its own caller, even within the same task.
+        return operation if operation and operation in self._interruptions else None
+
+    def _forget_wait(self, operation: UUID) -> None:
+        self._failures.pop(operation, None)
+        self._causes.pop(operation, None)
+        self._interruptions.pop(operation, None)
+
+    def _task_error(self, key: UUID) -> AskError:
+        cause = self._causes.get(key)
         if cause is not None:
             return cause
-        name, reason = self._failures[task_id]
+        name, reason = self._failures[key]
         return AskError(f"{name} {NoticeKind.TURN_FAILED} ({reason})")
+
+    def _check_failure(self, key: UUID) -> None:
+        if key in self._failures or key in self._causes:
+            raise self._task_error(key)
 
     def _enter_turn(self) -> None:
         self._turns += 1
@@ -706,7 +715,8 @@ class Team:
                     with message_context(pending):
                         await self._run_turn(member, bridge, pending, pending.payload)
             except AskError as error:
-                self._causes[delivery.task_id] = error
+                if key := self._failure_key(delivery.task_id, delivery.operation_id):
+                    self._causes[key] = error
                 raise
             finally:
                 self._leave_turn()
@@ -754,8 +764,7 @@ class Team:
             if reply.done():
                 return reply.result()
             self._check_interruption(opened, entry)
-            if opened.task_id in self._failures or opened.task_id in self._causes:
-                raise self._task_error(opened.task_id)
+            self._check_failure(opened.task_id)
             remaining = self._remaining(opened.task_id)
             if remaining <= 0:
                 if guard := self._guard():
@@ -865,22 +874,24 @@ async def ask(peer: str, text: str) -> str:
             raise AskError(str(sent.code))
         return await _await_peer(state, sent, peer)
     finally:
-        del state.team._interruptions[operation]
+        state.team._forget_wait(operation)
 
 
 async def _await_peer(state: Turn, sent: SendReceipt, peer: str) -> str:
+    guard = state.team._guard()
+    key = sent.operation_id if guard else sent.task_id
     while True:
         state.team._check_interruption(sent, peer)
-        if sent.task_id in state.team._failures or sent.task_id in state.team._causes:
-            raise state.team._task_error(sent.task_id)
+        state.team._check_failure(key)
         remaining = state.team._remaining(sent.task_id)
         if remaining <= 0:
             raise AskError(f"timeout waiting for {peer}")
         timeout = min(remaining, _WAIT_SLICE)
-        if state.team._guard():
+        if guard:
             try:
                 message = await state.bridge.wait_reply(timeout, sent.message_id)
             except RemoteFailure as error:
+                state.team._check_failure(key)
                 if error.detail == NoticeKind.TURN_FAILED:
                     raise AskError(f"{peer} {NoticeKind.TURN_FAILED}") from error
                 if error.detail != NO_REPLY:

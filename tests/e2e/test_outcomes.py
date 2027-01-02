@@ -16,12 +16,15 @@ from tachles.contract.conversation import Budget, Kind, Terminal
 from tachles.contract.protocol import Delegation, Reason, Sent
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.team import ManagementStatus
+from tachles.settings.sidecar import SidecarSettings
 from tachles.sidecar.link import Settlement
-from tachles.sidecar.notices import NO_REPLY
+from tachles.sidecar.notices import NO_REPLY, NoticeKind
 from tachles.sidecar.retained import History, Unavailable
 from tachles.sidecar.state import Duplicate, Reserved
 from tachles.steering.chat import Update
+from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.chat import Workforce, hire
+from tests.toolkit.clock import EpochClock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
@@ -39,8 +42,10 @@ from tests.toolkit.history import (
     fill_history,
     gated_guard,
     guards,
+    hold_receipt,
     retained_team,
     transfer,
+    wait_for_history,
 )
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
@@ -272,8 +277,9 @@ class TestOutcomes:
                 assert await host.finish(root.task_id, Terminal.CANCELLED)
             assert history.cached(root.task_id).outcome == Terminal.CANCELLED
 
-    async def test_matching_silence_can_be_handled_before_a_queued_request(
-        self, jetstream: OpenJetStream, tmp_path: Path
+    @pytest.mark.parametrize("reason", [NO_REPLY, "RuntimeError", "CancelledError"])
+    async def test_only_the_peer_wait_fails_before_a_queued_request(
+        self, jetstream: OpenJetStream, tmp_path: Path, reason: str
     ) -> None:
         team = Team("review")
         started = asyncio.Event()
@@ -298,6 +304,12 @@ class TestOutcomes:
         async def reviewer(text: str) -> None:
             started.set()
             await release.wait()
+            if reason == "RuntimeError":
+                raise RuntimeError("private detail")
+            if reason == "CancelledError":
+                child = asyncio.create_task(asyncio.Event().wait())
+                child.cancel()
+                await child
 
         async with (
             guards(jetstream, 1) as (host,),
@@ -311,7 +323,123 @@ class TestOutcomes:
             release.set()
             assert await result == "handled"
             await later.wait()
-            assert observed == ["review", "reviewer turn_failed (no_reply)", "later"]
+            assert observed == [
+                "review",
+                f"reviewer {NoticeKind.TURN_FAILED} ({reason})",
+                "later",
+            ]
+
+    async def test_host_ask_preserves_pending_failure_and_nested_queue_order(
+        self, jetstream: OpenJetStream, tmp_path: Path, broker_relay: BrokerRelay
+    ) -> None:
+        team = Team("queue")
+        handled = []
+
+        @team.entry
+        @team.agent(peers=["worker"])
+        async def lead(text: str) -> str:
+            handled.append(text)
+            try:
+                return await ask("worker", text)
+            except AskError as error:
+                handled.append(str(error))
+                return "handled"
+
+        @team.agent(peers=["lead"])
+        async def worker(text: str) -> str:
+            if text == "first":
+                raise RuntimeError("private detail")
+            return text
+
+        async with (
+            guards(jetstream) as (host, reader),
+            retained_team(team, host, tmp_path),
+            asyncio.TaskGroup() as group,
+        ):
+            with hold_receipt(broker_relay, "worker"):
+                await team.place("first")
+                await broker_relay.held.wait()
+                await wait_for_history(reader, lambda tasks: bool(tasks[0].unanswered))
+                await team.place("second")
+                result = group.create_task(team.ask("third"))
+                await wait_for_history(reader, lambda tasks: len(tasks) == 3)
+            assert await result == "third"
+            assert handled == [
+                "first",
+                f"worker {NoticeKind.TURN_FAILED} (RuntimeError)",
+                "second",
+                "third",
+            ]
+
+    async def test_full_inbox_bounds_the_wait_and_recovers_without_false_silence(
+        self, jetstream: OpenJetStream, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(SidecarSettings.env_var("inbox_capacity"), "1")
+        clock = EpochClock(1.0)
+        team = Team("queue", clock=clock)
+        held = Hold[str]()
+        queued = asyncio.Event()
+        handled = []
+
+        @team.entry
+        @team.agent(peers=["worker"])
+        async def lead(text: str) -> str:
+            handled.append(text)
+            if text == "queued":
+                queued.set()
+                return text
+            return await ask("worker", text)
+
+        @team.agent(peers=["lead"])
+        async def worker(text: str) -> str:
+            await held(text)
+            return text
+
+        async with (
+            guards(jetstream) as (host, reader),
+            retained_team(team, host, tmp_path),
+        ):
+            budget = Budget(timeout=5)
+            asking = asyncio.create_task(team.ask("full", budget=budget))
+            try:
+                await held.entered.wait()
+                await team.place("queued")
+                held.release.set()
+                await wait_for_history(
+                    reader,
+                    lambda tasks: any(
+                        step.kind == Kind.RESULT and step.published
+                        for step in tasks[0].sends.values()
+                    ),
+                )
+                clock.advance(budget.timeout)
+                with pytest.raises(AskError, match="timeout"):
+                    await asking
+                await queued.wait()
+                assert await team.ask("next") == "next"
+                await reader.history.refresh()
+                first, *_ = reader.history.tasks()
+                assert not first.unanswered
+                assert handled == ["full", "queued", "next"]
+            finally:
+                held.release.set()
+                asking.cancel()
+                await asyncio.gather(asking, return_exceptions=True)
+
+    async def test_shutdown_cancels_the_actual_turn_without_reporting_silence(
+        self, jetstream: OpenJetStream, tmp_path: Path
+    ) -> None:
+        team = Team("cancel")
+        held = Hold[str]()
+        team.add("worker", held)
+        async with guards(jetstream) as (host, reader):
+            async with retained_team(team, host, tmp_path):
+                await team.place("work")
+                await held.entered.wait()
+            assert held.cancellations == 1
+            await reader.history.refresh()
+            (task,) = reader.history.tasks()
+            assert not task.unanswered
 
     async def test_independent_tasks_compete_for_the_final_host_slot(
         self, jetstream: OpenJetStream, tmp_path: Path
