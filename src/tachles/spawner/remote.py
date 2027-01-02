@@ -108,11 +108,12 @@ class Proxy:
             return await self.consent.observe(request)
         wake = self.auth.wake
         launch = self.auth.launch_id
+        turn = self.turn
         if (
             not wake
             or not launch
-            or not self.turn
-            or self.turn.done()
+            or not turn
+            or turn.done()
             or not isinstance(request, (Grant, Reply, ReplyReceipt, ConsentRequest))
             or request.assignment != Assignment.for_wake(launch, wake)
             or not (remaining := self.remaining(wake))
@@ -125,7 +126,7 @@ class Proxy:
                         member=self.route.name, assignment=request.assignment
                     )
                     if not await self.tasks.consume(
-                        right, lambda: bool(self.remaining(wake)) and not self.granted
+                        right, lambda: self._active(turn, wake) and not self.granted
                     ):
                         return Result(ok=False)
                     remaining = self.remaining(wake)
@@ -136,7 +137,7 @@ class Proxy:
                 return self._confirm(operation)
             case ConsentRequest() if self.granted and self.consent:
                 return await self.consent.decide(
-                    request, wake, lambda: self._can_consent(wake)
+                    request, wake, lambda: self._active(turn, wake, consent=True)
                 )
             case Reply(send=send) if self.granted:
                 return await self._reply(send, wake)
@@ -159,12 +160,14 @@ class Proxy:
             confirmation.set_result(True)
         return Result(ok=True)
 
-    def _can_consent(self, wake: Received) -> bool:
+    def _active(
+        self, turn: asyncio.Task[Result], wake: Received, *, consent: bool = False
+    ) -> bool:
         return bool(
-            self.turn
-            and not self.turn.done()
-            and not self.turn.cancelling()
-            and self.remaining(wake, consent=True)
+            self.turn is turn
+            and not turn.done()
+            and not turn.cancelling()
+            and self.remaining(wake, consent=consent)
         )
 
     async def _reply(self, send: Send, wake: Received) -> Result:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from uuid import uuid7
+from collections.abc import Callable
+from pathlib import Path
+from uuid import UUID, uuid7
 
 import pytest
 
@@ -12,26 +14,36 @@ from tachles.contract import presets
 from tachles.contract.approval import Proposal, Verdict
 from tachles.contract.conversation import Kind
 from tachles.contract.protocol import Delegation, Reason, Sent
-from tachles.contract.remote import Assignment
+from tachles.contract.remote import Assignment, Grant, Result
 from tachles.contract.spawn import SpawnContract
-from tachles.sidecar.management import Authority
 from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import Reserved
 from tachles.spawner.approvals import Approvals
 from tachles.steering.chat import Decision
 from tests.toolkit.chat import LocalChat
 from tests.toolkit.conversations import SOURCE, WORKER, assert_refused, opening, reply
-from tests.toolkit.history import creation, gated_guard, guards, transfer
+from tests.toolkit.history import (
+    creation,
+    gated_guard,
+    guards,
+    remote_turn,
+    transfer,
+    worker_authority,
+)
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 
 
 class TestRights:
-    @pytest.mark.parametrize("winner_live", [True, False])
+    @pytest.mark.parametrize(
+        ("transition", "winner_live"),
+        [(asyncio.Event.set, True), (asyncio.Event.clear, False)],
+    )
     async def test_lost_grant_acknowledgements_do_not_transfer_permission(
         self,
         jetstream: OpenJetStream,
         jetstream_server: RunningServer,
+        transition: Callable[[asyncio.Event], None],
         winner_live: bool,
     ) -> None:
         roster = {SOURCE.name: uuid7(), WORKER.name: uuid7()}
@@ -54,8 +66,7 @@ class TestRights:
                 first = jobs.create_task(a.consume(right, active.is_set))
                 second = jobs.create_task(b.consume(right, lambda: True))
                 left, right_gate = await ga.attempts.get(), await gb.attempts.get()
-                if not winner_live:
-                    active.clear()
+                transition(active)
                 left.set()
                 assert await first is winner_live
                 right_gate.set()
@@ -63,6 +74,65 @@ class TestRights:
             assert not await host.consume(right, lambda: True)
             fresh = await recipient.history.lookup(wake.task_id)
             assert fresh.task.consumed == {right.key}
+
+    async def test_cancel_during_grant_append_consumes_without_granting(
+        self, jetstream: OpenJetStream, jetstream_server: RunningServer, tmp_path: Path
+    ) -> None:
+        launch = uuid7()
+        roster = {SOURCE.name: uuid7(), WORKER.name: launch}
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            guards(jetstream) as (a, b),
+            gated_guard(jetstream_server, a.history.stream.subjects) as (guard, gate),
+        ):
+            a.roster = b.roster = guard.roster = roster
+            guard.clock = a.clock
+            wake = await transfer(a, b, opening(), SOURCE, WORKER, [])
+            grant = Grant(assignment=Assignment.for_wake(launch, wake))
+            async with (
+                remote_turn(tmp_path, guard, launch, wake) as proxy,
+                asyncio.TaskGroup() as jobs,
+            ):
+                response = jobs.create_task(proxy.handle(grant))
+                release = await gate.attempts.get()
+                proxy.cancel(wake.task_id)
+                await proxy.finished.wait()
+                release.set()
+                assert await response == Result(ok=False)
+            right = Consumed(member=WORKER.name, assignment=grant.assignment)
+            assert not await b.consume(right, lambda: True)
+
+    async def test_final_reply_keeps_receipt_live_without_authorizing_consent(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        launch = uuid7()
+        async with guards(jetstream) as (a, b):
+            a.roster = b.roster = {SOURCE.name: uuid7(), WORKER.name: launch}
+            wake = await transfer(a, b, opening(), SOURCE, WORKER, [])
+            right = Consumed(
+                member=WORKER.name, assignment=Assignment.for_wake(launch, wake)
+            )
+            assert await b.consume(right, lambda: True)
+            await transfer(b, a, reply(wake, Kind.RESULT), WORKER, SOURCE)
+            assert b.live_remote(WORKER.name, wake)
+            assert not await b.confirm_remote(WORKER.name, wake)
+            assert not await b.consume(right, lambda: True)
+
+    async def test_one_way_wake_can_be_granted_once_without_consent(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        launch = uuid7()
+        async with guards(jetstream) as (a, b):
+            a.roster = b.roster = {SOURCE.name: uuid7(), WORKER.name: launch}
+            request = opening()
+            request.conversation = presets.notification()
+            wake = await transfer(a, b, request, SOURCE, WORKER, [])
+            right = Consumed(
+                member=WORKER.name, assignment=Assignment.for_wake(launch, wake)
+            )
+            assert await b.consume(right, lambda: True)
+            assert not await a.consume(right, lambda: True)
+            assert not await b.confirm_remote(WORKER.name, wake)
 
     async def test_exact_parent_and_launch_are_required_for_approval(
         self, jetstream: OpenJetStream
@@ -105,22 +175,24 @@ class TestRights:
             )
             assert not await a.consume(other, lambda: True)
 
-    @pytest.mark.parametrize("restarted", [False, True])
+    @pytest.mark.parametrize(
+        ("replacement", "verdict", "uses"),
+        [(None, Verdict.APPROVED, 1), (UUID(int=1), Verdict.UNAVAILABLE, 0)],
+        ids=["current", "restarted"],
+    )
     async def test_approval_rechecks_the_launch_after_waiting_for_owner(
-        self, jetstream: OpenJetStream, restarted: bool
+        self,
+        jetstream: OpenJetStream,
+        replacement: UUID | None,
+        verdict: Verdict,
+        uses: int,
     ) -> None:
         async with (
             guards(jetstream) as (host, reader),
             asyncio.timeout(HUNG_TEST_GUARD),
         ):
             launch = uuid7()
-            authority = Authority(
-                frozenset(),
-                lambda *_: pytest.fail("unexpected management"),
-                ready=True,
-                launch_id=launch,
-                deadline=asyncio.get_running_loop().time() + HUNG_TEST_GUARD,
-            )
+            authority = worker_authority(launch)
             host.authorities[WORKER.name] = authority
             wake = await transfer(host, host, opening(), SOURCE, WORKER, [])
             proposal = Proposal(
@@ -144,15 +216,12 @@ class TestRights:
                 thread, card, post = await chat.posts.get()
                 decision = Decision("owner", thread, post.id, card.token, True)
                 assert approvals.decide(decision)
-                if restarted:
-                    authority.launch_id = uuid7()
-            assert approval.result() == (
-                Verdict.UNAVAILABLE if restarted else Verdict.APPROVED
-            )
+                authority.launch_id = replacement or launch
+            assert approval.result() == verdict
             assert not approvals.decide(decision)
             view = await reader.history.lookup(wake.task_id)
             assert view.task.bindings[WORKER.name] == launch
-            assert len(view.task.consumed) == int(not restarted)
+            assert len(view.task.consumed) == uses
 
     async def test_declared_delegation_never_provisions_a_new_member(
         self, jetstream: OpenJetStream

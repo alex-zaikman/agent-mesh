@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
+import pytest
 from pydantic import TypeAdapter
 
 from tachles.broker.directory import Credential
@@ -16,6 +18,7 @@ from tachles.bus.client import Connection, connect
 from tachles.bus.history import TaskStream, provision
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import Manage, Reason, Received, Send
+from tachles.contract.remote import Request, Result, Wake
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import TaskSubjects, agent_recipient
 from tachles.contract.team import Action, SpawnAgent
@@ -24,15 +27,19 @@ from tachles.sidecar.entries import Admit, Published, SendEntry, Start
 from tachles.sidecar.guard import Guard
 from tachles.sidecar.history import Event, Opened, advance
 from tachles.sidecar.link import AgentLink
+from tachles.sidecar.management import Authority
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.retained import History, Write
 from tachles.sidecar.state import Opening, Task, operation_key
 from tachles.sidecar.tasks import Handoff
 from tachles.spawner.mutations import Reservation
+from tachles.spawner.remote import Proxy, binding
+from tachles.spawner.transport import Session, now
 from tachles.telemetry.context import Parent
 from tests.toolkit.broker_relay import BrokerRelay
 from tests.toolkit.clock import EpochClock
-from tests.toolkit.conversations import SOURCE, incoming, opening
+from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening
+from tests.toolkit.hub import hub
 from tests.toolkit.processes import HUNG_TEST_GUARD
 from tests.toolkit.streams import OpenJetStream
 
@@ -237,6 +244,47 @@ async def gated_guard(
             ),
             gate,
         )
+
+
+def worker_authority(launch: UUID, wake: Received | None = None) -> Authority:
+    return Authority(
+        frozenset(),
+        lambda *_: pytest.fail("unexpected management"),
+        ready=True,
+        launch_id=launch,
+        deadline=now() + HUNG_TEST_GUARD,
+        wake=wake,
+    )
+
+
+@asynccontextmanager
+async def remote_turn(
+    root: Path, guard: Guard, launch: UUID, wake: Received
+) -> AsyncIterator[Proxy]:
+    """Hold the remote session open while the test requests its grant."""
+    assigned = asyncio.Event()
+
+    async def receive(request: Request) -> Result:
+        assert isinstance(request, Wake) and request.wake == wake
+        assigned.set()
+        return await asyncio.get_running_loop().create_future()
+
+    async def listen() -> None:
+        async with peer.open(worker=True):
+            await peer.closed.wait()
+
+    auth = worker_authority(launch, wake)
+    guard.authorities[WORKER.name] = auth
+    await guard.history.refresh()
+    async with hub(root) as (left, right), asyncio.TaskGroup() as group:
+        route = binding("owner", WORKER)
+        proxy = Proxy(left, route, guard, auth, None)
+        peer = Session(right, route, receive)
+        group.create_task(listen())
+        async with proxy.session.open():
+            group.create_task(proxy.dispatch(wake.payload))
+            await assigned.wait()
+            yield proxy
 
 
 def creation(guard: Guard, actor: UUID, wake: Received, name: str) -> Reservation:

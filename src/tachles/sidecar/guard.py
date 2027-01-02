@@ -609,7 +609,11 @@ class Guard(Observations):
         right = Consumed(
             member=name, assignment=Assignment.for_wake(task.bindings[name], wake)
         )
-        return right.current(task) and (not consent or not task.turns_exhausted)
+        branch = task.branches.get(wake.conversation_id)
+        if not branch or branch.requester != wake.sender:
+            return False
+        # A final reply closes the branch before its receipt reaches the proxy.
+        return right.current(task, consent=True) if consent else right.assigned(task)
 
     async def confirm_remote(self, name: str, wake: Received) -> bool:
         try:

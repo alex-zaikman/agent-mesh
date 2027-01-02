@@ -41,25 +41,27 @@ class Consumed(Record):
     def key(self) -> tuple[UUID, UUID, UUID | None]:
         return self.assignment.branch, self.assignment.message, self.operation
 
-    def current(self, task: Task) -> bool:
+    def assigned(self, task: Task) -> bool:
         a = self.assignment
         delivery = task.delivered(a.branch, self.member, a.message)
-        if (
-            a.task != task.id
-            or not delivery
-            or delivery.attempt != a.attempt
-            or task.sealed
-            or task.bindings.get(self.member) != a.proxy
-        ):
-            return False
-        branch = task.branches[a.branch]
         return (
-            branch.responder == self.member
-            and branch.current not in branch.rules.end
-            and not branch.pending
-            and a.message in branch.parents.values()
-            and (self.operation is None or not task.turns_exhausted)
+            a.task == task.id
+            and delivery is not None
+            and delivery.attempt == a.attempt
+            and not task.sealed
+            and task.bindings.get(self.member) == a.proxy
+            and task.branches[a.branch].responder == self.member
         )
+
+    def current(self, task: Task, *, consent: bool = False) -> bool:
+        if not self.assigned(task):
+            return False
+        branch = task.branches[self.assignment.branch]
+        if branch.pending or self.assignment.message not in branch.parents.values():
+            return False
+        if self.operation is not None or consent:
+            return not task.turns_exhausted and branch.current not in branch.rules.end
+        return branch.rules.one_way or branch.current not in branch.rules.end
 
     def apply(self, task: Task) -> None:
         if (
