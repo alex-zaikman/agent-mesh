@@ -194,11 +194,10 @@ class TestHistory:
             update={"roster": {SOURCE.name: uuid7(), WORKER.name: launch}}
         )
         history.append(first)
-        task = history.append(published(message))
+        fact = published(message)
+        task = history.append(fact)
         item = incoming(message)
-        claim = Admit.decide(
-            task, item, task.sends[published(message).key], WORKER.name, uuid7()
-        )
+        claim = Admit.decide(task, item, task.sends[fact.key], WORKER.name, uuid7())
         admitted = history.append(claim)
         wake = admitted.received(item, WORKER, claim.delivery)
         right = Consumed(
@@ -217,11 +216,10 @@ class TestHistory:
             update={"roster": {SOURCE.name: uuid7(), WORKER.name: uuid7()}}
         )
         history.append(first)
-        task = history.append(published(message))
+        fact = published(message)
+        task = history.append(fact)
         item = incoming(message)
-        claim = Admit.decide(
-            task, item, task.sends[published(message).key], WORKER.name, uuid7()
-        )
+        claim = Admit.decide(task, item, task.sends[fact.key], WORKER.name, uuid7())
         admitted = history.append(claim)
         parent = admitted.received(item, WORKER, claim.delivery)
         send, _ = send_entry(admitted, reply(parent, Kind.UPDATE), WORKER)
