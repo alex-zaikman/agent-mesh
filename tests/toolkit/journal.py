@@ -26,7 +26,7 @@ from tachles.contract.protocol import Send
 from tachles.contract.wire import UnknownFields
 from tachles.database.tasks import JOURNAL_DIRECTORY
 from tachles.settings.sidecar import SidecarSettings
-from tachles.sidecar.entries import replay
+from tachles.sidecar.journal import replay
 from tachles.sidecar.link import AgentLink
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.state import LinkGeneration, Reserved, Task

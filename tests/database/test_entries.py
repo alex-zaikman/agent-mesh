@@ -23,7 +23,7 @@ from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import agent_subject
 from tachles.database.tasks import Entry, JournalUnavailable, Result, Version, Write
 from tachles.database.tasks import Kind as EntryKind
-from tachles.sidecar.entries import Batch, replay
+from tachles.sidecar.journal import Batch, replay
 from tachles.sidecar.management import Authority
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.state import Duplicate, LinkGeneration
