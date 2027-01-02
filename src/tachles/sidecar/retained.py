@@ -77,11 +77,16 @@ class History:
         if self._invalid:
             raise Unavailable("invalid or truncated task history")
 
-    def _apply(self, replay: _Replay, message: Message) -> None:
+    def _apply(self, message: Message) -> None:
+        replay = _Replay(self._views, self._branches, self._observed)
+        self._stage(replay, message)
+        self._observed = replay.observed
+
+    def _stage(self, replay: _Replay, message: Message) -> None:
         # A different reader may have invalidated this guard during broker I/O.
         self._require_valid()
         try:
-            record = Write.model_validate_json(message.data)
+            record = Write.model_validate_json(message.data, strict=True)
             key = record.task_id
             if message.subject != self.stream.subjects.task(key):
                 raise ValueError("wrong task subject")
@@ -124,7 +129,7 @@ class History:
         replay = _Replay(dict(self._views), dict(self._branches), self._observed)
         try:
             async for message in self.stream.read(max(self._cursor, 1), end):
-                self._apply(replay, message)
+                self._stage(replay, message)
         except Rejected as error:
             self._invalidate("invalid task history", error)
         live_end, live_created = await self._snapshot()
@@ -173,7 +178,7 @@ class History:
             async for message in self.stream.read(
                 pending.previous, self._cursor, pending.task_id
             ):
-                record = Write.model_validate_json(message.data)
+                record = Write.model_validate_json(message.data, strict=True)
                 if (
                     record.task_id != pending.task_id
                     or record.previous != pending.previous
@@ -236,6 +241,7 @@ class History:
             for pending, outcome in outcomes:
                 if outcome is not None:
                     self._settle(pending, outcome)
+            await self.refresh()
             return True
         unknown = next(
             (pending for pending, outcome in outcomes if outcome is None), None
@@ -244,11 +250,13 @@ class History:
             return unknown
         for pending, _outcome in outcomes:
             self._settle(pending, False)
+        await self.refresh()
         return False
 
     async def _commit(self, pending: PendingWrite) -> bool:
         outcome = await self._reconcile(pending)
         if outcome is not None:
+            await self.refresh()
             return self._settle(pending, outcome)
         try:
             await self.stream.append(pending.task_id, pending.previous, pending.data)
@@ -256,6 +264,7 @@ class History:
             outcome = await self._reconcile(pending)
             if outcome is None:
                 raise Unavailable("task write unconfirmed")
+            await self.refresh()
             return self._settle(pending, outcome)
         except StreamFull, PayloadTooLarge:
             self._pending.pop(pending.write_id, None)
@@ -267,6 +276,7 @@ class History:
                 raise Unavailable("task write unconfirmed") from recover
             if outcome is None:
                 raise Unavailable("task write unconfirmed") from error
+            await self.refresh()
             return self._settle(pending, outcome)
         await self.refresh()
         return self._settle(pending, True)

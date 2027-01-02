@@ -661,6 +661,60 @@ class TestRetained:
             with pytest.raises(Unavailable):
                 await History(stream).submit(another.task_id, None, fresh)
 
+    async def test_boolean_hop_count_invalidates_history(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            first, message = first_claim(opening())
+            raw = (
+                Write(
+                    task_id=message.task_id,
+                    previous=0,
+                    write_id=uuid7(),
+                    event=first,
+                )
+                .model_dump_json()
+                .replace('"hops":0', '"hops":false')
+            )
+            await stream.append(message.task_id, 0, raw.encode())
+            with pytest.raises(Unavailable):
+                await History(stream).lookup(message.task_id)
+
+    async def test_reconcile_does_not_win_across_an_invalid_suffix(
+        self, jetstream_server: RunningServer
+    ) -> None:
+        relay = BrokerRelay()
+        subjects = TaskSubjects(uuid7())
+        first, message = first_claim(opening())
+        async with (
+            relay.forward(jetstream_server.port) as port,
+            connect(f"nats://{HOST}:{port}") as left,
+            connect(f"nats://{HOST}:{jetstream_server.port}") as right,
+        ):
+            history = History(TaskStream(left, subjects, ACK_TIMEOUT))
+            other = TaskStream(right, subjects, HUNG_TEST_GUARD)
+            await provision(history.stream, HISTORY_BYTES)
+            relay.hold_request = f"HPUB {subjects.task(message.task_id)} ".encode()
+            relay.release.clear()
+            with pytest.raises(Unavailable, match="unconfirmed"):
+                await history.submit(message.task_id, None, first)
+            relay.release.set()
+            while await other.position() < 2:
+                await asyncio.sleep(0)
+            relay.held.clear()
+            relay.hold_request = b"next_by_subj"
+            relay.release.clear()
+            retry = asyncio.create_task(history.submit(message.task_id, None, first))
+            await relay.held.wait()
+            await append_broken_opening(other)
+            relay.release.set()
+            with pytest.raises(Unavailable):
+                await retry
+            with pytest.raises(Unavailable):
+                await history.lookup(message.task_id)
+
     async def test_oversized_opening_leaves_the_subject_empty(
         self, jetstream: OpenJetStream
     ) -> None:
