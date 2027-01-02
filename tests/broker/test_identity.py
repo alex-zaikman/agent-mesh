@@ -27,3 +27,10 @@ class TestIdentity:
         with pytest.raises(ServerStartError):
             mesh_identity(store)
         assert not store.exists()
+
+    def test_invalid_identity_never_starts_the_broker(self, tmp_path: Path) -> None:
+        store = tmp_path / "broker"
+        store.mkdir()
+        (store / IDENTITY).write_bytes(b"not-a-uuid")
+        with pytest.raises(ServerStartError):
+            mesh_identity(store)

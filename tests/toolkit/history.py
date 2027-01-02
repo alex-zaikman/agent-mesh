@@ -1,4 +1,4 @@
-"""Build task decisions with the same envelope and digest as a live sender."""
+"""Build task decisions and the broker credentials that retain them."""
 
 from __future__ import annotations
 

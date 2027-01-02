@@ -21,6 +21,7 @@ class BrokerRelay:
         self.hold_delivery: bytes | None = None
         self.hold_request: bytes | None = None
         self.drop_publish: bytes | None = None
+        self.drop_outbound: bytes | None = None
         self.on_accept: Callable[[], None] | None = None
         self.accepted: asyncio.Queue[float] = asyncio.Queue()
         self.terminated = asyncio.Event()
@@ -42,6 +43,9 @@ class BrokerRelay:
             self.hold_request = None
             self.held.set()
             await self.release.wait()
+        if self.drop_outbound and self.drop_outbound in data:
+            self.drop_outbound = None
+            return True
         if self.drop_publish and self.drop_publish in data:
             self.drop_publish = None
             self.lose_next_response()

@@ -64,22 +64,9 @@ class TaskStream:
         if config.max_bytes is None or config.max_bytes <= 0:
             raise Rejected("unbounded task history")
         expected = self._config(config.max_bytes)
-        _require_compatible_stream(config, expected)
+        self._require_safe_config(config, expected)
         if (
-            config.num_replicas != self.replicas
-            or not config.deny_delete
-            or not config.deny_purge
-            or config.allow_rollup_hdrs
-            or config.allow_msg_ttl
-            or config.allow_msg_schedules
-            or config.allow_msg_counter
-            or config.no_ack
-            or config.sealed
-            or config.sources
-            or config.mirror
-            or config.subject_transform
-            or config.republish
-            or state.first_seq != 1
+            state.first_seq != 1
             or not state.messages
             or state.messages != state.last_seq
             or state.lost
@@ -154,13 +141,47 @@ class TaskStream:
             raise Rejected("unconfirmed task write")
         return ack.seq
 
+    def _require_safe_config(
+        self, config: StreamConfig, expected: StreamConfig
+    ) -> None:
+        if set(config.subjects or ()) != set(expected.subjects or ()):
+            raise Rejected("incompatible task history")
+        _require_compatible_stream(config, expected)
+        if (
+            config.num_replicas != self.replicas
+            or not config.deny_delete
+            or not config.deny_purge
+            or config.allow_rollup_hdrs
+            or config.allow_msg_ttl
+            or config.allow_msg_schedules
+            or config.allow_msg_counter
+            or config.no_ack
+            or config.sealed
+            or config.sources
+            or config.mirror
+            or config.subject_transform
+            or config.republish
+        ):
+            raise Rejected("unsafe or incomplete task history")
+
+    async def _empty(self) -> bool:
+        """Return whether a compatible stream still lacks its identity marker."""
+        js = _jetstream(self.connection, self.timeout)
+        info = await _call(js.stream_info(self.subjects.stream))
+        config = info.config
+        if config.max_bytes is None or config.max_bytes <= 0:
+            raise Rejected("unbounded task history")
+        self._require_safe_config(config, self._config(config.max_bytes))
+        return not info.state.messages
+
 
 async def provision(stream: TaskStream, capacity: int) -> None:
-    """Initialize a fresh mesh exactly once with an operator connection."""
+    """Initialize a fresh mesh, finishing an interrupted empty stream."""
     js = _jetstream(stream.connection, stream.timeout)
-    if not await _absent(js.stream_info(stream.subjects.stream)):
+    if await _absent(js.stream_info(stream.subjects.stream)):
+        await _call(js.add_stream(stream._config(capacity)))
+    elif not await stream._empty():
         raise Rejected("task history already exists")
-    await _call(js.add_stream(stream._config(capacity)))
     seq = await stream._publish(stream.subjects.marker, 0, stream.subjects.mesh.bytes)
     if seq != 1 or await stream.position() != 1:
         raise Rejected("unexpected initial history")
