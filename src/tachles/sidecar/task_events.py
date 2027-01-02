@@ -57,7 +57,7 @@ class TaskEvents:
                     "sends": sum(s.published for s in task.sends.values()),
                     "refusals": dict(task.refusals),
                     ExportField.TURNS.value: len(task.deliveries),
-                    "remaining": task.budget.turns - len(task.deliveries),
+                    "remaining": max(0, task.budget.turns - len(task.deliveries)),
                     ExportField.RETRIES.value: task.retries,
                     ExportField.WAKES.value: task.wakes,
                     "elapsed": self.clock() - task.created,

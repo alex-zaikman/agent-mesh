@@ -87,7 +87,10 @@ async def _deliver(
             outcome, delivery, settings, link.io_timeout, link.delivery_deadline
         )
         result = await outcome
-    if result is Settlement.RETRY and delivery.attempt >= settings.max_deliver:
+    if (
+        result is Settlement.RETRY
+        or (result is Settlement.UNAVAILABLE and link.ready.is_set())
+    ) and delivery.attempt >= settings.max_deliver:
         logger.warning(
             "Exhausted %s on %s sequence %d attempt %d",
             message.id,

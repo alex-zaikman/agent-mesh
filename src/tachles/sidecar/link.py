@@ -36,9 +36,11 @@ from tachles.credentials.grants import GrantDenied
 from tachles.database.tasks import JournalUnavailable
 from tachles.logs.events import ExportField
 from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.ledger import drain
 from tachles.sidecar.notices import Notice, NoticeKind
 from tachles.sidecar.publication import PublicationScope, sent
+from tachles.sidecar.retained import Unavailable
 from tachles.sidecar.state import (
     Duplicate,
     Incoming,
@@ -58,6 +60,7 @@ class Settlement(Enum):
     TERM = auto()
     RETRY = auto()
     LEAVE_PENDING = auto()
+    UNAVAILABLE = auto()
 
 
 class AgentLink:
@@ -69,7 +72,7 @@ class AgentLink:
         bus: Connection,
         unknown_fields: UnknownFields,
         *,
-        tasks: Tasks,
+        tasks: Tasks | Guard,
         capacity: int,
         can_dispatch: Callable[[], bool],
         io_timeout: float,
@@ -294,7 +297,7 @@ class AgentLink:
                 return decision
             self._settle_rejection(item, decision, handoff)
             return None
-        except JournalUnavailable:
+        except (JournalUnavailable, Unavailable, BusError) as error:
             logger.warning(
                 "Delivery %s while task store unavailable",
                 "deferred" if item.consumer else "dropped",
@@ -305,7 +308,11 @@ class AgentLink:
             )
             if self._holds(item):
                 self.withdraw(item)
-                self.settle(Settlement.LEAVE_PENDING)
+                self.settle(
+                    Settlement.LEAVE_PENDING
+                    if isinstance(error, JournalUnavailable)
+                    else Settlement.UNAVAILABLE
+                )
             return None
         except InterruptedError:
             return None
@@ -403,7 +410,7 @@ class AgentLink:
                 self._bus.max_payload,
                 publication,
             )
-        except JournalUnavailable:
+        except JournalUnavailable, Unavailable, BusError:
             return Failure(
                 id=index, code=FailureCode.INTERNAL, detail="task store unavailable"
             )
@@ -456,7 +463,7 @@ class AgentLink:
         except asyncio.CancelledError:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, "interrupted")
             raise
-        except (BusError, TimeoutError, JournalUnavailable) as error:
+        except (BusError, TimeoutError, JournalUnavailable, Unavailable) as error:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, type(error).__name__)
             raise SendUnconfirmed(
                 BridgeClosed("broker confirmation lost"),

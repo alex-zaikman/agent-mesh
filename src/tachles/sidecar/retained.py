@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import NoReturn
@@ -153,6 +154,20 @@ class History:
         self._branches = replay.branches
         self._observed = max(self._observed, replay.observed, live_end)
         self._cursor = max(self._cursor, end)
+
+    def cached(self, key: UUID) -> Task | None:
+        view = self._views.get(key)
+        return view.task if view else None
+
+    async def revisions(self, key: UUID) -> AsyncIterator[View]:
+        """Recompute after every lost race. A stale read gives no authority."""
+        previous = 0
+        while True:
+            view = await self.lookup(key)
+            if not view or view.sequence <= previous:
+                raise Unavailable("no fresh task revision")
+            yield view
+            previous = view.sequence
 
     async def lookup(self, key: UUID) -> View | None:
         await self.refresh()

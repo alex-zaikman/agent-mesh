@@ -128,7 +128,48 @@ class _Withdraw(Exception):
 type MessageObserver = Callable[[str, Received], None]
 
 
-class Tasks:
+class Observations:
+    def __init__(
+        self, view: Callable[[UUID], Task | None], on_message: MessageObserver | None
+    ) -> None:
+        self._view = view
+        self._on_message = on_message
+        self._waiters: dict[str, Callable[[], None]] = {}
+
+    def observe_delivery(self, recipient: str, message: Received) -> None:
+        """Notify the host observer of a claimed delivery without counting a wake."""
+        if self._on_message:
+            try:
+                self._on_message(recipient, message)
+            except Exception:  # noqa: BLE001 - an observer cannot stop delivery
+                logger.warning("message observer failed")
+
+    def answered(self, recipient: str, message: Received) -> bool:
+        """Tell whether `recipient` replied to `message`. Delegating is not a reply."""
+        task = self._view(message.task_id)
+        return task is None or any(
+            step.sender == recipient
+            and step.message_id not in task.unsent
+            and step.parent == message.id
+            and step.branch == message.conversation_id
+            for step in task.sends.values()
+        )
+
+    def abandon(self, message: Received) -> None:
+        """Record that `message` gets no reply, and let its sender stop waiting."""
+        task = self._view(message.task_id)
+        if task is None:
+            return
+        task._unanswered.add(message.id)
+        if recheck_waits := self._waiters.get(message.sender):
+            recheck_waits()
+
+    def abandoned(self, task: UUID, message: UUID) -> bool:
+        found = self._view(task)
+        return found is not None and message in found._unanswered
+
+
+class Tasks(Observations):
     def __init__(
         self,
         journal: Journal,
@@ -138,7 +179,6 @@ class Tasks:
         ceiling: Budget,
         on_message: MessageObserver | None = None,
     ) -> None:
-        self._on_message = on_message
         self.remotes: dict[str, tuple[str, str, str, str]] = {}
         self.authorities: dict[str, Authority] = {}
         self._journal = journal
@@ -149,9 +189,9 @@ class Tasks:
         self._budget = Budget().resolve(budget, ceiling)
         self._ceiling = ceiling
         self._publishers: dict[str, tuple[Publisher, frozenset[str]]] = {}
-        self._waiters: dict[str, Callable[[], None]] = {}
         self._ledger = Ledger(journal, self._events)
         self._tasks = self._ledger.tasks
+        super().__init__(self._tasks.get, on_message)
         self._lock = asyncio.Lock()
 
     @property
@@ -872,37 +912,6 @@ class Tasks:
                     return Reason.EXPIRED
                 raise InterruptedError("handoff withdrawn") from None
             return decision
-
-    def observe_delivery(self, recipient: str, message: Received) -> None:
-        """Notify the host observer of a claimed delivery without counting a wake."""
-        if self._on_message:
-            try:
-                self._on_message(recipient, message)
-            except Exception:  # noqa: BLE001 - an observer cannot stop delivery
-                logger.warning("message observer failed")
-
-    def answered(self, recipient: str, message: Received) -> bool:
-        """Tell whether `recipient` replied to `message`. Delegating is not a reply."""
-        task = self._tasks.get(message.task_id)
-        return task is None or any(
-            step.sender == recipient
-            and step.parent == message.id
-            and step.branch == message.conversation_id
-            for step in task.sends.values()
-        )
-
-    def abandon(self, message: Received) -> None:
-        """Record that `message` gets no reply, and let its sender stop waiting."""
-        task = self._tasks.get(message.task_id)
-        if task is None:
-            return
-        task._unanswered.add(message.id)
-        if recheck_waits := self._waiters.get(message.sender):
-            recheck_waits()
-
-    def abandoned(self, task: UUID, message: UUID) -> bool:
-        found = self._tasks.get(task)
-        return found is not None and message in found._unanswered
 
     def observe_wake(self, recipient: str, message: Received) -> None:
         self.observe_delivery(recipient, message)

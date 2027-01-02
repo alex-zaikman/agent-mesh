@@ -29,6 +29,7 @@ class Opened(Record):
         if self.send.start is None:
             raise ValueError("missing opening rules")
         task = self.send.start.create(task_id, self.trace_id, self.created)
+        task.allow_returns = True
         self.send.apply(task)
         return task
 

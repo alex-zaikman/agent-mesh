@@ -24,7 +24,7 @@ What to start with:
 | Installing or finding the pinned broker | `managed_broker` in `tests.toolkit.managed`. |
 | Pause a task at a SQLite commit | `tests.toolkit.journal.during_commit` releases the gate and joins the task. |
 | Lost acknowledgements, guard misses and journal readback | `tests.toolkit.journal`. |
-| Retained task decisions | `history.CheckedHistory` verifies every prefix. Build proposals with `first_claim` and `send_entry`. |
+| Retained task decisions | `history.CheckedHistory` verifies every prefix. Build proposals with `first_claim` and `send_entry`, `history.guards` for independent clients and `history.transfer` for a real handoff. |
 | Check task replay and expiry | `assert_replayed` and `assert_expired_delivery` in `tests.toolkit.conversations`. |
 | Task journal or credentials store | `journal_url`. |
 | Credential grants against OpenShell | credentials `harness`. |

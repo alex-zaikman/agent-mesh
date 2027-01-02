@@ -26,6 +26,7 @@ class BrokerRelay:
         self.held_inbound: list[bytes] = []
         self.hold_inbound_skip: int = 0
         self.hold_publish_ack = False
+        self.before_request: Callable[[bytes], Awaitable[None]] | None = None
         self.drop_publish: bytes | None = None
         self.drop_outbound: bytes | None = None
         self.lose_info_after: bytes | None = None
@@ -51,6 +52,8 @@ class BrokerRelay:
         return self._lost
 
     async def _outbound(self, data: bytes) -> bool:
+        if self.before_request:
+            await self.before_request(data)
         if self.hold_request and self.hold_request in data:
             self.hold_request = None
             self.held.set()
