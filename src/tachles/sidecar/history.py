@@ -37,7 +37,7 @@ type Event = Opened | Change | Fact | Unsent
 
 
 def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:
-    """Keep the last good view intact if validation or the append fails."""
+    """Apply one event to a copy of the prior task."""
     if isinstance(event, Opened):
         if prior is not None:
             raise ValueError("duplicate opening")

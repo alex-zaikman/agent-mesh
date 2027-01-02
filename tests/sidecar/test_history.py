@@ -61,6 +61,8 @@ class TestHistory:
         )
         with pytest.raises(ValueError, match="retry"):
             history.append(different)
+        with pytest.raises(ValueError, match="publication identity"):
+            history.append(published(message))
         retried = history.append(retry)
         assert task.unsent == set()
         assert retried.deadline == task.deadline
@@ -126,6 +128,9 @@ class TestHistory:
             history.append(stale)
         retry, fresh = send_entry(current, request, WORKER)
         history.append(retry)
+        progress_key = operation_key(WORKER.name, update.operation)
+        with pytest.raises(ValueError, match="non-execution"):
+            history.append(Unsent(key=progress_key, message=progress.id))
         settled = history.append(published(fresh))
         assert fresh.hops == progress.hops + 1
         assert settled.receipt(request, WORKER, settled.created).message_id == fresh.id
