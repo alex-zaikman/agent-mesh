@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
@@ -25,6 +26,7 @@ from tachles.contract.spawn import SpawnContract
 from tachles.contract.storage import RIGHTS, Bucket, tools
 from tachles.contract.subjects import covered, matches
 from tachles.contract.team import TeamView
+from tachles.database.tasks import JournalUnavailable
 from tachles.logs.context import without_request_context
 from tachles.logs.events import ExportEvent
 from tachles.runtimes.errors import LifecycleError
@@ -56,6 +58,8 @@ from tachles.spawner.harness import (
 from tachles.spawner.operations import Operation, agent_owned
 from tachles.spawner.storage import provision
 from tachles.telemetry import names
+
+logger = logging.getLogger(__name__)
 
 
 class Mesh:
@@ -543,6 +547,11 @@ async def open_mesh(
                         )
                 status = server.returncode if status is None else status
                 closing_server = True
+    except JournalUnavailable:
+        # The caller may have been cancelled before the journal started draining.
+        if not isinstance(failure, asyncio.CancelledError):
+            raise
+        logger.warning("task journal flush failed during mesh cancellation")
     finally:
         if watcher is not None:
             await watcher

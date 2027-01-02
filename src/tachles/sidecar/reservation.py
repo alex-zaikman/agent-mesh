@@ -26,7 +26,6 @@ from tachles.sidecar.state import (
     Reserved,
     Task,
     envelope_digest,
-    operation_key,
 )
 
 # Limit repeated destinations in action snapshots passed through the environment.
@@ -83,26 +82,6 @@ class Route:
     branch: UUID | None = None
 
 
-def _delegate(
-    task: Task, request: Send, contract: SpawnContract, subject: str
-) -> Route | Reason:
-    delivery = task.parent(request, contract.name)
-    rules = task.delegates.get(contract.name)
-    if not delivery:
-        return Reason.PERMISSION
-    if rules is None:
-        return Reason.GRANT
-    if any(
-        step.source == request.conversation_id
-        and step.parent == request.in_reply_to
-        and step.subject == subject
-        and step.branch is None
-        for step in task.sends.values()
-    ):
-        return Reason.CONFLICT
-    return Route(rules, rules.start, contract.subject, delivery.hops + 1)
-
-
 def _route(
     task: Task, request: Opening | Send, contract: SpawnContract, subject: str
 ) -> Route | Reason:
@@ -110,11 +89,17 @@ def _route(
         case Opening():
             return Route(task.rules, task.rules.start, contract.subject)
         case Send(action=Delegation()):
-            return _delegate(task, request, contract, subject)
+            grant = task.authorize_delegation(
+                request.conversation_id, contract.name, request.in_reply_to, subject
+            )
+            if isinstance(grant, Reason):
+                return grant
+            rules, hops = grant
+            return Route(rules, rules.start, contract.subject, hops)
         case Send(action=str() as kind):
-            if reason := task.authorize(request, contract):
-                return reason
             branch = task.branches[request.conversation_id]
+            if reason := branch.authorize(contract.name, request.in_reply_to, kind):
+                return reason
             recipient = (
                 Role.RESPONDER if contract.name == branch.requester else Role.REQUESTER
             )
@@ -122,7 +107,7 @@ def _route(
                 branch.rules,
                 kind,
                 branch.target(recipient),
-                branch.hops + 1,
+                branch.next_hops,
                 request.conversation_id,
             )
         case _:
@@ -172,7 +157,8 @@ def reserve_publication(
     subject: str,
     intent: str,
     max_payload: int,
-) -> Reserved | Reason:
+    message_id: UUID,
+) -> tuple[Reserved, Publication] | Reason:
     route = _route(task, request, contract, subject)
     if isinstance(route, Reason):
         return route
@@ -184,6 +170,7 @@ def reserve_publication(
         return Reason.TURNS
     source = request.conversation_id if isinstance(request, Send) else None
     message = Envelope(
+        id=message_id,
         task_id=task.id,
         operation_id=request.operation_id,
         conversation_id=route.branch,
@@ -197,7 +184,7 @@ def reserve_publication(
         in_reply_to=request.in_reply_to if isinstance(request, Send) else None,
     )
     encoded = _encode(message, route, contract.subject, max_payload, task)
-    task.sends[operation_key(contract.name, request.operation_id)] = Publication(
+    step = Publication(
         credential_profile=request.credential_profile
         if isinstance(request, Opening)
         else None,
@@ -213,6 +200,4 @@ def reserve_publication(
         source=source,
         previous=task.branches[source].current if source else None,
     )
-    if route.branch:
-        task.branches[route.branch].pending = request.operation_id
-    return Reserved(message, encoded)
+    return Reserved(message, encoded), step

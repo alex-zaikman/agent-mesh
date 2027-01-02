@@ -7,9 +7,9 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from time import perf_counter, time
+from typing import Literal
 from uuid import UUID, uuid7
 
 from opentelemetry import trace
@@ -37,10 +37,21 @@ from tachles.contract.protocol import (
 )
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import agent_subject, target_subject
+from tachles.contract.team import ManagementResult
 from tachles.credentials.grants import Grant
-from tachles.database.tasks import Journal, JournalUnavailable, finish, open_journal
+from tachles.database.tasks import Journal, JournalUnavailable, open_journal
 from tachles.logs.context import without_request_context
-from tachles.runtimes.lifecycle import join_shutdown
+from tachles.sidecar.entries import (
+    Admit,
+    Finish,
+    Published,
+    Reserve,
+    Retired,
+    Seal,
+    SendEntry,
+    Start,
+)
+from tachles.sidecar.ledger import Ledger, drain
 from tachles.sidecar.management import Authority
 from tachles.sidecar.notices import Notice, NoticeKind
 from tachles.sidecar.publication import PublicationScope, refusal
@@ -57,7 +68,7 @@ from tachles.sidecar.task_events import TaskEvents
 from tachles.sidecar.tracing import task_scope
 from tachles.sidecar.usage import BudgetUsage
 from tachles.telemetry import context as ot
-from tachles.telemetry import instruments, names
+from tachles.telemetry import names
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +121,8 @@ def _conversation_id(request: Opening | Send) -> UUID | None:
     return request.conversation_id if isinstance(request, Send) else None
 
 
-def _deactivate(task: Task) -> None:
-    if not task.sealed:
-        instruments.active(names.TASKS).add(-1)
+class _Withdraw(Exception):
+    """A committed proposal lost its authority before handoff."""
 
 
 type MessageObserver = Callable[[str, Received], None]
@@ -140,11 +150,9 @@ class Tasks:
         self._ceiling = ceiling
         self._publishers: dict[str, tuple[Publisher, frozenset[str]]] = {}
         self._waiters: dict[str, Callable[[], None]] = {}
-        self._tasks: dict[UUID, Task] = {}
-        self._branches: dict[UUID, UUID] = {}
-        self._dirty: set[UUID] = set()
+        self._ledger = Ledger(journal, self._events)
+        self._tasks = self._ledger.tasks
         self._lock = asyncio.Lock()
-        self._next_expiry = float("inf")
 
     @property
     def budget(self) -> Budget:
@@ -152,33 +160,57 @@ class Tasks:
         return self._budget
 
     async def seal(self, key: UUID) -> None:
-        """Keep the task closed even when its final write must be retried."""
         async with self._lock:
             task = self._tasks.get(key)
-            if task is not None and not task.expired(self._clock()):
-                _deactivate(task)
-                task.sealed = True
-                self._dirty.add(key)
-                await self._save(task)
+            if task and not task.expired(self._clock()):
+                if not task.sealed:
+                    self._ledger.observe(task, Seal())
+                await self._flush(key)
 
-    @asynccontextmanager
-    async def mutation(
-        self, key: UUID, *, publish: Callable[[], None] | None = None
-    ) -> AsyncGenerator[Task]:
+    async def _flush(self, key: UUID) -> None:
+        async def save() -> None:
+            if task := self._tasks.get(key):
+                await self._ledger.save(task)
+
+        await self._ledger.decide(key, save)
+
+    async def retired(self, key: UUID, fact: Retired, *, defer: bool) -> None:
         async with self._lock:
+            if task := self._tasks.get(key):
+                self._ledger.observe(task, fact)
+                if not defer:
+                    await self._flush(key)
+
+    async def mutation(
+        self,
+        key: UUID,
+        decide: Callable[[Task], Reserve | Finish | ManagementResult | None],
+        *,
+        publish: Callable[[], None] | None = None,
+    ) -> ManagementResult | None:
+        """Only a typed decision changes authority. Promotion is never retried."""
+
+        async def attempt() -> ManagementResult | None:
             prior = self._tasks.get(key)
             if prior is None or prior.expired(self._clock()):
                 raise ValueError("task expired")
-            proposal = prior.proposal()
-            yield proposal
-            if proposal != prior:
-                await self._save_proposal(proposal, prior)
+            entry = decide(prior)
+            if entry is None or isinstance(entry, ManagementResult):
+                return entry
+            task = prior.proposal()
+            entry.apply(task)
+
+            def expose() -> None:
+                if task.expired(self._clock()):
+                    raise ValueError("task expired")
                 if publish:
-                    try:
-                        publish()
-                    except BaseException:
-                        await self._undo(key, prior)
-                        raise
+                    publish()
+
+            await self._ledger.save(task, entry, expose)
+            return entry.outcome if isinstance(entry, Finish) else None
+
+        async with self._lock:
+            return await self._ledger.decide(key, attempt)
 
     def opening_context(self, wake: Received) -> trace.SpanContext:
         task = self._tasks.get(wake.task_id)
@@ -237,25 +269,34 @@ class Tasks:
 
     async def confirm_remote(self, name: str, wake: Received) -> bool:
         async with self._lock:
+            try:
+                await self._ledger.resolve(wake.task_id)
+            except JournalUnavailable:
+                logger.warning("remote approval unavailable during task recovery")
+                return False
             return self.live_remote(name, wake, consent=True)
 
-    def _route(self, task: Task, subject: str, sender: str) -> bool:
+    def _route(
+        self, task: Task, subject: str, sender: str
+    ) -> tuple[str, UUID] | Literal[False] | None:
         destination = next(
             (name for name in self.remotes if agent_subject(name) == subject), None
         )
         if not destination:
-            return True
+            return None
         auth = self.authorities.get(destination)
         if (
             not auth
             or not auth.launch_id
             or not auth.connected
             or not auth.allows(task.id)
-            or task.sealed
             or self.remotes[destination][0] != sender
+            or not task.accepts_binding(destination, auth.launch_id)
         ):
             return False
-        return task.bindings.setdefault(destination, auth.launch_id) == auth.launch_id
+        if destination in task.bindings:
+            return None
+        return destination, auth.launch_id
 
     def _allows(self, name: str, key: UUID, task: Task | None) -> bool:
         authority = self.authorities.get(name)
@@ -345,71 +386,11 @@ class Tasks:
             return result.receipt
 
     async def restore(self) -> None:
-        for value in await finish(self._journal.read):
-            task = Task.model_validate_json(value)
-            self._remember(task)
+        await self._ledger.restore()
         await self.prune()
 
-    def _remember(self, task: Task) -> None:
-        if task.id not in self._tasks and not task.sealed:
-            instruments.active(names.TASKS).add(1)
-        self._tasks[task.id] = task
-        self._dirty.discard(task.id)
-        self._branches.update(dict.fromkeys(task.branches, task.id))
-        self._next_expiry = min(self._next_expiry, task.deadline)
-
     async def prune(self) -> None:
-        now = self._clock()
-        if now < self._next_expiry:
-            return
-        for key, task in list(self._tasks.items()):
-            if task.expired(now):
-                await finish(partial(self._journal.expire, key, *task.timing))
-                _deactivate(task)
-                self._events.summary(task)
-                del self._tasks[key]
-                self._dirty.discard(key)
-                for branch in task.branches:
-                    del self._branches[branch]
-        self._next_expiry = min(
-            (t.deadline for t in self._tasks.values()), default=float("inf")
-        )
-
-    async def _persist(self, task: Task) -> None:
-        await finish(
-            partial(
-                self._journal.write,
-                task.id,
-                task.trace_id,
-                task.model_dump_json(),
-            )
-        )
-
-    async def _save(self, task: Task) -> None:
-        await self._persist(task)
-        self._remember(task)
-
-    async def _save_proposal(self, task: Task, prior: Task | None) -> None:
-        try:
-            await self._save(task)
-        except asyncio.CancelledError:
-            await self._undo(task.id, prior)
-            raise
-
-    async def _undo(self, key: UUID, prior: Task | None) -> None:
-        # A disconnect must not separate the journal rollback from the live index.
-        await join_shutdown(asyncio.create_task(self._restore_prior(key, prior)))
-
-    async def _restore_prior(self, key: UUID, prior: Task | None) -> None:
-        if prior is not None:
-            removed = self._tasks[key].branches.keys() - prior.branches.keys()
-            await self._save(prior)
-            for branch in removed:
-                self._branches.pop(branch, None)
-        else:
-            await finish(partial(self._journal.remove, key))
-            if removed_task := self._tasks.pop(key, None):
-                _deactivate(removed_task)
+        await self._ledger.maintain(self._clock())
 
     async def _replay(
         self, task: Task, request: Opening | Send, contract: SpawnContract, intent: str
@@ -419,10 +400,10 @@ class Tasks:
             return Reason.CONFLICT if isinstance(request, Opening) else None
         if existing.intent != intent:
             return Reason.CONFLICT
-        if task.id in self._dirty:
+        if task.id in self._ledger.dirty:
             # A prior confirmation may have reached memory while the store was down.
             try:
-                await self._save(task)
+                await self._ledger.save(task)
             except JournalUnavailable as error:
                 raise _pending(request, task) from error
         index = request_id(request)
@@ -460,6 +441,17 @@ class Tasks:
             parent = task.opening.restore(task.trace_id)
         else:
             parent = None
+        if task and task.id in self._tasks:
+            proposal = task.model_copy(update={"refusals": task.refusals.copy()})
+            proposal.record_refusal(code)
+            try:
+                await self._ledger.save(proposal)
+            except JournalUnavailable, asyncio.CancelledError:
+                # The ledger may have installed the count before propagating cancellation.
+                if task.refusals != proposal.refusals:
+                    task.refusals = proposal.refusals
+                    self._ledger.dirty.add(task.id)
+                raise
         with refusal(
             contract.name,
             names.SUBJECT if isinstance(target, Reason) else target,
@@ -467,9 +459,9 @@ class Tasks:
             parent=parent,
             publication=publication,
         ):
-            return await self._record_refusal(request, contract, code, task, started)
+            return self._record_refusal(request, contract, code, task, started)
 
-    async def _record_refusal(
+    def _record_refusal(
         self,
         request: Opening | Send,
         contract: SpawnContract,
@@ -481,20 +473,17 @@ class Tasks:
         actions = ()
         task_id = None
         used = limit = None
-        if task:
-            task.record_refusal(code)
-            if (
-                isinstance(request, Send)
-                and branch
-                and task.branches[branch].role(contract.name)
-            ):
-                current = task.branches[branch]
-                task_id = task.id
-                if code != Reason.EXPIRED:
-                    _, actions = task.snapshot(current, contract, request.in_reply_to)
-                used, limit = self._usage.refusal(task, request, code)
-            if task.id in self._tasks:
-                await self._save(task)
+        if (
+            task
+            and isinstance(request, Send)
+            and branch
+            and task.branches[branch].role(contract.name)
+        ):
+            current = task.branches[branch]
+            task_id = task.id
+            if code != Reason.EXPIRED:
+                _, actions = task.snapshot(current, contract, request.in_reply_to)
+            used, limit = self._usage.refusal(task, request, code)
         self._events.conversation(
             task, branch, contract, request, code, started, used=used, limit=limit
         )
@@ -516,7 +505,7 @@ class Tasks:
         self, request: Opening, contract: SpawnContract, started: float
     ) -> Task | Sent:
         operation = request.operation_id
-        if await finish(partial(self._journal.expiry, operation)):
+        if await self._ledger.expiry(operation):
             return await self._refuse(request, contract, Reason.EXPIRED, None, started)
         if request.credential_profile is not None:
             detail = self._profile_error(request.target, request.credential_profile)
@@ -549,13 +538,13 @@ class Tasks:
         contract: SpawnContract,
         intent: str,
         started: float,
-    ) -> Task | Outcome:
+    ) -> Task | Outcome | Reason:
         if prior is None:
             if isinstance(request, Opening):
                 return await self._new_task(request, contract, started)
-            return await self._refuse(request, contract, Reason.UNKNOWN, None, started)
+            return Reason.UNKNOWN
         if prior.expired(self._clock()):
-            return await self._refuse(request, contract, Reason.EXPIRED, prior, started)
+            return Reason.EXPIRED
         with task_scope(prior):
             replay = await self._replay(prior, request, contract, intent)
             if replay is not None and not isinstance(replay, Reason):
@@ -567,10 +556,7 @@ class Tasks:
                     "replay",
                     started,
                 )
-                return replay
-        if isinstance(replay, Reason):
-            return await self._refuse(request, contract, replay, prior, started)
-        return prior.proposal()
+        return replay if replay is not None else prior.proposal()
 
     async def reserve(
         self,
@@ -584,66 +570,103 @@ class Tasks:
         branch = _conversation_id(request)
         operation = request.operation_id
         intent = send_intent(request)
-        async with self._lock:
-            key = self._branches.get(branch) if branch else operation
+        message_id = uuid7()
+        original: list[Reserved] = []
+
+        def task_key() -> UUID | None:
+            return self._ledger.branches.get(branch) if branch else operation
+
+        async def refuse(code: Reason, task: Task | None) -> Sent:
+            return await self._refuse(
+                request,
+                contract,
+                code,
+                task,
+                started,
+                publication if original else None,
+            )
+
+        async def attempt() -> Reserved | Outcome:
+            key = task_key()
             prior = self._tasks.get(key) if key else None
             if not active():
                 raise BridgeClosed("requester stopped")
             if key and not self._allows(contract.name, key, prior):
-                return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started
-                )
+                return await refuse(Reason.PERMISSION, prior)
             subject = send_subject(request, contract, prior)
             if isinstance(subject, Reason):
-                return await self._refuse(request, contract, subject, prior, started)
+                return await refuse(subject, prior)
             task = await self._proposal(prior, request, contract, intent, started)
+            if isinstance(task, Reason):
+                return await refuse(task, prior)
             if not isinstance(task, Task):
                 return task
-            if not self._route(task, subject, contract.name):
-                return await self._refuse(
-                    request, contract, Reason.PERMISSION, prior, started
-                )
-            result = reserve_publication(
-                task, request, contract, subject, intent, max_payload
+            binding = self._route(task, subject, contract.name)
+            if binding is False:
+                return await refuse(Reason.PERMISSION, prior)
+            proposed = reserve_publication(
+                task, request, contract, subject, intent, max_payload, message_id
             )
-            if isinstance(result, Reason):
-                return await self._refuse(
-                    request, contract, result, prior or task, started
-                )
+            if isinstance(proposed, Reason):
+                return await refuse(proposed, prior or task)
+            result, step = proposed
+            if original and original[0] != result:
+                return await refuse(Reason.CONFLICT, prior)
             if publication:
-                publication.begin(task, request, result)
-            denial = await self._commit_reservation(
-                task, prior, result.envelope, active
-            )
-            if denial is not None:
-                return await self._refuse(
-                    request, contract, denial, prior, started, publication
+                digest = (
+                    publication.begin(task, request, result)
+                    if not original
+                    else publication.digest
                 )
+                step = step.model_copy(update={"header_digest": digest})
+            if not original:
+                original.append(result)
+            start = (
+                Start(
+                    opening=task.opening,
+                    rules=task.rules,
+                    budget=task.budget,
+                    delegates=task.delegates,
+                )
+                if prior is None
+                else None
+            )
+            change = SendEntry(
+                operation=operation, step=step, binding=binding, start=start
+            )
+            change.apply(task)
+
+            def check() -> None:
+                if self._route(
+                    task, subject, contract.name
+                ) is not None or not self._allows(contract.name, task.id, task):
+                    raise _Withdraw(Reason.PERMISSION)
+                if not active():
+                    raise BridgeClosed("requester stopped")
+                if task.expired(self._clock()):
+                    raise _Withdraw(Reason.EXPIRED)
+
+            try:
+                await self._ledger.save(task, change, check)
+            except _Withdraw as error:
+                return await refuse(error.args[0], prior)
             self._events.conversation(
                 task, branch, contract, request, "reserved", started
             )
             return result
 
-    async def _commit_reservation(
-        self,
-        task: Task,
-        prior: Task | None,
-        message: Envelope,
-        active: Callable[[], bool],
-    ) -> Reason | None:
-        """Rollback if the route or caller lost authority during the journal write."""
-        await self._save_proposal(task, prior)
-        if not self._route(task, message.target, message.sender) or not self._allows(
-            message.sender, task.id, task
-        ):
-            await self._undo(task.id, prior)
-            return Reason.PERMISSION
-        if not active() or task.expired(self._clock()):
-            await self._undo(task.id, prior)
-            if not active():
-                raise BridgeClosed("requester stopped")
-            return Reason.EXPIRED
-        return None
+        async with self._lock:
+            key = task_key()
+            try:
+                return await self._ledger.decide(key, attempt)
+            except JournalUnavailable as error:
+                task = self._tasks.get(key) if key else None
+                send = operation_key(contract.name, operation)
+                if task and self._ledger.pending_publication(task.id, send):
+                    step = task.sends[send]
+                    if step.intent == intent:
+                        raise _pending(request, task) from error
+                raise
 
     async def confirm(
         self,
@@ -655,14 +678,24 @@ class Tasks:
         started = perf_counter()
         index = request_id(request)
         async with self._lock:
-            if message.task_id not in self._tasks:
+            key = operation_key(contract.name, message.operation_id)
+            task = self._tasks.get(message.task_id)
+            step = task.sends.get(key) if task else None
+            if (
+                task is None
+                or not step
+                or step.message_id != message.id
+                or task.trace_id != message.trace_id
+            ):
                 raise SendUnconfirmed(
                     BridgeClosed("task expired during publication"),
                     message.trace_id,
                     message.operation_id,
                 )
-            task = self._tasks[message.task_id]
-            step = task.sends[operation_key(contract.name, message.operation_id)]
+            if not (step.storage_refused if refused else step.published):
+                self._ledger.observe(
+                    task, Published(key=key, message=message.id, refused=refused)
+                )
             self._events.conversation(
                 task,
                 step.branch,
@@ -671,12 +704,10 @@ class Tasks:
                 "storage_refused" if refused else "published",
                 started,
             )
-            if refused:
-                step.storage_refused = True
-            else:
-                task.confirm(step)
-            self._dirty.add(task.id)
-            await self._save(task)
+            await self._flush(task.id)
+            if message.task_id not in self._tasks:
+                raise _pending(request, task)
+            task = self._tasks[message.task_id]
             if refused:
                 return StorageRefused(
                     id=index,
@@ -701,13 +732,15 @@ class Tasks:
     ) -> Received | Reason | Duplicate | Preparation:
         """Commit before exposure and return the charge on proven cancellation."""
         started = perf_counter()
-        async with self._lock:
+        branch = uuid7()
+
+        async def attempt() -> Received | Reason | Duplicate | Preparation:
             task = self._tasks.get(item.envelope.task_id)
             if task and not self._allows(contract.name, task.id, task):
                 return Reason.PERMISSION
             if task and not task.expired(self._clock()):
                 decision = await self._admit(
-                    task, item, contract, eligible, prepare, handoff
+                    task, item, contract, eligible, prepare, handoff, branch
                 )
                 if isinstance(decision, Preparation):
                     return decision
@@ -717,9 +750,7 @@ class Tasks:
                 timing = (
                     task.timing
                     if task
-                    else await finish(
-                        partial(self._journal.expiry, item.envelope.task_id)
-                    )
+                    else await self._ledger.expiry(item.envelope.task_id)
                 )
                 if timing:
                     decision = reason = Reason.EXPIRED
@@ -756,6 +787,27 @@ class Tasks:
                     report(notice)
             return decision
 
+        async with self._lock:
+            key = item.envelope.task_id
+            task = self._tasks.get(key)
+            if (
+                task
+                and not task.expired(self._clock())
+                and self._allows(contract.name, key, task)
+            ):
+                step = task.publication(item)
+                if step and not step.published:
+                    message = item.envelope
+                    self._ledger.observe(
+                        task,
+                        Published(
+                            key=operation_key(message.sender, message.operation_id),
+                            message=message.id,
+                            refused=False,
+                        ),
+                    )
+            return await self._ledger.decide(key, attempt)
+
     async def _admit(
         self,
         prior: Task,
@@ -764,15 +816,14 @@ class Tasks:
         eligible: Callable[[], bool],
         prepare: bool,
         handoff: Handoff | None,
+        branch: UUID,
     ) -> Received | Reason | Duplicate | Preparation:
         # Matching ingress confirms the send even if we later withdraw the handoff.
         step = prior.publication(item)
         if step is None:
             return Reason.UNKNOWN
-        if not step.published:
-            prior.confirm(step)
-            self._dirty.add(prior.id)
-        refusal = prior.refusal(item, step, contract.name)
+        change = Admit.decide(prior, item, step, contract.name, branch)
+        refusal = change.refusal(prior, step)
         item._opening = prior.opening
         item._header_digest = step.header_digest
         profile = step.credential_profile
@@ -788,8 +839,8 @@ class Tasks:
                 refusal = Reason.PERMISSION
         if prepare and refusal is None:
             # Keep matching ingress evidence even when provisioning later fails.
-            if prior.id in self._dirty:
-                await self._save(prior)
+            if prior.id in self._ledger.dirty:
+                await self._ledger.save(prior)
             return Preparation(prior.deadline - self._clock(), profile)
         with (
             ot.resume(prior.opening.restore(prior.trace_id))
@@ -797,20 +848,29 @@ class Tasks:
             else nullcontext()
         ):
             task = prior.proposal()
-            decision = refusal or task.admit(item, step, contract)
-            if decision == Reason.TURNS:
-                task.record_refusal(Reason.TURNS)
-            await self._save_proposal(task, prior)
-            if isinstance(decision, Received) and (
-                not self._allows(contract.name, task.id, task)
-                or not eligible()
-                or task.expired(self._clock())
-                or (handoff is not None and not handoff.start(decision))
-            ):
-                await self._undo(task.id, prior)
+            if refusal:
+                if refusal == Reason.TURNS:
+                    task.record_refusal(Reason.TURNS)
+                await self._ledger.save(task)
+                return refusal
+            change.apply(task)
+            decision = task.received(item, contract, change.delivery)
+
+            def expose() -> None:
+                if (
+                    not self._allows(contract.name, task.id, task)
+                    or not eligible()
+                    or task.expired(self._clock())
+                    or (handoff is not None and not handoff.start(decision))
+                ):
+                    raise _Withdraw
+
+            try:
+                await self._ledger.save(task, change, expose)
+            except _Withdraw:
                 if task.expired(self._clock()):
                     return Reason.EXPIRED
-                raise InterruptedError("handoff withdrawn")
+                raise InterruptedError("handoff withdrawn") from None
             return decision
 
     def observe_delivery(self, recipient: str, message: Received) -> None:
@@ -848,17 +908,14 @@ class Tasks:
         self.observe_delivery(recipient, message)
         task = self._tasks[message.task_id]
         task.wakes += 1
-        self._dirty.add(task.id)
+        self._ledger.dirty.add(task.id)
         self._events.wake(message)
 
-    async def close(self) -> None:
+    async def close(self, maintenance: asyncio.Task[None]) -> None:
+        maintenance.cancel()
+        await asyncio.gather(maintenance, return_exceptions=True)
         async with self._lock:
-            for task in self._tasks.values():
-                _deactivate(task)
-                self._events.summary(task)
-            for task in self._tasks.values():
-                if task.id in self._dirty:
-                    await self._persist(task)
+            await self._ledger.maintain(self._clock(), close=True)
 
     async def maintain(self) -> None:
         while True:
@@ -896,6 +953,4 @@ async def open_tasks(
         try:
             yield owner
         finally:
-            maintenance.cancel()
-            await asyncio.gather(maintenance, return_exceptions=True)
-            await owner.close()
+            await drain(owner.close(maintenance))

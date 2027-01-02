@@ -18,17 +18,21 @@ from tachles.contract import presets
 from tachles.contract.conversation import Budget, Conversation, Kind, Role, Status
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, encode_envelope
 from tachles.contract.errors import ProtocolError
-from tachles.contract.protocol import Reason, Received, SendReceipt, Sent
+from tachles.contract.protocol import Delegation, Reason, Received, SendReceipt, Sent
 from tachles.contract.spawn import SpawnContract
 from tachles.database.tasks import JournalUnavailable
+from tachles.database.tasks import Kind as EntryKind
 from tachles.sidecar.reservation import WAKE_CONTEXT_ALLOWANCE
 from tachles.sidecar.tasks import Preparation, open_tasks
-from tests.toolkit.clock import Clock
+from tests.toolkit.clock import Clock, EpochClock
 from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
     PublicationAttempt,
+    assert_expired_delivery,
     assert_refused,
+    assert_replayed,
+    checked_owner,
     confirm_publication,
     disconnect_on_withdrawal,
     incoming,
@@ -40,9 +44,52 @@ from tests.toolkit.conversations import (
     reserve,
     retiring_sender,
 )
+from tests.toolkit.journal import cancel_at_failed_read, conflict, disk
 
 
 class TestTasks:
+    async def test_redelivery_requires_a_consumer_on_restore(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, opening())
+            for attempt in (1, 2):
+                result = await owner.admit(
+                    incoming(message, attempt), WORKER, lambda: True, wake=True
+                )
+                assert isinstance(result, Received)
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,'$.change.delivery.consumer',NULL) WHERE kind=?",
+                (EntryKind.ADMIT,),
+            )
+            assert changed.rowcount == 2
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored a redelivery without a consumer")
+
+    async def test_cancelled_expiry_lookup_can_retry_opening(
+        self, tmp_path: Path
+    ) -> None:
+        async with open_tasks(tmp_path) as owner:
+            request = opening()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_at_failed_read(owner, reserve(owner, request))
+            assert (await reserve(owner, request)).task_id == request.operation_id
+
+    async def test_cancelled_reload_can_retry_admission(self, tmp_path: Path) -> None:
+        async with open_tasks(tmp_path) as owner:
+            message = await reserve(owner, opening())
+            conflict(tmp_path, message.task_id)
+            item = incoming(message)
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_at_failed_read(
+                    owner, owner.admit(item, WORKER, lambda: True, wake=True)
+                )
+            delivered = await owner.admit(item, WORKER, lambda: True, wake=True)
+            assert isinstance(delivered, Received)
+            assert delivered.id == message.id
+
     async def test_preparation_confirms_lost_flush_without_charging_or_claiming(
         self, tmp_path: Path
     ) -> None:
@@ -589,22 +636,9 @@ class TestTasks:
             message = await reserve(owner, root)
             await owner.confirm(message, root, SOURCE, False)
         clock.now += timedelta(seconds=2)
-        notices = []
         async with open_tasks(tmp_path, clock=clock.now.timestamp) as restored:
-            decision = await restored.admit(
-                incoming(message),
-                WORKER,
-                lambda: True,
-                wake=True,
-                report=notices.append,
-            )
-            assert decision == Reason.EXPIRED
-            (notice,) = notices
-            assert (notice.task_id, notice.reason, notice.used, notice.limit) == (
-                message.task_id,
-                Reason.EXPIRED,
-                2,
-                1,
+            await assert_expired_delivery(
+                restored, incoming(message), WORKER, elapsed=2, limit=1
             )
 
     async def test_queued_expiry_reports_elapsed_seconds_without_charging_a_turn(
@@ -651,14 +685,81 @@ class TestTasks:
 
     @given(
         st.lists(
-            st.sampled_from(["update", "result", "thanks", "redeliver", "replay"]),
+            st.sampled_from(
+                ["update", "result", "thanks", "redeliver", "replay", "withdraw"]
+            ),
             min_size=1,
             max_size=12,
         )
     )
     @settings(max_examples=30, deadline=None)
-    async def test_restored_steps_follow_the_reference_counter(
+    async def test_live_and_restored_steps_follow_the_reference_counter(
         self, commands: list[str]
     ) -> None:
         with TemporaryDirectory() as store:
-            await play(Path(store), commands)
+            live = Path(store) / "live"
+            async with checked_owner(live) as owner:
+                await play(live, commands, owner)
+            await play(Path(store) / "restart", commands)
+
+    @given(
+        order=st.permutations(["first", "second", "third"]),
+        turns=st.integers(min_value=2, max_value=3),
+        grant=st.sampled_from([presets.request_reply(), presets.notification()]),
+    )
+    @settings(max_examples=12, deadline=None)
+    async def test_delegated_branches_replay_through_exhaustion_and_expiry(
+        self, order: list[str], turns: int, grant: Conversation
+    ) -> None:
+        clock = EpochClock(1)
+        root = opening(Budget(turns=turns))
+        manager = SpawnContract(WORKER.name, can_talk_to=order)
+        root.delegates[manager.name] = grant
+        with TemporaryDirectory() as directory:
+            store = Path(directory)
+            async with open_tasks(store, clock=clock) as owner:
+                item = incoming(await reserve(owner, root))
+                parent = await owner.admit(item, manager, lambda: True, wake=True)
+                assert parent.grant == grant
+                pending = {}
+                for name in sorted(order):
+                    command = reply(parent, Delegation(delegate_to=name))
+                    sent = await owner.reserve(command, manager, lambda: True)
+                    pending[name] = incoming(sent.envelope)
+                    with pytest.raises(SendUnconfirmed):
+                        await owner.reserve(command, manager, lambda: True)
+                    await assert_replayed(store, owner, clock=clock)
+
+                branches = {parent.conversation_id}
+                children = [
+                    SpawnContract(name, can_talk_to=[manager.name]) for name in order
+                ]
+                for child in children[: turns - 1]:
+                    work = await owner.admit(
+                        pending[child.name], child, lambda: True, wake=True
+                    )
+                    assert work.kind == grant.start
+                    branches.add(work.conversation_id)
+                    await assert_replayed(store, owner, clock=clock)
+                assert len(branches) == turns
+                last = children[-1]
+                refused = await owner.admit(
+                    pending[last.name], last, lambda: True, wake=True
+                )
+                assert refused == Reason.TURNS
+                await assert_replayed(store, owner, clock=clock)
+
+                elapsed = root.budget.timeout + 1
+                clock.advance(elapsed)
+                await owner.prune()
+                await assert_expired_delivery(
+                    owner, item, manager, elapsed=elapsed, limit=root.budget.timeout
+                )
+                await assert_replayed(store, owner, clock=clock)
+
+            async with open_tasks(store, clock=clock) as restored:
+                retry = await restored.reserve(root, SOURCE, lambda: True)
+                assert_refused(retry.receipt, Reason.EXPIRED)
+                await assert_expired_delivery(
+                    restored, item, manager, elapsed=elapsed, limit=root.budget.timeout
+                )

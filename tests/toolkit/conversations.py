@@ -5,17 +5,33 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from pathlib import Path
+from time import time
 from typing import Literal
 from uuid import UUID, uuid7
 
-from tachles.contract.conversation import Budget, Conversation, Role, Status
+import pytest
+
+from tachles.contract.conversation import Budget, Conversation, Kind, Role, Status
 from tachles.contract.envelope import Envelope, encode_envelope
-from tachles.contract.protocol import Reason, Received, Refused, Send, SendReceipt
+from tachles.contract.protocol import (
+    Delegation,
+    Reason,
+    Received,
+    Refused,
+    Send,
+    SendReceipt,
+)
 from tachles.contract.spawn import SpawnContract
-from tachles.sidecar.state import Incoming, Opening, Reserved, envelope_digest
+from tachles.sidecar.state import (
+    Duplicate,
+    Incoming,
+    Opening,
+    Reserved,
+    envelope_digest,
+)
 from tachles.sidecar.tasks import Tasks, open_tasks
 from tachles.spawner import presets
 from tachles.telemetry import context as ot
@@ -36,15 +52,11 @@ def refuse_journal_updates(
     """Keep reads available while real SQLite transactions fail."""
     (database,) = store.rglob("*.sqlite")
     with closing(sqlite3.connect(database)) as connection:
-        condition = ""
+        target = "UPDATE ON tasks"
         if phase:
-            condition = f"""WHEN EXISTS (
-                SELECT 1 FROM json_each(NEW.snapshot, '$.mutations') AS m
-                WHERE json_extract(m.value,'$.phase')='{phase}'
-                AND json_extract(OLD.snapshot, '$.mutations."' || m.key || '".phase') != '{phase}'
-            )"""
+            target = f"INSERT ON task_entries WHEN NEW.kind='{phase}'"
         connection.execute(
-            f"CREATE TRIGGER offline BEFORE UPDATE ON tasks {condition} BEGIN SELECT RAISE(FAIL,'offline'); END"
+            f"CREATE TRIGGER offline BEFORE {target} BEGIN SELECT RAISE(FAIL,'offline'); END"
         )
         try:
             yield
@@ -133,7 +145,9 @@ async def admit_traced_opening(owner: Tasks) -> tuple[UUID, Opening, Received]:
     return identity, task, parent
 
 
-def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
+def reply(
+    parent: Received, kind: str | Delegation, operation: UUID | None = None
+) -> Send:
     return Send(
         id=1,
         payload="reply",
@@ -144,17 +158,82 @@ def reply(parent: Received, kind: str, operation: UUID | None = None) -> Send:
     )
 
 
-async def play(store: Path, commands: list[str]) -> None:
+type LaterSave = Callable[
+    [Tasks, Envelope, Received], Awaitable[Reason | Duplicate | None]
+]
+
+
+async def refuse_revision(owner: Tasks, _: Envelope, parent: Received) -> Reason:
+    denied = await owner.reserve(reply(parent, Kind.REVISION), WORKER, lambda: True)
+    assert isinstance(denied.receipt, Refused)
+    return denied.receipt.code
+
+
+async def repeat_admission(owner: Tasks, message: Envelope, _: Received) -> Duplicate:
+    result = await owner.admit(incoming(message), WORKER, lambda: True, wake=False)
+    assert isinstance(result, Duplicate)
+    return result
+
+
+async def seal_task(owner: Tasks, message: Envelope, _: Received) -> None:
+    await owner.seal(message.task_id)
+
+
+async def assert_expired_delivery(
+    owner: Tasks, item: Incoming, worker: SpawnContract, *, elapsed: float, limit: float
+) -> None:
+    notices = []
+    decision = await owner.admit(
+        item, worker, lambda: True, wake=True, report=notices.append
+    )
+    assert decision == Reason.EXPIRED
+    (notice,) = notices
+    assert (notice.task_id, notice.reason, notice.used, notice.limit) == (
+        item.envelope.task_id,
+        Reason.EXPIRED,
+        elapsed,
+        limit,
+    )
+
+
+async def assert_replayed(
+    store: Path, owner: Tasks, *, clock: Callable[[], float] = time
+) -> None:
+    async with open_tasks(store, clock=clock) as reader:
+        assert reader._tasks == owner._tasks
+
+
+@asynccontextmanager
+async def checked_owner(store: Path) -> AsyncIterator[Tasks]:
+    async with open_tasks(store) as owner:
+        yield owner
+    await assert_replayed(store, owner)
+
+
+@asynccontextmanager
+async def checked_prefix(store: Path, live: Tasks | None) -> AsyncIterator[Tasks]:
+    async with nullcontext(live) if live else checked_owner(store) as owner:
+        yield owner
+        await assert_replayed(store, owner)
+
+
+async def play(store: Path, commands: list[str], live: Tasks | None = None) -> None:
     """Compare an update/result conversation with an independent bounded counter."""
     request = opening()
-    async with open_tasks(store) as owner:
+    async with checked_prefix(store, live) as owner:
         item = incoming(await reserve(owner, request))
         parent = await owner.admit(item, WORKER, lambda: True, wake=True)
     updates = 0
     done = False
     last = None
     for action in commands:
-        async with open_tasks(store) as owner:
+        async with checked_prefix(store, live) as owner:
+            if action == "withdraw":
+                item.attempt += 1
+                with pytest.raises(InterruptedError):
+                    await owner.admit(item, WORKER, lambda: False, wake=True)
+
+                continue
             if action == "redeliver":
                 item.attempt += 1
                 retry = await owner.admit(item, WORKER, lambda: True, wake=True)

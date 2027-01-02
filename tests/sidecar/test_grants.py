@@ -86,8 +86,7 @@ async def test_recheck_worker_policy_and_final_start(tmp_path: Path) -> None:
                     wake=True,
                     handoff=Handoff(grant, lambda _: False),
                 )
-            async with owner.mutation(item.envelope.task_id) as task:
-                assert task.turn_usage[0] == 0
+            assert owner._tasks[item.envelope.task_id].turn_usage[0] == 0
             assert isinstance(
                 await owner.admit(
                     item,

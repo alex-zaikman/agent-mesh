@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -22,10 +22,13 @@ from tachles.contract.errors import SendRefused
 from tachles.contract.protocol import Reason, Received, Send, SendReceipt
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import AgentName, agent_subject
+from tachles.contract.team import Action as ManagementAction
 from tachles.contract.team import ManagementResult
 from tachles.contract.trace import TraceId
 from tachles.logs.context import trace_or_new
 from tachles.telemetry.context import Parent
+
+OPERATION_SEPARATOR = ":"
 
 
 class Duplicate(StrEnum):
@@ -45,8 +48,8 @@ class Opening(BaseModel):
     payload: str
 
 
-def operation_key(sender: str, operation: UUID) -> str:
-    return f"{sender}:{operation}"
+def operation_key(sender: str | UUID, operation: UUID) -> str:
+    return f"{sender}{OPERATION_SEPARATOR}{operation}"
 
 
 def envelope_digest(payload: bytes) -> str:
@@ -59,7 +62,7 @@ class Reserved:
     payload: bytes
 
 
-class Publication(BaseModel):
+class Publication(BaseModel, frozen=True):
     """Keep digests instead of the message body."""
 
     credential_profile: str | None = None
@@ -92,6 +95,10 @@ class Branch(BaseModel):
     parents: dict[Role, UUID] = Field(default_factory=dict)
     pending: UUID | None = None
 
+    @property
+    def next_hops(self) -> int:
+        return self.hops + 1
+
     def proposal(self) -> Branch:
         return self.model_copy(
             update={"parents": self.parents.copy(), "counts": self.counts.copy()}
@@ -115,6 +122,25 @@ class Branch(BaseModel):
         blocked = [kind for kinds in choices for kind in kinds]
         kind = attempted if attempted in blocked else blocked[0]
         return self.counts.get(kind, 0), self.rules.limits[kind]
+
+    def authorize(self, sender: str, parent: UUID, kind: MessageKind) -> Reason | None:
+        role = self.role(sender)
+        if role is None:
+            return Reason.UNKNOWN
+        if self.pending:
+            return Reason.CONFLICT
+        decision = self.rules.evaluate(self.current, self.counts, role)
+        if decision.status == Status.CLOSED:
+            return Reason.CLOSED
+        if decision.status == Status.EXHAUSTED:
+            return Reason.EXHAUSTED
+        if not decision.kinds:
+            return Reason.WAITING
+        if self.parents.get(role) != parent:
+            return Reason.UNKNOWN
+        if kind not in decision.kinds:
+            return Reason.KIND
+        return None
 
     def advance(self, step: Publication) -> None:
         # A pooled responder may be replaced while its publication is in flight.
@@ -155,6 +181,17 @@ class Admission(BaseModel):
     message_id: UUID
     hops: int
 
+    def duplicate(self, item: Admission) -> Duplicate | None:
+        if (
+            not item.consumer
+            or self.consumer != item.consumer
+            or self.sequence != item.sequence
+        ):
+            return Duplicate.COPY
+        if self.attempt >= item.attempt:
+            return Duplicate.STALE
+        return None
+
 
 class Incoming(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
@@ -179,13 +216,19 @@ def delivery_key(
     )
 
 
+class MutationPhase(StrEnum):
+    RESERVED = "reserved"
+    RETIRED = "retired"
+    FINISHED = "finished"
+
+
 class MutationRecord(BaseModel, frozen=True):
     actor: UUID
     intent: str
-    action: str
+    action: ManagementAction
     target: UUID | None
     charged: bool
-    phase: str = "reserved"
+    phase: MutationPhase = MutationPhase.RESERVED
     outcome: ManagementResult | None = None
 
 
@@ -237,6 +280,9 @@ class Task(BaseModel):
     def allows_depth(self, depth: int) -> bool:
         return depth <= self.budget.hops
 
+    def accepts_binding(self, name: str, target: UUID | None) -> bool:
+        return not self.sealed and self.bindings.get(name, target) == target
+
     def proposal(self) -> Task:
         """Isolate reservation and admission changes from the rollback snapshot."""
         return self.model_copy(
@@ -262,7 +308,7 @@ class Task(BaseModel):
         decision = branch.rules.evaluate(branch.current, branch.counts, role)
         if decision.status == Status.CLOSED:
             return Status.CLOSED, ()
-        if not self.allows_depth(branch.hops + 1) or self.turns_exhausted:
+        if not self.allows_depth(branch.next_hops) or self.turns_exhausted:
             return Status.EXHAUSTED, ()
         if not decision.kinds:
             return decision.status, ()
@@ -277,46 +323,47 @@ class Task(BaseModel):
         )
 
     def parent(self, request: Send, sender: str) -> Admission | None:
+        return self.delivered(request.conversation_id, sender, request.in_reply_to)
+
+    def authorize_delegation(
+        self, source: UUID, sender: str, parent: UUID, subject: str
+    ) -> tuple[Conversation, int] | Reason:
+        delivery = self.delivered(source, sender, parent)
+        if delivery is None:
+            return Reason.PERMISSION
+        grant = self.delegates.get(sender)
+        if grant is None:
+            return Reason.GRANT
+        if any(
+            step.source == source
+            and step.parent == parent
+            and step.subject == subject
+            and step.branch is None
+            for step in self.sends.values()
+        ):
+            return Reason.CONFLICT
+        return grant, delivery.hops + 1
+
+    def delivered(self, source: UUID, sender: str, message: UUID) -> Admission | None:
         # Past deliveries survive a queue group changing responders.
-        branch = self.branches.get(request.conversation_id)
+        branch = self.branches.get(source)
         if branch is None or branch.role(sender) is None:
             return None
         return next(
             (
                 d
                 for d in self.deliveries.values()
-                if d.branch == request.conversation_id
-                and d.worker == sender
-                and d.message_id == request.in_reply_to
+                if d.branch == source and d.worker == sender and d.message_id == message
             ),
             None,
         )
 
-    def authorize(self, request: Send, contract: SpawnContract) -> Reason | None:
-        branch = self.branches[request.conversation_id]
-        role = branch.role(contract.name)
-        if role is None:
-            return Reason.UNKNOWN
-        if branch.pending:
-            return Reason.CONFLICT
-        decision = branch.rules.evaluate(branch.current, branch.counts, role)
-        if decision.status == Status.CLOSED:
-            return Reason.CLOSED
-        if decision.status == Status.EXHAUSTED:
-            return Reason.EXHAUSTED
-        if not decision.kinds:
-            return Reason.WAITING
-        if branch.parents.get(role) != request.in_reply_to:
-            return Reason.UNKNOWN
-        if request.action not in decision.kinds:
-            return Reason.KIND
-        return None
-
-    def confirm(self, step: Publication) -> None:
+    def confirm(self, key: str) -> None:
+        step = self.sends[key]
         if not step.published:
             if step.branch:
                 self.branches[step.branch].advance(step)
-            step.published = True
+            self.sends[key] = step.model_copy(update={"published": True})
 
     def receipt(
         self, request: Opening | Send, contract: SpawnContract, now: float
@@ -359,90 +406,51 @@ class Task(BaseModel):
             return None
         return step
 
-    def _delivery(
-        self, item: Incoming, step: Publication, worker: str
-    ) -> tuple[str, Admission | None, UUID | None]:
-        message = item.envelope
-        key = delivery_key(message.id, worker, item.group, message.target)
+    def accept(
+        self, key: str, step: Publication, admission: Admission, group: str | None
+    ) -> None:
+        branch_id = admission.branch
+        worker = admission.worker
+        message_id = admission.message_id
         previous = self.deliveries.get(key)
-        return key, previous, previous.branch if previous else step.branch
-
-    def refusal(
-        self, item: Incoming, step: Publication, worker: str
-    ) -> Reason | Duplicate | None:
-        _, previous, branch_id = self._delivery(item, step, worker)
-        if previous:
-            if (
-                not item.consumer
-                or previous.consumer != item.consumer
-                or previous.sequence != item.sequence
-            ):
-                return Duplicate.COPY
-            if previous.attempt >= item.attempt:
-                return Duplicate.STALE
-        branch = self.branches[branch_id] if branch_id else None
-        if branch and not previous:
-            to_worker = step.sender == branch.requester
-            group = branch.group if to_worker else None
-            recipient = branch.responder if to_worker else branch.requester
-            if item.group != group or (not group and worker != recipient):
-                return Reason.PERMISSION
-        requester = branch.requester if branch else step.sender
-        rules = branch.rules if branch else self.opening_rules(step)
-        if (
-            worker == requester
-            and (item.group or not step.branch)
-            and not rules.one_way
-        ):
-            return Reason.SELF
-        if not previous and self.turns_exhausted:
-            return Reason.TURNS
-        return None
-
-    def admit(
-        self, item: Incoming, step: Publication, contract: SpawnContract
-    ) -> Received:
-        message = item.envelope
-        worker = contract.name
-        key, previous, branch_id = self._delivery(item, step, worker)
-        if branch_id:
+        if previous or step.branch:
             branch = self.branches[branch_id]
         else:
-            rules = self.opening_rules(step)
-            branch_id = uuid7()
+            if branch_id in self.branches:
+                raise ValueError("duplicate branch")
             branch = Branch(
                 requester=step.sender,
                 responder=worker,
-                group=item.group,
-                subject=message.target,
-                rules=rules,
+                group=group,
+                subject=step.subject,
+                rules=self.opening_rules(step),
                 current=step.kind,
-                latest=message.id,
+                latest=message_id,
                 hops=step.hops,
                 counts={step.kind: 1},
             )
+            self.branches[branch_id] = branch
         if previous:
             self.retries += 1
-        self.branches[branch_id] = branch
-        if item.group and (
-            branch.latest == message.id
-            or branch.parents.get(Role.RESPONDER) == message.id
+        if group and (
+            branch.latest == message_id
+            or branch.parents.get(Role.RESPONDER) == message_id
             or branch.current in branch.rules.end
         ):
             branch.responder = worker
-        self.deliveries[key] = Admission(
-            branch=branch_id,
-            consumer=item.consumer,
-            sequence=item.sequence,
-            attempt=item.attempt,
-            worker=worker,
-            message_id=message.id,
-            hops=message.hops,
-        )
-        item._admission = self.deliveries[key]
+        self.deliveries[key] = admission
         role = branch.role(worker)
-        if role and branch.latest == message.id:
-            branch.parents[role] = message.id
+        if role and branch.latest == message_id:
+            branch.parents[role] = message_id
+
+    def received(
+        self, item: Incoming, contract: SpawnContract, admission: Admission
+    ) -> Received:
+        item._admission = admission
+        branch_id = admission.branch
+        branch = self.branches[branch_id]
+        message = item.envelope
+        worker = contract.name
         status, actions = self.snapshot(branch, contract, message.id)
         fields = message.model_dump()
         fields["conversation_id"] = branch_id

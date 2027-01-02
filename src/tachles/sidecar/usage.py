@@ -51,7 +51,7 @@ class BudgetUsage:
             return Reason.TURNS, *task.turn_usage
         if isinstance(decision, Received) and decision.status == Status.EXHAUSTED:
             branch = task.branches[decision.conversation_id]
-            if not task.allows_depth(branch.hops + 1):
+            if not task.allows_depth(branch.next_hops):
                 return Reason.HOPS, *task.hop_usage(branch)
             if not task.turns_exhausted:
                 return Reason.EXHAUSTED, *branch.exhausted_usage()

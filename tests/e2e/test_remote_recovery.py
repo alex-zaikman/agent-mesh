@@ -7,7 +7,10 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
+import pytest
+
 from tachles.bridge.client import connect
+from tachles.bridge.errors import RemoteFailure
 from tachles.contract.approval import Proposal, Verdict
 from tachles.contract.remote import Effect, Outcome
 from tachles.database.evidence import PAGE_SIZE, Address
@@ -22,9 +25,32 @@ from tests.toolkit.hub import (
     previous_workspace,
     remote_team,
 )
+from tests.toolkit.journal import lost_ack
 
 
 class TestRemoteRecovery:
+    async def test_approval_waits_for_task_recovery(self, tmp_path: Path) -> None:
+        async with remote_team(tmp_path) as team, asyncio.TaskGroup() as calls:
+            _, parent = await team.start()
+            worker = team.staff["peer"]
+            await team.manager.client.delegate("peer", "check", parent=parent)
+            wake = await worker.messages.get()
+            proposal = Proposal(
+                **arguments(wake), action="read", target="build", reason="review"
+            )
+            pending = calls.create_task(worker.client.request_approval(proposal))
+            click = await card(team.chat, True)
+            owner = team.host.team.tasks
+            with lost_ack(owner, offline=True):
+                with pytest.raises(RemoteFailure):
+                    await team.manager.client.delegate("peer", "sibling", parent=parent)
+                assert team.host.approvals.decide(click)
+                assert (await pending).result == Verdict.UNAVAILABLE
+            await owner.prune()
+            await worker.reply(wake, Kind.RESULT, "checked")
+            worker.release.set()
+            assert (await team.manager.messages.get()).in_reply_to == wake.message_id
+
     async def test_earlier_workspace_does_not_hide_or_redirect_current_evidence(
         self, tmp_path: Path
     ) -> None:

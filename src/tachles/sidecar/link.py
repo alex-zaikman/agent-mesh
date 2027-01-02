@@ -36,6 +36,7 @@ from tachles.credentials.grants import GrantDenied
 from tachles.database.tasks import JournalUnavailable
 from tachles.logs.events import ExportField
 from tachles.settings.sidecar import SidecarSettings
+from tachles.sidecar.ledger import drain
 from tachles.sidecar.notices import Notice, NoticeKind
 from tachles.sidecar.publication import PublicationScope, sent
 from tachles.sidecar.state import (
@@ -449,8 +450,8 @@ class AgentLink:
                 sent(result.envelope)
             else:
                 ot.error("storage_refused")
-            return await self._tasks.confirm(
-                result.envelope, request, self._contract, refused
+            return await drain(
+                self._tasks.confirm(result.envelope, request, self._contract, refused)
             )
         except asyncio.CancelledError:
             self._notice(NoticeKind.UNCONFIRMED, result.envelope, "interrupted")

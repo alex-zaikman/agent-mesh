@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import sys
 import weakref
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from tachles.bridge.errors import BridgeClosed
 from tachles.bus.streams import header_size, publication_headers
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES
 from tachles.contract.protocol import Reason, Received
@@ -23,7 +28,10 @@ from tests.toolkit.conversations import (
     WORKER,
     incoming,
     opening,
+    reply,
+    reserve,
 )
+from tests.toolkit.journal import conflict, during_commit, read_task
 
 if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
@@ -43,15 +51,18 @@ async def test_header_threshold_and_binding(
         ):
             task = opening()
             opening_span = start.get_span_context()
-            result = await owner.reserve(task, SOURCE, lambda: True)
-            assert isinstance(result, Reserved)
+            # Size an equivalent envelope before the real reservation fixes its digest.
+            async with open_tasks() as probe:
+                result = await probe.reserve(task, SOURCE, lambda: True)
+                assert isinstance(result, Reserved)
             headers = (
                 publication_headers(str(result.envelope.id), None) if roots else {}
             )
             scope.limit = (
                 len(result.payload) + header_size(headers | ot.inject()) + offset
             )
-            scope.begin(owner._tasks[result.envelope.task_id], task, result)
+            result = await owner.reserve(task, SOURCE, lambda: True, publication=scope)
+            assert isinstance(result, Reserved)
             assert bool(scope.headers) == (offset == 0)
             sent = ot.current()
         bad = incoming(result.envelope.model_copy(update={"payload": "changed"}))
@@ -124,7 +135,7 @@ async def test_retained_admissions_and_expiry(
                 item.headers = scope.headers
                 await owner.admit(item, WORKER, lambda: True, wake=True)
                 retained = owner._tasks[task.operation_id]
-                snapshot = retained.model_dump_json()
+                version = owner._ledger.heads[task.operation_id].version
                 with DeliveryScope(generation) as delivery:
                     delivery.begin(item)
                     delivery.attach()
@@ -144,10 +155,8 @@ async def test_retained_admissions_and_expiry(
                         "bytes for delivery and parent slots",
                         sys.getsizeof(value) + sys.getsizeof(value.parent),
                     )
-                # Recording a handoff must leave the durable snapshot unchanged.
-                assert retained.model_dump_json() == snapshot
-                restored = type(retained).model_validate_json(snapshot)
-                (saved,) = restored.deliveries.values()
+                assert owner._ledger.heads[task.operation_id].version == version
+                (saved,) = read_task(owner, task.operation_id).deliveries.values()
                 assert saved._delivery_parent is None
                 assert (saved.worker, saved.message_id, saved.attempt) == (
                     WORKER.name,
@@ -162,3 +171,41 @@ async def test_retained_admissions_and_expiry(
             assert not owner._tasks
             gc.collect()
             assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        (asyncio.Event.clear, pytest.RaisesGroup(BridgeClosed)),
+        (asyncio.Event.set, nullcontext()),
+    ],
+)
+async def test_inflight_attachment_survives_save_and_conflict_until_failed_handoff(
+    tmp_path: Path,
+    recording: Capture,
+    change: Callable[[asyncio.Event], None],
+    outcome: AbstractContextManager[object],
+) -> None:
+    async with open_tasks(tmp_path) as owner:
+        generation = LinkGeneration()
+        root = opening()
+        item = incoming(await reserve(owner, root))
+        parent = await owner.admit(item, WORKER, lambda: True, wake=True)
+        with DeliveryScope(generation) as scope:
+            scope.begin(item)
+            response = reply(parent, "update")
+            enabled = asyncio.Event()
+            enabled.set()
+            with outcome:
+                async with during_commit(
+                    owner, owner.reserve(response, WORKER, enabled.is_set)
+                ):
+                    scope.attach()
+                    owner.abandon(parent)
+                    change(enabled)
+            conflict(tmp_path, root.operation_id)
+            await owner.admit(incoming(item.envelope), WORKER, lambda: True, wake=True)
+            (delivery,) = owner._tasks[root.operation_id].deliveries.values()
+            assert scope.value is not None and delivery._delivery_parent is scope.value
+            assert owner.abandoned(root.operation_id, parent.id)
+        assert delivery._delivery_parent is None

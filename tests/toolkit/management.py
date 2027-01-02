@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from tachles.bridge.client import BridgeClient, connect
+from tachles.contract.protocol import Manage
 from tachles.contract.team import (
     ListAgents,
     ManagementResult,
@@ -46,6 +47,19 @@ class Manager:
     ready: asyncio.Event
     exited: asyncio.Event
     view: Path
+    stopping: asyncio.Event
+    stopped: asyncio.Event
+    starts: list[Path]
+    stops: list[Path]
+
+    async def operate(
+        self, action: Action, mutation: SpawnAgent | StopAgent
+    ) -> ManagementResult:
+        """Drive the real authority directly so the test owns the caller's cancellation."""
+        authority = self.team.tasks.authorities["manager"]
+        assert authority.wake
+        request = Manage(id=1, action=action, arguments=mutation)
+        return await authority.handle(request, authority.wake, lambda: True)
 
     def request(self, name: str = "worker") -> SpawnAgent:
         return SpawnAgent(
@@ -77,9 +91,24 @@ class Manager:
         return [child.launch_id for child in result.children]
 
 
+@contextmanager
+def broken_view(view: Path) -> Iterator[None]:
+    view.unlink()
+    view.mkdir()
+    try:
+        yield
+    finally:
+        view.rmdir()
+
+
 @asynccontextmanager
 async def manager_wake(
-    root: Path, *, timeout: float = 60, capacity: int = 2
+    root: Path,
+    *,
+    timeout: float = 60,
+    capacity: int = 2,
+    fail_stop: bool = False,
+    child: ManagementPolicy | None = None,
 ) -> AsyncGenerator[Manager]:
     clients = Harnesses(root)
     release = asyncio.Event()
@@ -94,14 +123,25 @@ async def manager_wake(
     ready.set()
     starting = asyncio.Event()
     exited = asyncio.Event()
+    stopping = asyncio.Event()
+    stopped = asyncio.Event()
+    stopped.set()
+    starts: list[Path] = []
+    stops: list[Path] = []
 
     @asynccontextmanager
     async def start_worker(path: Path) -> AsyncGenerator[StartedRuntime]:
         async with worker.start(path) as runtime:
+            starts.append(path)
             starting.set()
             await ready.wait()
             yield runtime
+        stops.append(path)
+        stopping.set()
+        await stopped.wait()
         exited.set()
+        if fail_stop:
+            raise RuntimeError("worker shutdown failed")
 
     profile = HarnessProfile(
         harness="claude", configure=clients.config, accepts=lambda _: True
@@ -110,6 +150,7 @@ async def manager_wake(
         actions=frozenset(Action),
         profiles=frozenset({"review"}),
         max_children=capacity - 1,
+        child=child,
     )
     views: dict[str, Path] = {}
 
@@ -155,6 +196,11 @@ async def manager_wake(
                     ready,
                     exited,
                     views["manager"],
+                    stopping,
+                    stopped,
+                    starts,
+                    stops,
                 )
             finally:
                 release.set()
+                stopped.set()
