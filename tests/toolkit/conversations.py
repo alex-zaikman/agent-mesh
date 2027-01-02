@@ -128,6 +128,13 @@ def incoming(message: Envelope, attempt: int = 1) -> Incoming:
     )
 
 
+def core_incoming(message: Envelope) -> Incoming:
+    return Incoming(
+        envelope=message,
+        digest=envelope_digest(encode_envelope(message)),
+    )
+
+
 async def reserve(owner: Tasks, request: Opening | Send) -> Envelope:
     sender = SOURCE if isinstance(request, Opening) else WORKER
     result = await owner.reserve(request, sender, lambda: True)

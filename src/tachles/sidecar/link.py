@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from enum import Enum, auto
 from uuid import UUID
 
@@ -234,6 +234,17 @@ class AgentLink:
         self.notify()
         return True
 
+    @asynccontextmanager
+    async def awaiting_reply(self, parent: UUID) -> AsyncGenerator[None]:
+        """Hold the matching waiter while a live reply claim runs."""
+        if isinstance(self._tasks, Guard):
+            found = await self._tasks.reply_waiter(self._contract.name, parent)
+            if found is not None:
+                with self._tasks.waiting(self._contract.name, found[1], found[0]):
+                    yield
+                return
+        yield
+
     async def claim(
         self,
         eligible: Callable[[], bool],
@@ -298,15 +309,16 @@ class AgentLink:
             self._settle_rejection(item, decision, handoff)
             return None
         except (JournalUnavailable, Unavailable, BusError) as error:
+            keep_core = not item.consumer and isinstance(error, Unavailable)
             logger.warning(
-                "Delivery %s while task store unavailable",
-                "deferred" if item.consumer else "dropped",
+                "Delivery %s while task authority is unavailable",
+                "deferred" if item.consumer or keep_core else "dropped",
                 extra={
                     ExportField.TASK_ID.value: str(item.envelope.task_id),
                     "envelope_id": str(item.envelope.id),
                 },
             )
-            if self._holds(item):
+            if self._holds(item) and not keep_core:
                 self.withdraw(item)
                 self.settle(
                     Settlement.LEAVE_PENDING
@@ -409,6 +421,9 @@ class AgentLink:
                 active or self._can_dispatch,
                 self._bus.max_payload,
                 publication,
+                None
+                if not isinstance(request, Send)
+                else (1 if self.wake is None else self.wake.delivery_attempt),
             )
         except JournalUnavailable, Unavailable, BusError:
             return Failure(

@@ -16,7 +16,13 @@ from tachles.bus.history import TaskStream, grow, provision
 from tachles.bus.streams import ensure_stream, publish
 from tachles.contract import presets
 from tachles.contract.conversation import Budget, Conversation, Kind, Role
-from tachles.contract.protocol import Delegation, Reason, Received, StorageRefused
+from tachles.contract.protocol import (
+    Delegation,
+    Reason,
+    Received,
+    Refused,
+    StorageRefused,
+)
 from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import MESH_STREAM, TaskSubjects
 from tachles.settings.sidecar import SidecarSettings
@@ -31,6 +37,7 @@ from tests.toolkit.conversations import (
     SOURCE,
     WORKER,
     assert_refused,
+    core_incoming,
     incoming,
     opening,
     reply,
@@ -58,10 +65,10 @@ class TestClaims:
             request = opening(Budget(turns=2))
             request.delegates[manager.name] = presets.review()
             starts = []
-            with host.waiting(SOURCE.name, request.operation_id):
+            with host.waiting(SOURCE.name, request.operation_id, request.operation_id):
                 root = await transfer(host, lead, request, SOURCE, manager, starts)
                 delegate = reply(root, Delegation(delegate_to=reviewer.name))
-                with lead.waiting(manager.name, delegate.operation_id):
+                with lead.waiting(manager.name, delegate.operation_id, root.task_id):
                     assignment = await transfer(
                         lead, peer, delegate, manager, reviewer, starts
                     )
@@ -69,16 +76,25 @@ class TestClaims:
                         Kind.RESULT
                     ]
                     review = await transfer(
-                        peer, lead, reply(assignment, Kind.RESULT), reviewer, manager
+                        peer,
+                        lead,
+                        reply(assignment, Kind.RESULT),
+                        reviewer,
+                        manager,
+                        wake=False,
                     )
                     assert not review.actions
+                    assert review.grant is None
                     denied = await lead.reserve(
-                        reply(review, Kind.REVISION), manager, lambda: True
+                        reply(review, Kind.REVISION),
+                        manager,
+                        lambda: True,
+                        attempt=review.delivery_attempt,
                     )
                     assert_refused(denied.receipt, Reason.TURNS)
                     assert (denied.receipt.used, denied.receipt.limit) == (3, 2)
                 final = await transfer(
-                    lead, host, reply(root, Kind.RESULT), manager, SOURCE
+                    lead, host, reply(root, Kind.RESULT), manager, SOURCE, wake=False
                 )
             assert starts == [root, assignment]
             assert final.in_reply_to == root.id
@@ -100,15 +116,22 @@ class TestClaims:
                 end=(Kind.UPDATE,),
                 limits={Kind.RESULT: 2},
             )
-            with host.waiting(SOURCE.name, request.operation_id):
+            with host.waiting(SOURCE.name, request.operation_id, request.operation_id):
                 parent = await transfer(host, worker, request, SOURCE, WORKER, [])
                 result = reply(parent, Kind.RESULT)
-                delivered = await transfer(worker, host, result, WORKER, SOURCE)
-                receipt = await worker.reserve(result, WORKER, lambda: True)
+                delivered = await transfer(
+                    worker, host, result, WORKER, SOURCE, wake=False
+                )
+                receipt = await worker.reserve(
+                    result, WORKER, lambda: True, attempt=parent.delivery_attempt
+                )
                 assert receipt.receipt.message_id == delivered.id
                 assert not receipt.receipt.actions
                 extra = await worker.reserve(
-                    reply(parent, Kind.RESULT), WORKER, lambda: True
+                    reply(parent, Kind.RESULT),
+                    WORKER,
+                    lambda: True,
+                    attempt=parent.delivery_attempt,
                 )
                 assert_refused(extra.receipt, Reason.TURNS)
             assert (
@@ -193,9 +216,8 @@ class TestClaims:
             view = await b.history.lookup(request.operation_id)
             assert view.task.turn_usage == (1, 1)
 
-    @pytest.mark.parametrize("refusal_first", [False, True])
-    async def test_ingress_and_storage_refusal_preserve_both_facts(
-        self, jetstream: OpenJetStream, refusal_first: bool
+    async def test_ingress_then_storage_refusal_preserve_both_facts(
+        self, jetstream: OpenJetStream
     ) -> None:
         async with guards(jetstream) as (a, b):
             request = opening()
@@ -219,8 +241,6 @@ class TestClaims:
                 await listener.next(HUNG_TEST_GUARD)
             )
             assert received
-            if refusal_first:
-                await a.confirm(sent.envelope, request, SOURCE, True)
             delivered = await b.admit(received, WORKER, lambda: True, wake=True)
             assert isinstance(delivered, Received)
             refusal = await a.confirm(sent.envelope, request, SOURCE, True)
@@ -229,6 +249,47 @@ class TestClaims:
                 and refusal.message_id == delivered.id
             )
             assert await b.reserve(request, SOURCE, lambda: True) == refusal
+            changed = request.model_copy(update={"payload": "different"})
+            assert_refused(
+                (await b.reserve(changed, SOURCE, lambda: True)).receipt,
+                Reason.CONFLICT,
+            )
+            assert (
+                await a.admit(received, WORKER, lambda: True, wake=True)
+                == Duplicate.COPY
+            )
+
+    async def test_storage_refusal_then_ingress_preserve_both_facts(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (a, b):
+            request = opening()
+            sent = await a.reserve(request, SOURCE, lambda: True)
+            with pytest.raises(SendUnconfirmed):
+                await b.reserve(request, SOURCE, lambda: True)
+            bus = a.history.stream.connection
+            await ensure_stream(
+                bus, ["agent"], len(sent.payload), timeout=HUNG_TEST_GUARD
+            )
+            await add_consumer(
+                bus, MESH_STREAM, WORKER.name, WORKER.subject, timeout=HUNG_TEST_GUARD
+            )
+            listener = await bus.subscribe(WORKER.subject)
+            await bus.flush()
+            with pytest.raises(StreamFull):
+                await publish(
+                    bus, WORKER.subject, sent.payload, timeout=HUNG_TEST_GUARD
+                )
+            received = agent_link(b, WORKER).decode(
+                await listener.next(HUNG_TEST_GUARD)
+            )
+            assert received
+            refused = await a.confirm(sent.envelope, request, SOURCE, True)
+            assert isinstance(refused, StorageRefused)
+            delivered = await b.admit(received, WORKER, lambda: True, wake=True)
+            assert isinstance(delivered, Received)
+            assert refused.message_id == delivered.id
+            assert await b.reserve(request, SOURCE, lambda: True) == refused
             changed = request.model_copy(update={"payload": "different"})
             assert_refused(
                 (await b.reserve(changed, SOURCE, lambda: True)).receipt,
@@ -365,7 +426,9 @@ class TestClaims:
             starts = []
             assignment = await transfer(a, b, request, SOURCE, WORKER, starts)
             result = reply(assignment, Kind.RESULT)
-            submitted = await b.reserve(result, WORKER, lambda: True)
+            submitted = await b.reserve(
+                result, WORKER, lambda: True, attempt=assignment.delivery_attempt
+            )
             stream = a.history.stream
             listener = await stream.connection.subscribe(SOURCE.subject)
             await stream.connection.flush()
@@ -380,13 +443,274 @@ class TestClaims:
                 await a.reserve(opening(), SOURCE, lambda: True)
             assert a.paused and b.paused
             with pytest.raises(SendUnconfirmed):
-                await a.reserve(result, WORKER, lambda: True)
+                await a.reserve(
+                    result, WORKER, lambda: True, attempt=assignment.delivery_attempt
+                )
             await grow(stream, 16384)
             await a.resume()
             await b.resume()
             receipt = await a.confirm(submitted.envelope, result, WORKER, False)
             after = await stream.position()
             assert await b.confirm(submitted.envelope, result, WORKER, False) == receipt
-            assert await b.reserve(result, WORKER, lambda: True) == receipt
+            assert (
+                await b.reserve(
+                    result, WORKER, lambda: True, attempt=assignment.delivery_attempt
+                )
+                == receipt
+            )
             assert await stream.position() == after
             assert starts == [assignment]
+
+    async def test_matching_waiter_receives_a_post_budget_result(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening(Budget(turns=1))
+            parent = await transfer(host, worker, request, SOURCE, WORKER, [])
+            result = reply(parent, Kind.RESULT)
+            reserved = await worker.reserve(
+                result, WORKER, lambda: True, attempt=parent.delivery_attempt
+            )
+            await worker.confirm(reserved.envelope, result, WORKER, False)
+            link = agent_link(host, SOURCE)
+            item = core_incoming(reserved.envelope)
+            assert link.offer(item)
+            assert await link.claim(lambda: True, wake=True) is None
+            async with link.awaiting_reply(parent.id):
+                delivered = await link.claim(lambda: True, wake=False, item=item)
+            assert isinstance(delivered, Received)
+            assert delivered.id == reserved.envelope.id
+
+    async def test_core_retry_starts_a_charged_failed_admission(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening(Budget(turns=2))
+            sent = await host.reserve(request, SOURCE, lambda: True)
+            await host.confirm(sent.envelope, request, SOURCE, False)
+            link = agent_link(worker, WORKER)
+            item = core_incoming(sent.envelope)
+            assert link.offer(item)
+            starts = []
+            assert (
+                await link.claim(
+                    lambda: True,
+                    wake=True,
+                    handoff=Handoff(None, lambda _: False),
+                )
+                is None
+            )
+            delivered = await link.claim(
+                lambda: True,
+                wake=True,
+                handoff=Handoff(None, lambda message: starts.append(message) is None),
+            )
+            assert isinstance(delivered, Received)
+            assert starts == [delivered]
+            view = await worker.history.lookup(request.operation_id)
+            assert view.task.turn_usage == (1, 2)
+
+    async def test_paused_core_intake_stays_pending_until_resume(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream, capacity=3072) as (host, worker):
+            request = opening()
+            sent = await host.reserve(request, SOURCE, lambda: True)
+            await host.confirm(sent.envelope, request, SOURCE, False)
+            with pytest.raises(StreamFull):
+                await worker.reserve(opening(), SOURCE, lambda: True)
+            link = agent_link(worker, WORKER)
+            item = core_incoming(sent.envelope)
+            assert link.offer(item)
+            assert await link.claim(lambda: True, wake=True) is None
+            await grow(host.history.stream, HISTORY_BYTES)
+            await worker.resume()
+            delivered = await link.claim(lambda: True, wake=True)
+            assert isinstance(delivered, Received)
+
+    async def test_kind_refusal_keeps_the_remaining_actions(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening()
+            parent = await transfer(host, worker, request, SOURCE, WORKER, [])
+            denied = await worker.reserve(
+                reply(parent, Kind.ACCEPT),
+                WORKER,
+                lambda: True,
+                attempt=parent.delivery_attempt,
+            )
+            assert isinstance(denied.receipt, Refused)
+            assert denied.receipt.code == Reason.KIND
+            assert [action.kind for action in denied.receipt.actions] == [
+                Kind.QUESTION,
+                Kind.UPDATE,
+                Kind.RESULT,
+            ]
+
+    async def test_stale_attempt_cannot_reserve_a_result(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening(Budget(turns=2))
+            sent = await host.reserve(request, SOURCE, lambda: True)
+            await host.confirm(sent.envelope, request, SOURCE, False)
+            first = await worker.admit(
+                incoming(sent.envelope, 1), WORKER, lambda: True, wake=True
+            )
+            second = await host.admit(
+                incoming(sent.envelope, 2), WORKER, lambda: True, wake=True
+            )
+            assert isinstance(first, Received) and isinstance(second, Received)
+            stale = await worker.reserve(
+                reply(first, Kind.RESULT),
+                WORKER,
+                lambda: True,
+                attempt=first.delivery_attempt,
+            )
+            assert_refused(stale.receipt, Reason.CONFLICT)
+            current = await worker.reserve(
+                reply(second, Kind.RESULT),
+                WORKER,
+                lambda: True,
+                attempt=second.delivery_attempt,
+            )
+            assert current.envelope.in_reply_to == second.id
+
+    async def test_cached_task_cannot_alter_replayed_decisions(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            request = opening()
+            parent = await transfer(host, worker, request, SOURCE, WORKER, [])
+            cached = host.history.cached(request.operation_id)
+            assert cached is not None
+            cached.sealed = True
+            view = await host.history.lookup(request.operation_id)
+            other = await worker.history.lookup(request.operation_id)
+            assert not view.task.sealed and not other.task.sealed
+            result = reply(parent, Kind.RESULT)
+            reserved = await worker.reserve(
+                result, WORKER, lambda: True, attempt=parent.delivery_attempt
+            )
+            await worker.confirm(reserved.envelope, result, WORKER, False)
+            delivered = await host.admit(
+                incoming(reserved.envelope), SOURCE, lambda: True, wake=True
+            )
+            assert isinstance(delivered, Received)
+
+    async def test_send_and_listen_outside_the_contract_are_refused(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (host, worker):
+            stranger = SpawnContract("stranger", can_talk_to=["other.peer"])
+            denied = await host.reserve(opening(), stranger, lambda: True)
+            assert_refused(denied.receipt, Reason.PERMISSION)
+            subject = "jobs.review"
+            request = opening().model_copy(update={"target": subject})
+            sender = SpawnContract(SOURCE.name, can_talk_to=[subject])
+            sent = await host.reserve(request, sender, lambda: True)
+            await host.confirm(sent.envelope, request, sender, False)
+            outsider = SpawnContract(WORKER.name, listen_to=["other.subject"])
+            assert (
+                await worker.admit(
+                    incoming(sent.envelope), outsider, lambda: True, wake=True
+                )
+                == Reason.PERMISSION
+            )
+
+    async def test_unavailable_history_before_the_last_attempt_stays_pending(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (a, b):
+            settings = SidecarSettings(max_deliver=2)
+            bus = a.history.stream.connection
+            await ensure_stream(
+                bus, ["agent"], settings.stream_max_bytes, timeout=HUNG_TEST_GUARD
+            )
+            consumer = await add_consumer(
+                bus,
+                MESH_STREAM,
+                WORKER.name,
+                WORKER.subject,
+                max_deliver=2,
+                timeout=HUNG_TEST_GUARD,
+            )
+            claim = await a.reserve(opening(), SOURCE, lambda: True)
+            await publish(bus, WORKER.subject, claim.payload, timeout=HUNG_TEST_GUARD)
+            delivery = await consumer.next(HUNG_TEST_GUARD)
+            js = _jetstream(bus, HUNG_TEST_GUARD)
+            await js.delete_stream(a.history.stream.subjects.stream)
+            link = agent_link(b, SpawnContract(WORKER.name, durable=True))
+            notices = []
+            async with asyncio.timeout(HUNG_TEST_GUARD), asyncio.TaskGroup() as group:
+                group.create_task(
+                    _deliver(WORKER.name, delivery, link, settings, notices.append)
+                )
+                await link.changed.wait()
+                assert await link.claim(lambda: True, wake=True) is None
+            assert notices == []
+            info = await js.consumer_info(MESH_STREAM, WORKER.name)
+            assert info.num_ack_pending == 1
+
+    async def test_two_guards_admit_one_copy_of_the_same_envelope(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with guards(jetstream) as (a, b):
+            request = opening(Budget(turns=2))
+            sent = await a.reserve(request, SOURCE, lambda: True)
+            await a.confirm(sent.envelope, request, SOURCE, False)
+            starts = []
+            decisions = await asyncio.gather(
+                a.admit(
+                    incoming(sent.envelope),
+                    WORKER,
+                    lambda: True,
+                    wake=True,
+                    handoff=Handoff(None, lambda item: starts.append(item) is None),
+                ),
+                b.admit(
+                    incoming(sent.envelope),
+                    WORKER,
+                    lambda: True,
+                    wake=True,
+                    handoff=Handoff(None, lambda item: starts.append(item) is None),
+                ),
+            )
+            assert decisions.count(Duplicate.STALE) == 1
+            assert sum(isinstance(item, Received) for item in decisions) == 1
+            assert len(starts) == 1
+            view = await a.history.lookup(request.operation_id)
+            assert view.task.turn_usage == (1, 2)
+
+    async def test_withdrawn_eligibility_charges_without_starting(
+        self, jetstream: OpenJetStream, jetstream_server: RunningServer
+    ) -> None:
+        subjects = TaskSubjects(uuid7())
+        async with jetstream() as conn, asyncio.timeout(HUNG_TEST_GUARD):
+            stream = TaskStream(conn, subjects, HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            host = Guard(History(stream))
+            request = opening()
+            sent = await host.reserve(request, SOURCE, lambda: True)
+            await host.confirm(sent.envelope, request, SOURCE, False)
+            starts = []
+            live = [True]
+            async with gated_guard(jetstream_server, subjects) as (guard, gate):
+                task = asyncio.create_task(
+                    guard.admit(
+                        incoming(sent.envelope),
+                        WORKER,
+                        lambda: live[0],
+                        wake=True,
+                        handoff=Handoff(None, lambda item: starts.append(item) is None),
+                    )
+                )
+                release = await gate.attempts.get()
+                live[0] = False
+                release.set()
+                with pytest.raises(InterruptedError):
+                    await task
+            view = await host.history.lookup(request.operation_id)
+            assert view.task.turn_usage == (1, request.budget.turns)
+            assert starts == []

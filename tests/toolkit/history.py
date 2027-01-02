@@ -177,6 +177,8 @@ async def transfer(
     source: SpawnContract,
     target: SpawnContract,
     starts: list[Received] | None = None,
+    *,
+    wake: bool = True,
 ) -> Received:
     sending = agent_link(sender, source)
     receiving = agent_link(recipient, target)
@@ -189,7 +191,7 @@ async def transfer(
     assert receiving.offer(delivery)
     claimed = await receiving.claim(
         lambda: True,
-        wake=starts is not None,
+        wake=wake,
         handoff=Handoff(None, lambda item: starts.append(item) is None)
         if starts is not None
         else None,

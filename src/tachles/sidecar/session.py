@@ -376,7 +376,13 @@ class Session:
             else self._link.inbox
         )
         if self._eligible() and item is not None:
-            message = await self._link.claim(self._eligible, wake=False, item=item)
+            if isinstance(request, WaitReply):
+                async with self._link.awaiting_reply(request.in_reply_to):
+                    message = await self._link.claim(
+                        self._eligible, wake=False, item=item
+                    )
+            else:
+                message = await self._link.claim(self._eligible, wake=False, item=item)
             if message is None:
                 return False
             scope.begin(item)

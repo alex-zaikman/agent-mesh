@@ -53,6 +53,10 @@ def operation_key(sender: str | UUID, operation: UUID) -> str:
     return f"{sender}{OPERATION_SEPARATOR}{operation}"
 
 
+def operation_id(key: str) -> UUID:
+    return UUID(key.partition(OPERATION_SEPARATOR)[2])
+
+
 def envelope_digest(payload: bytes) -> str:
     return sha256(payload).hexdigest()
 

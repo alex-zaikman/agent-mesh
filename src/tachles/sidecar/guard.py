@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from time import time
+from time import perf_counter, time
+from typing import NoReturn
 from uuid import UUID, uuid7
 
 from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
@@ -30,15 +32,16 @@ from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.retained import History, Unavailable, View
 from tachles.sidecar.state import (
-    OPERATION_SEPARATOR,
     Duplicate,
     Incoming,
     Opening,
     Publication,
     Reserved,
     Task,
+    operation_id,
     operation_key,
 )
+from tachles.sidecar.task_events import TaskEvents
 from tachles.sidecar.tasks import (
     Handoff,
     MessageObserver,
@@ -49,6 +52,8 @@ from tachles.sidecar.tasks import (
 )
 from tachles.sidecar.usage import BudgetUsage
 from tachles.telemetry import context as ot
+
+logger = logging.getLogger(__name__)
 
 
 class Guard(Observations):
@@ -63,16 +68,18 @@ class Guard(Observations):
         self.history = history
         self.clock = clock
         self.authorities: dict[str, Authority] = {}
-        self.waiters: set[tuple[str, UUID]] = set()
+        self.waiters: set[tuple[UUID, str, UUID]] = set()
         self.paused = False
+        self._unstarted: set[str] = set()
+        self._events = TaskEvents(logger, clock)
 
     def observe_wake(self, recipient: str, message: Received) -> None:
         self.observe_delivery(recipient, message)
 
     @contextmanager
-    def waiting(self, recipient: str, operation: UUID) -> Generator[None]:
+    def waiting(self, recipient: str, operation: UUID, task: UUID) -> Generator[None]:
         """Register a trusted owner callback or an outstanding peer request."""
-        key = (recipient, operation)
+        key = (task, recipient, operation)
         if key in self.waiters:
             raise ValueError("already waiting")
         self.waiters.add(key)
@@ -80,6 +87,19 @@ class Guard(Observations):
             yield
         finally:
             self.waiters.remove(key)
+
+    async def reply_waiter(
+        self, recipient: str, parent: UUID
+    ) -> tuple[UUID, UUID] | None:
+        """Return the task and operation of the send this reply answers."""
+        await self.history.refresh()
+        found = self.history.send(parent)
+        if found is None:
+            return None
+        task_id, sender, step = found
+        if step.sender != recipient:
+            return None
+        return task_id, operation_id(sender)
 
     def remaining(self, key: UUID) -> float:
         task = self.history.cached(key)
@@ -103,6 +123,10 @@ class Guard(Observations):
             and self._allows(task, worker)
         )
 
+    def _pause(self, error: StreamFull) -> NoReturn:
+        self.paused = True
+        raise error
+
     async def _claim(
         self, key: UUID, prior: View | None, change: Opened | SendEntry | Admit
     ) -> bool:
@@ -110,9 +134,8 @@ class Guard(Observations):
             raise Unavailable("task intake paused")
         try:
             return await self.history.submit(key, prior, change)
-        except StreamFull:
-            self.paused = True
-            raise
+        except StreamFull as error:
+            self._pause(error)
 
     async def _next(self, key: UUID, prior: View | None) -> View:
         current = await self.history.lookup(key)
@@ -127,7 +150,9 @@ class Guard(Observations):
         active: Callable[[], bool],
         max_payload: int = MAX_ENVELOPE_BYTES,
         publication: PublicationScope | None = None,
+        attempt: int | None = None,
     ) -> Reserved | Outcome:
+        started = perf_counter()
         operation = request.operation_id
         name = contract.name
         intent = send_intent(request)
@@ -157,8 +182,21 @@ class Guard(Observations):
         def denied(reason: Reason) -> Sent:
             hidden = reason in (Reason.PERMISSION, Reason.UNKNOWN)
             used = limit = None
+            actions = ()
+            branch = request.conversation_id if isinstance(request, Send) else None
+            if (
+                isinstance(request, Send)
+                and branch
+                and task.branches.get(branch)
+                and task.branches[branch].role(name)
+                and reason != Reason.EXPIRED
+            ):
+                _, actions = task.snapshot(branch, contract, request.in_reply_to)
             if isinstance(request, Send) and not hidden:
                 used, limit = BudgetUsage(self.clock).refusal(task, request, reason)
+            self._events.conversation(
+                task, branch, contract, request, reason, started, used=used, limit=limit
+            )
             return Sent(
                 id=request_id(request),
                 receipt=Refused(
@@ -167,10 +205,9 @@ class Guard(Observations):
                     limit=limit,
                     operation_id=operation,
                     trace_id=new_trace_id() if hidden else task.trace_id,
-                    conversation_id=request.conversation_id
-                    if isinstance(request, Send)
-                    else None,
+                    conversation_id=branch,
                     task_id=None if hidden else task.id,
+                    actions=actions,
                 ),
             )
 
@@ -196,6 +233,12 @@ class Guard(Observations):
                 if existing.message_id not in task.unsent:
                     return self._receipt(task, request, contract, existing)
             elif prior and isinstance(request, Opening):
+                return denied(Reason.CONFLICT)
+            if (
+                isinstance(request, Send)
+                and (delivery := task.parent(request, name))
+                and (attempt is None or delivery.attempt != attempt)
+            ):
                 return denied(Reason.CONFLICT)
             if task.sealed:
                 return denied(Reason.CLOSED)
@@ -228,6 +271,14 @@ class Guard(Observations):
             prior = await self._next(task.id, prior)
             task = prior.task
         current = (await self._next(task.id, prior)).task
+        self._events.conversation(
+            current,
+            request.conversation_id if isinstance(request, Send) else None,
+            contract,
+            request,
+            "reserved",
+            started,
+        )
         if not active() or not self._live(current, name):
             await self._evidence(
                 result.envelope, Unsent(key=sender, message=message_id)
@@ -279,9 +330,8 @@ class Guard(Observations):
                     return task
                 if await self.history.submit(key, view, event):
                     return (await self._next(key, view)).task
-        except StreamFull:
-            self.paused = True
-            raise
+        except StreamFull as error:
+            self._pause(error)
         raise Unavailable("no publication evidence")
 
     async def confirm(
@@ -304,7 +354,7 @@ class Guard(Observations):
             branch.requester == worker
             and branch.latest == step.message_id
             and any(
-                (worker, UUID(key.partition(OPERATION_SEPARATOR)[2])) in self.waiters
+                (task.id, worker, operation_id(key)) in self.waiters
                 for key, request in task.sends.items()
                 if request.message_id == step.parent and request.sender == worker
             )
@@ -361,10 +411,41 @@ class Guard(Observations):
                 and step.kind == Kind.RESULT
                 and step.branch is not None
             )
+            retry = (
+                refusal == Duplicate.COPY
+                and not item.consumer
+                and change.key in self._unstarted
+            )
             if returning and (refusal is None or refusal == Reason.TURNS):
                 if wake or not self._waiting(task, step, worker):
-                    raise Unavailable("result requires a matching waiter")
+                    raise InterruptedError("result requires a matching waiter")
+            elif retry:
+                received = task.received(item, contract, task.deliveries[change.key])
+                if handoff and not handoff.start(received):
+                    raise InterruptedError("admitted start failed")
+                self._unstarted.discard(change.key)
+                self._events.delivery(
+                    task,
+                    item,
+                    received,
+                    perf_counter(),
+                    wake=wake,
+                    reason=None,
+                    used=None,
+                    limit=None,
+                )
+                return received
             elif refusal:
+                self._events.delivery(
+                    task,
+                    item,
+                    refusal,
+                    perf_counter(),
+                    wake=wake,
+                    reason=refusal if isinstance(refusal, Reason) else None,
+                    used=None,
+                    limit=None,
+                )
                 return refusal
             item._opening = task.opening
             item._header_digest = step.header_digest
@@ -382,8 +463,22 @@ class Guard(Observations):
             or not self._live(current, worker)
             or current.deliveries[change.key] != change.delivery
         ):
+            if change.key in current.deliveries:
+                self._unstarted.add(change.key)
             raise InterruptedError
         received = current.received(item, contract, change.delivery)
         if handoff and not handoff.start(received):
+            self._unstarted.add(change.key)
             raise InterruptedError("admitted start failed")
+        self._unstarted.discard(change.key)
+        self._events.delivery(
+            current,
+            item,
+            received,
+            perf_counter(),
+            wake=wake,
+            reason=None,
+            used=None,
+            limit=None,
+        )
         return received

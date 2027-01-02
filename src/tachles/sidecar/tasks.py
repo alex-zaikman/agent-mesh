@@ -135,6 +135,7 @@ class Observations:
         self._view = view
         self._on_message = on_message
         self._waiters: dict[str, Callable[[], None]] = {}
+        self._unanswered: dict[UUID, set[UUID]] = {}
 
     def observe_delivery(self, recipient: str, message: Received) -> None:
         """Notify the host observer of a claimed delivery without counting a wake."""
@@ -157,16 +158,14 @@ class Observations:
 
     def abandon(self, message: Received) -> None:
         """Record that `message` gets no reply, and let its sender stop waiting."""
-        task = self._view(message.task_id)
-        if task is None:
+        if self._view(message.task_id) is None:
             return
-        task._unanswered.add(message.id)
+        self._unanswered.setdefault(message.task_id, set()).add(message.id)
         if recheck_waits := self._waiters.get(message.sender):
             recheck_waits()
 
     def abandoned(self, task: UUID, message: UUID) -> bool:
-        found = self._view(task)
-        return found is not None and message in found._unanswered
+        return message in self._unanswered.get(task, ())
 
 
 class Tasks(Observations):
@@ -604,6 +603,7 @@ class Tasks(Observations):
         active: Callable[[], bool],
         max_payload: int = MAX_ENVELOPE_BYTES,
         publication: PublicationScope | None = None,
+        attempt: int | None = None,
     ) -> Reserved | Outcome:
         started = perf_counter()
         branch = _conversation_id(request)
