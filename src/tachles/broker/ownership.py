@@ -83,21 +83,24 @@ def initialize_identity(directory: Path) -> UUID:
 
 def issue_identity(directory: Path) -> UUID:
     """Mint a generation. A previously issued identity is never reused."""
-    if (directory / IDENTITY).exists():
+    identity = directory / IDENTITY
+    if identity.exists():
+        _drop_retired_activation(directory, mesh_identity(directory))
         raise ServerStartError("mesh identity already issued")
     issued = _uuids(directory / ISSUED)
     retired = _uuids(directory / RETIRED)
     if issued and issued[-1] not in retired:
         mesh = issued[-1]
-        _write(directory / IDENTITY, mesh.bytes)
+        _write(identity, mesh.bytes)
+        _drop_retired_activation(directory, mesh)
         return mesh
     mesh = uuid4()
     while mesh in issued:
         mesh = uuid4()
     _append(directory / ISSUED, mesh.bytes)
-    _write(directory / IDENTITY, mesh.bytes)
+    _write(identity, mesh.bytes)
     # Replacement starts inactive even if a retired generation left its marker.
-    (directory / ACTIVE).unlink(missing_ok=True)
+    _drop_retired_activation(directory, mesh)
     return mesh
 
 
@@ -148,6 +151,12 @@ def active_identity(directory: Path) -> UUID:
     if _read_uuid(directory / ACTIVE) != mesh:
         raise ServerStartError("mesh generation is not active")
     return mesh
+
+
+def _drop_retired_activation(directory: Path, mesh: UUID) -> None:
+    path = directory / ACTIVE
+    if path.exists() and _read_uuid(path) != mesh:
+        path.unlink()
 
 
 def _uuids(path: Path) -> list[UUID]:

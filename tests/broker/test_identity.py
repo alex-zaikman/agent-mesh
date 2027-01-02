@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -10,6 +11,7 @@ from tachles.broker.errors import ServerStartError
 from tachles.broker.ownership import (
     ACTIVE,
     IDENTITY,
+    ISSUED,
     RETIRED,
     activate_generation,
     active_identity,
@@ -122,5 +124,36 @@ class TestIdentity:
         second = issue_identity(store)
         assert second != first
         assert not (store / ACTIVE).exists()
+        assert activate_generation(store) == second
+        assert active_identity(store) == second
+
+    def test_recovered_replacement_issue_can_activate_after_interrupted_retirement(
+        self, tmp_path: Path
+    ) -> None:
+        store = tmp_path / "broker"
+        first = initialize_identity(store)
+        activate_generation(store)
+        (store / RETIRED).write_bytes(first.bytes)
+        (store / IDENTITY).unlink()
+        second = uuid4()
+        with (store / ISSUED).open("ab") as issued:
+            issued.write(second.bytes)
+        recovered = issue_identity(store)
+        assert recovered == second
+        assert activate_generation(store) == second
+        assert active_identity(store) == second
+
+    def test_retry_after_replacement_identity_write_can_activate(
+        self, tmp_path: Path
+    ) -> None:
+        store = tmp_path / "broker"
+        first = initialize_identity(store)
+        activate_generation(store)
+        (store / RETIRED).write_bytes(first.bytes)
+        (store / IDENTITY).unlink()
+        second = issue_identity(store)
+        (store / ACTIVE).write_bytes(first.bytes)
+        with pytest.raises(ServerStartError, match="already issued"):
+            issue_identity(store)
         assert activate_generation(store) == second
         assert active_identity(store) == second
