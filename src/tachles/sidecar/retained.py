@@ -86,7 +86,7 @@ class History:
         # A different reader may have invalidated this guard during broker I/O.
         self._require_valid()
         try:
-            record = Write.model_validate_json(message.data, strict=True)
+            record = Write.model_validate_json(message.data)
             key = record.task_id
             if message.subject != self.stream.subjects.task(key):
                 raise ValueError("wrong task subject")
@@ -178,7 +178,7 @@ class History:
             async for message in self.stream.read(
                 pending.previous, self._cursor, pending.task_id
             ):
-                record = Write.model_validate_json(message.data, strict=True)
+                record = Write.model_validate_json(message.data)
                 if (
                     record.task_id != pending.task_id
                     or record.previous != pending.previous
