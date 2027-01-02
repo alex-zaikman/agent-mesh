@@ -41,7 +41,7 @@ from tachles.sidecar.notices import Notice
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.retained import History, Unavailable, View
-from tachles.sidecar.rights import Consumed
+from tachles.sidecar.rights import Consumed, Issued
 from tachles.sidecar.state import (
     Duplicate,
     Incoming,
@@ -163,7 +163,14 @@ class Guard(Observations):
         self,
         key: UUID,
         prior: View | None,
-        change: Opened | SendEntry | Admit | Consumed | Reserve,
+        change: Opened
+        | SendEntry
+        | Admit
+        | Consumed
+        | Issued
+        | Reserve
+        | Finish
+        | Retired,
     ) -> bool:
         if self.paused:
             raise Unavailable("task intake paused")
@@ -614,6 +621,59 @@ class Guard(Observations):
             return False
         return False
 
+    async def issue(self, right: Consumed, active: Callable[[], bool]) -> bool:
+        key = right.assignment.task
+        issued = Issued(
+            member=right.member, assignment=right.assignment, operation=right.operation
+        )
+        try:
+            async for prior in self.history.revisions(key):
+                task = prior.task
+                if right.key in task.issued:
+                    return (
+                        active()
+                        and self._live(task, right.member)
+                        and right.current(task)
+                    )
+                if (
+                    not active()
+                    or not self._live(task, right.member)
+                    or right.key not in task.consumed
+                    or not right.current(task)
+                ):
+                    return False
+                if await self._claim(key, prior, issued):
+                    current = (await self._next(key, prior)).task
+                    return (
+                        active()
+                        and self._live(current, right.member)
+                        and right.current(current)
+                    )
+        except StreamFull:
+            raise
+        except BusError, Unavailable:
+            logger.warning("grant issue unavailable during task recovery")
+            return False
+        return False
+
+    async def recover(self, right: Consumed, active: Callable[[], bool]) -> bool:
+        try:
+            view = await self.history.lookup(right.assignment.task)
+        except BusError, Unavailable:
+            logger.warning("right recovery unavailable during task recovery")
+            return False
+        if view is None:
+            return False
+        task = view.task
+        held = (
+            right.key in task.issued
+            if right.operation is None
+            else right.key in task.consumed
+        )
+        return (
+            active() and self._live(task, right.member) and held and right.current(task)
+        )
+
     def live_remote(self, name: str, wake: Received, *, consent: bool = False) -> bool:
         task = self.history.cached(wake.task_id)
         if not task or not self._live(task, name) or name not in task.bindings:
@@ -650,10 +710,14 @@ class Guard(Observations):
             if event is None or isinstance(event, ManagementResult):
                 return event
             if isinstance(event, Reserve):
-                if event.record.action != Action.STOP and (
+                if event.record.action == Action.SPAWN and (
                     task.turns_exhausted or task.sealed or task.declared
                 ):
                     raise ValueError("creation unavailable")
+                if event.record.action != Action.STOP and task.sealed:
+                    raise ValueError("creation unavailable")
+                if event.record.action != Action.STOP and task.declared:
+                    raise ValueError("fixed roster")
                 if not await self._claim(key, view, event):
                     continue
                 return None
@@ -662,7 +726,7 @@ class Guard(Observations):
                 if prior.outcome != event.outcome:
                     raise ValueError("management outcome conflict")
                 return prior.outcome
-            if not await self.history.submit(key, view, event):
+            if not await self._claim(key, view, event):
                 continue
             if publish:
                 fresh = (await self._next(key, view)).task
@@ -674,5 +738,5 @@ class Guard(Observations):
 
     async def retired(self, key: UUID, fact: Retired, *, defer: bool) -> None:
         async for view in self.history.revisions(key):
-            if await self.history.submit(key, view, fact):
+            if await self._claim(key, view, fact):
                 return

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID
 
 from tachles.contract.approval import Proposal
 from tachles.contract.remote import Assignment
 from tachles.contract.subjects import AgentName
 from tachles.sidecar.entries import Record
-from tachles.sidecar.state import Task
+from tachles.sidecar.state import RightKey, Task
 
 
 class Consumed(Record):
@@ -38,7 +39,7 @@ class Consumed(Record):
         )
 
     @property
-    def key(self) -> tuple[UUID, UUID, UUID | None]:
+    def key(self) -> RightKey:
         return self.assignment.branch, self.assignment.message, self.operation
 
     def assigned(self, task: Task) -> bool:
@@ -62,9 +63,9 @@ class Consumed(Record):
             return False
         live_branch = branch.rules.one_way or not branch.ended
         if self.operation is not None:
-            return task.approval_open() and live_branch
+            return task.approval_permits(self.assignment.branch) and live_branch
         if consent:
-            return task.approval_open() and not branch.ended
+            return task.approval_permits(self.assignment.branch)
         return live_branch
 
     def apply(self, task: Task) -> None:
@@ -75,3 +76,28 @@ class Consumed(Record):
         ):
             raise ValueError("invalid or consumed right")
         task.consumed.add(self.key)
+
+
+class Issued(Record):
+    """Record that a consumed grant was returned to the live assignment."""
+
+    issued: Literal[True] = True
+    member: AgentName
+    assignment: Assignment
+    operation: UUID | None = None
+
+    @property
+    def key(self) -> RightKey:
+        return self.assignment.branch, self.assignment.message, self.operation
+
+    def apply(self, task: Task) -> None:
+        right = Consumed(
+            member=self.member, assignment=self.assignment, operation=self.operation
+        )
+        if (
+            self.key not in task.consumed
+            or self.key in task.issued
+            or not right.current(task)
+        ):
+            raise ValueError("invalid or issued grant")
+        task.issued.add(self.key)

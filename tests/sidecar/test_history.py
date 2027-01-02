@@ -16,7 +16,7 @@ from tachles.contract.spawn import SpawnContract
 from tachles.contract.subjects import agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.sidecar.entries import Admit, Finish, Reserve, Retired, Seal, Unsent
-from tachles.sidecar.rights import Consumed
+from tachles.sidecar.rights import Consumed, Issued
 from tachles.sidecar.state import MutationPhase, MutationRecord, operation_key
 from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening, reply
 from tests.toolkit.history import CheckedHistory, first_claim, published, send_entry
@@ -207,6 +207,31 @@ class TestHistory:
         assert consumed.consumed == {right.key}
         with pytest.raises(ValueError, match="consumed"):
             history.append(right)
+        issued = history.append(Issued(member=WORKER.name, assignment=right.assignment))
+        assert issued.issued == {right.key}
+
+    def test_admission_rejects_a_stale_launch_binding(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        launch = uuid7()
+        first, message = first_claim(root, launch)
+        history.append(first)
+        task = history.append(published(message))
+        item = incoming(message)
+        claim = Admit.decide(
+            task, item, task.sends[published(message).key], WORKER.name, uuid7(), launch
+        )
+        admitted = history.append(claim)
+        retry = Admit.decide(
+            admitted,
+            incoming(message, 2),
+            admitted.sends[published(message).key],
+            WORKER.name,
+            uuid7(),
+            uuid7(),
+        )
+        with pytest.raises(ValueError, match="stale"):
+            history.append(retry)
 
     def test_declared_history_rejects_an_undeclared_peer(self) -> None:
         root = opening()

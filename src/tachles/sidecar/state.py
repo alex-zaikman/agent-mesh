@@ -31,6 +31,8 @@ from tachles.logs.context import trace_or_new
 from tachles.telemetry.context import Parent
 
 OPERATION_SEPARATOR = ":"
+# Branch, message, and optional approval operation. Attempt is checked live.
+type RightKey = tuple[UUID, UUID, UUID | None]
 
 
 class Duplicate(StrEnum):
@@ -252,7 +254,8 @@ class Task(BaseModel):
     sealed: bool = False
     allow_returns: bool = False
     declared: bool = False
-    consumed: set[tuple[UUID, UUID, UUID | None]] = Field(default_factory=set)
+    consumed: set[RightKey] = Field(default_factory=set)
+    issued: set[RightKey] = Field(default_factory=set)
     id: UUID
     trace_id: TraceId
     created: float
@@ -285,6 +288,10 @@ class Task(BaseModel):
                 for branch in self.branches.values()
             )
         )
+
+    def approval_permits(self, branch_id: UUID) -> bool:
+        branch = self.branches.get(branch_id)
+        return bool(branch and self.approval_open() and not branch.ended)
 
     def approval_remaining(self, now: float) -> float:
         return max(0, self.deadline - now) if self.approval_open() else 0
@@ -332,6 +339,7 @@ class Task(BaseModel):
                 "sends": self.sends.copy(),
                 "unsent": self.unsent.copy(),
                 "consumed": self.consumed.copy(),
+                "issued": self.issued.copy(),
                 "deliveries": self.deliveries.copy(),
                 "refusals": self.refusals.copy(),
                 "branches": {

@@ -120,13 +120,22 @@ class Proxy:
         ):
             return Result(ok=False)
         match request:
-            case Grant() if not self.granted:
+            case Grant():
                 if isinstance(self.tasks, Guard):
                     right = Consumed(
                         member=self.route.name, assignment=request.assignment
                     )
-                    if not await self.tasks.consume(
+                    won = await self.tasks.consume(
                         right, lambda: self._active(turn, wake) and not self.granted
+                    )
+                    remaining = self.remaining(wake)
+                    if won:
+                        if not remaining or not await self.tasks.issue(
+                            right, lambda: self._active(turn, wake)
+                        ):
+                            return Result(ok=False)
+                    elif not remaining or not await self.tasks.recover(
+                        right, lambda: self._active(turn, wake)
                     ):
                         return Result(ok=False)
                     remaining = self.remaining(wake)

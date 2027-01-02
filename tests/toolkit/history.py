@@ -45,6 +45,7 @@ from tests.toolkit.streams import OpenJetStream
 
 EVENT = TypeAdapter(Event)
 HISTORY_BYTES = 64 * 1024
+ACK_TIMEOUT = 0.3
 
 
 class CheckedHistory:
@@ -239,7 +240,9 @@ async def gated_guard(
         yield (
             Guard(
                 History(
-                    TaskStream(conn, subjects, 0.3 if lose_ack else HUNG_TEST_GUARD)
+                    TaskStream(
+                        conn, subjects, ACK_TIMEOUT if lose_ack else HUNG_TEST_GUARD
+                    )
                 )
             ),
             gate,

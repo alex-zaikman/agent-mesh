@@ -141,6 +141,10 @@ class Approvals:
 
         if not launch or not live():
             return Verdict.UNAVAILABLE
+        if self.guard:
+            view = await self.guard.history.lookup(task)
+            if not view or not view.task.approval_permits(wake.conversation_id):
+                return Verdict.UNAVAILABLE
         key = launch, wake.message_id, wake.delivery_attempt, proposal.operation_id
         if prior := self.operations.get(key):
             if prior.proposal != proposal or prior.future.done() or not prior.live():
@@ -182,14 +186,9 @@ class Approvals:
                 if not live():
                     return Verdict.UNAVAILABLE
                 if self.guard and not remote and result == Verdict.APPROVED:
-                    assignment = Assignment(
-                        proxy=launch,
-                        task=task,
-                        branch=wake.conversation_id,
-                        message=wake.message_id,
-                        attempt=wake.delivery_attempt,
+                    right = Consumed.approval(
+                        name, Assignment.for_wake(launch, wake), proposal, self.owner
                     )
-                    right = Consumed.approval(name, assignment, proposal, self.owner)
                     if not await self.guard.consume(right, live):
                         return Verdict.UNAVAILABLE
                 logger.info(

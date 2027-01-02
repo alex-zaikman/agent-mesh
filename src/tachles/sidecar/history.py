@@ -19,7 +19,7 @@ from tachles.sidecar.entries import (
     SendEntry,
     Unsent,
 )
-from tachles.sidecar.rights import Consumed
+from tachles.sidecar.rights import Consumed, Issued
 from tachles.sidecar.state import Task
 
 
@@ -47,7 +47,7 @@ class Opened(Record):
         return task
 
 
-type Event = Opened | Change | Fact | Unsent | Consumed
+type Event = Opened | Change | Fact | Unsent | Issued | Consumed
 
 
 def advance(task_id: UUID, prior: Task | None, event: Event) -> Task:

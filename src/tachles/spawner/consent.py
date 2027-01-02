@@ -131,9 +131,16 @@ class OwnerConsent:
                         and channel.thread == thread
                         and now() < prior.deadline
                     ),
+                ) and not await self.tasks.recover(
+                    right,
+                    lambda: (
+                        current()
+                        and self.original_thread(prior.address)
+                        and channel.thread == thread
+                        and now() < prior.deadline
+                    ),
                 ):
                     return refused
-            self.decisions.pop(operation, None)
             return Result(
                 ok=True, decision=prior.verdict, seconds=prior.deadline - now()
             )

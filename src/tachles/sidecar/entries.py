@@ -149,9 +149,17 @@ class Unsent(Record):
                 and record.outcome.launch_id == task.bindings[destination]
                 for record in task.mutations.values()
             )
-            if not spawned and not any(
-                other.subject == step.subject and other.message_id not in task.unsent
-                for other in task.sends.values()
+            admitted = any(
+                delivery.worker == destination for delivery in task.deliveries.values()
+            )
+            if (
+                not spawned
+                and not admitted
+                and not any(
+                    other.subject == step.subject
+                    and other.message_id not in task.unsent
+                    for other in task.sends.values()
+                )
             ):
                 del task.bindings[destination]
 
@@ -281,9 +289,7 @@ class Admit(Record):
         if step.branch and delivery.branch != step.branch:
             raise ValueError("wrong delivery branch")
         if self.launch:
-            if not task.accepts_binding(delivery.worker, self.launch):
-                raise ValueError("stale admission binding")
-            task.bindings[delivery.worker] = self.launch
+            task.bind(delivery.worker, self.launch)
         task.accept(self.key, step, delivery, self.group)
 
 

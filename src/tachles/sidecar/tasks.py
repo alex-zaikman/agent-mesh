@@ -316,7 +316,7 @@ class Tasks(Observations):
             and (
                 not consent
                 or (
-                    branch.current not in branch.rules.end
+                    not branch.ended
                     and not branch.pending
                     and self.approval_window(task.id) > 0
                 )
