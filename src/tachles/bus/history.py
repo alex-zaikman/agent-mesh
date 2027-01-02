@@ -61,10 +61,7 @@ class TaskStream:
         js = _jetstream(self.connection, self.timeout)
         info = await _call(js.stream_info(self.subjects.stream))
         config, state = info.config, info.state
-        if config.max_bytes is None or config.max_bytes <= 0:
-            raise Rejected("unbounded task history")
-        expected = self._config(config.max_bytes)
-        self._require_safe_config(config, expected)
+        self._require_history_config(config)
         if (
             state.first_seq != 1
             or not state.messages
@@ -141,6 +138,11 @@ class TaskStream:
             raise Rejected("unconfirmed task write")
         return ack.seq
 
+    def _require_history_config(self, config: StreamConfig) -> None:
+        if config.max_bytes is None or config.max_bytes <= 0:
+            raise Rejected("unbounded task history")
+        self._require_safe_config(config, self._config(config.max_bytes))
+
     def _require_safe_config(
         self, config: StreamConfig, expected: StreamConfig
     ) -> None:
@@ -168,10 +170,7 @@ class TaskStream:
         """Return whether a compatible stream still lacks its identity marker."""
         js = _jetstream(self.connection, self.timeout)
         info = await _call(js.stream_info(self.subjects.stream))
-        config = info.config
-        if config.max_bytes is None or config.max_bytes <= 0:
-            raise Rejected("unbounded task history")
-        self._require_safe_config(config, self._config(config.max_bytes))
+        self._require_history_config(info.config)
         return not info.state.messages
 
 

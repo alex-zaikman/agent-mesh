@@ -93,7 +93,7 @@ class History:
         return end
 
     async def refresh(self, key: UUID | None = None) -> None:
-        """Replay every unseen record. A task id never skips another subject."""
+        """Replay every unseen record."""
         self._require_valid()
         end = await self._position()
         try:
