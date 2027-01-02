@@ -22,7 +22,9 @@ from tachles.contract.remote import (
 )
 from tachles.database.evidence import Address, Ledger, Record
 from tachles.database.tasks import JournalUnavailable
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.management import Authority
+from tachles.sidecar.rights import Consumed
 from tachles.sidecar.tasks import Tasks
 from tachles.spawner.approvals import MAX_PROPOSALS, Approvals
 from tachles.spawner.transport import RemoteUnavailable, Session, now
@@ -62,7 +64,11 @@ class Decision:
 
 class OwnerConsent:
     def __init__(
-        self, session: Session, tasks: Tasks, auth: Authority, approvals: Approvals
+        self,
+        session: Session,
+        tasks: Tasks | Guard,
+        auth: Authority,
+        approvals: Approvals,
     ) -> None:
         self.session = session
         self.tasks = tasks
@@ -101,7 +107,7 @@ class OwnerConsent:
         ):
             return refused
         if request.confirm is not None:
-            prior = self.decisions.pop(operation, None)
+            prior = self.decisions.get(operation)
             if (
                 not prior
                 or prior.request != request.model_copy(update={"confirm": None})
@@ -113,6 +119,21 @@ class OwnerConsent:
                 or now() >= prior.deadline
             ):
                 return refused
+            if isinstance(self.tasks, Guard) and prior.verdict == Verdict.APPROVED:
+                right = Consumed.approval(
+                    name, request.assignment, proposal, channel.owner
+                )
+                if not await self.tasks.consume(
+                    right,
+                    lambda: (
+                        current()
+                        and self.original_thread(prior.address)
+                        and channel.thread == thread
+                        and now() < prior.deadline
+                    ),
+                ):
+                    return refused
+            self.decisions.pop(operation, None)
             return Result(
                 ok=True, decision=prior.verdict, seconds=prior.deadline - now()
             )

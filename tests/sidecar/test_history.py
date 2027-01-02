@@ -11,9 +11,12 @@ from hypothesis import strategies as st
 from tachles.contract import presets
 from tachles.contract.conversation import Budget, Kind
 from tachles.contract.protocol import Delegation, Reason
+from tachles.contract.remote import Assignment
 from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import agent_subject
 from tachles.contract.team import Action, ManagementResult, ManagementStatus
 from tachles.sidecar.entries import Admit, Finish, Reserve, Retired, Seal, Unsent
+from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import MutationPhase, MutationRecord, operation_key
 from tests.toolkit.conversations import SOURCE, WORKER, incoming, opening, reply
 from tests.toolkit.history import CheckedHistory, first_claim, published, send_entry
@@ -63,8 +66,11 @@ class TestHistory:
             history.append(different)
         with pytest.raises(ValueError, match="publication identity"):
             history.append(published(message))
-        retried = history.append(retry)
+        retried = history.append(
+            retry.model_copy(update={"binding": (WORKER.name, launch)})
+        )
         assert task.unsent == set()
+        assert released.bindings == {}
         assert retried.deadline == task.deadline
         assert retried.bindings == {WORKER.name: launch}
         assert retried.trace_id == message.trace_id == second.trace_id
@@ -178,3 +184,155 @@ class TestHistory:
         settled = history.append(Finish(key=key, outcome=outcome))
         assert settled.sealed
         assert settled.mutations[key].outcome == outcome
+
+    def test_declared_history_consumes_a_right_once(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        launch = uuid7()
+        first, message = first_claim(root, launch)
+        first = first.model_copy(
+            update={"roster": {SOURCE.name: uuid7(), WORKER.name: launch}}
+        )
+        history.append(first)
+        fact = published(message)
+        task = history.append(fact)
+        item = incoming(message)
+        claim = Admit.decide(task, item, task.sends[fact.key], WORKER.name, uuid7())
+        admitted = history.append(claim)
+        wake = admitted.received(item, WORKER, claim.delivery)
+        right = Consumed(
+            member=WORKER.name, assignment=Assignment.for_wake(launch, wake)
+        )
+        consumed = history.append(right)
+        assert consumed.consumed == {right.key}
+        with pytest.raises(ValueError, match="consumed"):
+            history.append(right)
+
+    def test_declared_history_rejects_an_undeclared_peer(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        first, message = first_claim(root)
+        first = first.model_copy(
+            update={"roster": {SOURCE.name: uuid7(), WORKER.name: uuid7()}}
+        )
+        history.append(first)
+        fact = published(message)
+        task = history.append(fact)
+        item = incoming(message)
+        claim = Admit.decide(task, item, task.sends[fact.key], WORKER.name, uuid7())
+        admitted = history.append(claim)
+        parent = admitted.received(item, WORKER, claim.delivery)
+        send, _ = send_entry(admitted, reply(parent, Kind.UPDATE), WORKER)
+        send = send.model_copy(
+            update={"step": send.step.model_copy(update={"sender": "outsider"})}
+        )
+        with pytest.raises(ValueError, match="undeclared"):
+            history.append(send)
+
+    def test_finish_rejects_a_spawn_result_for_another_child(self) -> None:
+        history = CheckedHistory(opening())
+        history.admit_opening(WORKER)
+        actor, operation, launch = uuid7(), uuid7(), uuid7()
+        key = operation_key(actor, operation)
+        history.append(
+            Reserve(
+                key=key,
+                record=MutationRecord(
+                    actor=actor,
+                    intent="create",
+                    action=Action.SPAWN,
+                    target=None,
+                    charged=True,
+                    child="reviewer",
+                ),
+            )
+        )
+        with pytest.raises(ValueError, match="launch result"):
+            history.append(
+                Finish(
+                    key=key,
+                    outcome=ManagementResult(
+                        result=ManagementStatus.OK,
+                        operation_id=operation,
+                        name="other",
+                        subject=agent_subject("other"),
+                        launch_id=launch,
+                    ),
+                )
+            )
+
+    def test_finish_binds_a_matching_spawn_child(self) -> None:
+        history = CheckedHistory(opening())
+        history.admit_opening(WORKER)
+        actor, operation, launch = uuid7(), uuid7(), uuid7()
+        key = operation_key(actor, operation)
+        history.append(
+            Reserve(
+                key=key,
+                record=MutationRecord(
+                    actor=actor,
+                    intent="create",
+                    action=Action.SPAWN,
+                    target=None,
+                    charged=True,
+                    child="reviewer",
+                ),
+            )
+        )
+        finished = history.append(
+            Finish(
+                key=key,
+                outcome=ManagementResult(
+                    result=ManagementStatus.OK,
+                    operation_id=operation,
+                    name="reviewer",
+                    subject=agent_subject("reviewer"),
+                    launch_id=launch,
+                ),
+            )
+        )
+        assert finished.bindings["reviewer"] == launch
+
+    def test_declared_unsent_opening_keeps_roster_bindings(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        roster = {SOURCE.name: uuid7(), WORKER.name: uuid7()}
+        first, message = first_claim(root, roster[WORKER.name])
+        first = first.model_copy(update={"roster": roster})
+        opened = history.append(first)
+        released = history.append(
+            Unsent(key=published(message).key, message=message.id)
+        )
+        assert opened.bindings == roster
+        assert released.bindings == roster
+
+    def test_declared_history_rejects_an_opening_outside_the_roster(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        first, _message = first_claim(root)
+        first = first.model_copy(update={"roster": {WORKER.name: uuid7()}})
+        with pytest.raises(ValueError, match="roster"):
+            history.append(first)
+
+    def test_declared_history_rejects_creation(self) -> None:
+        root = opening()
+        history = CheckedHistory(root)
+        first, message = first_claim(root)
+        first = first.model_copy(
+            update={"roster": {SOURCE.name: uuid7(), WORKER.name: uuid7()}}
+        )
+        history.append(first)
+        history.append(published(message))
+        with pytest.raises(ValueError, match="roster"):
+            history.append(
+                Reserve(
+                    key=operation_key(uuid7(), uuid7()),
+                    record=MutationRecord(
+                        actor=uuid7(),
+                        intent="create",
+                        action=Action.SPAWN,
+                        target=None,
+                        charged=True,
+                    ),
+                )
+            )

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from time import perf_counter, time
 from typing import NoReturn
 from uuid import UUID, uuid7
 
 from tachles.bridge.errors import BridgeClosed, SendUnconfirmed
-from tachles.bus.errors import StreamFull
+from tachles.bus.errors import BusError, StreamFull
 from tachles.contract.conversation import Kind
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES, Envelope
 from tachles.contract.protocol import (
@@ -21,16 +21,27 @@ from tachles.contract.protocol import (
     Sent,
     StorageRefused,
 )
+from tachles.contract.remote import Assignment
 from tachles.contract.spawn import SpawnContract
-from tachles.contract.subjects import matches
+from tachles.contract.subjects import agent_recipient, matches
+from tachles.contract.team import Action, ManagementResult
 from tachles.contract.trace import new_trace_id
-from tachles.sidecar.entries import Admit, Published, SendEntry, Start, Unsent
-from tachles.sidecar.history import Opened
-from tachles.sidecar.management import Authority
+from tachles.sidecar.entries import (
+    Admit,
+    Finish,
+    Published,
+    Reserve,
+    Retired,
+    SendEntry,
+    Start,
+    Unsent,
+)
+from tachles.sidecar.history import Opened, rostered
 from tachles.sidecar.notices import Notice
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
 from tachles.sidecar.retained import History, Unavailable, View
+from tachles.sidecar.rights import Consumed
 from tachles.sidecar.state import (
     Duplicate,
     Incoming,
@@ -63,11 +74,12 @@ class Guard(Observations):
         *,
         clock: Callable[[], float] = time,
         on_message: MessageObserver | None = None,
+        roster: Mapping[str, UUID] | None = None,
     ) -> None:
         super().__init__(history.cached, on_message)
         self.history = history
+        self.roster = roster
         self.clock = clock
-        self.authorities: dict[str, Authority] = {}
         self.waiters: set[tuple[UUID, str, UUID]] = set()
         self.paused = False
         self._unstarted: set[str] = set()
@@ -105,20 +117,29 @@ class Guard(Observations):
         task = self.history.cached(key)
         return max(0, task.deadline - self.clock()) if task else 0
 
+    def approval_window(self, key: UUID) -> float:
+        task = self.history.cached(key)
+        return task.approval_remaining(self.clock()) if task else 0
+
     async def resume(self) -> None:
         await self.history.refresh()
         self.paused = False
 
-    def _allows(self, task: Task, worker: str) -> bool:
-        authority = self.authorities.get(worker)
-        return (not authority or authority.allows(task.id)) and (
-            worker not in task.bindings
-            or bool(authority and authority.launch_id == task.bindings[worker])
-        )
+    def _member(self, task: Task, name: str | None) -> bool:
+        if name is None:
+            return not task.declared
+        if task.declared:
+            return bool(
+                self.roster
+                and name in task.bindings
+                and self.roster.get(name) == task.bindings[name]
+            )
+        return self.roster is None
 
     def _live(self, task: Task, worker: str) -> bool:
         return (
-            not task.sealed
+            self._member(task, worker)
+            and not task.sealed
             and not task.expired(self.clock())
             and self._allows(task, worker)
         )
@@ -127,8 +148,22 @@ class Guard(Observations):
         self.paused = True
         raise error
 
+    def _allows(self, task: Task, worker: str) -> bool:
+        authority = self.authorities.get(worker)
+        if worker in self.remotes and (not authority or not authority.connected):
+            return False
+        if not authority:
+            return task.declared or worker not in task.bindings
+        return (
+            authority.allows(task.id)
+            and task.bindings.get(worker, authority.launch_id) == authority.launch_id
+        )
+
     async def _claim(
-        self, key: UUID, prior: View | None, change: Opened | SendEntry | Admit
+        self,
+        key: UUID,
+        prior: View | None,
+        change: Opened | SendEntry | Admit | Consumed | Reserve,
     ) -> bool:
         if self.paused:
             raise Unavailable("task intake paused")
@@ -224,6 +259,12 @@ class Guard(Observations):
             subject = send_subject(request, contract, task)
             if isinstance(subject, Reason):
                 return denied(subject)
+            destination = agent_recipient(subject)
+            if prior:
+                if not self._member(task, name) or not self._member(task, destination):
+                    return denied(Reason.PERMISSION)
+            elif self.roster is not None and not rostered(self.roster, name, subject):
+                return denied(Reason.PERMISSION)
             if task.expired(self.clock()):
                 return denied(Reason.EXPIRED)
             existing = task.sends.get(sender)
@@ -242,6 +283,21 @@ class Guard(Observations):
                 return denied(Reason.CONFLICT)
             if task.sealed:
                 return denied(Reason.CLOSED)
+            bound = task
+            if not prior and self.roster is not None:
+                bound = task.proposal()
+                bound.declare(self.roster)
+            binding = self._route(bound, subject, name)
+            if binding is False:
+                return denied(Reason.PERMISSION)
+            if destination and (owner := self.authorities.get(destination)):
+                if (
+                    not owner.allows(task.id)
+                    or not owner.launch_id
+                    or not bound.accepts_binding(destination, owner.launch_id)
+                ):
+                    return denied(Reason.PERMISSION)
+                binding = destination, owner.launch_id
             proposed = reserve_publication(
                 task, request, contract, subject, intent, max_payload, message_id
             )
@@ -259,10 +315,18 @@ class Guard(Observations):
                 step = step.model_copy(update={"header_digest": digest})
             original = result
             send = SendEntry(
-                operation=operation, step=step, start=start if not prior else None
+                operation=operation,
+                step=step,
+                binding=binding,
+                start=start if not prior else None,
             )
             event = (
-                Opened(trace_id=task.trace_id, created=task.created, send=send)
+                Opened(
+                    trace_id=task.trace_id,
+                    created=task.created,
+                    send=send,
+                    roster=dict(self.roster) if self.roster is not None else None,
+                )
                 if not prior
                 else send
             )
@@ -279,7 +343,13 @@ class Guard(Observations):
             "reserved",
             started,
         )
-        if not active() or not self._live(current, name):
+        if (
+            not active()
+            or not self._live(current, name)
+            or not self._member(current, destination)
+            or (binding is not None and not self._live(current, binding[0]))
+            or self._route(current, subject, name) is False
+        ):
             await self._evidence(
                 result.envelope, Unsent(key=sender, message=message_id)
             )
@@ -424,7 +494,15 @@ class Guard(Observations):
                 )
                 view = await self._next(key, view)
                 continue
-            change = Admit.decide(task, item, step, worker, branch)
+            authority = self.authorities.get(worker)
+            change = Admit.decide(
+                task,
+                item,
+                step,
+                worker,
+                branch,
+                authority.launch_id if authority else None,
+            )
             refusal = change.refusal(task, step)
             returning = self._open_return(task, step)
             over_budget_result = (
@@ -509,3 +587,92 @@ class Guard(Observations):
             limit=None,
         )
         return received
+
+    async def consume(self, right: Consumed, active: Callable[[], bool]) -> bool:
+        key = right.assignment.task
+        try:
+            async for prior in self.history.revisions(key):
+                task = prior.task
+                if (
+                    not active()
+                    or not self._live(task, right.member)
+                    or right.key in task.consumed
+                    or not right.current(task)
+                ):
+                    return False
+                if await self._claim(key, prior, right):
+                    current = (await self._next(key, prior)).task
+                    return (
+                        active()
+                        and self._live(current, right.member)
+                        and right.current(current)
+                    )
+        except StreamFull:
+            raise
+        except BusError, Unavailable:
+            logger.warning("right consumption unavailable during task recovery")
+            return False
+        return False
+
+    def live_remote(self, name: str, wake: Received, *, consent: bool = False) -> bool:
+        task = self.history.cached(wake.task_id)
+        if not task or not self._live(task, name) or name not in task.bindings:
+            return False
+        right = Consumed(
+            member=name, assignment=Assignment.for_wake(task.bindings[name], wake)
+        )
+        branch = task.branches.get(wake.conversation_id)
+        if not branch or branch.requester != wake.sender:
+            return False
+        # A final reply closes the branch before its receipt reaches the proxy.
+        return right.current(task, consent=True) if consent else right.assigned(task)
+
+    async def confirm_remote(self, name: str, wake: Received) -> bool:
+        try:
+            await self.history.refresh(wake.task_id)
+        except BusError, Unavailable:
+            logger.warning("remote approval unavailable during task recovery")
+            return False
+        return self.live_remote(name, wake, consent=True)
+
+    async def mutation(
+        self,
+        key: UUID,
+        decide: Callable[[Task], Reserve | Finish | ManagementResult | None],
+        *,
+        publish: Callable[[], None] | None = None,
+    ) -> ManagementResult | None:
+        async for view in self.history.revisions(key):
+            task = view.task
+            if task.expired(self.clock()):
+                raise ValueError("task expired")
+            event = decide(task)
+            if event is None or isinstance(event, ManagementResult):
+                return event
+            if isinstance(event, Reserve):
+                if event.record.action != Action.STOP and (
+                    task.turns_exhausted or task.sealed or task.declared
+                ):
+                    raise ValueError("creation unavailable")
+                if not await self._claim(key, view, event):
+                    continue
+                return None
+            prior = task.mutations[event.key]
+            if prior.outcome:
+                if prior.outcome != event.outcome:
+                    raise ValueError("management outcome conflict")
+                return prior.outcome
+            if not await self.history.submit(key, view, event):
+                continue
+            if publish:
+                fresh = (await self._next(key, view)).task
+                if fresh.expired(self.clock()) or fresh.sealed:
+                    raise Unavailable("launch no longer active")
+                publish()
+            return event.outcome
+        raise Unavailable("management unavailable")
+
+    async def retired(self, key: UUID, fact: Retired, *, defer: bool) -> None:
+        async for view in self.history.revisions(key):
+            if await self.history.submit(key, view, fact):
+                return

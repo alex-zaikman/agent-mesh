@@ -30,6 +30,7 @@ from tachles.contract.trace import DeliveryContext
 from tachles.logs.context import bind_trace, current_delivery, current_trace_id
 from tachles.runtimes.lifecycle import Lifecycle
 from tachles.sidecar.generation import StartedRuntime
+from tachles.sidecar.guard import Guard
 from tachles.sidecar.notices import NoticeKind
 from tachles.spawner.agent import Agent, AgentNotice
 from tachles.spawner.approvals import Approvals
@@ -136,7 +137,10 @@ class Manager:
                 "configure a private owner, distinct routes and worker profiles"
             )
         self.mesh, self.chat, self.owner = mesh, chat, owner
-        self.approvals = Approvals(chat, owner, mesh._tasks.approval_window)
+        self.guard = mesh._tasks if isinstance(mesh._tasks, Guard) else None
+        self.approvals = Approvals(
+            chat, owner, mesh._tasks.approval_window, guard=self.guard
+        )
         self.team = Team(
             mesh,
             profiles=profiles,
