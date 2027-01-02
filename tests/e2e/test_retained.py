@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from uuid import uuid7
 
@@ -11,7 +12,7 @@ import pytest
 from tachles.broker.directory import task_authorization
 from tachles.broker.ownership import initialize_identity, mesh_identity
 from tachles.broker.server import HOST, RunningServer, mesh_server
-from tachles.bus.client import connect
+from tachles.bus.client import _jetstream, connect
 from tachles.bus.errors import ConnectionFailed, PayloadTooLarge
 from tachles.bus.history import TaskStream, provision
 from tachles.contract.subjects import TaskSubjects
@@ -68,8 +69,19 @@ class TestRetained:
             assert await restart.branch(admission.delivery.branch) == final
             assert not await restart.submit(key, None, first)
 
-    async def test_only_live_writer_rediscovers_its_lost_ack(
-        self, jetstream_server: RunningServer
+    @pytest.mark.parametrize(
+        ("capacity", "outcome", "position"),
+        [
+            (HISTORY_BYTES, nullcontext(), 2),
+            (512, pytest.raises(Unavailable, match="unconfirmed"), 1),
+        ],
+    )
+    async def test_lost_ack_requires_retained_evidence(
+        self,
+        jetstream_server: RunningServer,
+        capacity: int,
+        outcome: AbstractContextManager[object],
+        position: int,
     ) -> None:
         relay = BrokerRelay()
         subjects = TaskSubjects(uuid7())
@@ -79,12 +91,33 @@ class TestRetained:
             connect(f"nats://{HOST}:{port}") as conn,
         ):
             history = History(TaskStream(conn, subjects, 0.3))
-            await provision(history.stream, HISTORY_BYTES)
+            await provision(history.stream, capacity)
             relay.drop_publish = f"HPUB {subjects.task(message.task_id)} ".encode()
-            assert await history.submit(message.task_id, None, first)
+            with outcome:
+                assert await history.submit(message.task_id, None, first)
+                assert not await history.submit(message.task_id, None, first)
             assert relay.drop_publish is None
-            assert await history.stream.position() == 2
-            assert not await history.submit(message.task_id, None, first)
+            assert await history.stream.position() == position
+
+    async def test_rollback_after_append_blocks_unrelated_claims(
+        self, jetstream: OpenJetStream
+    ) -> None:
+        async with jetstream() as conn:
+            stream = TaskStream(conn, TaskSubjects(uuid7()), HUNG_TEST_GUARD)
+            await provision(stream, HISTORY_BYTES)
+            guard = History(stream)
+            first, message = first_claim(opening())
+            assert await guard.submit(message.task_id, None, first)
+            await _jetstream(conn, HUNG_TEST_GUARD).delete_stream(
+                stream.subjects.stream
+            )
+            await provision(stream, HISTORY_BYTES)
+            fresh, another = first_claim(opening())
+            with pytest.raises(Unavailable):
+                await guard.submit(another.task_id, None, fresh)
+            with pytest.raises(Unavailable):
+                await guard.lookup(message.task_id)
+            assert await stream.position() == 1
 
     async def test_oversized_opening_leaves_the_subject_empty(
         self, jetstream: OpenJetStream
@@ -98,7 +131,7 @@ class TestRetained:
             assert await stream.position() == 1
             assert await History(stream).submit(message.task_id, None, first)
 
-    async def test_broken_startup_replay_blocks_cached_reads_and_fresh_claims(
+    async def test_broken_replay_blocks_cached_reads_and_fresh_claims(
         self, jetstream: OpenJetStream
     ) -> None:
         async with jetstream() as conn:
@@ -106,17 +139,21 @@ class TestRetained:
             await provision(stream, HISTORY_BYTES)
             valid, original = first_claim(opening())
             assert await History(stream).submit(original.task_id, None, valid)
+            warm = History(stream)
+            assert await warm.lookup(original.task_id)
             first, message = first_claim(opening())
             broken = Write(
                 task_id=message.task_id, previous=1, write_id=uuid7(), event=first
             )
             await stream.append(message.task_id, 0, broken.model_dump_json().encode())
-            reader = History(stream)
-            with pytest.raises(Unavailable):
-                await reader.lookup(message.task_id)
-            with pytest.raises(Unavailable):
-                await reader.lookup(original.task_id)
             fresh, another = first_claim(opening())
+            for reader in (warm, History(stream)):
+                with pytest.raises(Unavailable):
+                    await reader.lookup(message.task_id)
+                with pytest.raises(Unavailable):
+                    await reader.lookup(original.task_id)
+                with pytest.raises(Unavailable):
+                    await reader.submit(another.task_id, None, fresh)
             with pytest.raises(Unavailable):
                 await History(stream).submit(another.task_id, None, fresh)
             assert await stream.position() == 3

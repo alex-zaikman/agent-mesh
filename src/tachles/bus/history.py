@@ -16,13 +16,12 @@ from nats.js.api import (
 from nats.js.errors import APIError, NotFoundError
 
 from tachles.bus.client import Connection, _absent, _call, _jetstream
-from tachles.bus.errors import PayloadTooLarge, Rejected
+from tachles.bus.errors import WRONG_SEQUENCE, PayloadTooLarge, Rejected
 from tachles.bus.streams import _require_compatible_stream, header_size
 from tachles.contract.subjects import TaskSubjects
 
-# JetStream JSNoMessageFoundErr and both forms of JSStreamWrongLastSequence.
+# JetStream JSNoMessageFoundErr.
 _NO_MESSAGE = 10037
-_WRONG_SEQUENCE = (10071, 10164)
 
 
 class PositionChanged(Rejected):
@@ -148,7 +147,7 @@ class TaskStream:
             )
         except Rejected as error:
             cause = error.__cause__
-            if isinstance(cause, APIError) and cause.err_code in _WRONG_SEQUENCE:
+            if isinstance(cause, APIError) and cause.err_code in WRONG_SEQUENCE:
                 raise PositionChanged from error
             raise
         if ack.duplicate or ack.stream != self.subjects.stream or ack.seq <= previous:

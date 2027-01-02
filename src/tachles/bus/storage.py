@@ -24,7 +24,7 @@ from nats.js.errors import (
 from nats.js.kv import KeyValue
 
 from tachles.bus.client import Connection, _jetstream, connect
-from tachles.bus.errors import BusError, StreamFull, failure
+from tachles.bus.errors import WRONG_SEQUENCE, BusError, StreamFull, failure
 from tachles.contract.files import Key, Lease, Put, Reference, Result, pack, unpack
 from tachles.contract.storage import STATE_TIMEOUT, Bucket, Op, Status
 
@@ -162,9 +162,10 @@ class Storage:
             return await _update_lease(kv, op, args, owner)
         except APIError as exc:
             # A failed create can race expiry during nats-py's tombstone lookup.
-            if not isinstance(
-                exc, (KeyNotFoundError, KeyWrongLastSequenceError)
-            ) and exc.err_code not in (10071, 10164):
+            if (
+                not isinstance(exc, (KeyNotFoundError, KeyWrongLastSequenceError))
+                and exc.err_code not in WRONG_SEQUENCE
+            ):
                 raise
             return Result(
                 status=Status.LOST if isinstance(args, Lease) else Status.CONFLICT
