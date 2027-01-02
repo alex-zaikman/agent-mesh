@@ -31,8 +31,7 @@ from tests.toolkit.conversations import (
     reply,
     reserve,
 )
-from tests.toolkit.journal import conflict, hold_commit, read_task
-from tests.toolkit.processes import HUNG_TEST_GUARD
+from tests.toolkit.journal import conflict, during_commit, read_task
 
 if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
@@ -198,19 +197,12 @@ async def test_inflight_attachment_survives_save_and_conflict_until_failed_hando
             enabled = asyncio.Event()
             enabled.set()
             with outcome:
-                async with (
-                    asyncio.timeout(HUNG_TEST_GUARD),
-                    asyncio.TaskGroup() as group,
-                    hold_commit(owner) as writing,
+                async with during_commit(
+                    owner, owner.reserve(response, WORKER, enabled.is_set)
                 ):
-                    pending = group.create_task(
-                        owner.reserve(response, WORKER, enabled.is_set)
-                    )
-                    await writing.wait()
                     scope.attach()
                     owner.abandon(parent)
                     change(enabled)
-                pending.result()
             conflict(tmp_path, root.operation_id)
             await owner.admit(incoming(item.envelope), WORKER, lambda: True, wake=True)
             (delivery,) = owner._tasks[root.operation_id].deliveries.values()

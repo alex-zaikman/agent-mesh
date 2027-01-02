@@ -74,6 +74,7 @@ class SendEntry(Record):
                 or step.source
                 or step.parent
                 or step.branch
+                or step.hops != 0
                 or step.kind != task.rules.start
             ):
                 raise ValueError("invalid opening")
@@ -84,25 +85,27 @@ class SendEntry(Record):
             if (
                 step.branch != step.source
                 or branch.authorize(step.sender, step.parent, step.kind)
+                or step.hops != branch.next_hops
                 or step.previous != branch.current
             ):
                 raise ValueError("invalid pending branch")
             branch.pending = self.operation
         else:
-            grant = task.delegates.get(step.sender)
-            if (
-                grant is None
-                or step.kind != grant.start
-                or not task.delivered(step.source, step.sender, step.parent)
-            ):
+            grant = task.authorize_delegation(
+                step.source, step.sender, step.parent, step.subject
+            )
+            if isinstance(grant, Reason):
+                raise ValueError("unauthorized delegation")
+            rules, hops = grant
+            if step.kind != rules.start or step.hops != hops:
                 raise ValueError("invalid delegation")
         if self.binding:
             name, launch = self.binding
-            if (
-                step.subject != agent_subject(name)
-                or task.bindings.setdefault(name, launch) != launch
+            if step.subject != agent_subject(name) or not task.accepts_binding(
+                name, launch
             ):
                 raise ValueError("stale route binding")
+            task.bindings[name] = launch
         task.sends[key] = step
 
 
@@ -275,7 +278,7 @@ class Finish(Record):
                 or result.previous_launch_id != record.target
             ):
                 raise ValueError("invalid launch result")
-            if task.bindings.get(result.name, record.target) != record.target:
+            if not task.accepts_binding(result.name, record.target):
                 raise ValueError("stale management binding")
             task.bindings[result.name] = result.launch_id
             if self.inherit:

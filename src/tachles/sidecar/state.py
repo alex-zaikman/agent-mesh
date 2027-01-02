@@ -95,6 +95,10 @@ class Branch(BaseModel):
     parents: dict[Role, UUID] = Field(default_factory=dict)
     pending: UUID | None = None
 
+    @property
+    def next_hops(self) -> int:
+        return self.hops + 1
+
     def proposal(self) -> Branch:
         return self.model_copy(
             update={"parents": self.parents.copy(), "counts": self.counts.copy()}
@@ -276,6 +280,9 @@ class Task(BaseModel):
     def allows_depth(self, depth: int) -> bool:
         return depth <= self.budget.hops
 
+    def accepts_binding(self, name: str, target: UUID | None) -> bool:
+        return not self.sealed and self.bindings.get(name, target) == target
+
     def proposal(self) -> Task:
         """Isolate reservation and admission changes from the rollback snapshot."""
         return self.model_copy(
@@ -301,7 +308,7 @@ class Task(BaseModel):
         decision = branch.rules.evaluate(branch.current, branch.counts, role)
         if decision.status == Status.CLOSED:
             return Status.CLOSED, ()
-        if not self.allows_depth(branch.hops + 1) or self.turns_exhausted:
+        if not self.allows_depth(branch.next_hops) or self.turns_exhausted:
             return Status.EXHAUSTED, ()
         if not decision.kinds:
             return decision.status, ()
@@ -317,6 +324,25 @@ class Task(BaseModel):
 
     def parent(self, request: Send, sender: str) -> Admission | None:
         return self.delivered(request.conversation_id, sender, request.in_reply_to)
+
+    def authorize_delegation(
+        self, source: UUID, sender: str, parent: UUID, subject: str
+    ) -> tuple[Conversation, int] | Reason:
+        delivery = self.delivered(source, sender, parent)
+        if delivery is None:
+            return Reason.PERMISSION
+        grant = self.delegates.get(sender)
+        if grant is None:
+            return Reason.GRANT
+        if any(
+            step.source == source
+            and step.parent == parent
+            and step.subject == subject
+            and step.branch is None
+            for step in self.sends.values()
+        ):
+            return Reason.CONFLICT
+        return grant, delivery.hops + 1
 
     def delivered(self, source: UUID, sender: str, message: UUID) -> Admission | None:
         # Past deliveries survive a queue group changing responders.

@@ -63,6 +63,29 @@ async def hold_commit(
             event.remove(engine, "commit", pause)
 
 
+@asynccontextmanager
+async def during_commit[T](
+    owner: Tasks,
+    work: Coroutine[Any, Any, T],
+    *,
+    number: int = 1,
+    fault: AbstractContextManager[None] | None = None,
+) -> AsyncGenerator[asyncio.Task[T]]:
+    """Pause work at a commit and release the writer before joining it."""
+    with closing(work), ExitStack() as stack:
+        async with (
+            asyncio.timeout(HUNG_TEST_GUARD),
+            asyncio.TaskGroup() as group,
+            hold_commit(owner, number=number) as entered,
+        ):
+            if fault:
+                stack.enter_context(fault)
+            caller = group.create_task(work)
+            await entered.wait()
+            yield caller
+    caller.result()
+
+
 async def reserve_during_commit(
     owner: Tasks, request: Send, change: Callable[[], None]
 ) -> Reserved | Outcome:
@@ -70,13 +93,7 @@ async def reserve_during_commit(
         with PublicationScope(LinkGeneration(), (), MAX_ENVELOPE_BYTES) as scope:
             return await owner.reserve(request, WORKER, lambda: True, publication=scope)
 
-    async with (
-        asyncio.timeout(HUNG_TEST_GUARD),
-        asyncio.TaskGroup() as group,
-        hold_commit(owner) as writing,
-    ):
-        pending = group.create_task(publish())
-        await writing.wait()
+    async with during_commit(owner, publish()) as pending:
         change()
     return pending.result()
 
@@ -213,18 +230,8 @@ async def cancel_at_commit[T](
     number: int = 1,
     fault: AbstractContextManager[None] | None = None,
 ) -> None:
-    with closing(work), ExitStack() as stack:
-        async with (
-            asyncio.timeout(HUNG_TEST_GUARD),
-            asyncio.TaskGroup() as group,
-            hold_commit(owner, number=number) as entered,
-        ):
-            if fault:
-                stack.enter_context(fault)
-            caller = group.create_task(work)
-            await entered.wait()
-            caller.cancel()
-    caller.result()
+    async with during_commit(owner, work, number=number, fault=fault) as caller:
+        caller.cancel()
 
 
 async def cancel_waiter[T](owner: Tasks, work: Coroutine[Any, Any, T]) -> None:

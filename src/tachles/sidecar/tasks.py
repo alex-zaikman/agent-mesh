@@ -290,13 +290,11 @@ class Tasks:
             or not auth.launch_id
             or not auth.connected
             or not auth.allows(task.id)
-            or task.sealed
             or self.remotes[destination][0] != sender
+            or not task.accepts_binding(destination, auth.launch_id)
         ):
             return False
         if destination in task.bindings:
-            if task.bindings[destination] != auth.launch_id:
-                return False
             return None
         return destination, auth.launch_id
 

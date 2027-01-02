@@ -82,26 +82,6 @@ class Route:
     branch: UUID | None = None
 
 
-def _delegate(
-    task: Task, request: Send, contract: SpawnContract, subject: str
-) -> Route | Reason:
-    delivery = task.parent(request, contract.name)
-    rules = task.delegates.get(contract.name)
-    if not delivery:
-        return Reason.PERMISSION
-    if rules is None:
-        return Reason.GRANT
-    if any(
-        step.source == request.conversation_id
-        and step.parent == request.in_reply_to
-        and step.subject == subject
-        and step.branch is None
-        for step in task.sends.values()
-    ):
-        return Reason.CONFLICT
-    return Route(rules, rules.start, contract.subject, delivery.hops + 1)
-
-
 def _route(
     task: Task, request: Opening | Send, contract: SpawnContract, subject: str
 ) -> Route | Reason:
@@ -109,7 +89,13 @@ def _route(
         case Opening():
             return Route(task.rules, task.rules.start, contract.subject)
         case Send(action=Delegation()):
-            return _delegate(task, request, contract, subject)
+            grant = task.authorize_delegation(
+                request.conversation_id, contract.name, request.in_reply_to, subject
+            )
+            if isinstance(grant, Reason):
+                return grant
+            rules, hops = grant
+            return Route(rules, rules.start, contract.subject, hops)
         case Send(action=str() as kind):
             branch = task.branches[request.conversation_id]
             if reason := branch.authorize(contract.name, request.in_reply_to, kind):
@@ -121,7 +107,7 @@ def _route(
                 branch.rules,
                 kind,
                 branch.target(recipient),
-                branch.hops + 1,
+                branch.next_hops,
                 request.conversation_id,
             )
         case _:

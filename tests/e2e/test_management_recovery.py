@@ -12,6 +12,7 @@ import pytest
 
 from tachles.bridge.client import connect
 from tachles.database.tasks import JournalUnavailable, Kind
+from tachles.sidecar.entries import Seal
 from tachles.sidecar.tasks import Tasks, open_tasks
 from tachles.spawner import Action, ManagementPolicy
 from tests.toolkit.clock import loop_clock
@@ -32,7 +33,11 @@ from tests.toolkit.processes import guard_process_test
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("$.change.outcome.result", "denied"), ("$.change.outcome.name", "other")],
+    [
+        ("$.change.outcome.result", '"denied"'),
+        ("$.change.outcome.name", '"other"'),
+        ("$.facts[0]", Seal().model_dump_json()),
+    ],
 )
 @guard_process_test
 async def test_invalid_finish_cannot_restore_a_child_binding(
@@ -44,13 +49,39 @@ async def test_invalid_finish_cannot_restore_a_child_binding(
     store = tmp_path / "store"
     with disk(store) as db:
         changed = db.execute(
-            "UPDATE task_entries SET data=json_set(data,?,?) WHERE kind=?",
+            "UPDATE task_entries SET data=json_set(data,?,json(?)) WHERE kind=?",
             (field, value, Kind.FINISH),
         )
         assert changed.rowcount == 1
     with pytest.raises(JournalUnavailable):
         async with open_tasks(store):
             pytest.fail("restored an invalid launch")
+
+
+@guard_process_test
+async def test_second_spawn_cannot_overwrite_a_bound_name(tmp_path: Path) -> None:
+    async with manager_wake(tmp_path, capacity=3) as manager:
+        first = await manager.client.manage(Action.SPAWN, manager.request())
+        denied = await manager.client.manage(Action.SPAWN, manager.request())
+        assert denied.result == "denied"
+        second = await manager.client.manage(Action.SPAWN, manager.request("other"))
+        assert first.launch_id and second.launch_id
+        assert read_task(manager.team.tasks, manager.task_id).bindings == {
+            "worker": first.launch_id,
+            "other": second.launch_id,
+        }
+    store = tmp_path / "store"
+    with disk(store) as db:
+        changed = db.execute(
+            "UPDATE task_entries SET data=json_set(data,'$.change.outcome.name',?,"
+            "'$.change.outcome.subject',?) WHERE kind=? "
+            "AND json_extract(data,'$.change.outcome.name')=?",
+            (first.name, first.subject, Kind.FINISH, second.name),
+        )
+        assert changed.rowcount == 1
+    with pytest.raises(JournalUnavailable):
+        async with open_tasks(store):
+            pytest.fail("restored a second spawn over a bound name")
 
 
 @guard_process_test

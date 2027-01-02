@@ -104,7 +104,7 @@ class Reservation:
 
     def _check_binding(self, task: Task, name: str) -> None:
         target = task.mutations[self.key].target
-        if task.sealed or task.bindings.get(name, target) != target:
+        if not task.accepts_binding(name, target):
             raise ValueError("stale child")
 
     async def retired(self, target: UUID, *, defer: bool) -> None:

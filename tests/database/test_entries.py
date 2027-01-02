@@ -20,6 +20,7 @@ from tachles.contract.conversation import Budget, Conversation, Kind
 from tachles.contract.envelope import MAX_ENVELOPE_BYTES
 from tachles.contract.protocol import Delegation, Reason, Received
 from tachles.contract.spawn import SpawnContract
+from tachles.contract.subjects import agent_subject
 from tachles.database.tasks import Entry, JournalUnavailable, Result, Version, Write
 from tachles.database.tasks import Kind as EntryKind
 from tachles.sidecar.entries import Batch, replay
@@ -52,13 +53,12 @@ from tests.toolkit.journal import (
     conflict,
     database,
     disk,
-    hold_commit,
+    during_commit,
     lost_ack,
     miss_guards,
     read_task,
     reject_write,
 )
-from tests.toolkit.processes import HUNG_TEST_GUARD
 
 if TYPE_CHECKING:
     from tests.toolkit.telemetry import Capture
@@ -92,6 +92,7 @@ class TestEntries:
             "UPDATE task_entries SET data=json_set(data,'$.facts[0].message','00000000-0000-0000-0000-000000000000') WHERE revision=2",
             "UPDATE task_entries SET data=json_set(data,'$.change.step.parent','00000000-0000-0000-0000-000000000000') WHERE revision=3",
             "UPDATE task_entries SET data=json_set(data,'$.change.step.branch',NULL) WHERE revision=3",
+            "UPDATE task_entries SET data=json_set(data,'$.change.step.hops',0) WHERE revision=3",
         ],
     )
     async def test_broken_history_aborts_restore(
@@ -108,6 +109,18 @@ class TestEntries:
         with pytest.raises(JournalUnavailable):
             async with open_tasks(tmp_path):
                 pytest.fail("corrupt journal accepted")
+
+    async def test_opening_cannot_start_with_a_spent_hop(self, tmp_path: Path) -> None:
+        async with open_tasks(tmp_path) as owner:
+            await reserve(owner, opening())
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,'$.change.step.hops',1)"
+            )
+            assert changed.rowcount == 1
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored a nonzero opening depth")
 
     async def test_restore_rejects_a_reply_forbidden_by_the_conversation(
         self, tmp_path: Path
@@ -132,6 +145,43 @@ class TestEntries:
         with pytest.raises(JournalUnavailable):
             async with open_tasks(tmp_path):
                 pytest.fail("restored a forbidden reply")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("$.change.step.subject", agent_subject("first")),
+            ("$.change.step.hops", 0),
+        ],
+    )
+    async def test_restore_rejects_an_invalid_delegation(
+        self, tmp_path: Path, field: str, value: str | int
+    ) -> None:
+        manager = SpawnContract(WORKER.name, can_talk_to=["first", "second"])
+        root = opening()
+        root.delegates[manager.name] = presets.request_reply()
+        async with open_tasks(tmp_path) as owner:
+            item = incoming(await reserve(owner, root))
+            parent = await owner.admit(item, manager, lambda: True, wake=True)
+            first = Delegation(delegate_to="first")
+            await owner.reserve(reply(parent, first), manager, lambda: True)
+            denied = await owner.reserve(reply(parent, first), manager, lambda: True)
+            assert_refused(denied.receipt, Reason.CONFLICT)
+            second = reply(parent, Delegation(delegate_to="second"))
+            other = await owner.reserve(second, manager, lambda: True)
+            assert (
+                read_task(owner, root.operation_id).sends
+                == owner._tasks[root.operation_id].sends
+            )
+        with disk(tmp_path) as db:
+            changed = db.execute(
+                "UPDATE task_entries SET data=json_set(data,?,?) "
+                "WHERE kind=? AND json_extract(data,'$.change.step.subject')=?",
+                (field, value, EntryKind.SEND, other.envelope.target),
+            )
+            assert changed.rowcount == 1
+        with pytest.raises(JournalUnavailable):
+            async with open_tasks(tmp_path):
+                pytest.fail("restored an invalid delegation")
 
     async def test_restore_rejects_pooled_delivery_to_the_requester(
         self, tmp_path: Path
@@ -333,17 +383,10 @@ class TestEntries:
             msg = await reserve(owner, opening())
             parent = await owner.admit(incoming(msg), WORKER, lambda: True, wake=True)
             with outcome:
-                async with (
-                    asyncio.timeout(HUNG_TEST_GUARD),
-                    asyncio.TaskGroup() as group,
-                    hold_commit(owner) as entered,
-                ):
-                    task = group.create_task(
-                        owner.admit(
-                            incoming(msg, 2), WORKER, lambda: eligible, wake=True
-                        )
-                    )
-                    await entered.wait()
+                async with during_commit(
+                    owner,
+                    owner.admit(incoming(msg, 2), WORKER, lambda: eligible, wake=True),
+                ) as task:
                     owner.observe_wake(WORKER.name, parent)
                     owner.abandon(parent)
                 assert task.result().delivery_attempt == 2
@@ -738,15 +781,8 @@ class TestEntries:
             ):
                 await reserve(owner, request)
             assert not read_task(owner, msg.task_id).bindings
-            async with (
-                asyncio.timeout(HUNG_TEST_GUARD),
-                asyncio.TaskGroup() as group,
-                hold_commit(owner) as entered,
-            ):
-                sending = group.create_task(reserve(owner, request))
-                await entered.wait()
+            async with during_commit(owner, reserve(owner, request)):
                 assert not owner.bound(msg.task_id, SOURCE.name, launch)
                 assert not owner.answered(WORKER.name, parent)
-            sending.result()
             assert owner.bound(msg.task_id, SOURCE.name, launch)
             assert read_task(owner, msg.task_id).bindings == {SOURCE.name: launch}
