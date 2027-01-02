@@ -37,7 +37,6 @@ from tachles.sidecar.entries import (
     Unsent,
 )
 from tachles.sidecar.history import Opened
-from tachles.sidecar.management import Authority
 from tachles.sidecar.notices import Notice
 from tachles.sidecar.publication import PublicationScope
 from tachles.sidecar.reservation import reserve_publication, send_intent, send_subject
@@ -81,8 +80,6 @@ class Guard(Observations):
         self.history = history
         self.roster = roster
         self.clock = clock
-        self.authorities: dict[str, Authority] = {}
-        self.remotes: dict[str, tuple[str, str, str, str]] = {}
         self.waiters: set[tuple[UUID, str, UUID]] = set()
         self.paused = False
         self._unstarted: set[str] = set()
