@@ -66,7 +66,7 @@ class Reference:
             self.project(json.loads(message))
 
     def socket(self, header: bytes) -> Stream:
-        log = logging.getLogger(__name__)
+        log = logging.Logger(__name__)  # noqa: LOG001 - never disable a shared logger
         log.disabled = True
         protocol = Protocol(Side.CLIENT, logger=log, max_size=MAX_MESSAGE)
         if b"permessage-deflate" in header:
